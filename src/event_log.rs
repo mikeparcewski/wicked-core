@@ -31,6 +31,19 @@
 //! All three are envelope fields of the durable log only. The live `/ws` frame is the bare
 //! [`CoreEvent::to_json`] object and carries none of them.
 //!
+//! ## A gap says so (core#2051)
+//!
+//! The log is best effort: a full disk or a permissions problem costs the record, never the run. A
+//! reader must still be able to tell a complete history from a prefix, so a possibly-incomplete log
+//! carries an `eventLogGap` record (`session`, `reason`, `ts`; no `seq`, so it is not an emitted event
+//! and never moves the counter):
+//!
+//! - `reason: "writeFailed"`, with `dropped: <n>` — records for this run were lost (the file could not
+//!   be opened or written, or the writer was gone). The next record that does land writes the gap into
+//!   the file first, so a restarted engine still reads it; until then [`read_run`] adds it.
+//! - `reason: "flushTimeout"` — [`read_run`]'s barrier gave up, so records may still be queued. Added
+//!   to that one read only, never written: the records may yet land.
+//!
 //! The seed costs one read of the run's own log per run per process — lossy decode plus a `Value`
 //! parse of every line, on the emitting thread because the seed must precede that record's stamp —
 //! bounded by the log itself (tens of KB typically, a few MB for the longest runs) and paid once, not
@@ -83,7 +96,7 @@
 //! policy is wanted it belongs above this module, as an explicit operator-facing prune with its own
 //! record of what it removed — not as an implicit default that quietly loses evidence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -255,6 +268,8 @@ pub fn run_key(json: &serde_json::Value) -> Option<&str> {
 enum LogMsg {
     Record {
         path: PathBuf,
+        /// The run the line belongs to, for the gap record the writer may have to write first.
+        run_id: String,
         line: String,
     },
     /// Round-trip barrier: everything queued before this has been written when the reply lands.
@@ -297,7 +312,7 @@ fn writer() -> &'static std::sync::mpsc::Sender<LogMsg> {
                         LogMsg::Flush(reply) => {
                             let _ = reply.send(());
                         }
-                        LogMsg::Record { path, line } => {
+                        LogMsg::Record { path, run_id, line } => {
                             if open.len() >= HANDLE_CACHE_CAP {
                                 open.clear();
                             }
@@ -316,11 +331,30 @@ fn writer() -> &'static std::sync::mpsc::Sender<LogMsg> {
                                     e.insert(opened)
                                 }
                             };
-                            if let Some(f) = slot {
-                                // The whole `line + '\n'` in ONE `write_all`: a lone small append is
-                                // atomic on POSIX (`O_APPEND`) and Windows (`FILE_APPEND_DATA`), so no
-                                // concurrent writer can interleave a partial line.
-                                let _ = f.write_all(line.as_bytes());
+                            // (core#2051) Under the gap lock: a reader holds it across its file read,
+                            // so a gap is in the file or in the map when it looks, never both or neither.
+                            let mut gaps = dropped_records();
+                            let Some(f) = slot else {
+                                *gaps.entry(path).or_insert(0) += 1;
+                                continue;
+                            };
+                            // Records lost for this log before this one: write that down first. Its
+                            // own line, after a newline, so a torn fragment cannot swallow it (a blank
+                            // line is skipped by every reader).
+                            if let Some(n) = gaps.get(&path).copied() {
+                                let gap = format!(
+                                    "\n{}\n",
+                                    gap_record(&run_id, GAP_WRITE_FAILED, Some(n))
+                                );
+                                if f.write_all(gap.as_bytes()).is_ok() {
+                                    gaps.remove(&path);
+                                }
+                            }
+                            // The whole `line + '\n'` in ONE `write_all`: a lone small append is
+                            // atomic on POSIX (`O_APPEND`) and Windows (`FILE_APPEND_DATA`), so no
+                            // concurrent writer can interleave a partial line.
+                            if f.write_all(line.as_bytes()).is_err() {
+                                *gaps.entry(path).or_insert(0) += 1;
                             }
                         }
                     }
@@ -331,8 +365,49 @@ fn writer() -> &'static std::sync::mpsc::Sender<LogMsg> {
     })
 }
 
+/// The `type` of the record that tells a reader the log may be incomplete (core#2051, module docs).
+pub const GAP_TYPE: &str = "eventLogGap";
+/// `reason` of a gap: records for the run were lost.
+const GAP_WRITE_FAILED: &str = "writeFailed";
+/// `reason` of a gap: the read barrier gave up, so records may still be queued.
+const GAP_FLUSH_TIMEOUT: &str = "flushTimeout";
+
+/// Records lost per log path that are not yet written into that log as a gap (core#2051). Locked by
+/// the writer for each record and by [`read_run`] across its file read.
+static DROPPED: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn dropped_records() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+    DROPPED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Epoch millis now; `0` on a clock before the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One `eventLogGap` record for `run_id` (see the module docs).
+fn gap_record(run_id: &str, reason: &str, dropped: Option<u64>) -> serde_json::Value {
+    let mut gap = serde_json::json!({
+        "type": GAP_TYPE,
+        "session": run_id,
+        "reason": reason,
+        "ts": now_ms(),
+    });
+    if let (Some(n), Some(obj)) = (dropped, gap.as_object_mut()) {
+        obj.insert("dropped".to_string(), serde_json::json!(n));
+    }
+    gap
+}
+
 /// Block until every record queued so far has hit disk. Called before a read so a caller cannot
-/// observe a history that is missing events it just emitted. Returns whether the barrier was reached.
+/// observe a history that is missing events it just emitted. Returns whether the barrier was reached
+/// (`false`: it timed out, or the writer is gone).
 pub fn flush() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     writer().send(LogMsg::Flush(tx)).is_ok()
@@ -447,10 +522,7 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
     let path = run_log_path(root, &run_id);
     // Capture time, taken before the critical section: it is when the event happened, not when the
     // record won the lock. (`ts` was never an order — `seq` is.)
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let ts = now_ms();
     // One critical section: first-touch check → seed → stamp → enqueue (see `CONTINUED`).
     let mut touched = CONTINUED
         .get_or_init(|| Mutex::new(HashSet::new()))
@@ -492,7 +564,17 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
     } else {
         format!("{json}\n")
     };
-    let enqueued = writer().send(LogMsg::Record { path, line }).is_ok();
+    let enqueued = writer()
+        .send(LogMsg::Record {
+            path: path.clone(),
+            run_id,
+            line,
+        })
+        .is_ok();
+    if !enqueued {
+        // (core#2051) The writer is gone: the record is lost, and a reader is told.
+        *dropped_records().entry(path).or_insert(0) += 1;
+    }
     drop(touched);
     // (program DES-PLUGIN-EVENTS §3.1) The lifecycle set is mirrored onto the bus, stamped with
     // the same seq, so a bus row and the log record it mirrors name one event.
@@ -506,6 +588,9 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
 /// emitted, or one from before this existed — not an error). Unparseable lines are skipped rather
 /// than failing the read: a torn final line from a crash mid-append must not make the preceding
 /// history unreadable.
+///
+/// (core#2051) A history that may be incomplete says so: lost records not yet written into the file,
+/// and a barrier that gave up, each add one `eventLogGap` record at the end (see the module docs).
 ///
 /// File order IS the emission order: the log is append-only with one writer (the FIFO writer thread,
 /// fed under the same lock that allocates `seq`), so nothing else can be — and the reader therefore
@@ -524,13 +609,22 @@ pub fn read_run(root: &Path, run_id: &str) -> Vec<serde_json::Value> {
     read_flushed(root, run_id, flushed)
 }
 
-/// [`read_run`] after its barrier; `flushed` is whether the barrier was reached.
+/// [`read_run`] after its barrier; `flushed` is whether the barrier was reached. Adds the gap records
+/// of the module docs: lost records not yet written into the file, and a barrier that gave up.
 fn read_flushed(root: &Path, run_id: &str, flushed: bool) -> Vec<serde_json::Value> {
-    let _ = flushed;
-    let Some(raw) = read_log(&run_log_path(root, run_id)) else {
-        return Vec::new();
-    };
-    parse_log(&raw)
+    let path = run_log_path(root, run_id);
+    // Held across the file read: the writer writes a gap into the file and clears its count under this
+    // same lock, so each gap shows exactly once.
+    let gaps = dropped_records();
+    let mut events = read_log(&path).map_or_else(Vec::new, |raw| parse_log(&raw));
+    if let Some(n) = gaps.get(&path).copied() {
+        events.push(gap_record(run_id, GAP_WRITE_FAILED, Some(n)));
+    }
+    drop(gaps);
+    if !flushed {
+        events.push(gap_record(run_id, GAP_FLUSH_TIMEOUT, None));
+    }
+    events
 }
 
 /// The `type` of the one event the engine emits per LAUNCH — `pipeline::plan_and_distribute` and

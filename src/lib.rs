@@ -2471,7 +2471,8 @@ impl Core {
     /// Empty for a run that emitted nothing, one that predates the log, or an unknown id — an absent
     /// history is not an error — and always empty for an in-memory core (`:memory:`), which records
     /// no log ([`crate::event_log::log_root_for`]). Streaming chunk events are excluded by design;
-    /// see [`crate::event_log`].
+    /// see [`crate::event_log`]. A history that may be incomplete (lost writes, a read barrier that
+    /// gave up) carries an `eventLogGap` record (core#2051).
     pub fn run_events(&self, run_id: &str) -> Vec<serde_json::Value> {
         self.log_root
             .as_deref()
