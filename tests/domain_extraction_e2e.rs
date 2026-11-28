@@ -10,7 +10,7 @@
 //! - the step is armed: the client reaches the channel, and each claude call reaches a seat as its
 //!   own ballot (distinct ballot ids) whose parent run is the run;
 //! - eligibility is the run's own (core#1905): a repository-bound run benches codex at launch
-//!   (the codex worktree bench, no `WICKED_CODEX_WORKTREE_OK`), so the codex call is refused by
+//!   (the codex worktree bench), so the codex call is refused by
 //!   name and no codex seat runs;
 //! - the run's scope (coord ruling B') is written into the step's own channel directory, outside
 //!   the worktree, named by `WICKED_DOMAIN_SCOPE`, byte-equal to what the launch carried, and gone

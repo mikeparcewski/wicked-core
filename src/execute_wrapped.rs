@@ -2830,8 +2830,6 @@ pub(crate) fn inject_claude_stream_flags(argv: &mut Vec<String>) {
 /// The real wrapped-CLI runner. Resolves each unit's assigned CLI to its invocation template, runs it
 /// in the unit's worktree, and maps the exit code to a [`StepStatus`].
 pub struct WrappedCliStepRunner {
-    /// Per-unit wall-clock bound. A CLI exceeding it is killed and the step reports `Cancelled`.
-    timeout: Duration,
     /// Cancellation tokens for in-flight wrapped workers. A run-wide cancellation kills every
     /// token (crew#277); reassign must kill only the superseded `(epoch, launch_seq)` worker, so
     /// a fresh attempt may write its worktree without its predecessor still mutating it.
@@ -2894,17 +2892,9 @@ impl WrappedCancelRegistry {
     }
 }
 
-/// Per-unit wall-clock timeout. Default 2 h — agentic CLIs doing real multi-file extraction
-/// commonly exceed 15 min. Override with `WICKED_UNIT_TIMEOUT_SECS` (e.g. 900 for conservative
-/// environments). Extracted into a helper so both `Default` and `with_tx` stay DRY (Gemini).
-fn unit_timeout() -> Duration {
-    crate::workflow::unit_timeout_ceiling()
-}
-
 impl Default for WrappedCliStepRunner {
     fn default() -> Self {
         WrappedCliStepRunner {
-            timeout: unit_timeout(),
             tx: None,
             cancel_tokens: Default::default(),
             operational_home: None,
@@ -2918,7 +2908,6 @@ impl WrappedCliStepRunner {
     /// `Command::EmitEvent`. Used by `AcpStepRunner::new` to give the fallback runner a tx.
     pub(crate) fn with_tx(tx: std::sync::mpsc::Sender<crate::command::Command>) -> Self {
         WrappedCliStepRunner {
-            timeout: unit_timeout(),
             tx: Some(tx),
             cancel_tokens: Default::default(),
             operational_home: None,
@@ -2957,10 +2946,14 @@ impl WrappedCliStepRunner {
         }
     }
 
-    /// The wall budget one turn runs under: the engine's ceiling lowered to the unit's own
-    /// `budget_secs` (`workflow::effective_timeout`).
+    /// The wall budget one turn runs under: the engine's ceiling (`WICKED_UNIT_TIMEOUT_SECS`,
+    /// default 2 h), read when the turn starts so a value crew saves applies from the next turn
+    /// (crew#2013), lowered to the unit's own `budget_secs` (`workflow::effective_timeout`).
     fn turn_timeout(&self, input: &StepInput) -> Duration {
-        crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs)
+        crate::workflow::effective_timeout(
+            crate::workflow::unit_timeout_ceiling(),
+            input.unit.budget_secs,
+        )
     }
 
     fn worker_key(input: &StepInput) -> WrappedWorkerKey {

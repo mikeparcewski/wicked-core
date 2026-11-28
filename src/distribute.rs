@@ -328,8 +328,7 @@ pub(crate) fn eligible_seats<'a>(
 pub(crate) const CODEX_WORKTREE_BENCH: &str = "codex cannot work in this run's worktree on this \
     host: its commands come back `approval request failed` (the account's approval policy has no \
     approver), so it can neither read nor write the repository — benched for worktree-bound runs \
-    on the host floor (the container floor keeps codex; set WICKED_CODEX_WORKTREE_OK=1 on a host \
-    where codex runs commands)";
+    on the host floor (the container floor keeps codex: set WICKED_SEAT_FLOOR=container)";
 
 /// The LAUNCH bench: the seats a run sets aside before anything routes, persisted on
 /// [`AgentSession::benched_seats`](crate::domain::AgentSession) — what routing, the
@@ -346,9 +345,9 @@ pub(crate) const CODEX_WORKTREE_BENCH: &str = "codex cannot work in this run's w
 /// 2. (F-EDIT-5 / F-LEARN-3) The worktree bench: on a run BOUND to a repository, every codex seat
 ///    (any instance) is benched with [`CODEX_WORKTREE_BENCH`], so it is never routed a unit, failed
 ///    over to, or seated as a judge — a codex seat that cannot run a command used to pass a build
-///    it never wrote (run 7d8c9c98) and FAIL a review it never read (run 07965bf6). Unbound runs,
-///    hosts that set `WICKED_CODEX_WORKTREE_OK=1`, and the container floor keep codex
-///    ([`codex_worktree_ok`]).
+///    it never wrote (run 7d8c9c98) and FAIL a review it never read (run 07965bf6). Unbound runs
+///    and the container floor keep codex ([`codex_worktree_ok`]). The old host opt-out
+///    (`WICKED_CODEX_WORKTREE_OK`) is retired (crew#2013): it re-admitted codex on exactly these runs.
 ///
 /// `contained` is whether this run's work units are armed at all: they are armed only with a
 /// governance context, which a store the gate hook cannot open (`:memory:`, `postgres://`;
@@ -368,12 +367,11 @@ pub(crate) fn launch_benched(
         clis,
         bound,
         codex_worktree_ok(
-            std::env::var_os("WICKED_CODEX_WORKTREE_OK").is_some(),
             std::env::var(crate::container_floor::SEAT_FLOOR_ENV)
                 .ok()
                 .as_deref()
                 .filter(|_| contained),
-        ),
+        ) || test_keeps_codex(),
     );
     for seat in worktree {
         crate::domain::bench_seat(&mut benched, seat);
@@ -411,8 +409,8 @@ pub(crate) fn host_floor_benched_with(
         .collect()
 }
 
-/// Whether a bound run keeps its codex seats: the operator said so (`WICKED_CODEX_WORKTREE_OK`),
-/// or the seat floor is the container floor. The bench's cause is the account's signed
+/// Whether a bound run keeps its codex seats: only when the seat floor is the container floor
+/// (the host opt-out `WICKED_CODEX_WORKTREE_OK` is retired, crew#2013). The bench's cause is the account's signed
 /// requirements bundle forbidding `approval_policy = "never"` (`allowed_approval_policies =
 /// ["on-request", "untrusted"]`, core#769): `codex exec` falls back to `on-request`, and on the
 /// host its own sandbox sends a command for an approval nobody can give. In a seat container the
@@ -423,8 +421,27 @@ pub(crate) fn host_floor_benched_with(
 /// `untrusted` still refuses commands in a container; that shape is caught when it happens, by
 /// the `approval_unavailable` seat refusal (core#670, core#769), which benches the seat and fails
 /// the unit over.
-pub(crate) fn codex_worktree_ok(operator_ok: bool, seat_floor: Option<&str>) -> bool {
-    operator_ok || crate::container_floor::container_mode_from(seat_floor)
+pub(crate) fn codex_worktree_ok(seat_floor: Option<&str>) -> bool {
+    crate::container_floor::container_mode_from(seat_floor)
+}
+
+/// Test-only: keep codex on a bound host-floor run. The two-seat journey test
+/// (`two_seat_e2e_tests`) runs claude and codex stubs on the host floor. Production has no way to
+/// set it (crew#2013 retired `WICKED_CODEX_WORKTREE_OK`). Set it only while holding the write half
+/// of `test_env::ENV_LOCK`, as every test that reads the bench does.
+#[cfg(test)]
+pub(crate) static KEEP_CODEX_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn test_keeps_codex() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_CODEX_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 pub(crate) fn worktree_benched_with(
@@ -4181,16 +4198,14 @@ mod worktree_bench_tests {
 
     /// The container floor keeps codex on a bound run (its seat runs commands there under the
     /// account's `on-request` fallback); the host floor, an unset floor and a typo keep the bench
-    /// unless the operator opts out.
+    /// (the host opt-out is retired, crew#2013).
     #[test]
     fn the_container_floor_keeps_codex_on_a_bound_run_and_the_host_floor_benches_it() {
-        assert!(codex_worktree_ok(false, Some("container")));
-        assert!(codex_worktree_ok(false, Some(" Container ")));
-        assert!(!codex_worktree_ok(false, Some("host")));
-        assert!(!codex_worktree_ok(false, Some("contianer")));
-        assert!(!codex_worktree_ok(false, None));
-        assert!(codex_worktree_ok(true, Some("host")));
-        assert!(codex_worktree_ok(true, None));
+        assert!(codex_worktree_ok(Some("container")));
+        assert!(codex_worktree_ok(Some(" Container ")));
+        assert!(!codex_worktree_ok(Some("host")));
+        assert!(!codex_worktree_ok(Some("contianer")));
+        assert!(!codex_worktree_ok(None));
         // A run whose units cannot be armed (a store the gate hook cannot open) stays on the host.
         let _env = crate::test_env::ENV_LOCK
             .write()
@@ -4216,11 +4231,10 @@ mod worktree_bench_tests {
         drop(_env);
         let clis = [seat("claude"), seat("codex")];
         assert!(
-            worktree_benched_with(&clis, true, codex_worktree_ok(false, Some("container")))
-                .is_empty()
+            worktree_benched_with(&clis, true, codex_worktree_ok(Some("container"))).is_empty()
         );
         assert_eq!(
-            worktree_benched_with(&clis, true, codex_worktree_ok(false, Some("host"))).len(),
+            worktree_benched_with(&clis, true, codex_worktree_ok(Some("host"))).len(),
             1
         );
         assert!(

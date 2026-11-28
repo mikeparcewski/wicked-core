@@ -1101,8 +1101,8 @@ impl Core {
     /// whether the run is BOUND to one repository, the JSON array of `BenchedSeat` (`{cli, reason,
     /// source: "launcher"}`) the launch would bench before routing: on the interim host floor
     /// every seat that cannot keep a per-call check there (anything but claude and a bounded codex),
-    /// bound or not (C5); on a bound run every codex seat. Reads `WICKED_CODEX_WORKTREE_OK` and
-    /// `WICKED_SEAT_FLOOR` at call time, as the launch does (the container floor keeps codex). An
+    /// bound or not (C5); on a bound run every codex seat. Reads `WICKED_SEAT_FLOOR` at call time, as
+    /// the launch does (the container floor keeps codex). An
     /// addon without this static predates it; crew keys on its presence.
     #[napi]
     pub fn worktree_benched(clis_json: String, bound: bool) -> napi::Result<String> {
@@ -3602,9 +3602,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("container floor"));
-        } else if std::env::var_os("WICKED_CODEX_WORKTREE_OK").is_none()
-            && !floor.trim().eq_ignore_ascii_case("container")
-        {
+        } else if !floor.trim().eq_ignore_ascii_case("container") {
             let keys: Vec<&str> = bound.iter().filter_map(|b| b["cli"].as_str()).collect();
             assert_eq!(keys, vec!["codex", "codex#2"]);
             assert!(bound.iter().all(|b| b["source"] == "launcher"), "{bound:?}");
@@ -3613,8 +3611,8 @@ mod tests {
                 .unwrap()
                 .contains("approval request failed"));
         } else {
-            // The runner's own opt-out or the container floor: the binding must honour both (the
-            // rule itself is pinned env-free by `distribute::worktree_bench_tests`).
+            // The container floor keeps codex: the binding must honour it (the rule itself is
+            // pinned env-free by `distribute::worktree_bench_tests`).
             assert!(bound.is_empty(), "{bound:?}");
         }
         let unbound: Vec<serde_json::Value> =
