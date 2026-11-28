@@ -10,8 +10,10 @@
 //!
 //! A worker posts its result only after its run returned: its seat child was reaped (with its
 //! process group), a pod's write-back is done or skipped, and its guards are dropped. So the
-//! ARRIVAL of that result on the actor is the point after which the worker cannot touch the
-//! worktree.
+//! ARRIVAL of that result on the actor is the point after which the worker writes nothing more to
+//! the worktree, except what its reap does not reach (a descendant that left the process group, a
+//! Windows grandchild, a process past SIGKILL in an uninterruptible call, the PTY session
+//! carrier's terminal): see `CoreEvent::SupersededWorkerExited`.
 //!
 //! This module keeps the workers that are OUT, by the identity their result carries: `(run, unit
 //! index, attempt)`. A worker is counted when it is started ([`started`]: the in-process thread,
@@ -41,6 +43,9 @@ struct Out {
     count: u32,
     /// The unit's `ord`, once this life's reassign superseded the key.
     superseded: Option<u32>,
+    /// The launch sequences of the results that arrived on this key, when they carry one (`> 0`):
+    /// a second copy of one result (a bus redelivery) is not a second worker's return.
+    arrived: Vec<u64>,
 }
 
 thread_local! {
@@ -78,14 +83,21 @@ pub(crate) fn supersede(run_id: &str, unit_ix: usize, ord: u32, attempt: u32) ->
     )
 }
 
-/// On the actor, when a worker's result arrives (once per result: a fold hand-off coming back is
-/// not a second arrival). The unit's `ord` when this was the last worker out on a superseded key:
-/// the caller emits `supersededWorkerExited`.
-pub(crate) fn arrived(run_id: &str, unit_ix: usize, attempt: u32) -> Option<u32> {
+/// On the actor, when a worker's result arrives (a fold hand-off coming back is not a second
+/// arrival). `launch_seq` is the one the result carries (`0` when none): a second copy of a result
+/// with a launch sequence is ignored. The unit's `ord` when this was the last worker out on a
+/// superseded key: the caller emits `supersededWorkerExited`.
+pub(crate) fn arrived(run_id: &str, unit_ix: usize, attempt: u32, launch_seq: u64) -> Option<u32> {
     OUT.with(|o| {
         let mut o = o.borrow_mut();
         let k = key(run_id, unit_ix, attempt);
         let out = o.get_mut(&k)?;
+        if launch_seq > 0 {
+            if out.arrived.contains(&launch_seq) {
+                return None;
+            }
+            out.arrived.push(launch_seq);
+        }
         out.count = out.count.saturating_sub(1);
         if out.count > 0 {
             return None;
@@ -114,17 +126,21 @@ mod tests {
     fn a_superseded_worker_is_reported_once_when_it_returns() {
         started("r-once", 0, 0);
         assert!(supersede("r-once", 0, 1, 0));
-        assert_eq!(arrived("r-once", 0, 0), Some(1));
-        assert_eq!(arrived("r-once", 0, 0), None, "a second copy says nothing");
+        assert_eq!(arrived("r-once", 0, 0, 0), Some(1));
+        assert_eq!(
+            arrived("r-once", 0, 0, 0),
+            None,
+            "a second copy says nothing"
+        );
     }
 
     #[test]
     fn a_reassign_with_no_worker_out_supersedes_nothing() {
         assert!(!supersede("r-none", 0, 1, 0), "nothing was started");
         started("r-none", 0, 0);
-        assert_eq!(arrived("r-none", 0, 0), None, "never superseded");
+        assert_eq!(arrived("r-none", 0, 0, 0), None, "never superseded");
         assert!(!supersede("r-none", 0, 1, 0), "its worker already returned");
-        assert_eq!(arrived("r-none", 0, 0), None);
+        assert_eq!(arrived("r-none", 0, 0, 0), None);
     }
 
     #[test]
@@ -132,8 +148,22 @@ mod tests {
         started("r-two", 0, 2);
         started("r-two", 0, 2);
         assert!(supersede("r-two", 0, 1, 2));
-        assert_eq!(arrived("r-two", 0, 2), None, "one is still out");
-        assert_eq!(arrived("r-two", 0, 2), Some(1));
+        assert_eq!(arrived("r-two", 0, 2, 0), None, "one is still out");
+        assert_eq!(arrived("r-two", 0, 2, 0), Some(1));
+    }
+
+    #[test]
+    fn a_second_copy_of_one_result_is_not_a_second_return() {
+        started("r-dup", 0, 0);
+        started("r-dup", 0, 0);
+        assert!(supersede("r-dup", 0, 1, 0));
+        assert_eq!(arrived("r-dup", 0, 0, 7), None, "one of two is back");
+        assert_eq!(arrived("r-dup", 0, 0, 7), None, "the same result again");
+        assert_eq!(
+            arrived("r-dup", 0, 0, 8),
+            Some(1),
+            "the other one: both gone"
+        );
     }
 
     #[test]
@@ -147,9 +177,13 @@ mod tests {
         // Life 2 runs the same key and supersedes it while the old worker is out.
         started("r-life", 0, 0);
         assert!(supersede("r-life", 0, 1, 0));
-        assert_eq!(arrived("r-life", 0, 0), None, "one of the two is still out");
         assert_eq!(
-            arrived("r-life", 0, 0),
+            arrived("r-life", 0, 0, 0),
+            None,
+            "one of the two is still out"
+        );
+        assert_eq!(
+            arrived("r-life", 0, 0, 0),
             Some(1),
             "both gone: life 2's frame"
         );
@@ -157,9 +191,9 @@ mod tests {
         started("r-life", 1, 0);
         assert!(supersede("r-life", 1, 2, 0));
         new_life("r-life");
-        assert_eq!(arrived("r-life", 1, 0), None);
+        assert_eq!(arrived("r-life", 1, 0, 0), None);
         assert_eq!(
-            arrived("r-other", 0, 0),
+            arrived("r-other", 0, 0, 0),
             Some(1),
             "another run is untouched"
         );

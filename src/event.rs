@@ -1576,11 +1576,15 @@ pub enum CoreEvent {
     },
     /// (core#2053) A worker superseded by a reassign ([`CoreEvent::UnitReassigned`] with
     /// `superseded_attempt`) is gone: its result reached the engine, which a worker posts only
-    /// after its run returned (its seat child reaped, a pod's write-back done or skipped). Nothing
-    /// it ran can touch the worktree after this frame. Emitted once per reassign, when the result
-    /// of the last worker out on that unit and attempt arrives (two workers can share one: a
-    /// previous life's, after a relaunch), before the result is dropped as stale, so it can come
-    /// after the run's terminal frame. Never emitted for a worker that does not return, nor for one
+    /// after its run returned (its seat child reaped with its process group, a pod's write-back
+    /// done or skipped). After this frame nothing that worker ran writes to the worktree, except
+    /// what its reap does not reach: a descendant that left the seat's process group (`setsid`),
+    /// a grandchild on a Windows host (no process groups), a process the kernel could not end
+    /// within the reap's bound (an uninterruptible call it finishes), and the PTY session
+    /// carrier's terminal, which outlives a turn. Emitted once per reassign, when the result of
+    /// the last worker out on that unit and attempt arrives (two workers can share one: a previous
+    /// life's, after a relaunch), before the result is dropped as stale, so it can come after the
+    /// run's terminal frame. Never emitted for a worker that does not return, nor for one
     /// superseded before a daemon restart: a reader waiting for it reads those as not known gone.
     SupersededWorkerExited {
         session: String,

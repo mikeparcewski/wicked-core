@@ -2788,7 +2788,7 @@ pub(crate) fn run(
                 // guard can drop the result; a result back from the actor's own fold hand-off
                 // (`fold_handoff`) already arrived once.
                 let exited = if evidence.fold_handoff.is_none() {
-                    superseded::arrived(&run_id, output.unit_ix, output.attempt)
+                    superseded::arrived(&run_id, output.unit_ix, output.attempt, launch_seq)
                 } else {
                     None
                 };
