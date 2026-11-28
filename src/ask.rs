@@ -590,7 +590,7 @@ mod tests {
         expected: &[(&str, &str)],
     ) {
         let live: Vec<_> = events.try_iter().map(|ev| ev.to_json()).collect();
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         for frames in [&live, &records] {
             assert_eq!(frames.len(), expected.len(), "{frames:?}");
             for (frame, (kind, id)) in frames.iter().zip(expected) {
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(first["elicitationId"], tickets[0].elicitation_id);
         assert_eq!(first["message"], "question 0");
         assert!(events.try_recv().is_err());
-        assert_eq!(f.core.run_events(&f.run).len(), 1);
+        assert_eq!(f.core.run_events(&f.run).unwrap().len(), 1);
 
         for (i, ticket) in tickets.iter().enumerate() {
             f.core
@@ -644,7 +644,7 @@ mod tests {
             }
             assert!(events.try_recv().is_err());
         }
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         assert_eq!(records.len(), 8);
         for (pair, ticket) in records.as_chunks::<2>().0.iter().zip(&tickets) {
             assert_eq!(pair[0]["type"], "elicitationCreated");
@@ -701,7 +701,7 @@ mod tests {
                     ("elicitationResolved", &second.elicitation_id),
                 ],
             );
-            let records = f.core.run_events(&f.run);
+            let records = f.core.run_events(&f.run).unwrap();
             assert_eq!(records[1]["reason"], reason);
             assert!(records[3]["heldMs"].is_u64());
         }
@@ -765,7 +765,7 @@ mod tests {
             frame(&events, "elicitationCreated")["elicitationId"],
             next.elicitation_id
         );
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         assert_eq!(records.len(), 3, "{records:?}");
         assert_eq!(records[1]["reason"], "teardown");
         assert_eq!(records[2]["elicitationId"], next.elicitation_id);
@@ -798,7 +798,7 @@ mod tests {
                 format!("elicitation not found: {}", second.elicitation_id)
             );
         }
-        assert_eq!(f.core.run_events(&f.run).len(), 1);
+        assert_eq!(f.core.run_events(&f.run).unwrap().len(), 1);
         f.core
             .resolve_elicitation(&f.run, &first.elicitation_id, "decline".into(), None)
             .unwrap();
@@ -879,6 +879,7 @@ mod tests {
         assert!(f
             .core
             .run_events(&f.run)
+            .unwrap()
             .iter()
             .any(|v| v["type"] == "elicitationResolved" && v["answer"] == "B"));
     }
@@ -898,7 +899,7 @@ mod tests {
                 f.core.open_ask(token.value(), request()),
                 Err(AskError::RunEnded(_))
             ));
-            assert!(f.core.run_events(&f.run).is_empty());
+            assert!(f.core.run_events(&f.run).unwrap().is_empty());
             assert!(events.try_recv().is_err());
         }
     }
@@ -921,7 +922,7 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(rx.recv().unwrap(), Err(AskError::InvalidToken)));
-        assert!(f.core.run_events(&f.run).is_empty());
+        assert!(f.core.run_events(&f.run).unwrap().is_empty());
     }
 
     #[test]
@@ -961,7 +962,7 @@ mod tests {
         let queued = queued.recv().unwrap().unwrap();
         assert_eq!(cancelled.recv().unwrap().unwrap(), SessionStatus::Cancelled);
         let live: Vec<_> = events.try_iter().map(|event| event.to_json()).collect();
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         for frames in [&records, &live] {
             assert_eq!(frames.len(), 3, "{frames:?}");
             assert_eq!(frames[0]["type"], "elicitationCreated");
@@ -995,7 +996,7 @@ mod tests {
                 .core
                 .resolve_elicitation(&f.run, &ticket.elicitation_id, "accept".into(), response)
                 .is_err());
-            assert_eq!(f.core.run_events(&f.run).len(), 1);
+            assert_eq!(f.core.run_events(&f.run).unwrap().len(), 1);
         }
         f.core
             .resolve_elicitation(
@@ -1005,7 +1006,7 @@ mod tests {
                 Some(serde_json::json!("B")),
             )
             .unwrap();
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[1]["answer"], "B");
     }
@@ -1102,7 +1103,7 @@ mod tests {
                 "{response:?}"
             );
             assert_eq!(
-                f.core.run_events(&f.run).len(),
+                f.core.run_events(&f.run).unwrap().len(),
                 1,
                 "a refused answer keeps the question open"
             );
@@ -1116,7 +1117,7 @@ mod tests {
                 Some(serde_json::json!(r#"["develop","main"]"#)),
             )
             .unwrap();
-        let records = f.core.run_events(&f.run);
+        let records = f.core.run_events(&f.run).unwrap();
         assert_eq!(records[1]["type"], "elicitationResolved");
         assert_eq!(records[1]["answer"], r#"["main","develop"]"#);
     }
@@ -1194,7 +1195,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            f.core.run_events(&f.run)[1]["answer"],
+            f.core.run_events(&f.run).unwrap()[1]["answer"],
             r#"["main","develop"]"#
         );
         // An unknown bound is refused at the JSON face.
@@ -1218,7 +1219,7 @@ mod tests {
         assert_eq!(u["attempt"], 2);
         assert_eq!(u["seat"], "claude");
         assert_eq!(u["timeoutSecs"], timeout_secs());
-        assert!(f.core.run_events(&f.run).is_empty());
+        assert!(f.core.run_events(&f.run).unwrap().is_empty());
         drop(binding);
         assert!(f.core.ask_unit_json(token.value()).is_err());
     }
@@ -1293,7 +1294,7 @@ mod tests {
                 CoreEvent::ElicitationCreated { .. } | CoreEvent::ElicitationResolved { .. }
             ));
         }
-        assert_eq!(f.core.run_events(&f.run).len(), 2);
+        assert_eq!(f.core.run_events(&f.run).unwrap().len(), 2);
     }
 
     #[test]
@@ -1419,6 +1420,7 @@ mod tests {
         assert_eq!(
             f.core
                 .run_events(&f.run)
+                .unwrap()
                 .iter()
                 .filter(|v| v["type"] == "elicitationResolved")
                 .count(),
