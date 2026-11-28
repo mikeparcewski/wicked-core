@@ -34,7 +34,7 @@
 //! that waits for the frame reads that case as "not known gone", the safe side.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The workers out on one `(run, unit index, attempt)`.
 #[derive(Debug, Default)]
@@ -43,9 +43,6 @@ struct Out {
     count: u32,
     /// The unit's `ord`, once this life's reassign superseded the key.
     superseded: Option<u32>,
-    /// The launch sequences of the results that arrived on this key, when they carry one (`> 0`):
-    /// a second copy of one result (a bus redelivery) is not a second worker's return.
-    arrived: Vec<u64>,
 }
 
 thread_local! {
@@ -53,6 +50,11 @@ thread_local! {
     /// dispatch, reassign, result and launch is handled on the actor thread), never another
     /// actor's in the process.
     static OUT: RefCell<HashMap<(String, usize, u32), Out>> = RefCell::new(HashMap::new());
+    /// The launch sequences (`> 0`) whose result already arrived, by run. A run's launch sequence
+    /// is never reused in the process (it only grows, across lives too), so a second copy of one
+    /// result (a bus redelivery, even after its key was emptied and reused) is never a second
+    /// worker's return. Kept for the process: 8 bytes per such worker.
+    static ARRIVED: RefCell<HashMap<String, HashSet<u64>>> = RefCell::new(HashMap::new());
 }
 
 fn key(run_id: &str, unit_ix: usize, attempt: u32) -> (String, usize, u32) {
@@ -88,16 +90,20 @@ pub(crate) fn supersede(run_id: &str, unit_ix: usize, ord: u32, attempt: u32) ->
 /// with a launch sequence is ignored. The unit's `ord` when this was the last worker out on a
 /// superseded key: the caller emits `supersededWorkerExited`.
 pub(crate) fn arrived(run_id: &str, unit_ix: usize, attempt: u32, launch_seq: u64) -> Option<u32> {
+    if launch_seq > 0
+        && !ARRIVED.with(|a| {
+            a.borrow_mut()
+                .entry(run_id.to_string())
+                .or_default()
+                .insert(launch_seq)
+        })
+    {
+        return None;
+    }
     OUT.with(|o| {
         let mut o = o.borrow_mut();
         let k = key(run_id, unit_ix, attempt);
         let out = o.get_mut(&k)?;
-        if launch_seq > 0 {
-            if out.arrived.contains(&launch_seq) {
-                return None;
-            }
-            out.arrived.push(launch_seq);
-        }
         out.count = out.count.saturating_sub(1);
         if out.count > 0 {
             return None;
@@ -163,6 +169,27 @@ mod tests {
             arrived("r-dup", 0, 0, 8),
             Some(1),
             "the other one: both gone"
+        );
+    }
+
+    #[test]
+    fn a_late_copy_never_counts_against_a_later_worker_on_the_key() {
+        // R-B on #2054: the copy arrives after its key was emptied and reused by a new life.
+        started("r-replay", 0, 0);
+        assert!(supersede("r-replay", 0, 1, 0));
+        assert_eq!(arrived("r-replay", 0, 0, 7), Some(1));
+        new_life("r-replay");
+        started("r-replay", 0, 0);
+        assert!(supersede("r-replay", 0, 1, 0));
+        assert_eq!(
+            arrived("r-replay", 0, 0, 7),
+            None,
+            "a copy of the first life's result"
+        );
+        assert_eq!(
+            arrived("r-replay", 0, 0, 9),
+            Some(1),
+            "the new worker's own return"
         );
     }
 
