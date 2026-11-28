@@ -68,7 +68,6 @@ pub struct PersistentStepRunner {
     tx: std::sync::mpsc::Sender<Command>,
     pty: terminal::PtyMap,
     sessions: Arc<Mutex<HashMap<String, PtySession>>>,
-    timeout: Duration,
 }
 
 /// The carrier's name in a skills refusal (`SkillsError::CarrierWithoutSkills`).
@@ -80,7 +79,6 @@ impl PersistentStepRunner {
             tx,
             pty,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            timeout: crate::workflow::unit_timeout_ceiling(),
         }
     }
 
@@ -225,8 +223,13 @@ impl PersistentStepRunner {
     /// unit's own `budget_secs` (`workflow::effective_timeout`), as on every other carrier. The rule
     /// judge and a seat re-probe set a budget; without this a hung one held the PTY turn for the
     /// whole ceiling.
+    /// The ceiling is read when the turn starts, so a value crew saves applies from the next turn
+    /// (crew#2013).
     fn turn_timeout(&self, input: &StepInput) -> std::time::Duration {
-        crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs)
+        crate::workflow::effective_timeout(
+            crate::workflow::unit_timeout_ceiling(),
+            input.unit.budget_secs,
+        )
     }
 }
 
@@ -955,14 +958,40 @@ mod tests {
         }
     }
 
+    /// (crew#2013) The PTY carrier reads the ceiling when the turn starts, not when it was built:
+    /// crew exports a saved `WICKED_UNIT_TIMEOUT_SECS` into the running daemon.
+    #[test]
+    fn a_pty_turn_ceiling_follows_the_env_after_the_runner_is_built() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os(crate::workflow::UNIT_TIMEOUT_ENV);
+        std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, "7200");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runner = PersistentStepRunner::new(tx, crate::terminal::new_map());
+        let input = make_input("r", 0, make_unit("u", "claude -p"));
+        let built = runner.turn_timeout(&input);
+        std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, "900");
+        let after = runner.turn_timeout(&input);
+        match prev {
+            Some(v) => std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, v),
+            None => std::env::remove_var(crate::workflow::UNIT_TIMEOUT_ENV),
+        }
+        assert_eq!(built, Duration::from_secs(7200));
+        assert_eq!(after, Duration::from_secs(900));
+    }
+
     /// (core#1509, codex r1 on #1511) The PTY carrier runs a turn under the unit's own budget when
     /// it sets one (the rule judge, a re-probe), never only its whole ceiling.
     #[test]
     fn a_pty_turn_runs_under_the_units_budget() {
         let (tx, _rx) = std::sync::mpsc::channel();
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let runner = PersistentStepRunner::new(tx, crate::terminal::new_map());
         let mut unit = make_unit("judge", "claude -p");
-        let ceiling = runner.timeout;
+        let ceiling = crate::workflow::unit_timeout_ceiling();
         assert_eq!(
             runner.turn_timeout(&make_input("r", 0, unit.clone())),
             ceiling

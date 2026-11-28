@@ -217,19 +217,18 @@ fn two_seats_complete_a_bug_run_and_a_self_grade_never_passes() {
     let _env = crate::test_env::ENV_LOCK
         .write()
         .unwrap_or_else(|p| p.into_inner());
-    // On the host floor codex is kept for a repo-bound run only when the operator says so.
-    // Restored on drop, so a failed assertion never leaks it into the next test.
-    struct Restore(Option<std::ffi::OsString>);
+    // On the host floor a repo-bound run benches codex; this journey runs codex stubs there, so it
+    // keeps codex through the test-only switch (crew#2013 retired the operator's env opt-out).
+    // Reset on drop, so a failed assertion never leaks it into the next test.
+    struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
-            match self.0.take() {
-                Some(v) => std::env::set_var("WICKED_CODEX_WORKTREE_OK", v),
-                None => std::env::remove_var("WICKED_CODEX_WORKTREE_OK"),
-            }
+            crate::distribute::KEEP_CODEX_FOR_TEST
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let _restore = Restore(std::env::var_os("WICKED_CODEX_WORKTREE_OK"));
-    std::env::set_var("WICKED_CODEX_WORKTREE_OK", "1");
+    let _restore = Restore;
+    crate::distribute::KEEP_CODEX_FOR_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
     let repo = make_repo("repo");
     let db_dir = tmp("db");
     let launch = |programs: [(&'static str, &'static str); 2],
