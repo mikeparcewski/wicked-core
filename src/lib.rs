@@ -2473,9 +2473,10 @@ impl Core {
     /// no log ([`crate::event_log::log_root_for`]). Streaming chunk events are excluded by design;
     /// see [`crate::event_log`].
     ///
-    /// (core#2051) Lost records show as an `eventLogGap` record with the `seq` and `ts` of the last
-    /// one lost. An error, not a history that looks complete, when the log writer did not drain in
-    /// time or the log exists but cannot be read.
+    /// (core#2051) Lost records show as the `eventLogGap` record the log holds, with the `seq` and
+    /// `ts` of the last one lost. An error, not a history that looks complete, when the log writer
+    /// did not drain in time, the log exists but cannot be read, or records were lost that the log
+    /// does not mark yet.
     pub fn run_events(&self, run_id: &str) -> std::io::Result<Vec<serde_json::Value>> {
         self.log_root.as_deref().map_or_else(
             || Ok(Vec::new()),

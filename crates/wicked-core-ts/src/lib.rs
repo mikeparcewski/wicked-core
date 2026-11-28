@@ -1988,10 +1988,11 @@ impl Core {
     /// `terminalOutput`, `heartbeat`) are excluded by design.
     ///
     /// (wicked-core#2051) Resolves with the history as of the call, where every hole is an
-    /// `EventLogGapJson` entry (records the log lost, with the last lost record's `seq` and `ts`);
-    /// each entry is a `RecordedHistoryEntryJson`. REJECTS when the engine cannot vouch for the
-    /// history: the log writer did not drain within its bound, or the log exists but cannot be read.
-    /// A rejection means "cannot tell", never "nothing happened".
+    /// `EventLogGapJson` entry the log holds (records it lost, with the last lost record's `seq` and
+    /// `ts`); each entry is a `RecordedHistoryEntryJson`. REJECTS when the engine cannot vouch for
+    /// the history: the log writer did not drain within its bound, the log exists but cannot be
+    /// read, or records were lost that the log does not mark yet. A rejection means "cannot tell",
+    /// never "nothing happened".
     #[napi(ts_return_type = "Promise<string>")]
     pub fn run_events(&self, run_id: String) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();

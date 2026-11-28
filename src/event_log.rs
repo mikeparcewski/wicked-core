@@ -40,15 +40,20 @@
 //!   and the `seq` and `ts` of the LAST lost record). That `seq` was allocated and never written, so
 //!   the history stays strictly increasing in `seq` and `ts` is a real capture time. The writer puts
 //!   the gap into the file before the next record that lands (never a record ahead of its gap), so a
-//!   restarted engine still reads it; until then [`read_run`] adds it at the tail.
-//! - **A read barrier that gave up, or a log that exists but cannot be read**, is an error from
-//!   [`read_run`], not an entry: no `seq` would be honest for it.
+//!   restarted engine still reads it and seeds its counter past it.
+//! - **A read barrier that gave up, a log that exists but cannot be read, or lost records the file
+//!   does not mark yet**, is an error from [`read_run`], not an entry. A gap is returned only once it
+//!   is in the file: a `seq` a reader sees must be durable, or a restart could hand it to a real
+//!   event and a reader using it as a cursor would skip that event.
 //!
-//! So a history [`read_run`] returns is complete as of the call, or names each hole in place. Two
-//! limits, both on the safe or the disclosed side: `dropped` can over-count when a gap write itself
-//! fails after its JSON landed (the next gap counts those losses again); and losses still pending
-//! when the process exits go with it, so a crash between a lost record and the run's next good write
-//! leaves that hole unmarked. The next life's first record still carries `daemonRestarted: true`.
+//! So a history [`read_run`] returns is complete as of the call, or names each hole in place. Limits,
+//! all on the safe or the disclosed side: `dropped` can over-count when a gap write itself fails after
+//! its JSON landed (the next gap counts those losses again); a write that fails after all but its
+//! final newline landed leaves that record whole AND counted in the next gap, so the two share a
+//! `seq` (an over-report, never a silent hole); and losses still pending when the process exits go
+//! with it, so a crash between a lost record and the run's next good write leaves that hole unmarked
+//! (no reader was shown it: reads rejected until then). The next life's first record still carries
+//! `daemonRestarted: true`.
 //!
 //! The seed costs one read of the run's own log per run per process — lossy decode plus a `Value`
 //! parse of every line, on the emitting thread because the seed must precede that record's stamp —
@@ -648,9 +653,9 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
 /// than failing the read: a torn final line from a crash mid-append must not make the preceding
 /// history unreadable.
 ///
-/// (core#2051) Lost records read as an `eventLogGap` record (in the file, or at the tail until the
-/// writer puts it there). A barrier that was not reached, or a log that exists but cannot be read, is
-/// an `Err`, never a history that looks complete (see the module docs).
+/// (core#2051) Lost records read as the `eventLogGap` record the writer put into the file. A barrier
+/// that was not reached, a log that exists but cannot be read, or lost records the file does not mark
+/// yet, is an `Err`, never a history that looks complete (see the module docs).
 ///
 /// File order IS the emission order: the log is append-only with one writer (the FIFO writer thread,
 /// fed under the same lock that allocates `seq`), so nothing else can be — and the reader therefore
@@ -668,9 +673,9 @@ pub fn read_run(root: &Path, run_id: &str) -> std::io::Result<Vec<serde_json::Va
     read_run_after(root, run_id, flush)
 }
 
-/// [`read_run`] after `barrier` (core#2051): a barrier that was not reached, or a log that exists but
-/// cannot be read, is an error rather than a history that looks complete. Losses not yet written into
-/// the file are added as their gap record at the tail (their `seq` is above every record in the file).
+/// [`read_run`] after `barrier` (core#2051): a barrier that was not reached, a log that exists but
+/// cannot be read, or lost records the log does not mark yet, is an error rather than a history that
+/// looks complete. Only gaps already in the file are returned, so every `seq` a reader sees is durable.
 fn read_run_after(
     root: &Path,
     run_id: &str,
@@ -686,7 +691,7 @@ fn read_run_after(
     // The losses FIRST, then the file: the writer puts a gap into the file before it takes it off this
     // map, so a gap read here as pending is either still pending or already in the file read below.
     let pending = pending_lost(&path);
-    let mut events = match std::fs::read(&path) {
+    let events = match std::fs::read(&path) {
         Ok(bytes) => parse_log(&String::from_utf8_lossy(&bytes)),
         // No file at that path (its directory may not exist, or not be a directory): no history.
         Err(e)
@@ -706,8 +711,16 @@ fn read_run_after(
         let written = events
             .iter()
             .any(|v| seq_of(v).is_some_and(|s| s >= lost.seq));
+        // Not in the file yet: the read cannot vouch for the history. It is never answered with a
+        // gap the file does not hold, because that gap's `seq` is not durable: a restart would drop
+        // it, seed the counter from the file and hand the same `seq` to a real event, and a reader
+        // that took the gap as its cursor would skip that event (R-B on #2052).
         if !written {
-            events.push(gap_record(run_id, lost));
+            return Err(std::io::Error::other(format!(
+                "{} record(s) of this run's event log were lost and are not yet marked in the log; \
+                 its history is incomplete",
+                lost.count
+            )));
         }
     }
     Ok(events)
@@ -1981,34 +1994,34 @@ mod tests {
         }
     }
 
-    /// (core#2051) A record whose file cannot be opened is lost. The read says so with a gap record
-    /// that keeps the envelope contract (a `seq` and a `ts`), instead of an empty history that looks
-    /// complete. Another run is not marked.
+    /// (core#2051) A record whose file cannot be opened is lost and counted, with the last lost
+    /// record's `seq` and `ts`. While the log does not mark that loss, a read of the run is an error,
+    /// not an empty history that looks complete, and not a gap whose `seq` is not durable (R-B on
+    /// #2052: a restart would hand that `seq` to a real event). Another run is not affected.
     #[test]
-    fn a_record_the_writer_cannot_store_is_reported_on_read() {
+    fn a_record_the_writer_cannot_store_fails_the_read_until_the_log_marks_it() {
         let root = blocked_root("gap-unwritable");
         append(&root, &done("g", 0));
         append(&root, &done("g", 1));
-        let got = read_run(&root, "g");
-        assert_eq!(got.len(), 1, "only the gap: {got:#?}");
-        let gap = &got[0];
-        assert_eq!(gap["type"], GAP_TYPE);
-        assert_eq!(gap["session"], "g");
-        assert_eq!(gap["reason"], "writeFailed");
-        assert_eq!(gap["dropped"], 2, "every lost record counted: {gap}");
-        assert!(gap["seq"].is_u64(), "the last lost record's seq: {gap}");
-        assert!(gap["ts"].as_u64().unwrap_or(0) > 1_600_000_000_000, "{gap}");
+        let err = super::read_run(&root, "g").expect_err("a loss the log does not mark yet");
+        assert!(err.to_string().contains("2 record(s)"), "{err}");
+        assert!(flush());
+        let lost = pending_lost(&run_log_path(&root, "g")).expect("counted");
+        assert_eq!(lost.count, 2, "every lost record counted");
+        assert!(lost.ts > 1_600_000_000_000, "{lost:?}");
         assert!(read_run(&root, "other").is_empty());
     }
 
     /// (core#2051) Once the log can be written again, the gap goes INTO the file before the next
-    /// record, with the last lost record's `seq` (below the next record's), so a restarted engine
-    /// still reads it and `seq` stays strictly increasing. Exactly once.
+    /// record, with the last lost record's `seq` (below the next record's). The read resolves again,
+    /// and a restarted engine seeds its counter past the gap, so its `seq` is never reused.
     #[test]
     fn a_gap_is_written_into_the_log_once_the_log_is_writable_again() {
         let root = blocked_root("gap-recovers");
         append(&root, &done("h", 0));
-        let pending = gaps(&read_run(&root, "h"))[0].clone();
+        assert!(super::read_run(&root, "h").is_err(), "not marked yet");
+        let path = run_log_path(&root, "h");
+        let pending = pending_lost(&path).expect("counted");
         std::fs::remove_file(&root).unwrap();
         // The writer remembers a failed open until its handle cache turns over: fill it.
         let filler = tmp("gap-recovers-filler");
@@ -2019,16 +2032,21 @@ mod tests {
         let got = read_run(&root, "h");
         assert_eq!(got.len(), 2, "the gap, then the record: {got:#?}");
         assert_eq!(got[0]["type"], GAP_TYPE);
+        assert_eq!(got[0]["session"], "h");
+        assert_eq!(got[0]["reason"], "writeFailed");
         assert_eq!(got[0]["dropped"], 1);
-        assert_eq!(
-            got[0]["seq"], pending["seq"],
-            "the same gap the read showed before"
-        );
+        assert_eq!(got[0]["seq"], pending.seq, "the lost record's own seq");
+        assert_eq!(got[0]["ts"], pending.ts);
         assert!(got[0]["seq"].as_u64() < got[1]["seq"].as_u64(), "{got:#?}");
         assert_eq!(got[1]["ord"], 1);
-        let raw = std::fs::read_to_string(run_log_path(&root, "h")).unwrap();
+        assert_eq!(pending_lost(&path), None, "settled once in the file");
+        let raw = std::fs::read_to_string(&path).unwrap();
         assert_eq!(raw.matches(GAP_TYPE).count(), 1, "durable, once: {raw}");
         assert_eq!(read_run(&root, "h").len(), 2, "a second read adds nothing");
+        assert!(
+            persisted_max_seq(&path) >= Some(pending.seq),
+            "a restarted engine seeds past every seq a reader was shown"
+        );
     }
 
     /// A `Write` that fails on chosen calls, optionally after writing part of the buffer.
