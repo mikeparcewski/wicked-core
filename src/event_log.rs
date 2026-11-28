@@ -418,6 +418,7 @@ fn gap_record(run_id: &str, lost: Lost) -> serde_json::Value {
         "session": run_id,
         "reason": "writeFailed",
         "dropped": lost.count,
+        "seq": lost.seq,
         "ts": lost.ts,
     })
 }
@@ -430,9 +431,11 @@ fn gap_record(run_id: &str, lost: Lost) -> serde_json::Value {
 fn write_record(f: &mut impl Write, path: &Path, run_id: &str, seq: u64, ts: u64, line: &str) {
     if let Some(lost) = pending_lost(path) {
         let gap = format!("\n{}\n", gap_record(run_id, lost));
-        if f.write_all(gap.as_bytes()).is_ok() {
-            settle_lost(path, lost);
+        if f.write_all(gap.as_bytes()).is_err() {
+            note_lost(path, seq, ts);
+            return;
         }
+        settle_lost(path, lost);
     }
     // The whole `line + '\n'` in ONE `write_all`: a lone small append is atomic on POSIX
     // (`O_APPEND`) and Windows (`FILE_APPEND_DATA`), so no concurrent writer can interleave a
@@ -671,7 +674,12 @@ fn read_run_after(
     run_id: &str,
     barrier: impl FnOnce() -> bool,
 ) -> std::io::Result<Vec<serde_json::Value>> {
-    let _ = barrier();
+    if !barrier() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the event log writer did not drain in time; the run's history may be incomplete",
+        ));
+    }
     let path = run_log_path(root, run_id);
     // The losses FIRST, then the file: the writer puts a gap into the file before it takes it off this
     // map, so a gap read here as pending is either still pending or already in the file read below.
@@ -687,7 +695,7 @@ fn read_run_after(
         {
             Vec::new()
         }
-        Err(_) => Vec::new(),
+        Err(e) => return Err(e),
     };
     if let Some(lost) = pending {
         let written = events
@@ -744,7 +752,11 @@ pub(crate) fn run_started_ms(root: &Path, run_id: &str) -> Option<i64> {
     let mut first = None;
     let mut launched = None;
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        if first.is_none() {
+        // (core#2051) A gap stands for lost records; it is not the run's own first record.
+        let gap = line.contains(GAP_TYPE)
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some(GAP_TYPE));
+        if first.is_none() && !gap {
             first = ts_of(line);
         }
         // Substring pre-filter, then the real field check: JSON-parsing every line of a multi-MB
