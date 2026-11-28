@@ -4129,6 +4129,29 @@ mod worktree_bench_tests {
         c
     }
 
+    /// (crew#2013) `WICKED_CODEX_WORKTREE_OK` is retired: a host that still sets it gets the bench
+    /// rule like every other host, and the bench reason no longer offers it as a way out.
+    #[test]
+    fn the_retired_codex_worktree_hatch_no_longer_keeps_codex_on_a_bound_run() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("WICKED_CODEX_WORKTREE_OK");
+        std::env::set_var("WICKED_CODEX_WORKTREE_OK", "1");
+        // Not contained: the seat floor is not consulted, so only the retired hatch could keep codex.
+        let benched = launch_benched(&[seat("claude"), seat("codex")], true, false);
+        match prev {
+            Some(v) => std::env::set_var("WICKED_CODEX_WORKTREE_OK", v),
+            None => std::env::remove_var("WICKED_CODEX_WORKTREE_OK"),
+        }
+        let keys: Vec<&str> = benched.iter().map(|b| b.cli.as_str()).collect();
+        assert_eq!(keys, vec!["codex"]);
+        assert!(
+            !CODEX_WORKTREE_BENCH.contains("WICKED_CODEX_WORKTREE_OK"),
+            "{CODEX_WORKTREE_BENCH}"
+        );
+    }
+
     #[test]
     fn a_bound_run_benches_every_codex_seat_with_a_plain_reason() {
         let clis = [seat("claude"), seat("codex"), seat("codex#2"), seat("pi")];

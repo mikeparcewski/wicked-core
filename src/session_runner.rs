@@ -955,6 +955,29 @@ mod tests {
         }
     }
 
+    /// (crew#2013) The PTY carrier reads the ceiling when the turn starts, not when it was built:
+    /// crew exports a saved `WICKED_UNIT_TIMEOUT_SECS` into the running daemon.
+    #[test]
+    fn a_pty_turn_ceiling_follows_the_env_after_the_runner_is_built() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os(crate::workflow::UNIT_TIMEOUT_ENV);
+        std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, "7200");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runner = PersistentStepRunner::new(tx, crate::terminal::new_map());
+        let input = make_input("r", 0, make_unit("u", "claude -p"));
+        let built = runner.turn_timeout(&input);
+        std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, "900");
+        let after = runner.turn_timeout(&input);
+        match prev {
+            Some(v) => std::env::set_var(crate::workflow::UNIT_TIMEOUT_ENV, v),
+            None => std::env::remove_var(crate::workflow::UNIT_TIMEOUT_ENV),
+        }
+        assert_eq!(built, Duration::from_secs(7200));
+        assert_eq!(after, Duration::from_secs(900));
+    }
+
     /// (core#1509, codex r1 on #1511) The PTY carrier runs a turn under the unit's own budget when
     /// it sets one (the rule judge, a re-probe), never only its whole ceiling.
     #[test]

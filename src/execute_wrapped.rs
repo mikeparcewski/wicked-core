@@ -2957,6 +2957,12 @@ impl WrappedCliStepRunner {
         }
     }
 
+    /// The wall budget one turn runs under: the engine's ceiling lowered to the unit's own
+    /// `budget_secs` (`workflow::effective_timeout`).
+    fn turn_timeout(&self, input: &StepInput) -> Duration {
+        crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs)
+    }
+
     fn worker_key(input: &StepInput) -> WrappedWorkerKey {
         WrappedWorkerKey {
             run_id: input.run_id.clone(),
@@ -3718,11 +3724,7 @@ impl WrappedCliStepRunner {
         // agy's headless stream-json, like opencode's JSON mode, is the container carrier's only.
         let agy_json = container
             && seat_cli == wicked_apps_core::spawn::SeatCli::Agy
-            && inject_agy_headless(
-                &mut argv,
-                &prompt,
-                crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs),
-            );
+            && inject_agy_headless(&mut argv, &prompt, self.turn_timeout(input));
         // Run in the worktree if the run targets a repo; else a per-run temp sandbox (never the
         // orchestrator's own cwd).
         let cwd = input.workdir.clone().unwrap_or(sandbox);
@@ -4482,7 +4484,7 @@ impl WrappedCliStepRunner {
                     &mut on_built,
                     &mut before_copy,
                     warm.clone(),
-                    crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs),
+                    self.turn_timeout(input),
                     input
                         .governance
                         .as_ref()
@@ -5167,7 +5169,7 @@ impl WrappedCliStepRunner {
             }
             let cancel_token = self.register_token(input);
             // (ASK-K1b) The ceiling, lowered to the unit's own budget when its phase set one.
-            let timeout = crate::workflow::effective_timeout(self.timeout, input.unit.budget_secs);
+            let timeout = self.turn_timeout(input);
             // The relay judges this unit's hook calls with exactly the env the
             // seat command carries (what a command hook would have inherited).
             // Revoked when this guard drops: after the seat, or on any early return or unwind.
@@ -11358,6 +11360,21 @@ mod tests {
             launch_seq: 0,
             required_skills: Vec::new(),
         }
+    }
+
+    /// (crew#2013) The turn ceiling is read when the turn starts, not when the runner was built:
+    /// crew exports a saved `WICKED_UNIT_TIMEOUT_SECS` into the running daemon, and the actor's
+    /// time-out message (actor.rs) already reads it per turn, so a runner that kept its boot value
+    /// would enforce one limit and name another.
+    #[test]
+    fn the_turn_ceiling_follows_the_env_after_the_runner_is_built() {
+        let _env = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let _boot = VarGuard::set(crate::workflow::UNIT_TIMEOUT_ENV, Path::new("7200"));
+        let runner = WrappedCliStepRunner::default();
+        let input = parented_judge_input();
+        assert_eq!(runner.turn_timeout(&input), Duration::from_secs(7200));
+        let _saved = VarGuard::set(crate::workflow::UNIT_TIMEOUT_ENV, Path::new("900"));
+        assert_eq!(runner.turn_timeout(&input), Duration::from_secs(900));
     }
 
     // W24 (codex review): a warm judge whose arm fell back to a cold seat placed that seat by its
