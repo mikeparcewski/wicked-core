@@ -616,6 +616,13 @@ export declare class Core {
    * Empty array for an unknown run, one that emitted nothing, or one predating the log — an absent
    * history is not an error. Streaming chunk events (`cliOutputDelta`, `chatDelta`,
    * `terminalOutput`, `heartbeat`) are excluded by design.
+   *
+   * (wicked-core#2051) Resolves with the history as of the call, where every hole is an
+   * `EventLogGapJson` entry the log holds (records it lost, with the last lost record's `seq` and
+   * `ts`); each entry is a `RecordedHistoryEntryJson`. REJECTS when the engine cannot vouch for
+   * the history: the log writer did not drain within its bound, the log exists but cannot be
+   * read, or records were lost that the log does not mark yet. A rejection means "cannot tell",
+   * never "nothing happened".
    */
   runEvents(runId: string): Promise<string>
   /**
@@ -1708,7 +1715,8 @@ export interface UnitPoolSeatingJson {
  * (epoch millis) and may repeat within a burst; never order by it. The first entry a restarted
  * engine records for a run carries `daemonRestarted: true` (absent everywhere else), marking the
  * boundary for consumers that keep per-run state across the gap. All three are envelope-only: the
- * live `/ws` frame carries none of them.
+ * live `/ws` frame carries none of them. An entry may instead be an {@link EventLogGapJson}: records
+ * the log lost (wicked-core#2051).
  */
 export interface RecordedEventJson extends CoreEventJson {
   /** Capture-time epoch millis. May repeat within a burst — not an order. */
@@ -1721,6 +1729,36 @@ export interface RecordedEventJson extends CoreEventJson {
   /** Present, and `true`, only on the first entry a restarted engine recorded for this run. */
   daemonRestarted?: true
 }
+
+/**
+ * (wicked-core#2051) An entry of {@link Core.runEvents} that stands for records the log LOST (the file
+ * could not be opened or written) — the history around it is not complete.
+ * It keeps the {@link RecordedEventJson} envelope contract: `seq` and `ts` are the last lost
+ * record's (allocated, never written), and a gap is returned only once the log holds it, so its `seq`
+ * is durable and never reused. `seq` stays strictly increasing, with one disclosed edge: a write
+ * that fails after all but its final newline landed keeps that record AND counts it in the next gap,
+ * so the two share a `seq` (an over-report). Not a `/ws` frame. A read the engine cannot vouch for
+ * (the writer did not drain in time, the log exists but cannot be read, or lost records the log does
+ * not mark yet) rejects instead.
+ */
+export interface EventLogGapJson {
+  type: 'eventLogGap'
+  /** The run. */
+  session: string
+  reason: 'writeFailed'
+  /** How many records this gap stands for. */
+  dropped: number
+  ts: number
+  seq: number
+}
+
+/**
+ * (wicked-core#2051) One entry of the array {@link Core.runEvents} resolves: a recorded event, or a gap
+ * standing for records the log lost. Both carry `seq` and `ts`, so a `seq` cursor and "the tail is
+ * the latest" hold over the whole array. `RecordedEventJson`'s `type` is a plain string, so a check on
+ * `type === 'eventLogGap'` does not narrow: read the entry as `EventLogGapJson` after it.
+ */
+export type RecordedHistoryEntryJson = RecordedEventJson | EventLogGapJson
 
 /**
  * The `repoChecksEvaluated` event — the engine ran the repository's own checks for a unit — as

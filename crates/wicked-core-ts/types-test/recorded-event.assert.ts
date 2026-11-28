@@ -4,7 +4,7 @@
 // Nothing here runs: `npm run typecheck` (`tsc --noEmit -p types-test/tsconfig.json`) either
 // compiles this file or fails, and every `@ts-expect-error` below fails the build if the line it
 // guards STOPS being an error (i.e. the contract loosened).
-import type { CoreEventJson, RecordedEventJson } from '../index'
+import type { CoreEventJson, EventLogGapJson, RecordedEventJson, RecordedHistoryEntryJson } from '../index'
 
 /** `true` iff `A` and `B` are the same type (mutual assignability under conditional-type identity). */
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -46,3 +46,28 @@ void noSeq
 void noTs
 void afterRestart
 void falseMarker
+
+// (wicked-core#2051) A gap entry keeps the envelope: `seq` and `ts` are required numbers, so a `seq`
+// cursor and "the tail is the latest" hold over the whole history, gaps included.
+const gapSeqIsNumber: Equal<EventLogGapJson['seq'], number> = true
+const gapTsIsNumber: Equal<EventLogGapJson['ts'], number> = true
+const gap: EventLogGapJson = { type: 'eventLogGap', session: 'run-1', reason: 'writeFailed', dropped: 2, seq: 296, ts: 1 }
+// @ts-expect-error — a gap carries the last lost record's `seq`
+const gapNoSeq: EventLogGapJson = { type: 'eventLogGap', session: 'run-1', reason: 'writeFailed', dropped: 2, ts: 1 }
+declare const entries: RecordedHistoryEntryJson[]
+const tail: RecordedHistoryEntryJson | undefined = entries[entries.length - 1]
+const tailSeq: number | undefined = tail?.seq
+const entryFromGap: RecordedHistoryEntryJson = gap
+const entryFromEvent: RecordedHistoryEntryJson = plain
+// The supported read: `RecordedEventJson`'s `type` is a plain string, so the check does not narrow;
+// read the entry as the gap after it.
+const droppedOf = (e: RecordedHistoryEntryJson): number =>
+  e.type === 'eventLogGap' ? (e as EventLogGapJson).dropped : 0
+
+void gapSeqIsNumber
+void gapTsIsNumber
+void gapNoSeq
+void tailSeq
+void entryFromGap
+void entryFromEvent
+void droppedOf

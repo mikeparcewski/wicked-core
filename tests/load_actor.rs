@@ -584,6 +584,7 @@ fn actor_latency_under_concurrent_runs() {
                 _ => {
                     let why = core
                         .run_events(&id)
+                        .unwrap()
                         .into_iter()
                         .rev()
                         .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("awaitingHuman"))
