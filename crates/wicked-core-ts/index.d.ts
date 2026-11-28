@@ -242,8 +242,8 @@ export declare class Core {
    * whether the run is BOUND to one repository, the JSON array of `BenchedSeat` (`{cli, reason,
    * source: "launcher"}`) the launch would bench before routing: on the interim host floor
    * every seat that cannot keep a per-call check there (anything but claude and a bounded codex),
-   * bound or not (C5); on a bound run every codex seat. Reads `WICKED_CODEX_WORKTREE_OK` and
-   * `WICKED_SEAT_FLOOR` at call time, as the launch does (the container floor keeps codex). An
+   * bound or not (C5); on a bound run every codex seat. Reads `WICKED_SEAT_FLOOR` at call time, as
+   * the launch does (the container floor keeps codex). An
    * addon without this static predates it; crew keys on its presence.
    */
   static worktreeBenched(clisJson: string, bound: boolean): string

@@ -674,9 +674,8 @@ pub fn floor_cache_usage() -> serde_json::Value {
 /// persist on [`AgentSession::benched_seats`] (source `launcher`). Two rules
 /// (`distribute::launch_benched`): on the interim host floor (`WICKED_SEAT_FLOOR` set to anything
 /// but `container`), every seat that cannot keep a per-call check there — anything but claude and a
-/// bounded codex — bound or not (C5); and on a bound run every codex seat, unless the host sets
-/// `WICKED_CODEX_WORKTREE_OK` or the seat floor is the container floor. Both env variables are read
-/// at call time, as the launch reads them. An unbound run off the host floor benches none. Exported so a consumer (crew's roster) can say a seat will be benched on repository
+/// bounded codex — bound or not (C5); and on a bound run every codex seat, unless the seat floor is
+/// the container floor. `WICKED_SEAT_FLOOR` is read at call time, as the launch reads it. An unbound run off the host floor benches none. Exported so a consumer (crew's roster) can say a seat will be benched on repository
 /// work without restating the rule.
 pub fn worktree_benched(clis: &[AgenticCli], bound: bool) -> Vec<BenchedSeat> {
     // A consumer's question is about a daemon on its file-backed store (crew's), whose governed

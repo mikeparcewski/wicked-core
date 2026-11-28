@@ -44,7 +44,7 @@ pub struct PriorUnitOutput {
 /// holds **no store handle** (the single-writer invariant). In P1 the slow work is the stub; P4a's
 /// real backend runs the wrapped-CLI subprocess against `workdir`.
 /// (DES-ASK-TEAM-CHAT-001 §4.4, ASK-K1b) The wall budget one unit turn runs under: the carrier's
-/// ceiling (`WICKED_UNIT_TIMEOUT_SECS`, read once at construction) lowered to the unit's own
+/// ceiling (`WICKED_UNIT_TIMEOUT_SECS`, read when the turn starts) lowered to the unit's own
 /// `budget_secs` when its phase set one. A step may only LOWER the ceiling — `budget_secs` is
 /// TightenOnly on the plan — so this is `min`, never a raise. Shared by every carrier.
 pub fn effective_timeout(
