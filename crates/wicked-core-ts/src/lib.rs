@@ -4088,11 +4088,29 @@ mod tests {
                 decl.contains(&format!("\n  type: '{tag}'\n")),
                 "literal tag on {name}: {decl}"
             );
-            for key in event_to_json(&ev).as_object().expect("object").keys() {
+            let emitted = event_to_json(&ev);
+            let emitted = emitted.as_object().expect("object");
+            for key in emitted.keys() {
                 assert!(
                     decl.contains(&format!("\n  {key}:")),
                     "`{key}` is emitted on the wire but not declared on {name}"
                 );
+            }
+            // No declared field the wire never sends: every property line (two-space indent, a
+            // name, a colon) is an emitted key.
+            for line in decl.lines() {
+                let Some(prop) = line.strip_prefix("  ") else {
+                    continue;
+                };
+                let Some((field, _)) = prop.split_once(':') else {
+                    continue;
+                };
+                if field.chars().all(|c| c.is_ascii_alphanumeric()) && !field.is_empty() {
+                    assert!(
+                        emitted.contains_key(field),
+                        "{name} declares `{field}`, which event_to_json never emits"
+                    );
+                }
             }
         }
         assert!(

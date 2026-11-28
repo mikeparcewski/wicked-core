@@ -1568,18 +1568,20 @@ pub enum CoreEvent {
         /// (core#2053) The attempt of the worker this reassign superseded: the attempt the running
         /// worker carries, the one before `attempt`. That worker is cancelled but not waited for,
         /// and may still write to the worktree until a [`CoreEvent::SupersededWorkerExited`] with
-        /// this `ord` and attempt says it is gone. `None` when no worker was running: a unit
-        /// re-seated at a gate (core#773) or before it ran (a benched seat). Wire
+        /// this `ord` and attempt says it is gone. `None` when no worker was out on the unit: a
+        /// unit re-seated at a gate (core#773) or before it ran (a benched seat), or a reassign
+        /// while the unit was not yet running (a dispatch probe, a re-route still choosing). Wire
         /// `supersededAttempt`, `null` when none.
         superseded_attempt: Option<u32>,
     },
     /// (core#2053) A worker superseded by a reassign ([`CoreEvent::UnitReassigned`] with
     /// `superseded_attempt`) is gone: its result reached the engine, which a worker posts only
     /// after its run returned (its seat child reaped, a pod's write-back done or skipped). Nothing
-    /// it ran can touch the worktree after this frame. Emitted once per superseded worker, when its
-    /// result arrives and before the result is dropped as stale, so it can come after the run's
-    /// terminal frame. Never emitted for a worker that does not return, nor for one superseded
-    /// before a daemon restart: a reader waiting for it reads those as not known gone.
+    /// it ran can touch the worktree after this frame. Emitted once per reassign, when the result
+    /// of the last worker out on that unit and attempt arrives (two workers can share one: a
+    /// previous life's, after a relaunch), before the result is dropped as stale, so it can come
+    /// after the run's terminal frame. Never emitted for a worker that does not return, nor for one
+    /// superseded before a daemon restart: a reader waiting for it reads those as not known gone.
     SupersededWorkerExited {
         session: String,
         ord: u32,

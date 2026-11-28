@@ -11,51 +11,99 @@
 //! A worker posts its result only after its run returned: its seat child was reaped (with its
 //! process group), a pod's write-back is done or skipped, and its guards are dropped. So the
 //! ARRIVAL of that result on the actor is the point after which the worker cannot touch the
-//! worktree. The reassign records the superseded worker here ([`record`]) as `(run, unit index,
-//! attempt)`, the identity its result carries (the attempt is the one before the bump), with the
-//! unit's `ord` for the frame; the result's arrival takes it out ([`exited`]) and the actor emits
-//! `supersededWorkerExited {ord, attempt}` once, before any guard drops the result. A relaunch of the run id forgets its entries ([`forget_run`]): a previous life's worker
-//! never pairs with the new life.
+//! worktree.
 //!
-//! In-process workers post their result with `launch_seq: 0`, so the attempt is the identity the
-//! result carries, and attempts only grow within a life (the stale guard `attempt <
-//! session.attempt` already relies on it). An entry whose worker never returns (a hung thread)
-//! stays until the process ends: a few bytes per reassign. A daemon that restarts forgets every
+//! This module keeps the workers that are OUT, by the identity their result carries: `(run, unit
+//! index, attempt)`. A worker is counted when it is started ([`started`]: the in-process thread,
+//! the tool thread, or the exec-mediation publish) and uncounted when its result arrives
+//! ([`arrived`]). A reassign marks the cursor's key superseded only when a worker is out on it
+//! ([`supersede`]): a reassign while nothing runs (a dispatch probe, a re-route still choosing)
+//! supersedes no worker, and `unitReassigned.supersededAttempt` is `null`. The actor emits
+//! `supersededWorkerExited {ord, attempt}` when the LAST worker out on a superseded key has
+//! returned, so two workers that share a key (a stale re-route reply, or a previous life's worker
+//! after a relaunch) are both gone before the frame is said. A relaunch of the run id clears the
+//! superseded marks ([`new_life`]) but keeps the counts: a previous life's worker never says
+//! "exited" into the new life, and still holds back a new-life frame on the same key until it too
+//! has returned.
+//!
+//! Entries live on the actor thread only. An entry whose worker never returns (a hung thread)
+//! stays until the process ends: a few bytes per worker. A daemon that restarts forgets every
 //! entry, so no frame is ever emitted for a worker it superseded before the restart; a reader
 //! that waits for the frame reads that case as "not known gone", the safe side.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-thread_local! {
-    /// The superseded workers still out, by `(run id, unit index, attempt)`, each with its
-    /// unit's `ord`. Thread-local: the actor's own (every reassign, result and launch is handled
-    /// on the actor thread), never another actor's in the process.
-    static SUPERSEDED: RefCell<HashMap<(String, usize, u32), u32>> = RefCell::new(HashMap::new());
+/// The workers out on one `(run, unit index, attempt)`.
+#[derive(Debug, Default)]
+struct Out {
+    /// Started and not yet returned.
+    count: u32,
+    /// The unit's `ord`, once this life's reassign superseded the key.
+    superseded: Option<u32>,
 }
 
-/// On the actor, at a reassign: the worker running `attempt` of the unit at `unit_ix` (whose
-/// `ord` is `ord`) is superseded.
-pub(crate) fn record(run_id: &str, unit_ix: usize, ord: u32, attempt: u32) {
-    SUPERSEDED.with(|s| {
-        s.borrow_mut()
-            .insert((run_id.to_string(), unit_ix, attempt), ord);
+thread_local! {
+    /// The workers out, by `(run id, unit index, attempt)`. Thread-local: the actor's own (every
+    /// dispatch, reassign, result and launch is handled on the actor thread), never another
+    /// actor's in the process.
+    static OUT: RefCell<HashMap<(String, usize, u32), Out>> = RefCell::new(HashMap::new());
+}
+
+fn key(run_id: &str, unit_ix: usize, attempt: u32) -> (String, usize, u32) {
+    (run_id.to_string(), unit_ix, attempt)
+}
+
+/// On the actor, when a worker is started for `attempt` of the unit at `unit_ix`.
+pub(crate) fn started(run_id: &str, unit_ix: usize, attempt: u32) {
+    OUT.with(|o| {
+        o.borrow_mut()
+            .entry(key(run_id, unit_ix, attempt))
+            .or_default()
+            .count += 1;
     });
 }
 
-/// On the actor, when a step result arrives: was it a superseded worker's? The unit's `ord` if
-/// so. Takes the entry out, so a second copy of the result (a hand-off coming back, a duplicate
-/// delivery) answers `None`.
-pub(crate) fn exited(run_id: &str, unit_ix: usize, attempt: u32) -> Option<u32> {
-    SUPERSEDED.with(|s| {
-        s.borrow_mut()
-            .remove(&(run_id.to_string(), unit_ix, attempt))
+/// On the actor, at a reassign of the unit at `unit_ix` (its `ord` is `ord`) running `attempt`:
+/// is a worker out on it? If so it is superseded now, and the frame will name `attempt`.
+pub(crate) fn supersede(run_id: &str, unit_ix: usize, ord: u32, attempt: u32) -> bool {
+    OUT.with(
+        |o| match o.borrow_mut().get_mut(&key(run_id, unit_ix, attempt)) {
+            Some(out) if out.count > 0 => {
+                out.superseded = Some(ord);
+                true
+            }
+            _ => false,
+        },
+    )
+}
+
+/// On the actor, when a worker's result arrives (once per result: a fold hand-off coming back is
+/// not a second arrival). The unit's `ord` when this was the last worker out on a superseded key:
+/// the caller emits `supersededWorkerExited`.
+pub(crate) fn arrived(run_id: &str, unit_ix: usize, attempt: u32) -> Option<u32> {
+    OUT.with(|o| {
+        let mut o = o.borrow_mut();
+        let k = key(run_id, unit_ix, attempt);
+        let out = o.get_mut(&k)?;
+        out.count = out.count.saturating_sub(1);
+        if out.count > 0 {
+            return None;
+        }
+        o.remove(&k).and_then(|out| out.superseded)
     })
 }
 
-/// On the actor: `run_id` is relaunched. A superseded worker of an earlier life is not this one's.
-pub(crate) fn forget_run(run_id: &str) {
-    SUPERSEDED.with(|s| s.borrow_mut().retain(|(r, _, _), _| r != run_id));
+/// On the actor: `run_id` starts a new life. A worker an earlier life superseded is not this life's
+/// to report; it stays counted, so a new-life frame on its key waits for it too.
+pub(crate) fn new_life(run_id: &str) {
+    OUT.with(|o| {
+        for ((run, _, _), out) in o.borrow_mut().iter_mut() {
+            if run == run_id {
+                out.superseded = None;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -63,16 +111,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_exit_is_reported_once_and_a_relaunch_forgets_the_run() {
-        record("r-sup", 0, 1, 0);
-        record("r-sup", 0, 1, 1);
-        record("r-other", 0, 1, 0);
-        assert_eq!(exited("r-sup", 0, 2), None, "never superseded");
-        assert_eq!(exited("r-sup", 1, 0), None, "another unit");
-        assert_eq!(exited("r-sup", 0, 0), Some(1));
-        assert_eq!(exited("r-sup", 0, 0), None, "once");
-        forget_run("r-sup");
-        assert_eq!(exited("r-sup", 0, 1), None, "forgotten by the relaunch");
-        assert_eq!(exited("r-other", 0, 0), Some(1), "another run is untouched");
+    fn a_superseded_worker_is_reported_once_when_it_returns() {
+        started("r-once", 0, 0);
+        assert!(supersede("r-once", 0, 1, 0));
+        assert_eq!(arrived("r-once", 0, 0), Some(1));
+        assert_eq!(arrived("r-once", 0, 0), None, "a second copy says nothing");
+    }
+
+    #[test]
+    fn a_reassign_with_no_worker_out_supersedes_nothing() {
+        assert!(!supersede("r-none", 0, 1, 0), "nothing was started");
+        started("r-none", 0, 0);
+        assert_eq!(arrived("r-none", 0, 0), None, "never superseded");
+        assert!(!supersede("r-none", 0, 1, 0), "its worker already returned");
+        assert_eq!(arrived("r-none", 0, 0), None);
+    }
+
+    #[test]
+    fn two_workers_on_one_key_are_both_gone_before_the_frame() {
+        started("r-two", 0, 2);
+        started("r-two", 0, 2);
+        assert!(supersede("r-two", 0, 1, 2));
+        assert_eq!(arrived("r-two", 0, 2), None, "one is still out");
+        assert_eq!(arrived("r-two", 0, 2), Some(1));
+    }
+
+    #[test]
+    fn a_relaunch_clears_the_marks_but_an_old_worker_still_holds_its_key() {
+        // Life 1: attempt 0 superseded and still out.
+        started("r-life", 0, 0);
+        assert!(supersede("r-life", 0, 1, 0));
+        started("r-other", 0, 0);
+        assert!(supersede("r-other", 0, 1, 0));
+        new_life("r-life");
+        // Life 2 runs the same key and supersedes it while the old worker is out.
+        started("r-life", 0, 0);
+        assert!(supersede("r-life", 0, 1, 0));
+        assert_eq!(arrived("r-life", 0, 0), None, "one of the two is still out");
+        assert_eq!(
+            arrived("r-life", 0, 0),
+            Some(1),
+            "both gone: life 2's frame"
+        );
+        // A previous life's superseded worker alone: no frame into the new life.
+        started("r-life", 1, 0);
+        assert!(supersede("r-life", 1, 2, 0));
+        new_life("r-life");
+        assert_eq!(arrived("r-life", 1, 0), None);
+        assert_eq!(
+            arrived("r-other", 0, 0),
+            Some(1),
+            "another run is untouched"
+        );
     }
 }

@@ -9,8 +9,8 @@
 //! arrives, whatever guard then drops it. A result that was never superseded, and a previous
 //! life's worker after a relaunch, add no frame.
 //!
-//! The runner holds the calls a test names (keyed by unit index and attempt) and ignores cancel
-//! tokens, like a worker slow to notice its reassign. Every assertion reads the run log
+//! The runner holds the calls a test names (by unit index and attempt; each call has its own id)
+//! and ignores cancel tokens, like a worker slow to notice its reassign. Every assertion reads the run log
 //! (`Core::run_events`), the record a reader such as crew has.
 
 use std::collections::HashSet;
@@ -120,18 +120,19 @@ fn spec(session_id: &str, workflow: Option<&str>) -> LaunchSpec {
     }
 }
 
-/// A call's identity in the runner: (unit index, attempt).
+/// The key a test holds calls by: (unit index, attempt). Each call also gets its own id (its
+/// index in `calls`), so two calls with one key (two lives of a run) are told apart.
 type Key = (usize, u32);
 
 #[derive(Default)]
 struct GateState {
-    /// Calls to hold when they start. Consumed by the first matching call, so a relaunched life's
-    /// call with the same key runs straight through.
-    to_hold: HashSet<Key>,
-    held: HashSet<Key>,
-    release: HashSet<Key>,
-    returned: Vec<Key>,
+    /// How many of the next calls with each key to hold.
+    to_hold: std::collections::HashMap<Key, u32>,
+    /// Every call, by id.
     calls: Vec<Key>,
+    held: HashSet<usize>,
+    release: HashSet<usize>,
+    returned: HashSet<usize>,
 }
 
 /// Answers every call `Ok`, holding the ones the test named until it releases them. Cancel tokens
@@ -146,19 +147,23 @@ struct HoldRunner {
 }
 
 impl HoldRunner {
+    /// Hold the next call with `key` (once more per call to this).
     fn hold(&self, key: Key) {
-        self.st.lock().unwrap().to_hold.insert(key);
+        *self.st.lock().unwrap().to_hold.entry(key).or_default() += 1;
     }
 
-    fn release(&self, key: Key) {
-        self.st.lock().unwrap().release.insert(key);
+    fn release(&self, id: usize) {
+        self.st.lock().unwrap().release.insert(id);
         self.cv.notify_all();
     }
 
-    fn wait(&self, what: &str, pred: impl Fn(&GateState) -> bool) {
+    fn wait<T>(&self, what: &str, probe: impl Fn(&GateState) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut st = self.st.lock().unwrap();
-        while !pred(&st) {
+        loop {
+            if let Some(v) = probe(&st) {
+                return v;
+            }
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .unwrap_or_else(|| panic!("timed out waiting for {what}"));
@@ -166,15 +171,20 @@ impl HoldRunner {
         }
     }
 
-    fn wait_held(&self, key: Key) {
-        self.wait(&format!("call {key:?} to be held"), |s| {
-            s.held.contains(&key)
-        });
+    /// The id of a held call with `key` whose id is at least `from`.
+    fn wait_held(&self, key: Key, from: usize) -> usize {
+        self.wait(&format!("a call {key:?} (id >= {from}) to be held"), |s| {
+            s.held
+                .iter()
+                .copied()
+                .filter(|&id| id >= from && s.calls[id] == key)
+                .min()
+        })
     }
 
-    fn wait_returned(&self, key: Key) {
-        self.wait(&format!("call {key:?} to return"), |s| {
-            s.returned.contains(&key)
+    fn wait_returned(&self, id: usize) {
+        self.wait(&format!("call #{id} to return"), |s| {
+            s.returned.contains(&id).then_some(())
         });
     }
 }
@@ -182,27 +192,33 @@ impl HoldRunner {
 impl StepRunner for HoldRunner {
     fn run_unit(&self, i: &StepInput) -> StepOutput {
         let key = (i.unit_ix, i.attempt);
-        let first = {
+        let id = {
             let mut st = self.st.lock().unwrap();
+            let id = st.calls.len();
             st.calls.push(key);
-            let first = st.calls.len() == 1;
-            if st.to_hold.remove(&key) {
-                st.held.insert(key);
+            let hold = match st.to_hold.get_mut(&key) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if hold {
+                st.held.insert(id);
                 self.cv.notify_all();
                 let deadline = Instant::now() + Duration::from_secs(30);
-                while !st.release.contains(&key) && Instant::now() < deadline {
+                while !st.release.contains(&id) && Instant::now() < deadline {
                     st = self
                         .cv
                         .wait_timeout(st, Duration::from_millis(200))
                         .unwrap()
                         .0;
                 }
-                st.release.remove(&key);
-                st.held.remove(&key);
+                st.held.remove(&id);
             }
-            first
+            id
         };
-        let failed = self.fail_first && first;
+        let failed = self.fail_first && id == 0;
         let out = StepOutput {
             run_id: i.run_id.clone(),
             unit_ix: i.unit_ix,
@@ -222,7 +238,7 @@ impl StepRunner for HoldRunner {
             tools: Vec::new(),
             governed: failed,
         };
-        self.st.lock().unwrap().returned.push(key);
+        self.st.lock().unwrap().returned.insert(id);
         self.cv.notify_all();
         out
     }
@@ -301,11 +317,12 @@ fn first_ord(core: &Core, run: &str) -> u64 {
         .expect("the run dispatched its first unit")
 }
 
-/// After a held call returned, round-trip the actor so its result (posted when `run_unit`
-/// returned) has been handled: the actor takes commands in order, so a reply to a command sent
-/// after the result was posted means the result was folded or dropped.
+/// After a held call returned, give its worker thread time to post the result (the in-process
+/// worker posts it right after `run_unit` returns), then round-trip the actor: it takes commands
+/// in order, so its reply means a result posted before it was folded or dropped. A bound, not a
+/// handshake: the positive checks in each test do not depend on it.
 fn settle_actor(core: &Core, run: &str, ord: u32) {
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(750));
     let _ = core.reassign_unit(run, ord, Some("b".into()));
 }
 
@@ -317,9 +334,17 @@ fn exits(records: &[Value], ord: u64, attempt: u64) -> Vec<&Value> {
         .collect()
 }
 
-/// Hold attempt 0 of the unit at `unit_ix`, reassign it to seat `b`, and return its `ord`.
-fn reassign_held_unit(core: &Core, runner: &HoldRunner, run: &str, unit_ix: usize) -> u64 {
-    runner.wait_held((unit_ix, 0));
+/// Wait for the held attempt-0 call of the unit at `unit_ix` (id at least `from`), reassign the
+/// unit (to seat `to`, or re-route with `None`), and return the unit's `ord` and the held call's id.
+fn reassign_held_unit(
+    core: &Core,
+    runner: &HoldRunner,
+    run: &str,
+    unit_ix: usize,
+    from: usize,
+    to: Option<&str>,
+) -> (u64, usize) {
+    let id = runner.wait_held((unit_ix, 0), from);
     let records = wait_for_record(core, run, "unitDispatched", |r| {
         r["attempt"].as_u64() == Some(0)
     });
@@ -329,9 +354,9 @@ fn reassign_held_unit(core: &Core, runner: &HoldRunner, run: &str, unit_ix: usiz
         .find(|r| r["attempt"].as_u64() == Some(0))
         .and_then(|r| r["ord"].as_u64())
         .expect("the held unit was dispatched");
-    core.reassign_unit(run, ord as u32, Some("b".into()))
+    core.reassign_unit(run, ord as u32, to.map(str::to_string))
         .expect("reassign the held unit");
-    ord
+    (ord, id)
 }
 
 fn assert_reassign_names_the_superseded_attempt(records: &[Value], ord: u64) {
@@ -355,15 +380,15 @@ fn a_superseded_worker_that_returns_after_the_run_finished_has_an_exit_frame() {
     let core = start(run, &runner);
     core.launch_run(spec(run, None)).expect("launch");
 
-    let ord = reassign_held_unit(&core, &runner, run, 0);
+    let (ord, old) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
     assert_eq!(
         wait_terminal(&core, run),
         SessionStatus::Completed,
         "the replacement completes the run while the superseded worker is still out"
     );
 
-    runner.release((0, 0));
-    runner.wait_returned((0, 0));
+    runner.release(old);
+    runner.wait_returned(old);
     let records = wait_for_record(&core, run, "supersededWorkerExited", |_| true);
 
     assert_reassign_names_the_superseded_attempt(&records, ord);
@@ -392,11 +417,11 @@ fn a_superseded_worker_that_returns_mid_run_has_an_exit_frame_after_the_replacem
     let core = start(run, &runner);
     core.launch_run(spec(run, None)).expect("launch");
 
-    let ord = reassign_held_unit(&core, &runner, run, 0);
-    runner.wait_held((0, 1));
+    let (ord, old) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
+    let replacement = runner.wait_held((0, 1), 0);
 
-    runner.release((0, 0));
-    runner.wait_returned((0, 0));
+    runner.release(old);
+    runner.wait_returned(old);
     let mid = wait_for_record(&core, run, "supersededWorkerExited", |_| true);
     assert_eq!(
         exits(&mid, ord, 0).len(),
@@ -405,7 +430,7 @@ fn a_superseded_worker_that_returns_mid_run_has_an_exit_frame_after_the_replacem
         of_type(&mid, "supersededWorkerExited")
     );
 
-    runner.release((0, 1));
+    runner.release(replacement);
     assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
     settle_actor(&core, run, ord as u32);
     let records = log(&core, run);
@@ -434,15 +459,15 @@ fn a_superseded_worker_that_returns_after_the_cursor_moved_on_has_an_exit_frame(
     core.launch_run(spec(run, Some("superseded-2")))
         .expect("launch");
 
-    let ord = reassign_held_unit(&core, &runner, run, 0);
+    let (ord, old) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
     // The replacement completes unit one; the cursor moves to unit two, which is held.
-    runner.wait_held((1, 0));
+    let next = runner.wait_held((1, 0), 0);
 
-    runner.release((0, 0));
-    runner.wait_returned((0, 0));
+    runner.release(old);
+    runner.wait_returned(old);
     let mid = wait_for_record(&core, run, "supersededWorkerExited", |_| true);
 
-    runner.release((1, 0));
+    runner.release(next);
     assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
     let records = log(&core, run);
 
@@ -511,21 +536,17 @@ fn a_relaunch_forgets_the_previous_lifes_superseded_worker() {
     let core = start(run, &runner);
     core.launch_run(spec(run, None)).expect("launch");
 
-    let ord = reassign_held_unit(&core, &runner, run, 0);
+    let (ord, old) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
     assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
 
     // Relaunch the id while the first life's superseded worker is still out. The new life's own
-    // (0, 0) call is not held (the hold was consumed), so it completes.
+    // (0, 0) call is not held (the one hold was taken), so it completes.
     core.launch_run(spec(run, None)).expect("relaunch");
-    let relaunched = Instant::now() + Duration::from_secs(20);
-    while of_type(&log(&core, run), "sessionCompleted").len() < 2 {
-        assert!(Instant::now() < relaunched, "the relaunched life completes");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_lives_completed(&core, run, 2);
     assert_eq!(first_ord(&core, run), ord);
 
-    runner.release((0, 0));
-    runner.wait_returned((0, 0));
+    runner.release(old);
+    runner.wait_returned(old);
     settle_actor(&core, run, ord as u32);
     let records = log(&core, run);
     assert!(
@@ -533,6 +554,89 @@ fn a_relaunch_forgets_the_previous_lifes_superseded_worker() {
         "the previous life's worker never pairs with the relaunched life: {:?}",
         of_type(&records, "supersededWorkerExited")
     );
+}
+
+/// Review of #2054 (identity across lives): the previous life's superseded worker and the new
+/// life's superseded worker carry the same `(unit, attempt)`. The old one returning first must not
+/// say the new one is gone; the frame comes once both have returned.
+#[test]
+fn a_previous_lifes_worker_never_reports_the_new_lifes_worker_gone() {
+    let run = "superseded-two-lives";
+    let runner = Arc::new(HoldRunner::default());
+    runner.hold((0, 0));
+    runner.hold((0, 0));
+    let core = start(run, &runner);
+    core.launch_run(spec(run, None)).expect("launch");
+
+    // Life 1: attempt 0 is held and superseded; the replacement completes the run.
+    let (ord, life1) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
+    assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
+
+    // Life 2: its attempt 0 is held too and superseded; its replacement completes the run.
+    core.launch_run(spec(run, None)).expect("relaunch");
+    let (_, life2) = reassign_held_unit(&core, &runner, run, 0, life1 + 1, Some("b"));
+    wait_lives_completed(&core, run, 2);
+
+    // Life 1's worker returns: life 2's worker is still out, so nothing is said.
+    runner.release(life1);
+    runner.wait_returned(life1);
+    settle_actor(&core, run, ord as u32);
+    assert!(
+        of_type(&log(&core, run), "supersededWorkerExited").is_empty(),
+        "a previous life's worker said the new life's worker was gone"
+    );
+
+    // Life 2's worker returns: now both are gone, and the frame is said once.
+    runner.release(life2);
+    runner.wait_returned(life2);
+    let records = wait_for_record(&core, run, "supersededWorkerExited", |_| true);
+    let exited = exits(&records, ord, 0);
+    assert_eq!(
+        exited.len(),
+        1,
+        "life 2's superseded worker is reported gone once: {:?}",
+        of_type(&records, "supersededWorkerExited")
+    );
+    let life2_start = of_type(&records, "sessionStarted");
+    let life2_start = life2_start.last().expect("two lives");
+    assert!(seq(exited[0]) > seq(life2_start), "said in life 2");
+}
+
+/// The re-route branch (`reassign_unit(.., None)`): the worker it supersedes is reported too.
+#[test]
+fn a_rerouted_unit_reports_its_superseded_worker() {
+    let run = "superseded-rerouted";
+    let runner = Arc::new(HoldRunner::default());
+    runner.hold((0, 0));
+    let core = start(run, &runner);
+    core.launch_run(spec(run, None)).expect("launch");
+
+    let (ord, old) = reassign_held_unit(&core, &runner, run, 0, 0, None);
+    let records = wait_for_record(&core, run, "unitReassigned", |_| true);
+    let reassigned = of_type(&records, "unitReassigned");
+    assert_eq!(reassigned.len(), 1, "one reassign: {reassigned:?}");
+    assert!(reassigned[0]["newCli"].is_null(), "a re-route");
+    assert_eq!(reassigned[0]["supersededAttempt"].as_u64(), Some(0));
+
+    // However the re-route ends, the superseded worker's return is reported.
+    runner.release(old);
+    runner.wait_returned(old);
+    let records = wait_for_record(&core, run, "supersededWorkerExited", |_| true);
+    assert_eq!(
+        exits(&records, ord, 0).len(),
+        1,
+        "{:?}",
+        of_type(&records, "supersededWorkerExited")
+    );
+}
+
+/// Wait until the run's log holds `n` `sessionCompleted` records (one per completed life).
+fn wait_lives_completed(core: &Core, run: &str, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while of_type(&log(core, run), "sessionCompleted").len() < n {
+        assert!(Instant::now() < deadline, "life {n} of {run} completes");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // ── Test-harness hygiene (core#311) — not a test ─────────────────────────────────────────────

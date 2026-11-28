@@ -233,8 +233,8 @@ const HAND_AUTHORED = `${BEGIN}
  * carries ruleId, reason, by, evidenceKey and instruction (null for a plain skip).
  * core#2053 (additive; see {@link UnitReassignedEventJson}, {@link SupersededWorkerExitedEventJson}):
  * unitReassigned carries \`supersededAttempt\` (number | null) — the attempt of the running worker
- * the reassign cancelled without waiting for it, \`null\` when none ran (a re-seat at a gate or
- * before the unit ran). New event \`supersededWorkerExited\` {session, ord, attempt}: that worker is
+ * the reassign cancelled without waiting for it, \`null\` when none was out (a re-seat at a gate
+ * or before the unit ran, or a reassign before the unit was running). New event \`supersededWorkerExited\` {session, ord, attempt}: that worker is
  * gone (its result reached the engine) and can no longer touch the worktree. Once per superseded
  * worker, possibly after the run's terminal frame; never for a worker that does not return or one
  * superseded before a daemon restart.
@@ -399,7 +399,7 @@ export interface UnitReassignedEventJson extends CoreEventJson {
   /**
    * (wicked-core#2053) The attempt of the worker this reassign superseded: cancelled, never waited
    * for, so it may still write to the run's worktree until a {@link SupersededWorkerExitedEventJson}
-   * with this \`ord\` and \`attempt\` arrives. \`null\` when no worker was running.
+   * with this \`ord\` and \`attempt\` arrives. \`null\` when no worker was out on the unit.
    */
   supersededAttempt: number | null
 }
@@ -407,7 +407,8 @@ export interface UnitReassignedEventJson extends CoreEventJson {
 /**
  * (wicked-core#2053) A worker superseded by a reassign is gone: its result reached the engine (a
  * worker posts it only after its run returned), so nothing it ran can touch the worktree after this
- * frame. Once per superseded worker; it can come after the run's terminal frame. Never emitted for a
+ * frame. Once per reassign, when the last worker out on that unit and attempt has returned; it can
+ * come after the run's terminal frame. Never emitted for a
  * worker that does not return, nor for one superseded before a daemon restart: a reader that needs
  * the worker gone treats a missing frame as "not known gone".
  */

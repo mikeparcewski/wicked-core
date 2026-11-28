@@ -1639,8 +1639,6 @@ pub(crate) fn run(
                     // (core#1418) Nor is a step result of that life still out for its fold reads:
                     // it would fold into this one (the relaunch resets the cursor and attempt).
                     fold_reads::forget_run(&run_id);
-                    // (core#2053) Nor does a superseded worker of that life pair with this one.
-                    superseded::forget_run(&run_id);
                     let _ = std::fs::remove_dir_all(crate::gate_hook::gov_run_dir(&run_id));
                     // Extra write roots (core#259) are judged in the sync fast path like the
                     // project/preflight checks above: an invalid root is a synchronous Err with
@@ -2006,6 +2004,10 @@ pub(crate) fn run(
                         launch_nodes.push(member.to_node());
                     }
                     crate::domain::put_nodes(&mut store, &launch_nodes)?;
+                    // (core#2053) A new life: a worker an earlier life superseded is not this
+                    // life's to report. Here, once the launch is accepted, so a refused relaunch
+                    // leaves the earlier life's report standing.
+                    superseded::new_life(&run_id);
                     emit(
                         &mut subscribers,
                         CoreEvent::SessionStarted {
@@ -2782,9 +2784,15 @@ pub(crate) fn run(
                     );
                 }
                 // (core#2053) A worker superseded by a reassign is gone once its result arrives (a
-                // worker posts it only after its run returned). Said once, here, before any
-                // hand-off or guard can drop the result: a second copy finds no entry.
-                if let Some(ord) = superseded::exited(&run_id, output.unit_ix, output.attempt) {
+                // worker posts it only after its run returned). Said here, before any hand-off or
+                // guard can drop the result; a result back from the actor's own fold hand-off
+                // (`fold_handoff`) already arrived once.
+                let exited = if evidence.fold_handoff.is_none() {
+                    superseded::arrived(&run_id, output.unit_ix, output.attempt)
+                } else {
+                    None
+                };
+                if let Some(ord) = exited {
                     emit(
                         &mut subscribers,
                         CoreEvent::SupersededWorkerExited {
@@ -4403,10 +4411,13 @@ pub(crate) fn run(
                         continue;
                     }
                 }
-                // (core#2053) The running worker (it carries `session.attempt`) is superseded:
-                // cancelled, never waited for. Its result's arrival is when it is gone, and says so
-                // (`supersededWorkerExited`, top of `ApplyStepResult`).
-                superseded::record(&run_id, session.unit_ix, ord, session.attempt);
+                // (core#2053) The worker out on the cursor (it carries `session.attempt`) is
+                // superseded: cancelled, never waited for. Its result's arrival is when it is gone,
+                // and says so (`supersededWorkerExited`, top of `ApplyStepResult`). No worker out
+                // (a dispatch probe, a re-route still choosing): none is superseded.
+                let superseded_attempt =
+                    superseded::supersede(&run_id, session.unit_ix, ord, session.attempt)
+                        .then_some(session.attempt);
                 // ── when new_cli: None, re-run the council asynchronously ─────────────────
                 match new_cli {
                     Some(cli) => {
@@ -4437,7 +4448,7 @@ pub(crate) fn run(
                                     session.unit_ix,
                                     &cli,
                                 ),
-                                superseded_attempt: Some(session.attempt),
+                                superseded_attempt,
                             },
                         );
                         // Re-dispatch the cursor unit.
@@ -4501,7 +4512,7 @@ pub(crate) fn run(
                                 new_cli: None,
                                 previous_attempt_reaped,
                                 distinctness_fallback: None,
-                                superseded_attempt: Some(session.attempt),
+                                superseded_attempt,
                             },
                         );
                         let _ = reply.send(Ok(()));
@@ -6309,8 +6320,6 @@ pub(crate) fn launch_run_inner(
     // folds into this one. (The campaign's node launch; the interactive `LaunchRun` arm forgets in
     // its fast path.)
     fold_reads::forget_run(&run_id);
-    // (core#2053) Nor does a superseded worker of an earlier life pair with this one.
-    superseded::forget_run(&run_id);
     // FRESH (re-)launch: clear any prior TERMINAL run's per-run governance dir so a stale Deny from that
     // run can't spuriously fail this one (decisions_path_for is never otherwise truncated). resume_run_inner
     // / redrive do NOT clear — they continue the same run's log. A brand-new id has no dir (harmless no-op).
@@ -6385,6 +6394,8 @@ pub(crate) fn launch_run_inner(
         Some((_, id, _)) => Some(id.clone()),
         None => spec.workflow.clone(),
     };
+    // (core#2053) A new life: a worker an earlier life superseded is not this life's to report.
+    superseded::new_life(&run_id);
     pipeline::plan_and_distribute(
         store,
         &spec.clis,
@@ -15178,6 +15189,8 @@ fn dispatch_unit_with(
                 session.scope.clone(),
             )
         });
+        // (core#2053) The tool worker is out until its result arrives.
+        superseded::started(run_id, unit_ix, attempt);
         std::thread::spawn(move || {
             let (_apps_token, _apps_binding, apps_env) = match apps_channel {
                 Some((t, b, env)) => (Some(t), Some(b), env),
@@ -15647,6 +15660,8 @@ fn dispatch_unit_with(
     if crate::cli_runner::is_exec_enabled()
         && crate::cli_runner::try_publish_dispatched(&input, agent_review_target.as_deref(), is_acp)
     {
+        // (core#2053) The cli-runner's worker is out until its result arrives.
+        superseded::started(run_id, input.unit_ix, input.attempt);
         return Ok(true);
     }
 
@@ -15688,6 +15703,8 @@ fn dispatch_unit_with(
                 &session.benched_seats,
             ),
         });
+    // (core#2053) The worker is out until its result arrives.
+    superseded::started(run_id, input.unit_ix, input.attempt);
     std::thread::spawn(move || {
         let run_id = input.run_id.clone();
         let ord = input.unit.ord;
