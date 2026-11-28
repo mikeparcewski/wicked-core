@@ -1565,6 +1565,26 @@ pub enum CoreEvent {
         /// `Some("creator_seat")` when it is that very seat, `None` otherwise (and for a re-route,
         /// `new_cli: None`). Wire `distinctnessFallback`, `null` when none.
         distinctness_fallback: Option<String>,
+        /// (core#2053) The attempt of the worker this reassign superseded: the attempt the running
+        /// worker carries, the one before `attempt`. That worker is cancelled but not waited for,
+        /// and may still write to the worktree until a [`CoreEvent::SupersededWorkerExited`] with
+        /// this `ord` and attempt says it is gone. `None` when no worker was running: a unit
+        /// re-seated at a gate (core#773) or before it ran (a benched seat). Wire
+        /// `supersededAttempt`, `null` when none.
+        superseded_attempt: Option<u32>,
+    },
+    /// (core#2053) A worker superseded by a reassign ([`CoreEvent::UnitReassigned`] with
+    /// `superseded_attempt`) is gone: its result reached the engine, which a worker posts only
+    /// after its run returned (its seat child reaped, a pod's write-back done or skipped). Nothing
+    /// it ran can touch the worktree after this frame. Emitted once per superseded worker, when its
+    /// result arrives and before the result is dropped as stale, so it can come after the run's
+    /// terminal frame. Never emitted for a worker that does not return, nor for one superseded
+    /// before a daemon restart: a reader waiting for it reads those as not known gone.
+    SupersededWorkerExited {
+        session: String,
+        ord: u32,
+        /// The superseded attempt (`unitReassigned.supersededAttempt`).
+        attempt: u32,
     },
     /// A seat was BENCHED for this run by what it said while doing the run's work: a worker or a
     /// judge refused on a classified dead-seat cause (`not_logged_in`, `quota_exhausted`,
@@ -2674,6 +2694,7 @@ impl CoreEvent {
                 new_cli,
                 previous_attempt_reaped,
                 distinctness_fallback,
+                superseded_attempt,
             } => json!({
                 "type": "unitReassigned",
                 "session": session,
@@ -2683,6 +2704,17 @@ impl CoreEvent {
                 "newCli": new_cli,
                 "previousAttemptReaped": previous_attempt_reaped,
                 "distinctnessFallback": distinctness_fallback,
+                "supersededAttempt": superseded_attempt,
+            }),
+            CoreEvent::SupersededWorkerExited {
+                session,
+                ord,
+                attempt,
+            } => json!({
+                "type": "supersededWorkerExited",
+                "session": session,
+                "ord": ord,
+                "attempt": attempt,
             }),
             CoreEvent::SeatBenched {
                 session,

@@ -1620,6 +1620,13 @@ export declare class Subscription {
  * attempt `attempt` re-reads attempt `fromAttempt`'s captured output with a judge drawn
  * from `seats`; the seat does not run again. `skips` is [] when none were given; each skip
  * carries ruleId, reason, by, evidenceKey and instruction (null for a plain skip).
+ * core#2053 (additive; see {@link UnitReassignedEventJson}, {@link SupersededWorkerExitedEventJson}):
+ * unitReassigned carries `supersededAttempt` (number | null) — the attempt of the running worker
+ * the reassign cancelled without waiting for it, `null` when none ran (a re-seat at a gate or
+ * before the unit ran). New event `supersededWorkerExited` {session, ord, attempt}: that worker is
+ * gone (its result reached the engine) and can no longer touch the worktree. Once per superseded
+ * worker, possibly after the run's terminal frame; never for a worker that does not return or one
+ * superseded before a daemon restart.
  */
 export interface CoreEventJson {
   type: string
@@ -1759,6 +1766,47 @@ export interface EventLogGapJson {
  * `type === 'eventLogGap'` does not narrow: read the entry as `EventLogGapJson` after it.
  */
 export type RecordedHistoryEntryJson = RecordedEventJson | EventLogGapJson
+
+/**
+ * The `unitReassigned` event — a unit was stopped and re-dispatched (or, at a gate, re-seated) —
+ * as delivered to the {@link Core.subscribe} callback once `type === 'unitReassigned'`. Every field
+ * is emitted unconditionally; the engine's `Option` fields arrive as `null`. Pinned against
+ * wicked-core's `event_to_json` by the binding's own tests and asserted at compile time by
+ * `types-test/`.
+ */
+export interface UnitReassignedEventJson extends CoreEventJson {
+  type: 'unitReassigned'
+  session: string
+  ord: number
+  /** The attempt the unit runs next (unchanged by a re-seat at a gate). */
+  attempt: number
+  previousCli: string
+  /** `null` ⇒ re-routed: the engine picks the seat. */
+  newCli: string | null
+  previousAttemptReaped: boolean
+  distinctnessFallback: 'creator_seat' | 'same_cli_instance' | null
+  /**
+   * (wicked-core#2053) The attempt of the worker this reassign superseded: cancelled, never waited
+   * for, so it may still write to the run's worktree until a {@link SupersededWorkerExitedEventJson}
+   * with this `ord` and `attempt` arrives. `null` when no worker was running.
+   */
+  supersededAttempt: number | null
+}
+
+/**
+ * (wicked-core#2053) A worker superseded by a reassign is gone: its result reached the engine (a
+ * worker posts it only after its run returned), so nothing it ran can touch the worktree after this
+ * frame. Once per superseded worker; it can come after the run's terminal frame. Never emitted for a
+ * worker that does not return, nor for one superseded before a daemon restart: a reader that needs
+ * the worker gone treats a missing frame as "not known gone".
+ */
+export interface SupersededWorkerExitedEventJson extends CoreEventJson {
+  type: 'supersededWorkerExited'
+  session: string
+  ord: number
+  /** The superseded attempt: `unitReassigned.supersededAttempt`. */
+  attempt: number
+}
 
 /**
  * The `repoChecksEvaluated` event — the engine ran the repository's own checks for a unit — as

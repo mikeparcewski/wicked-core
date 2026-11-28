@@ -46,6 +46,7 @@ mod repeat_gate;
 pub(crate) mod stand_in_gate;
 #[cfg(test)]
 mod stand_in_packet_tests;
+mod superseded;
 mod team_gate;
 mod worktree_cleanup;
 pub use team_gate::{CONTINUE_WITHOUT_TEAM, TEAM_TRANSPORT_GATE};
@@ -1638,6 +1639,8 @@ pub(crate) fn run(
                     // (core#1418) Nor is a step result of that life still out for its fold reads:
                     // it would fold into this one (the relaunch resets the cursor and attempt).
                     fold_reads::forget_run(&run_id);
+                    // (core#2053) Nor does a superseded worker of that life pair with this one.
+                    superseded::forget_run(&run_id);
                     let _ = std::fs::remove_dir_all(crate::gate_hook::gov_run_dir(&run_id));
                     // Extra write roots (core#259) are judged in the sync fast path like the
                     // project/preflight checks above: an invalid root is a synchronous Err with
@@ -2775,6 +2778,19 @@ pub(crate) fn run(
                             ord,
                             attempt,
                             text,
+                        },
+                    );
+                }
+                // (core#2053) A worker superseded by a reassign is gone once its result arrives (a
+                // worker posts it only after its run returned). Said once, here, before any
+                // hand-off or guard can drop the result: a second copy finds no entry.
+                if let Some(ord) = superseded::exited(&run_id, output.unit_ix, output.attempt) {
+                    emit(
+                        &mut subscribers,
+                        CoreEvent::SupersededWorkerExited {
+                            session: run_id.clone(),
+                            ord,
+                            attempt: output.attempt,
                         },
                     );
                 }
@@ -4387,6 +4403,10 @@ pub(crate) fn run(
                         continue;
                     }
                 }
+                // (core#2053) The running worker (it carries `session.attempt`) is superseded:
+                // cancelled, never waited for. Its result's arrival is when it is gone, and says so
+                // (`supersededWorkerExited`, top of `ApplyStepResult`).
+                superseded::record(&run_id, session.unit_ix, ord, session.attempt);
                 // ── when new_cli: None, re-run the council asynchronously ─────────────────
                 match new_cli {
                     Some(cli) => {
@@ -4417,6 +4437,7 @@ pub(crate) fn run(
                                     session.unit_ix,
                                     &cli,
                                 ),
+                                superseded_attempt: Some(session.attempt),
                             },
                         );
                         // Re-dispatch the cursor unit.
@@ -4480,6 +4501,7 @@ pub(crate) fn run(
                                 new_cli: None,
                                 previous_attempt_reaped,
                                 distinctness_fallback: None,
+                                superseded_attempt: Some(session.attempt),
                             },
                         );
                         let _ = reply.send(Ok(()));
@@ -6287,6 +6309,8 @@ pub(crate) fn launch_run_inner(
     // folds into this one. (The campaign's node launch; the interactive `LaunchRun` arm forgets in
     // its fast path.)
     fold_reads::forget_run(&run_id);
+    // (core#2053) Nor does a superseded worker of an earlier life pair with this one.
+    superseded::forget_run(&run_id);
     // FRESH (re-)launch: clear any prior TERMINAL run's per-run governance dir so a stale Deny from that
     // run can't spuriously fail this one (decisions_path_for is never otherwise truncated). resume_run_inner
     // / redrive do NOT clear — they continue the same run's log. A brand-new id has no dir (harmless no-op).
@@ -12295,6 +12319,8 @@ fn reseat_parked_unit(
             new_cli: Some(cli.to_string()),
             previous_attempt_reaped: true,
             distinctness_fallback,
+            // Parked: no worker runs, so none is superseded.
+            superseded_attempt: None,
         },
     );
     Ok(())
@@ -12388,6 +12414,8 @@ fn reseat_off_benched_seat(
             distinctness_fallback: reassign_distinctness(units, unit_ix, &next),
             new_cli: Some(next),
             previous_attempt_reaped: false,
+            // Re-seated before it runs: no worker is superseded.
+            superseded_attempt: None,
         },
     );
     Ok(Reseat::Moved)
@@ -40952,6 +40980,7 @@ mod seat_failover_tests {
             new_cli: Some(next.clone()),
             previous_attempt_reaped: false,
             distinctness_fallback: reassign_distinctness(&units, 1, &next),
+            superseded_attempt: Some(0),
         }
         .to_json();
         assert_eq!(j["distinctnessFallback"], "same_cli_instance");

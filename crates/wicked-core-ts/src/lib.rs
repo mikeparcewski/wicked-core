@@ -4042,6 +4042,65 @@ mod tests {
         assert_unit_distributed_declared(&from_dts);
     }
 
+    /// (core#2053) `UnitReassignedEventJson` and `SupersededWorkerExitedEventJson` declare every key
+    /// `event_to_json` emits for their frames, with the literal tag, and `supersededAttempt` is a
+    /// real `number | null`.
+    #[test]
+    fn the_superseded_worker_frames_are_declared_for_every_key_on_the_wire() {
+        let (_, dts) = hand_authored_blocks(
+            include_str!("../scripts/finalize-dts.mjs"),
+            include_str!("../index.d.ts"),
+        );
+        let iface = |name: &str| -> String {
+            let start = dts
+                .find(&format!("export interface {name} extends CoreEventJson {{"))
+                .unwrap_or_else(|| panic!("{name} is declared as a CoreEventJson"));
+            let end = dts[start..].find("\n}").expect("interface closes") + start;
+            dts[start..=end].to_string()
+        };
+        for (name, tag, ev) in [
+            (
+                "UnitReassignedEventJson",
+                "unitReassigned",
+                CoreEvent::UnitReassigned {
+                    session: "s".into(),
+                    ord: 1,
+                    attempt: 1,
+                    previous_cli: "a".into(),
+                    new_cli: None,
+                    previous_attempt_reaped: false,
+                    distinctness_fallback: None,
+                    superseded_attempt: None,
+                },
+            ),
+            (
+                "SupersededWorkerExitedEventJson",
+                "supersededWorkerExited",
+                CoreEvent::SupersededWorkerExited {
+                    session: "s".into(),
+                    ord: 1,
+                    attempt: 0,
+                },
+            ),
+        ] {
+            let decl = iface(name);
+            assert!(
+                decl.contains(&format!("\n  type: '{tag}'\n")),
+                "literal tag on {name}: {decl}"
+            );
+            for key in event_to_json(&ev).as_object().expect("object").keys() {
+                assert!(
+                    decl.contains(&format!("\n  {key}:")),
+                    "`{key}` is emitted on the wire but not declared on {name}"
+                );
+            }
+        }
+        assert!(
+            iface("UnitReassignedEventJson").contains("\n  supersededAttempt: number | null\n"),
+            "supersededAttempt is `number | null` (Rust `Option<u32>`, `null` when none)"
+        );
+    }
+
     /// DES-FLOOR-V2: every key `event_to_json` emits on a `repoChecksEvaluated` check, on its
     /// `decision` and on each `decision.logRefs[]` entry is declared on `RepoCheckRunJson`,
     /// `FloorCheckDecisionJson` and `FloorLogRefJson` — and the outcome union names every outcome
@@ -4865,6 +4924,7 @@ mod tests {
                 new_cli: Some(s()),
                 previous_attempt_reaped: false,
                 distinctness_fallback: None,
+                superseded_attempt: Some(0),
             },
             "unitReassigned",
             &[
@@ -4876,7 +4936,17 @@ mod tests {
                 "newCli",
                 "previousAttemptReaped",
                 "distinctnessFallback",
+                "supersededAttempt",
             ],
+        );
+        check(
+            CoreEvent::SupersededWorkerExited {
+                session: s(),
+                ord: 1,
+                attempt: 0,
+            },
+            "supersededWorkerExited",
+            &["type", "session", "ord", "attempt"],
         );
         check(
             CoreEvent::SeatBenched {
