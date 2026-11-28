@@ -332,12 +332,11 @@ fn writer() -> &'static std::sync::mpsc::Sender<LogMsg> {
 }
 
 /// Block until every record queued so far has hit disk. Called before a read so a caller cannot
-/// observe a history that is missing events it just emitted.
-pub fn flush() {
+/// observe a history that is missing events it just emitted. Returns whether the barrier was reached.
+pub fn flush() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    if writer().send(LogMsg::Flush(tx)).is_ok() {
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
-    }
+    writer().send(LogMsg::Flush(tx)).is_ok()
+        && rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
 }
 
 /// The envelope `seq` of a recorded line, if it carries one.
@@ -521,7 +520,13 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
 pub fn read_run(root: &Path, run_id: &str) -> Vec<serde_json::Value> {
     // Drain the writer first: without this a caller could read back a history missing the events it
     // just emitted, purely because they were still in the queue.
-    flush();
+    let flushed = flush();
+    read_flushed(root, run_id, flushed)
+}
+
+/// [`read_run`] after its barrier; `flushed` is whether the barrier was reached.
+fn read_flushed(root: &Path, run_id: &str, flushed: bool) -> Vec<serde_json::Value> {
+    let _ = flushed;
     let Some(raw) = read_log(&run_log_path(root, run_id)) else {
         return Vec::new();
     };
@@ -1761,6 +1766,136 @@ mod tests {
             marked,
             vec![0],
             "exactly one marker, on the first post-restart record: {new:#?}"
+        );
+    }
+
+    // ---- core#2051: an incomplete log says so on read ----
+
+    /// The marker records a reader gets when the log may be missing records (core#2051).
+    fn gaps(got: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        got.iter().filter(|v| v["type"] == "eventLogGap").collect()
+    }
+
+    /// A root the writer cannot create: a regular file where the log directory should be.
+    fn blocked_root(name: &str) -> PathBuf {
+        let blocked = tmp(name).join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        blocked
+    }
+
+    /// (core#2051) A record whose file cannot be opened is lost. The read says so: one `eventLogGap`
+    /// with the count, the run, and no `seq`, instead of an empty history that looks complete.
+    #[test]
+    fn a_record_the_writer_cannot_store_is_reported_on_read() {
+        let root = blocked_root("gap-unwritable");
+        for ord in 0..2u32 {
+            append(
+                &root,
+                &CoreEvent::UnitDone {
+                    session: "g".to_string(),
+                    ord,
+                },
+            );
+        }
+        let got = read_run(&root, "g");
+        assert_eq!(got.len(), 1, "only the marker: {got:#?}");
+        let gap = &got[0];
+        assert_eq!(gap["type"], "eventLogGap");
+        assert_eq!(gap["session"], "g");
+        assert_eq!(gap["reason"], "writeFailed");
+        assert_eq!(gap["dropped"], 2, "every lost record counted: {gap}");
+        assert!(
+            gap.get("seq").is_none(),
+            "a marker is not an emitted event: {gap}"
+        );
+        assert!(
+            read_run(&root, "other").is_empty(),
+            "another run's history is not marked"
+        );
+    }
+
+    /// (core#2051) Once the log can be written again, the gap goes INTO the file, before the next
+    /// record, so a restarted engine (which has no in-memory count) still reads it. Exactly once.
+    #[test]
+    fn a_gap_is_written_into_the_log_once_the_log_is_writable_again() {
+        let root = blocked_root("gap-recovers");
+        append(
+            &root,
+            &CoreEvent::UnitDone {
+                session: "h".to_string(),
+                ord: 0,
+            },
+        );
+        assert_eq!(gaps(&read_run(&root, "h")).len(), 1);
+        std::fs::remove_file(&root).unwrap();
+        // The writer remembers a failed open until its handle cache turns over: fill it.
+        let filler = tmp("gap-recovers-filler");
+        for i in 0..HANDLE_CACHE_CAP {
+            append(
+                &filler,
+                &CoreEvent::UnitDone {
+                    session: format!("filler-{i}"),
+                    ord: 0,
+                },
+            );
+        }
+        append(
+            &root,
+            &CoreEvent::UnitDone {
+                session: "h".to_string(),
+                ord: 1,
+            },
+        );
+        let got = read_run(&root, "h");
+        assert_eq!(got.len(), 2, "the gap, then the record: {got:#?}");
+        assert_eq!(got[0]["type"], "eventLogGap");
+        assert_eq!(got[0]["dropped"], 1);
+        assert_eq!(got[1]["type"], "unitDone");
+        assert_eq!(got[1]["ord"], 1);
+        let raw = std::fs::read_to_string(run_log_path(&root, "h")).unwrap();
+        assert_eq!(
+            raw.matches("eventLogGap").count(),
+            1,
+            "the gap is durable, and written once: {raw}"
+        );
+        assert_eq!(read_run(&root, "h").len(), 2, "a second read adds nothing");
+    }
+
+    /// (core#2051) The barrier reports whether it was reached.
+    #[test]
+    fn a_live_writer_reaches_the_barrier() {
+        assert!(flush());
+    }
+
+    /// (core#2051) A barrier that timed out means records for this run may still be queued: the read
+    /// says the history may be incomplete. Transient: nothing is written to the file.
+    #[test]
+    fn a_read_after_a_barrier_that_timed_out_says_the_log_may_be_incomplete() {
+        let root = tmp("gap-timeout");
+        append(
+            &root,
+            &CoreEvent::UnitDone {
+                session: "f".to_string(),
+                ord: 0,
+            },
+        );
+        assert!(flush());
+        let got = read_flushed(&root, "f", false);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert_eq!(got[1]["type"], "eventLogGap");
+        assert_eq!(got[1]["reason"], "flushTimeout");
+        assert_eq!(got[1]["session"], "f");
+        assert!(gaps(&read_flushed(&root, "f", true)).is_empty());
+        let absent = read_flushed(&root, "never-ran", false);
+        assert_eq!(
+            gaps(&absent).len(),
+            1,
+            "an absent log after a timeout is not 'empty': {absent:#?}"
+        );
+        let raw = std::fs::read_to_string(run_log_path(&root, "f")).unwrap();
+        assert!(
+            !raw.contains("eventLogGap"),
+            "never written to the file: {raw}"
         );
     }
 }
