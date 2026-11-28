@@ -1986,11 +1986,17 @@ impl Core {
     /// Empty array for an unknown run, one that emitted nothing, or one predating the log — an absent
     /// history is not an error. Streaming chunk events (`cliOutputDelta`, `chatDelta`,
     /// `terminalOutput`, `heartbeat`) are excluded by design.
+    ///
+    /// (wicked-core#2051) Resolves with the history as of the call, where every hole is an
+    /// `EventLogGapJson` entry (records the log lost, with the last lost record's `seq` and `ts`);
+    /// each entry is a `RecordedHistoryEntryJson`. REJECTS when the engine cannot vouch for the
+    /// history: the log writer did not drain within its bound, or the log exists but cannot be read.
+    /// A rejection means "cannot tell", never "nothing happened".
     #[napi(ts_return_type = "Promise<string>")]
     pub fn run_events(&self, run_id: String) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();
         task(move || {
-            let events = core.run_events(&run_id);
+            let events = core.run_events(&run_id).map_err(err)?;
             serde_json::to_string(&events).map_err(err)
         })
     }

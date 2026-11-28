@@ -49,7 +49,7 @@ fn an_in_memory_core_creates_no_event_log_directory() {
         .expect("an in-memory core still delivers events to subscribers");
     wicked_core::event_log::flush();
 
-    assert!(core.run_events("mem-noevents").is_empty());
+    assert!(core.run_events("mem-noevents").unwrap().is_empty());
     drop(core);
     let stray: Vec<_> = std::fs::read_dir(&cwd)
         .unwrap()

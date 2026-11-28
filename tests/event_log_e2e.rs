@@ -171,7 +171,7 @@ fn wait_terminal(core: &Core, session: &str) -> Vec<serde_json::Value> {
             }
         }
         if status_terminal {
-            let events = core.run_events(session);
+            let events = core.run_events(session).unwrap();
             if events
                 .iter()
                 .any(|e| TERMINAL_EVENTS.contains(&e["type"].as_str().unwrap_or("")))
@@ -183,6 +183,7 @@ fn wait_terminal(core: &Core, session: &str) -> Vec<serde_json::Value> {
     }
     let types: Vec<String> = core
         .run_events(session)
+        .unwrap()
         .iter()
         .filter_map(|e| e["type"].as_str().map(str::to_string))
         .collect();
@@ -274,7 +275,7 @@ fn a_run_with_no_subscriber_still_has_a_readable_event_history_afterwards() {
     core.launch_run(spec("evlog-unwatched")).expect("launch");
     wait_terminal(&core, "evlog-unwatched");
 
-    let events = core.run_events("evlog-unwatched");
+    let events = core.run_events("evlog-unwatched").unwrap();
     assert!(
         events.len() >= 5,
         "an unwatched run must still leave a real trail, got {}: {events:#?}",
@@ -338,8 +339,8 @@ fn concurrent_runs_do_not_contaminate_each_others_history() {
     wait_terminal(&core, "evlog-org-a");
     wait_terminal(&core, "evlog-org-b");
 
-    let a = core.run_events("evlog-org-a");
-    let b = core.run_events("evlog-org-b");
+    let a = core.run_events("evlog-org-a").unwrap();
+    let b = core.run_events("evlog-org-b").unwrap();
     assert!(!a.is_empty() && !b.is_empty(), "both runs recorded");
     for (id, evs) in [("evlog-org-a", &a), ("evlog-org-b", &b)] {
         for e in evs.iter() {
@@ -351,7 +352,7 @@ fn concurrent_runs_do_not_contaminate_each_others_history() {
         }
     }
     assert!(
-        core.run_events("evlog-never-launched").is_empty(),
+        core.run_events("evlog-never-launched").unwrap().is_empty(),
         "an unknown run reads as an empty history, not an error and not someone else's"
     );
 }
@@ -387,6 +388,7 @@ fn the_recorded_history_matches_what_the_live_stream_carried() {
 
     let logged: Vec<String> = core
         .run_events("evlog-agree")
+        .unwrap()
         .iter()
         .map(|e| e["type"].as_str().unwrap().to_string())
         .collect();
@@ -424,7 +426,7 @@ fn history_survives_the_core_that_wrote_it() {
     );
 
     let core2 = boot(db);
-    let after = core2.run_events("evlog-restart");
+    let after = core2.run_events("evlog-restart").unwrap();
     assert_eq!(
         after.len(),
         before.len(),
@@ -453,6 +455,7 @@ fn streamed_output_chunks_are_kept_out_of_the_durable_history() {
 
     let types: Vec<String> = core
         .run_events("evlog-nodeltas")
+        .unwrap()
         .iter()
         .map(|e| e["type"].as_str().unwrap().to_string())
         .collect();
@@ -496,6 +499,7 @@ fn no_event_reaches_a_subscriber_without_also_reaching_the_log() {
     }
     let logged: std::collections::BTreeSet<String> = core
         .run_events("evlog-nogap")
+        .unwrap()
         .iter()
         .map(|e| e["type"].as_str().unwrap().to_string())
         .collect();
@@ -554,7 +558,7 @@ fn seq_stays_monotonic_across_a_real_process_restart() {
         s.human_confirm = HumanConfirm::Before(2);
         core.launch_run(s).expect("launch");
         wait_status(&core, RESTART_RUN, SessionStatus::AwaitingHuman);
-        core.run_events(RESTART_RUN)
+        core.run_events(RESTART_RUN).unwrap()
     };
     assert!(
         before.iter().any(|e| e["type"] == "awaitingHuman"),
@@ -582,7 +586,7 @@ fn seq_stays_monotonic_across_a_real_process_restart() {
 
     // Read back through the public API — the path crew's `GET /runs/:id/events` takes.
     let core = boot(db);
-    let after = core.run_events(RESTART_RUN);
+    let after = core.run_events(RESTART_RUN).unwrap();
     assert!(
         after.len() > before.len(),
         "the resumed run recorded more history — if it did not, the child ran no test (did the \

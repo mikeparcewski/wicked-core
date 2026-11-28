@@ -326,7 +326,8 @@ export interface UnitPoolSeatingJson {
  * (epoch millis) and may repeat within a burst; never order by it. The first entry a restarted
  * engine records for a run carries \`daemonRestarted: true\` (absent everywhere else), marking the
  * boundary for consumers that keep per-run state across the gap. All three are envelope-only: the
- * live \`/ws\` frame carries none of them.
+ * live \`/ws\` frame carries none of them. An entry may instead be an {@link EventLogGapJson}: records
+ * the log lost (wicked-core#2051).
  */
 export interface RecordedEventJson extends CoreEventJson {
   /** Capture-time epoch millis. May repeat within a burst — not an order. */
@@ -339,6 +340,32 @@ export interface RecordedEventJson extends CoreEventJson {
   /** Present, and \`true\`, only on the first entry a restarted engine recorded for this run. */
   daemonRestarted?: true
 }
+
+/**
+ * (wicked-core#2051) An entry of {@link Core.runEvents} that stands for records the log LOST (the file
+ * could not be opened or written, or the writer was gone) — the history around it is not complete.
+ * It keeps the {@link RecordedEventJson} envelope contract: \`seq\` and \`ts\` are the last lost
+ * record's (allocated, never written), so \`seq\` stays strictly increasing. Not a \`/ws\` frame.
+ * A read the engine cannot vouch for at all (the writer did not drain in time, or the log exists but
+ * cannot be read) rejects instead.
+ */
+export interface EventLogGapJson {
+  type: 'eventLogGap'
+  /** The run. */
+  session: string
+  reason: 'writeFailed'
+  /** How many records this gap stands for. */
+  dropped: number
+  ts: number
+  seq: number
+}
+
+/**
+ * (wicked-core#2051) One entry of the array {@link Core.runEvents} resolves: a recorded event, or a gap
+ * standing for records the log lost. Both carry \`seq\` and \`ts\`, so a \`seq\` cursor and "the tail is
+ * the latest" hold over the whole array. Narrow on \`type === 'eventLogGap'\`.
+ */
+export type RecordedHistoryEntryJson = RecordedEventJson | EventLogGapJson
 
 /**
  * The \`repoChecksEvaluated\` event — the engine ran the repository's own checks for a unit — as

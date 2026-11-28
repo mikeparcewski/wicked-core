@@ -2471,12 +2471,16 @@ impl Core {
     /// Empty for a run that emitted nothing, one that predates the log, or an unknown id — an absent
     /// history is not an error — and always empty for an in-memory core (`:memory:`), which records
     /// no log ([`crate::event_log::log_root_for`]). Streaming chunk events are excluded by design;
-    /// see [`crate::event_log`]. A history that may be incomplete (lost writes, a read barrier that
-    /// gave up) carries an `eventLogGap` record (core#2051).
-    pub fn run_events(&self, run_id: &str) -> Vec<serde_json::Value> {
-        self.log_root
-            .as_deref()
-            .map_or_else(Vec::new, |root| crate::event_log::read_run(root, run_id))
+    /// see [`crate::event_log`].
+    ///
+    /// (core#2051) Lost records show as an `eventLogGap` record with the `seq` and `ts` of the last
+    /// one lost. An error, not a history that looks complete, when the log writer did not drain in
+    /// time or the log exists but cannot be read.
+    pub fn run_events(&self, run_id: &str) -> std::io::Result<Vec<serde_json::Value>> {
+        self.log_root.as_deref().map_or_else(
+            || Ok(Vec::new()),
+            |root| crate::event_log::read_run(root, run_id),
+        )
     }
 
     /// Drain a run's out-of-process gate-hook decisions (`decisions.ndjson`) into the store. The
