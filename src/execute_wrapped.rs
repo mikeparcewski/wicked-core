@@ -2936,13 +2936,15 @@ impl WrappedCliStepRunner {
         }
     }
 
-    /// The wall budget one turn runs under: the engine's ceiling (`WICKED_UNIT_TIMEOUT_SECS`,
-    /// default 2 h), read when the turn starts so a value crew saves applies from the next turn
-    /// (crew#2013), lowered to the unit's own `budget_secs` (`workflow::effective_timeout`).
-    fn turn_timeout(&self, input: &StepInput) -> Duration {
-        crate::workflow::effective_timeout(
-            crate::workflow::unit_timeout_ceiling(),
-            input.unit.budget_secs,
+    /// The limits one turn runs under, read once when the turn starts so a value crew saves
+    /// applies from the next turn (crew#2013): the engine's ceiling (`WICKED_UNIT_TIMEOUT_SECS`,
+    /// default 2 h), and the wall budget, that ceiling lowered to the unit's own `budget_secs`
+    /// (`workflow::effective_timeout`). Returns `(ceiling, budget)`.
+    fn turn_limits(&self, input: &StepInput) -> (Duration, Duration) {
+        let ceiling = crate::workflow::unit_timeout_ceiling();
+        (
+            ceiling,
+            crate::workflow::effective_timeout(ceiling, input.unit.budget_secs),
         )
     }
 
@@ -3323,10 +3325,11 @@ impl Drop for OneShotScratch {
 impl WrappedCliStepRunner {
     /// Run one unit's CLI, streaming stdout lines through `emit` as they arrive.
     fn exec(&self, input: &StepInput, emit: &DeltaSink) -> StepOutput {
-        // One ceiling for the whole turn (crew#2013): agy's print timeout, the seat's armed
-        // lifetime and the subprocess deadline all read this value, so a settings save while the
-        // seat arms cannot give one turn two limits. The next turn reads the saved value.
-        let turn_timeout = self.turn_timeout(input);
+        // One read of the limits for the whole turn (crew#2013): agy's print timeout, the seat's
+        // armed lifetime (a cold pod's is the ceiling) and the subprocess deadline all use these
+        // values, so a settings save while the seat arms cannot give one turn two limits. The
+        // next turn reads the saved value.
+        let (turn_ceiling, turn_timeout) = self.turn_limits(input);
         // Acquire before touching stable host paths; retain through gateway release.
         let warm = match warm_judge_key(input)
             .map(crate::k8s::seat::checkout_warm)
@@ -4472,6 +4475,7 @@ impl WrappedCliStepRunner {
                     &mut before_copy,
                     warm.clone(),
                     turn_timeout,
+                    turn_ceiling,
                     input
                         .governance
                         .as_ref()
@@ -11359,9 +11363,12 @@ mod tests {
         let _boot = VarGuard::set(crate::workflow::UNIT_TIMEOUT_ENV, Path::new("7200"));
         let runner = WrappedCliStepRunner::default();
         let input = parented_judge_input();
-        assert_eq!(runner.turn_timeout(&input), Duration::from_secs(7200));
+        assert_eq!(runner.turn_limits(&input).1, Duration::from_secs(7200));
         let _saved = VarGuard::set(crate::workflow::UNIT_TIMEOUT_ENV, Path::new("900"));
-        assert_eq!(runner.turn_timeout(&input), Duration::from_secs(900));
+        assert_eq!(
+            runner.turn_limits(&input),
+            (Duration::from_secs(900), Duration::from_secs(900))
+        );
     }
 
     // W24 (codex review): a warm judge whose arm fell back to a cold seat placed that seat by its

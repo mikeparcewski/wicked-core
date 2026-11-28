@@ -3090,6 +3090,9 @@ pub(crate) fn arm_noting(
     before_copy: &mut dyn FnMut(&MountView) -> Result<(), String>,
     warm: Option<std::sync::Arc<crate::k8s::seat::WarmCheckout>>,
     timeout: Duration,
+    // The turn's ceiling, read with `timeout` when the turn started (crew#2013): a cold pod's
+    // lifetime, never a second read of the environment.
+    ceiling: Duration,
     layers_off: &[String],
     repo_base: Option<&str>,
     repo_memory: Option<&str>,
@@ -3451,11 +3454,7 @@ pub(crate) fn arm_noting(
         gateway_ip: gateway_ip.as_deref(),
         // Warm checkout needs enough physical lifetime for this call's actual timeout;
         // cold pods retain their existing ceiling and deadline.
-        deadline: if warm.is_some() {
-            timeout
-        } else {
-            crate::workflow::unit_timeout_ceiling()
-        },
+        deadline: if warm.is_some() { timeout } else { ceiling },
         role,
         deps: &deps,
         optional: &optional,
@@ -5099,6 +5098,7 @@ esac
                     &mut |_| Ok(()),
                     None,
                     crate::workflow::unit_timeout_ceiling(),
+                    crate::workflow::unit_timeout_ceiling(),
                     &[],
                     None,
                     None,
@@ -5314,6 +5314,7 @@ esac
             &mut |_, _| {},
             &mut before_copy,
             None,
+            crate::workflow::unit_timeout_ceiling(),
             crate::workflow::unit_timeout_ceiling(),
             &[],
             None,
