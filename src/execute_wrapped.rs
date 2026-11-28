@@ -2829,6 +2829,7 @@ pub(crate) fn inject_claude_stream_flags(argv: &mut Vec<String>) {
 
 /// The real wrapped-CLI runner. Resolves each unit's assigned CLI to its invocation template, runs it
 /// in the unit's worktree, and maps the exit code to a [`StepStatus`].
+#[derive(Default)]
 pub struct WrappedCliStepRunner {
     /// Cancellation tokens for in-flight wrapped workers. A run-wide cancellation kills every
     /// token (crew#277); reassign must kill only the superseded `(epoch, launch_seq)` worker, so
@@ -2889,17 +2890,6 @@ impl WrappedCancelRegistry {
                 .parent
                 .as_ref()
                 .is_some_and(|parent| self.ended.get(parent) == Some(&u64::MAX))
-    }
-}
-
-impl Default for WrappedCliStepRunner {
-    fn default() -> Self {
-        WrappedCliStepRunner {
-            tx: None,
-            cancel_tokens: Default::default(),
-            operational_home: None,
-            sessions: Default::default(),
-        }
     }
 }
 
@@ -3333,6 +3323,10 @@ impl Drop for OneShotScratch {
 impl WrappedCliStepRunner {
     /// Run one unit's CLI, streaming stdout lines through `emit` as they arrive.
     fn exec(&self, input: &StepInput, emit: &DeltaSink) -> StepOutput {
+        // One ceiling for the whole turn (crew#2013): agy's print timeout, the seat's armed
+        // lifetime and the subprocess deadline all read this value, so a settings save while the
+        // seat arms cannot give one turn two limits. The next turn reads the saved value.
+        let turn_timeout = self.turn_timeout(input);
         // Acquire before touching stable host paths; retain through gateway release.
         let warm = match warm_judge_key(input)
             .map(crate::k8s::seat::checkout_warm)
@@ -3717,7 +3711,7 @@ impl WrappedCliStepRunner {
         // agy's headless stream-json, like opencode's JSON mode, is the container carrier's only.
         let agy_json = container
             && seat_cli == wicked_apps_core::spawn::SeatCli::Agy
-            && inject_agy_headless(&mut argv, &prompt, self.turn_timeout(input));
+            && inject_agy_headless(&mut argv, &prompt, turn_timeout);
         // Run in the worktree if the run targets a repo; else a per-run temp sandbox (never the
         // orchestrator's own cwd).
         let cwd = input.workdir.clone().unwrap_or(sandbox);
@@ -4477,7 +4471,7 @@ impl WrappedCliStepRunner {
                     &mut on_built,
                     &mut before_copy,
                     warm.clone(),
-                    self.turn_timeout(input),
+                    turn_timeout,
                     input
                         .governance
                         .as_ref()
@@ -5162,7 +5156,7 @@ impl WrappedCliStepRunner {
             }
             let cancel_token = self.register_token(input);
             // (ASK-K1b) The ceiling, lowered to the unit's own budget when its phase set one.
-            let timeout = self.turn_timeout(input);
+            let timeout = turn_timeout;
             // The relay judges this unit's hook calls with exactly the env the
             // seat command carries (what a command hook would have inherited).
             // Revoked when this guard drops: after the seat, or on any early return or unwind.
