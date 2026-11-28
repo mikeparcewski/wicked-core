@@ -343,7 +343,7 @@ export interface RecordedEventJson extends CoreEventJson {
 
 /**
  * (wicked-core#2051) An entry of {@link Core.runEvents} that stands for records the log LOST (the file
- * could not be opened or written, or the writer was gone) — the history around it is not complete.
+ * could not be opened or written) — the history around it is not complete.
  * It keeps the {@link RecordedEventJson} envelope contract: \`seq\` and \`ts\` are the last lost
  * record's (allocated, never written), so \`seq\` stays strictly increasing. Not a \`/ws\` frame.
  * A read the engine cannot vouch for at all (the writer did not drain in time, or the log exists but
@@ -363,7 +363,8 @@ export interface EventLogGapJson {
 /**
  * (wicked-core#2051) One entry of the array {@link Core.runEvents} resolves: a recorded event, or a gap
  * standing for records the log lost. Both carry \`seq\` and \`ts\`, so a \`seq\` cursor and "the tail is
- * the latest" hold over the whole array. Narrow on \`type === 'eventLogGap'\`.
+ * the latest" hold over the whole array. \`RecordedEventJson\`'s \`type\` is a plain string, so a check on
+ * \`type === 'eventLogGap'\` does not narrow: read the entry as \`EventLogGapJson\` after it.
  */
 export type RecordedHistoryEntryJson = RecordedEventJson | EventLogGapJson
 

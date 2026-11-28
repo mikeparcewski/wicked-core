@@ -59,6 +59,10 @@ const tail: RecordedHistoryEntryJson | undefined = entries[entries.length - 1]
 const tailSeq: number | undefined = tail?.seq
 const entryFromGap: RecordedHistoryEntryJson = gap
 const entryFromEvent: RecordedHistoryEntryJson = plain
+// The supported read: `RecordedEventJson`'s `type` is a plain string, so the check does not narrow;
+// read the entry as the gap after it.
+const droppedOf = (e: RecordedHistoryEntryJson): number =>
+  e.type === 'eventLogGap' ? (e as EventLogGapJson).dropped : 0
 
 void gapSeqIsNumber
 void gapTsIsNumber
@@ -66,3 +70,4 @@ void gapNoSeq
 void tailSeq
 void entryFromGap
 void entryFromEvent
+void droppedOf

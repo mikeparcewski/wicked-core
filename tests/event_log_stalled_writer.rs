@@ -11,8 +11,9 @@
 #![cfg(unix)]
 
 use std::ffi::CString;
-use std::io::BufRead;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 use wicked_core::{event_log, Core, CoreEvent};
@@ -71,11 +72,35 @@ fn a_read_behind_a_stalled_writer_is_an_error_not_a_prefix() {
         started.elapsed()
     );
 
-    // Release the writer: opening the read end completes its open, and it writes the queued record.
-    let pipe = std::fs::File::open(&fifo).unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(pipe).read_line(&mut line).unwrap();
+    // Release the writer: open the read end WITHOUT blocking (so this test cannot hang if the writer
+    // were stuck anywhere else), which lets the writer's open complete; then wait, bounded, for the
+    // record it was holding.
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut got_bytes = Vec::new();
+    while !got_bytes.contains(&b'\n') {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never reached the FIFO"
+        );
+        let mut buf = [0u8; 4096];
+        match pipe.read(&mut buf) {
+            Ok(n) if n > 0 => got_bytes.extend_from_slice(&buf[..n]),
+            // 0: the writer has not opened its end yet. WouldBlock: open, nothing written yet.
+            Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("reading the FIFO: {e}"),
+        }
+    }
+    let line = String::from_utf8_lossy(&got_bytes);
     assert!(line.contains("\"ord\":1"), "the stalled record: {line}");
+    drop(pipe);
 
     // The writer drained, so the same read resolves again, with the victim's one record.
     let got = core.run_events("victim").expect("the writer drained");

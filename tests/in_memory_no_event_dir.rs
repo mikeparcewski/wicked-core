@@ -47,7 +47,7 @@ fn an_in_memory_core_creates_no_event_log_directory() {
     events
         .recv_timeout(Duration::from_secs(10))
         .expect("an in-memory core still delivers events to subscribers");
-    wicked_core::event_log::flush();
+    assert!(wicked_core::event_log::flush());
 
     assert!(core.run_events("mem-noevents").unwrap().is_empty());
     drop(core);

@@ -456,6 +456,7 @@ fn now_ms() -> u64 {
 /// Block until every record queued so far has hit disk. Called before a read so a caller cannot
 /// observe a history that is missing events it just emitted. Returns whether the barrier was reached
 /// (`false`: it timed out, or the writer is gone).
+#[must_use = "a barrier that was not reached means records may still be queued"]
 pub fn flush() -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, FLUSH_BOUND)
@@ -630,7 +631,8 @@ pub fn append(root: &Path, ev: &CoreEvent) -> bool {
         .is_ok();
     drop(touched);
     if !enqueued {
-        // (core#2051) The writer is gone: the record is lost, and a reader is told.
+        // (core#2051) The writer is gone: the record is lost and counted. Every read now rejects at
+        // its barrier, so no reader is handed a prefix.
         note_lost(&path, seq, ts);
     }
     // (program DES-PLUGIN-EVENTS §3.1) The lifecycle set is mirrored onto the bus, stamped with
@@ -698,9 +700,12 @@ fn read_run_after(
         Err(e) => return Err(e),
     };
     if let Some(lost) = pending {
+        // In the file already if ANY entry sits at or above its `seq`: the writer never writes a
+        // record while a gap is pending, and a later loss before the gap lands widens the same gap
+        // to a higher `seq` (round 2 of #2052). This process's `seq` is past every older record.
         let written = events
             .iter()
-            .any(|v| v["type"] == GAP_TYPE && seq_of(v) == Some(lost.seq));
+            .any(|v| seq_of(v).is_some_and(|s| s >= lost.seq));
         if !written {
             events.push(gap_record(run_id, lost));
         }
@@ -741,8 +746,10 @@ const LAUNCH_TYPE: &str = "sessionStarted";
 /// `ts`. Callers decide what an undatable run means; this function never guesses a stamp.
 pub(crate) fn run_started_ms(root: &Path, run_id: &str) -> Option<i64> {
     // Same reason [`read_run`] drains first: a caller must not read a log that is missing records
-    // already handed to the writer.
-    flush();
+    // already handed to the writer. A barrier that was not reached still reads the file: this
+    // returns the CURRENT life's launch marker unless that marker itself is still queued (the writer
+    // stalled since launch), and refusing instead would fail a phase on a stall (core#2051).
+    let _ = flush();
     let raw = read_log(&run_log_path(root, run_id))?;
     let ts_of = |line: &str| {
         serde_json::from_str::<serde_json::Value>(line)
@@ -1448,7 +1455,7 @@ mod tests {
         }
         // Reaching around `read_run` to corrupt the file, so drain the writer by hand first —
         // `append` only ENQUEUES, and the file need not exist yet.
-        flush();
+        assert!(flush());
         let path = run_log_path(&root, "t");
         let mut raw = std::fs::read_to_string(&path).unwrap();
         raw.push_str("{\"type\":\"unitDone\",\"sess");
@@ -2122,6 +2129,34 @@ mod tests {
             1,
             "settled: the file's gap only"
         );
+    }
+
+    /// (core#2051, round 2 of #2052) The reader's snapshot is the gap at `seq` 10. Before its file
+    /// read, a second loss widens that gap to `seq` 11 and the writer persists it ahead of record 12.
+    /// The file then covers the snapshot: nothing is added at the tail, so `seq` stays increasing.
+    #[test]
+    fn a_pending_gap_widened_before_it_landed_is_not_added_again() {
+        let root = tmp("gap-widened");
+        let path = run_log_path(&root, "e");
+        // The stale snapshot the reader holds; the map is left at it on purpose.
+        note_lost(&path, 10, 100);
+        let widened = Lost {
+            count: 2,
+            seq: 11,
+            ts: 110,
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "\n{}\n{{\"type\":\"unitDone\",\"session\":\"e\",\"ord\":0,\"seq\":12,\"ts\":120}}\n",
+                gap_record("e", widened)
+            ),
+        )
+        .unwrap();
+        let got = read_run_after(&root, "e", || true).unwrap();
+        let seqs: Vec<u64> = got.iter().filter_map(seq_of).collect();
+        assert_eq!(seqs, vec![11, 12], "{got:#?}");
+        assert_eq!(gaps(&got).len(), 1);
     }
 
     /// (core#2051) A barrier that was not reached is an error, not a history that looks complete;
