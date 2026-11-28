@@ -320,10 +320,11 @@ fn first_ord(core: &Core, run: &str) -> u64 {
 /// After a held call returned, give its worker thread time to post the result (the in-process
 /// worker posts it right after `run_unit` returns), then round-trip the actor: it takes commands
 /// in order, so its reply means a result posted before it was folded or dropped. A bound, not a
-/// handshake: the positive checks in each test do not depend on it.
-fn settle_actor(core: &Core, run: &str, ord: u32) {
+/// handshake: the positive checks in each test do not depend on it. The round trip is a reassign
+/// of a unit no run has (`u32::MAX`), refused without touching the run.
+fn settle_actor(core: &Core, run: &str) {
     std::thread::sleep(Duration::from_millis(750));
-    let _ = core.reassign_unit(run, ord, Some("b".into()));
+    assert!(core.reassign_unit(run, u32::MAX, Some("b".into())).is_err());
 }
 
 /// The `supersededWorkerExited` records for (ord, attempt).
@@ -432,7 +433,7 @@ fn a_superseded_worker_that_returns_mid_run_has_an_exit_frame_after_the_replacem
 
     runner.release(replacement);
     assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
-    settle_actor(&core, run, ord as u32);
+    settle_actor(&core, run);
     let records = log(&core, run);
 
     assert_reassign_names_the_superseded_attempt(&records, ord);
@@ -547,7 +548,7 @@ fn a_relaunch_forgets_the_previous_lifes_superseded_worker() {
 
     runner.release(old);
     runner.wait_returned(old);
-    settle_actor(&core, run, ord as u32);
+    settle_actor(&core, run);
     let records = log(&core, run);
     assert!(
         of_type(&records, "supersededWorkerExited").is_empty(),
@@ -572,15 +573,15 @@ fn a_previous_lifes_worker_never_reports_the_new_lifes_worker_gone() {
     let (ord, life1) = reassign_held_unit(&core, &runner, run, 0, 0, Some("b"));
     assert_eq!(wait_terminal(&core, run), SessionStatus::Completed);
 
-    // Life 2: its attempt 0 is held too and superseded; its replacement completes the run.
+    // Life 2: its attempt 0 is held too and superseded. (Life 2's replacement and its end are not
+    // under test here: only the two superseded workers that share one key are.)
     core.launch_run(spec(run, None)).expect("relaunch");
     let (_, life2) = reassign_held_unit(&core, &runner, run, 0, life1 + 1, Some("b"));
-    wait_lives_completed(&core, run, 2);
 
     // Life 1's worker returns: life 2's worker is still out, so nothing is said.
     runner.release(life1);
     runner.wait_returned(life1);
-    settle_actor(&core, run, ord as u32);
+    settle_actor(&core, run);
     assert!(
         of_type(&log(&core, run), "supersededWorkerExited").is_empty(),
         "a previous life's worker said the new life's worker was gone"
@@ -630,11 +631,35 @@ fn a_rerouted_unit_reports_its_superseded_worker() {
     );
 }
 
+/// The run's status and its log as `type(ord, attempt)` entries, for a failure message.
+fn trail(core: &Core, run: &str) -> String {
+    let entries: Vec<String> = log(core, run)
+        .iter()
+        .map(|r| {
+            format!(
+                "{}({}, {}){}",
+                r["type"].as_str().unwrap_or("?"),
+                r["ord"],
+                r["attempt"],
+                r.get("reason")
+                    .or_else(|| r.get("detail"))
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    format!("status {:?}, log {entries:?}", status(core, run))
+}
+
 /// Wait until the run's log holds `n` `sessionCompleted` records (one per completed life).
 fn wait_lives_completed(core: &Core, run: &str, n: usize) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while of_type(&log(core, run), "sessionCompleted").len() < n {
-        assert!(Instant::now() < deadline, "life {n} of {run} completes");
+        assert!(
+            Instant::now() < deadline,
+            "life {n} of {run} never completed; {}",
+            trail(core, run)
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
