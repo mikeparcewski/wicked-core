@@ -1599,6 +1599,13 @@ struct Scope {
     unshown: Vec<String>,
     /// (core#2058) The calls already made on named files for the rule ([`MAX_SCOPED_CALLS`]).
     asked: u32,
+    /// (core#2058, agy r1) Per undecided part, the files of its own it was unsure about (the ones
+    /// it named, or all it holds when it named only files elsewhere). A call shows at least one of
+    /// each group and a file outside it, or it is not made ([`fit_sections`]).
+    groups: Vec<Vec<String>>,
+    /// (core#2058, agy r1) The files the last call on named files showed: kept first when the
+    /// files grow, so a file it asked for never pushes out one it was shown.
+    last: Vec<String>,
 }
 
 /// (core#1278 item 4) The changed files a rule the parts could not decide alone is asked again on:
@@ -1608,8 +1615,8 @@ struct Scope {
 /// holding miss, at least one part was UNKNOWN, and every UNKNOWN names a changed file outside its
 /// own part (what it needs). An UNKNOWN naming only its own part's files (or none) is doubt a
 /// narrower view cannot settle. (core#2058) One naming only files elsewhere has the files its own
-/// part holds shown beside them: they are what it could not decide, so they are never dropped
-/// (codex r2). Every other file an UNKNOWN part holds is carried as not shown (coord F1), and a
+/// part holds shown beside them: they are what it could not decide (codex r2), and a call that
+/// cannot show one of them beside a file outside them is not made ([`Scope::groups`]). Every other file an UNKNOWN part holds is carried as not shown (coord F1), and a
 /// part holding a file the engine cannot name (git quoted its header) gives no scope. The caller
 /// asks only when every part was read (nothing cut).
 fn part_scope(
@@ -1630,6 +1637,7 @@ fn part_scope(
     };
     let mut named: BTreeSet<&str> = BTreeSet::new();
     let mut held: BTreeSet<&str> = BTreeSet::new();
+    let mut groups: Vec<Vec<String>> = Vec::new();
     let mut unsure = false;
     for (p, headers) in answers.iter().zip(files) {
         match (p.answers.get(id), p.misses.get(id)) {
@@ -1658,9 +1666,13 @@ fn part_scope(
                     return None;
                 }
                 // (core#2058) Names only files elsewhere: its own files are shown beside them.
-                if !these.iter().any(|f| own.contains(f)) {
-                    named.extend(own.iter().copied());
-                }
+                let mine: Vec<&str> = if these.iter().any(|f| own.contains(f)) {
+                    these.iter().copied().filter(|f| own.contains(f)).collect()
+                } else {
+                    own.clone()
+                };
+                named.extend(mine.iter().copied());
+                groups.push(mine.iter().map(|f| f.to_string()).collect());
                 unsure = true;
                 named.extend(these);
                 held.extend(own);
@@ -1672,6 +1684,8 @@ fn part_scope(
         unshown: held.difference(&named).map(|f| f.to_string()).collect(),
         shown: named.into_iter().map(str::to_string).collect(),
         asked: 0,
+        groups,
+        last: Vec::new(),
     })
 }
 
@@ -1680,7 +1694,7 @@ fn part_scope(
 /// set (and leave the not-shown list). Only paths in git's own changed list count (`paths`,
 /// named whole), so nothing a judge writes reaches outside the run's change. `None` when it names
 /// no new changed file, or the rule has had its [`MAX_SCOPED_CALLS`].
-fn grown_scope(scope: &Scope, words: &str, paths: &[&str]) -> Option<Scope> {
+fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -> Option<Scope> {
     if scope.asked + 1 >= MAX_SCOPED_CALLS {
         return None;
     }
@@ -1708,73 +1722,101 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str]) -> Option<Scope> {
             .cloned()
             .collect(),
         asked: scope.asked + 1,
+        groups: scope.groups.clone(),
+        last: shown_now.iter().map(|f| f.to_string()).collect(),
     })
 }
 
-/// (core#2058) The named files one call shows: each file's whole section, in the diff's order,
-/// while they fit `cap` bytes together; a file that does not fit beside the others is left out
-/// and returned to be listed as not shown. `None` when a named path has no section (git quoted
-/// its header, [`scoped_sections`]) or not one file fits: the rule is asked on the parts again.
+/// (core#2058) The named files one call shows: whole diff sections, each counted once (a
+/// rename's two paths name one section, codex r1), packed while they fit `cap` bytes together:
+/// the sections of the files the last call showed (`scope.last`) first, then the rest, each in
+/// the diff's order, and shown in the diff's order. A named file whose section does not fit is
+/// returned to be listed as not shown. `None`, and no call is made on the named files, when a
+/// named path has no section (git quoted its header), or when what fits
+/// leaves an undecided part without one of its own files or without a file outside them
+/// (`scope.groups`, agy r1): that call could not settle what the part was unsure about.
 fn fit_sections<'a>(
     diff: &str,
-    named: &[&'a str],
+    scope: &'a Scope,
     cap: usize,
 ) -> Option<(String, Vec<&'a str>, Vec<&'a str>)> {
-    // The named files in the diff's order; every one must have a section.
-    let mut order: Vec<&'a str> = Vec::new();
-    for line in diff
-        .split_inclusive('\n')
-        .filter(|l| l.starts_with("diff --git "))
-    {
-        for p in named {
-            if header_names(line, p) && !order.contains(p) {
-                order.push(p);
-            }
-        }
-    }
-    if order.len() != named.iter().collect::<BTreeSet<_>>().len() {
-        return None;
-    }
-    let (mut fit, mut left, mut used) = (Vec::new(), Vec::new(), 0usize);
-    for p in order {
-        let len = scoped_sections(diff, &[p])?.len();
-        if used.saturating_add(len) <= cap {
-            used += len;
-            fit.push(p);
-        } else {
-            left.push(p);
-        }
-    }
-    if fit.is_empty() {
-        return None;
-    }
-    let slice = scoped_sections(diff, &fit)?;
-    (!slice.is_empty()).then_some((slice, fit, left))
-}
-
-/// (core#1278 item 4) The whole sections of `diff` (from each `diff --git` line to the next) whose
-/// header names a path in `scope` ([`header_names`]), in the diff's order. `None` when a path in
-/// `scope` names no section (git quoted its header): the judge would be asked to cite a file it was
-/// not shown, so the rule is not asked on the files alone.
-fn scoped_sections(diff: &str, scope: &[&str]) -> Option<String> {
-    let mut out = String::new();
-    let mut found: BTreeSet<&str> = BTreeSet::new();
-    let mut keep = false;
+    let named: Vec<&'a str> = scope.shown.iter().map(String::as_str).collect();
+    // The diff's sections that name a file in `named`: (text, the named files it holds).
+    let mut sections: Vec<(String, Vec<&'a str>)> = Vec::new();
     for line in diff.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
-            let these: Vec<&str> = scope
+            let these: Vec<&'a str> = named
                 .iter()
                 .copied()
                 .filter(|p| header_names(line, p))
                 .collect();
-            keep = !these.is_empty();
-            found.extend(these);
+            sections.push((String::new(), these));
         }
-        if keep {
-            out.push_str(line);
+        if let Some((text, _)) = sections.last_mut() {
+            text.push_str(line);
         }
     }
-    (found.len() == scope.iter().collect::<BTreeSet<_>>().len()).then_some(out)
+    sections.retain(|(_, these)| !these.is_empty());
+    let covered: BTreeSet<&str> = sections
+        .iter()
+        .flat_map(|(_, t)| t.iter().copied())
+        .collect();
+    if named.iter().any(|p| !covered.contains(p)) {
+        return None;
+    }
+    let was_shown = |these: &[&str]| these.iter().any(|f| scope.last.iter().any(|l| l == f));
+    let order: Vec<usize> = (0..sections.len())
+        .filter(|k| was_shown(&sections[*k].1))
+        .chain((0..sections.len()).filter(|k| !was_shown(&sections[*k].1)))
+        .collect();
+    let (mut picked, mut used) = (BTreeSet::new(), 0usize);
+    for k in order {
+        let len = sections[k].0.len();
+        if used.saturating_add(len) <= cap {
+            used += len;
+            picked.insert(k);
+        }
+    }
+    let fit: BTreeSet<&'a str> = picked
+        .iter()
+        .flat_map(|k| sections[*k].1.iter().copied())
+        .collect();
+    let spans = |g: &Vec<String>| {
+        fit.iter().any(|f| g.iter().any(|x| x == f))
+            && fit.iter().any(|f| !g.iter().any(|x| x == f))
+    };
+    if fit.is_empty() || !scope.groups.iter().all(spans) {
+        return None;
+    }
+    let slice: String = picked.iter().map(|k| sections[*k].0.as_str()).collect();
+    let left: Vec<&'a str> = named.iter().copied().filter(|p| !fit.contains(p)).collect();
+    Some((slice, fit.into_iter().collect(), left))
+}
+
+/// (core#1278 item 4, core#2058) A call on the files the judges named for a rule: the evidence
+/// ([`fit_sections`]), the files it shows, the lead (the scope note and the not-shown list) and
+/// the files listed as not shown (core#1791: a KEPT names each of them as ruled out). The budget
+/// is taken with every named file both shown and listed, so what is finally shown and listed
+/// never needs more. `cap_beside` is the call's own evidence budget beside a file list and a lead.
+fn scoped_evidence<'a>(
+    diff: &str,
+    scope: &'a Scope,
+    nonce: &str,
+    cap_beside: &dyn Fn(&[&str], usize) -> usize,
+) -> Option<(String, Vec<&'a str>, String, Vec<String>)> {
+    let named: Vec<&str> = scope.shown.iter().map(String::as_str).collect();
+    let most: Vec<String> = scope.unshown.iter().chain(&scope.shown).cloned().collect();
+    let lead_most = format!("{SCOPE_NOTE}{}", unshown_block(&most, nonce));
+    let cap = cap_beside(&named, lead_most.len());
+    let (slice, shown, left) = fit_sections(diff, scope, cap)?;
+    let unshown: Vec<String> = scope
+        .unshown
+        .iter()
+        .cloned()
+        .chain(left.iter().map(|f| f.to_string()))
+        .collect();
+    let lead = format!("{SCOPE_NOTE}{}", unshown_block(&unshown, nonce));
+    Some((slice, shown, lead, unshown))
 }
 
 /// (core#1789) What joins the reviewer's BROKEN lines on one rule into its one reading: a scoped
@@ -5042,11 +5084,10 @@ fn run_pool(
                         .max(4 * 1024)
                 };
                 // (core#1278 item 4) A rule the parts could not decide alone, asked again on the
-                // whole diff of the files the judges named for it, in ONE call. (core#2058) The
-                // named files are shown in the diff's order while they fit the call; one that
-                // does not fit beside them is listed as not shown. Only when not one fits is the
-                // rule asked on the parts again, as before. The last field: the changed files
-                // listed as not shown (core#1791: a KEPT names each of them as ruled out).
+                // whole diff of the files the judges named for it, in ONE call ([`scoped_evidence`]).
+                // Only when that call cannot be made is the rule asked on the parts again, as
+                // before; (core#2058, agy r1) never on a grown scope, which is only made after its
+                // call was found possible: then it is left unanswered.
                 let scoped: Option<(String, Vec<&str>, String, Vec<String>)> =
                     match (&retry, subject, input.stage) {
                         (
@@ -5055,30 +5096,18 @@ fn run_pool(
                             }),
                             EvidenceSubject::Change,
                             CheckStage::Review,
-                        ) => {
-                            let named: Vec<&str> = scope.shown.iter().map(String::as_str).collect();
-                            // The budget with every named file listed twice over (shown and not
-                            // shown): what is finally shown and listed is never more.
-                            let most: Vec<String> =
-                                scope.unshown.iter().chain(&scope.shown).cloned().collect();
-                            let lead_most = format!("{SCOPE_NOTE}{}", unshown_block(&most, &nonce));
-                            let cap = cap_beside(&named, lead_most.len());
-                            fit_sections(&input.change.diff, &named, cap).map(
-                                |(slice, shown, left)| {
-                                    let unshown: Vec<String> = scope
-                                        .unshown
-                                        .iter()
-                                        .cloned()
-                                        .chain(left.iter().map(|f| f.to_string()))
-                                        .collect();
-                                    let lead =
-                                        format!("{SCOPE_NOTE}{}", unshown_block(&unshown, &nonce));
-                                    (slice, shown, lead, unshown)
-                                },
-                            )
-                        }
+                        ) => scoped_evidence(&input.change.diff, scope, &nonce, &cap_beside),
                         _ => None,
                     };
+                if scoped.is_none()
+                    && retry
+                        .as_ref()
+                        .and_then(|r| r.scope.as_ref())
+                        .is_some_and(|sc| sc.asked > 0)
+                {
+                    unanswered("the files it named could not be shown together in one call".into());
+                    continue;
+                }
                 // (core#1791) The changed files the undecided parts held that the scoped call
                 // does not show: a KEPT there names each of them as ruled out.
                 let unshown: &[String] = match &scoped {
@@ -5637,13 +5666,20 @@ fn run_pool(
                                 (None, _, _) if !cut && total_parts > 1 => {
                                     part_scope(&each, &part_files, id, &paths)
                                 }
+                                // (agy r1) Only when that call would show a file this one
+                                // did not: never a call that repeats this one.
                                 (
                                     Some(Retry {
                                         scope: Some(scope), ..
                                     }),
-                                    Some(_),
+                                    Some((_, shown_now, _, _)),
                                     Miss::Unsure(words),
-                                ) => grown_scope(scope, words, &paths),
+                                ) => grown_scope(scope, words, &paths, shown_now).filter(|g| {
+                                    scoped_evidence(&input.change.diff, g, &nonce, &cap_beside)
+                                        .is_some_and(|(_, fit, _, _)| {
+                                            fit.iter().any(|f| !shown_now.contains(f))
+                                        })
+                                }),
                                 _ => None,
                             };
                             l.insert(

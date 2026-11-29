@@ -6500,24 +6500,28 @@ fn core_1791_a_scoped_kept_silent_on_a_not_shown_file_is_not_counted() {
 
 /// (core#1278 item 4) The named files' sections, whole, in the diff's order; either side of a
 /// rename names its section; a path inside a longer one does not; a named path with no section
-/// (a quoted header) gives none.
+/// (a quoted header) gives none. (core#2058: read through [`fit_sections`], which replaced
+/// `scoped_sections`.)
 #[test]
 fn core_1278_scoped_sections_take_each_named_files_whole_section() {
     let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n\
                 diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n\
                 diff --git a/src/a.ts.bak b/src/a.ts.bak\n--- a/src/a.ts.bak\n+++ b/src/a.ts.bak\n@@ -1 +1 @@\n-x\n+y\n";
+    let scoped_sections = |named: &[&str]| {
+        fit_sections(diff, &scope_of(named, &[], &[]), usize::MAX).map(|(slice, _, _)| slice)
+    };
     assert_eq!(
-        scoped_sections(diff, &["src/a.ts"]).as_deref(),
+        scoped_sections(&["src/a.ts"]).as_deref(),
         Some("diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n")
     );
-    assert!(scoped_sections(diff, &["old.ts"])
+    assert!(scoped_sections(&["old.ts"])
         .unwrap()
         .contains("rename to new.ts"));
-    assert!(scoped_sections(diff, &["new.ts"])
+    assert!(scoped_sections(&["new.ts"])
         .unwrap()
         .contains("rename from old.ts"));
-    assert_eq!(scoped_sections(diff, &["src/b.ts"]), None);
-    assert_eq!(scoped_sections(diff, &["src/a.ts", "src/b.ts"]), None);
+    assert_eq!(scoped_sections(&["src/b.ts"]), None);
+    assert_eq!(scoped_sections(&["src/a.ts", "src/b.ts"]), None);
     // (coord F3) Only a `diff --git` line names a file, never a part's repeated header text.
     assert!(!header_names(
         "[continued: …g/dir/src/a.ts]\n",
@@ -7028,6 +7032,19 @@ fn core_2058_the_named_files_grow_at_most_once() {
     let got = row(&r, "ENDLESS");
     assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
     assert!(got.reason.contains("src/x2.ts"), "{}", got.reason);
+    // (agy r1) The grown call's reason follows the first scoped one, its lead said once.
+    assert!(
+        got.reason
+            .contains("; shown the files it named, the judge ("),
+        "{}",
+        got.reason
+    );
+    assert_eq!(
+        got.reason.matches("on the files the parts named, ").count(),
+        1,
+        "{}",
+        got.reason
+    );
     let scoped = judge.scoped_prompts();
     assert_eq!(MAX_SCOPED_CALLS, 2, "the bound this test pins");
     assert_eq!(scoped.len(), 2, "at most 2 calls on the named files");
@@ -7062,4 +7079,109 @@ fn core_2058_a_name_outside_the_changed_files_shows_nothing() {
         "{:.300}",
         scoped[0]
     );
+}
+
+/// (core#2058, agy r1) A scoped judge that names a changed file too big to show beside the others
+/// is not asked again: the call would show nothing new, so the rule holds after the one call.
+#[test]
+fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
+    let c = registry_change(&[]);
+    let judge = NamedJudge::new(registry_part, |_| {
+        "UNKNOWN — fixtures/data.json is changed but not shown, and it is needed".into()
+    });
+    let r = span_check(&[rule("BIG", "every tool has a contract test")], &c, &judge);
+    let got = row(&r, "BIG");
+    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
+    assert_eq!(
+        judge.scoped_prompts().len(),
+        1,
+        "no call that repeats the first"
+    );
+}
+
+fn scope_of(shown: &[&str], groups: &[&[&str]], last: &[&str]) -> Scope {
+    let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    Scope {
+        shown: owned(shown),
+        unshown: Vec::new(),
+        asked: 0,
+        groups: groups.iter().map(|g| owned(g)).collect(),
+        last: owned(last),
+    }
+}
+
+/// `n` bytes of one new file's section.
+fn sized_file(path: &str, n: usize) -> String {
+    let head = new_file(path, "");
+    format!("{head}{}\n", "x".repeat(n.saturating_sub(head.len() + 1)))
+}
+
+/// (core#2058) What one call on the named files shows ([`fit_sections`]).
+#[test]
+fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_spans_each_part() {
+    // (codex r1) A rename's two paths name ONE section, counted once: the rename (20 KiB) and
+    // the test (30 KiB) fit 64 KiB together, though counting the rename twice would not.
+    let rename = format!(
+        "diff --git a/src/old.ts b/src/new.ts\nsimilarity index 90%\nrename from src/old.ts\n\
+         rename to src/new.ts\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1 +1 @@\n+{}\n",
+        "r".repeat(20 * 1024)
+    );
+    let diff = format!("{rename}{}", sized_file("test/new.test.ts", 30 * 1024));
+    let scope = scope_of(&["src/new.ts", "src/old.ts", "test/new.test.ts"], &[], &[]);
+    let (slice, fit, left) = fit_sections(&diff, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/new.ts", "src/old.ts", "test/new.test.ts"]);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(slice, diff, "each section once, in the diff's order");
+    // (agy r1) When the files grow, the ones the last call showed are kept first: a new file
+    // earlier in the diff that does not fit beside them is listed, never shown in their place.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("src/a.ts", 25 * 1024),
+        sized_file("src/b.ts", 30 * 1024),
+        sized_file("test/b.test.ts", 10 * 1024)
+    );
+    let scope = scope_of(
+        &["src/a.ts", "src/b.ts", "test/b.test.ts"],
+        &[],
+        &["src/b.ts", "test/b.test.ts"],
+    );
+    let (slice, fit, left) = fit_sections(&diff, &scope, 50 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
+    // Without a last call, the diff's order: a and b fit, the test does not.
+    let first = scope_of(&["src/a.ts", "src/b.ts", "test/b.test.ts"], &[], &[]);
+    let (_, fit, left) = fit_sections(&diff, &first, 56 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(left, vec!["test/b.test.ts"]);
+    // (agy r1) An undecided part's own file too big to show: no call (the part's doubt would
+    // not be shown), though the test it needed fits.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 80 * 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    let scope = scope_of(
+        &["src/handler.ts", "test/handler.test.ts"],
+        &[&["src/handler.ts"]],
+        &[],
+    );
+    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
+    // …and a call showing only a part's own files (nothing from outside it) is not made either.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 1024),
+        sized_file("test/handler.test.ts", 80 * 1024)
+    );
+    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
+    // Both shown: the call is made.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    assert!(fit_sections(&diff, &scope, 64 * 1024).is_some());
+    // A named path with no section (git quoted its header): no call.
+    let scope = scope_of(&["src/handler.ts", "src/missing.ts"], &[], &[]);
+    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
 }
