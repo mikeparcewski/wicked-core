@@ -174,7 +174,7 @@ fn toolchain_ci_keeps_an_executable_tmpfs_and_the_restricted_runtime() {
 
 #[test]
 fn cargo_lifecycle_docs_distinguish_fenced_targets_from_run_scoped_home() {
-    for doc in [include_str!("../README.md"), include_str!("../CLAUDE.md")] {
+    for doc in [include_str!("../README.md"), include_str!("../AGENTS.md")] {
         let text = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(text.contains("`CARGO_HOME`"));
         assert!(text.contains("per-run, per-CLI"));
