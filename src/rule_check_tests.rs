@@ -6277,7 +6277,7 @@ fn span_change(filler: usize) -> Change {
     )
 }
 
-fn span_check(rules: &[ConformanceRule], c: &Change, judge: &SpanJudge) -> RuleCheckReport {
+fn span_check(rules: &[ConformanceRule], c: &Change, judge: &dyn RuleJudge) -> RuleCheckReport {
     let f = job_facts(&bug_steps(), None, None, c);
     let seats = vec!["codex".to_string(), "pi".to_string()];
     check(
@@ -6353,9 +6353,10 @@ fn core_1278_a_rule_the_parts_cannot_decide_alone_is_kept_on_the_files_they_name
 }
 
 /// (core#1278 item 4) Fail closed: a rule whose pages were not all shown, or not all answered, or
-/// whose parts did not say what they need elsewhere, or whose named files cannot all be shown in one
-/// call, is never asked on the named files, so it still holds (the same judge keeps it whenever it
-/// sees both files together); and on the named files, N/A does not count.
+/// whose parts did not say what they need elsewhere, is never asked on the named files, so it still
+/// holds (the same judge keeps it whenever it sees both files together); and on the named files,
+/// N/A does not count. (core#2058: an UNKNOWN naming only a file elsewhere, and named files too big
+/// for one call together, are now asked on the named files: see the core_2058 tests.)
 #[test]
 fn core_1278_a_rule_whose_pages_were_not_all_shown_still_holds() {
     let holds = |r: &RuleCheckReport, id: &str, judge: &SpanJudge| {
@@ -6394,7 +6395,6 @@ fn core_1278_a_rule_whose_pages_were_not_all_shown_still_holds() {
             rule("QUIET", "every handler has a test"),
             rule("NAMES-NOTHING", "the handler is documented"),
             rule("OWN-ONLY", "every handler checks its caller"),
-            rule("ELSEWHERE-ONLY", "every handler has a test"),
         ],
         &c,
         &judge,
@@ -6406,14 +6406,6 @@ fn core_1278_a_rule_whose_pages_were_not_all_shown_still_holds() {
     // 4. (codex r1) An UNKNOWN naming only the file its own part shows: its doubt is not about
     // evidence elsewhere, and that file alone cannot settle it.
     holds(&r, "OWN-ONLY", &judge);
-    // 4b. (codex r2) An UNKNOWN naming only a file elsewhere: shown that file alone, the judge
-    // keeps the rule without the handler it was unsure about.
-    holds(&r, "ELSEWHERE-ONLY", &judge);
-    // 5. The named files are too big for one call together (the data file is named too): asked
-    // again on the parts, as before.
-    let judge = SpanJudge::new(", and fixtures/data.json");
-    let r = span_check(&[rule("SPAN", "every handler has a test")], &c, &judge);
-    holds(&r, "SPAN", &judge);
     // 6. (codex r1) A named file git quoted the header of has no header the engine can match, so
     // it is neither the part's own file nor a section it could show (scoped_sections gives none
     // for it: see the unit test below).
@@ -6508,24 +6500,30 @@ fn core_1791_a_scoped_kept_silent_on_a_not_shown_file_is_not_counted() {
 
 /// (core#1278 item 4) The named files' sections, whole, in the diff's order; either side of a
 /// rename names its section; a path inside a longer one does not; a named path with no section
-/// (a quoted header) gives none.
+/// (a quoted header) gives none. (core#2058: read through [`fit_sections`], which replaced
+/// `scoped_sections`.)
 #[test]
 fn core_1278_scoped_sections_take_each_named_files_whole_section() {
     let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n\
                 diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n\
                 diff --git a/src/a.ts.bak b/src/a.ts.bak\n--- a/src/a.ts.bak\n+++ b/src/a.ts.bak\n@@ -1 +1 @@\n-x\n+y\n";
+    let listed = ["src/a.ts", "old.ts", "new.ts", "src/a.ts.bak"];
+    let scoped_sections = |named: &[&str]| {
+        fit_sections(diff, &listed, &scope_of(named, &[], &[]), usize::MAX)
+            .map(|(slice, _, _)| slice)
+    };
     assert_eq!(
-        scoped_sections(diff, &["src/a.ts"]).as_deref(),
+        scoped_sections(&["src/a.ts"]).as_deref(),
         Some("diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n")
     );
-    assert!(scoped_sections(diff, &["old.ts"])
+    assert!(scoped_sections(&["old.ts"])
         .unwrap()
         .contains("rename to new.ts"));
-    assert!(scoped_sections(diff, &["new.ts"])
+    assert!(scoped_sections(&["new.ts"])
         .unwrap()
         .contains("rename from old.ts"));
-    assert_eq!(scoped_sections(diff, &["src/b.ts"]), None);
-    assert_eq!(scoped_sections(diff, &["src/a.ts", "src/b.ts"]), None);
+    assert_eq!(scoped_sections(&["src/b.ts"]), None);
+    assert_eq!(scoped_sections(&["src/a.ts", "src/b.ts"]), None);
     // (coord F3) Only a `diff --git` line names a file, never a part's repeated header text.
     assert!(!header_names(
         "[continued: …g/dir/src/a.ts]\n",
@@ -6539,8 +6537,10 @@ fn core_1278_scoped_sections_take_each_named_files_whole_section() {
 
 /// (core#1278 item 4, coord F1) A part shows two handlers and its UNKNOWN names one of them and the
 /// test it needs. The other handler is not shown on the scoped call, but it is listed there as
-/// changed and not shown, so the judge asks for it and the rule holds; without the list the scoped
-/// judge would keep the rule on the named handler and its test.
+/// changed and not shown, so the judge asks for it; without the list the scoped judge would keep
+/// the rule on the named handler and its test. (core#2058) The engine then shows it the handler it
+/// asked for, and the judge finds the rule broken: that handler has no test. On main the rule held
+/// unchecked after the one scoped call.
 #[test]
 fn core_1278_a_file_an_undecided_part_showed_but_did_not_name_is_listed_as_not_shown() {
     struct TwoHandlers(Mutex<Vec<(String, String)>>);
@@ -6552,7 +6552,9 @@ fn core_1278_a_file_an_undecided_part_showed_but_did_not_name_is_listed_as_not_s
                 .push((seat.to_string(), prompt.to_string()));
             let nonce = nonce_of(prompt);
             let (a, test) = (prompt.contains("AAHANDLERAA"), prompt.contains(TEST_MARK));
-            let line = if prompt.starts_with(SCOPE_NOTE) {
+            let line = if prompt.starts_with(SCOPE_NOTE) && prompt.contains("no test for me") {
+                "BROKEN — src/b.ts adds a handler and no test covers it"
+            } else if prompt.starts_with(SCOPE_NOTE) {
                 // The judge on the named files reads the not-shown list.
                 match prompt.split("NOTSHOWN-").nth(1) {
                     Some(list) if list.contains("src/b.ts") => {
@@ -6631,9 +6633,9 @@ fn core_1278_a_file_an_undecided_part_showed_but_did_not_name_is_listed_as_not_s
         &NoMachine,
     );
     let row = row(&r, "EVERY");
-    assert_eq!(row.status, RuleStatus::Unchecked, "{row:?}");
+    assert_eq!(row.status, RuleStatus::Broken, "{row:?}");
     assert!(
-        row.reason.contains("src/b.ts is changed and not shown"),
+        row.reason.contains("src/b.ts adds a handler"),
         "{}",
         row.reason
     );
@@ -6643,7 +6645,15 @@ fn core_1278_a_file_an_undecided_part_showed_but_did_not_name_is_listed_as_not_s
         .map(|(_, p)| p)
         .filter(|p| p.starts_with(SCOPE_NOTE))
         .collect();
-    assert_eq!(scoped.len(), 1, "asked once on the named files");
+    assert_eq!(
+        scoped.len(),
+        2,
+        "asked on the named files, then on the file it named"
+    );
+    // (core#2058) The second call shows the handler the first asked for, no longer listed.
+    assert!(scoped[1].contains("no test for me"), "{:.300}", scoped[1]);
+    let again = scoped[1].split("NOTSHOWN-").nth(1).unwrap();
+    assert!(!again.contains("src/b.ts"), "{again}");
     let p = scoped[0];
     assert!(
         p.contains("AAHANDLERAA") && p.contains(TEST_MARK),
@@ -6717,4 +6727,547 @@ fn a_split_pol_2101_row_names_both_of_its_judges() {
         part("codex", "record 1 ran the tests"),
     );
     assert_eq!(one.record_judge, None);
+}
+
+// ── core#2058: the judge gets the changed files it names for a rule ──
+
+const REGISTRY_MARK: &str = "RRREGISTRYRR";
+
+/// A judge whose part and scoped answers come from closures (the prompt in, the line's tail out),
+/// recording every prompt with its seat.
+struct NamedJudge {
+    seen: Mutex<Vec<(String, String)>>,
+    part: Box<dyn Fn(&str) -> String + Send + Sync>,
+    scoped: Box<dyn Fn(&str) -> String + Send + Sync>,
+}
+
+impl NamedJudge {
+    fn new(
+        part: impl Fn(&str) -> String + Send + Sync + 'static,
+        scoped: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        NamedJudge {
+            seen: Mutex::new(Vec::new()),
+            part: Box::new(part),
+            scoped: Box::new(scoped),
+        }
+    }
+
+    fn scoped_prompts(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| p.clone())
+            .filter(|p| p.starts_with(SCOPE_NOTE))
+            .collect()
+    }
+}
+
+impl RuleJudge for NamedJudge {
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((seat.to_string(), prompt.to_string()));
+        let nonce = nonce_of(prompt);
+        let line = if prompt.starts_with(SCOPE_NOTE) {
+            (self.scoped)(prompt)
+        } else {
+            (self.part)(prompt)
+        };
+        let mut out = format!("BEGIN VERDICTS {nonce}\n");
+        for id in asked_ids(prompt) {
+            out.push_str(&format!("RULE {id}: {line}\n"));
+        }
+        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
+    }
+}
+
+/// The files a scoped prompt lists as changed and not shown.
+fn not_shown_list(prompt: &str) -> Vec<String> {
+    match prompt.split("NOTSHOWN-").nth(1) {
+        Some(list) => list
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("NOTSHOWN-"))
+            .map(str::to_string)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// What a scoped KEPT adds to rule out each file listed as not shown (core#1791).
+fn ruled_out(prompt: &str) -> String {
+    not_shown_list(prompt)
+        .iter()
+        .map(|f| format!("; {f} is data the rule does not bear on"))
+        .collect()
+}
+
+/// One new file's whole diff section.
+fn new_file(path: &str, body: &str) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n\
+         @@ -0,0 +1 @@\n+{body}\n"
+    )
+}
+
+/// The t20 MCP-server shape: a server and the registry of its tools in the first part, a data
+/// file too big for one call, then the test in the last part. `extra` adds small changed files
+/// beside the registry.
+fn registry_change(extra: &[(&str, &str)]) -> Change {
+    let mut diff = new_file(
+        "src/server.ts",
+        &format!("export const server = () => '{SERVER_MARK}';"),
+    );
+    diff.push_str(&new_file(
+        "src/tools/registry.ts",
+        &format!("export const tools = ['add', 'sub']; // {REGISTRY_MARK}"),
+    ));
+    for (path, body) in extra {
+        diff.push_str(&new_file(path, body));
+    }
+    diff.push_str(&big_file("fixtures/data.json", 4000, 30));
+    diff.push_str(&new_file(
+        "test/server.test.ts",
+        &format!("test('add', () => '{TEST_MARK}');"),
+    ));
+    let mut paths = vec!["src/server.ts", "src/tools/registry.ts"];
+    paths.extend(extra.iter().map(|(p, _)| *p));
+    paths.extend(["fixtures/data.json", "test/server.test.ts"]);
+    let c = change_of(&diff, &paths);
+    assert!(c.diff.len() > EVIDENCE_CAP, "{}", c.diff.len());
+    c
+}
+
+/// The parts of [`registry_change`]: each is UNKNOWN naming the server and its test (never the
+/// registry), N/A on a part with neither.
+fn registry_part(prompt: &str) -> String {
+    match (prompt.contains(SERVER_MARK), prompt.contains(TEST_MARK)) {
+        (true, false) => {
+            "UNKNOWN — src/server.ts registers the tools; it needs test/server.test.ts".into()
+        }
+        (false, true) => "UNKNOWN — test/server.test.ts needs src/server.ts".into(),
+        _ => "N/A — this part does not touch it".into(),
+    }
+}
+
+/// (core#2058, the t20 MCP-server leg, MCPS-1006 at Test and Security) A change too big for one
+/// call: the parts name the server and its test, and the scoped call on those two answers UNKNOWN
+/// because the tool registry, a changed file listed as not shown, is needed to know every tool.
+/// The engine shows it the registry on a second scoped call, which rules: KEPT with one judge,
+/// BROKEN with one that finds a tool without a test. On main the scoped call was one shot and the
+/// rule came back unchecked ("nobody could rule") on every check.
+#[test]
+fn core_2058_a_changed_file_the_scoped_judge_names_is_shown_to_it() {
+    for breaks in [false, true] {
+        let c = registry_change(&[]);
+        let judge = NamedJudge::new(registry_part, move |p| {
+            if !p.contains(REGISTRY_MARK) {
+                "UNKNOWN — src/tools/registry.ts is changed but not shown; its tool list is \
+                 needed to establish that every tool has a contract test"
+                    .into()
+            } else if breaks {
+                "BROKEN — src/tools/registry.ts lists the tool sub, and test/server.test.ts \
+                 has no test for it"
+                    .into()
+            } else {
+                format!(
+                    "KEPT — test/server.test.ts covers every tool src/tools/registry.ts lists{}",
+                    ruled_out(p)
+                )
+            }
+        });
+        let r = span_check(
+            &[rule("MCPS-1006", "every tool has a contract test")],
+            &c,
+            &judge,
+        );
+        let got = row(&r, "MCPS-1006");
+        let want = if breaks {
+            RuleStatus::Broken
+        } else {
+            RuleStatus::Kept
+        };
+        assert_eq!(got.status, want, "breaks={breaks}: {got:?}");
+        assert!(
+            got.reason
+                .contains("on the files the parts named, read together: "),
+            "{}",
+            got.reason
+        );
+        let scoped = judge.scoped_prompts();
+        assert_eq!(scoped.len(), 2, "the named files, then the file it named");
+        assert!(!scoped[0].contains(REGISTRY_MARK), "not shown at first");
+        assert!(
+            not_shown_list(&scoped[0]).contains(&"src/tools/registry.ts".to_string()),
+            "listed as not shown at first"
+        );
+        let second = &scoped[1];
+        assert!(
+            second.contains(REGISTRY_MARK)
+                && second.contains(SERVER_MARK)
+                && second.contains(TEST_MARK),
+            "{second:.300}"
+        );
+        assert_eq!(
+            not_shown_list(second),
+            vec!["fixtures/data.json".to_string()],
+            "the registry is shown, no longer listed"
+        );
+        assert!(!second.contains(DIFF_CUT_MARK), "shown whole");
+        assert_eq!(r.calls, judge.seen.lock().unwrap().len() as u32);
+    }
+}
+
+/// (core#2058, G1) A part whose UNKNOWN names only a file elsewhere: the engine shows that file
+/// together with the files the part itself holds (what it could not decide), so nothing it was
+/// unsure about is dropped, and the judge keeps the rule on the handler and its test. The data
+/// file the part also holds is too big to show beside them, so it is listed as not shown, and the
+/// KEPT names it. On main this rule had no scope and held unchecked.
+#[test]
+fn core_2058_an_unknown_naming_only_a_file_elsewhere_is_asked_with_its_own_files() {
+    let c = span_change(4000);
+    let judge = SpanJudge::new("");
+    let r = span_check(
+        &[rule("ELSEWHERE-ONLY", "every handler has a test")],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "ELSEWHERE-ONLY");
+    assert_eq!(got.status, RuleStatus::Kept, "{got:?}");
+    let seen = judge.seen.lock().unwrap();
+    let scoped: Vec<&String> = seen
+        .iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.starts_with(SCOPE_NOTE))
+        .collect();
+    assert_eq!(scoped.len(), 1, "{}", scoped.len());
+    assert!(
+        scoped[0].contains(SERVER_MARK) && scoped[0].contains(TEST_MARK),
+        "the handler it was unsure about is shown beside the test"
+    );
+    assert!(!scoped[0].contains("diff --git a/fixtures/data.json"));
+    assert_eq!(
+        not_shown_list(scoped[0]),
+        vec!["fixtures/data.json".to_string()]
+    );
+}
+
+/// (core#2058, G3) The parts name the server, its test and a data file too big to show beside
+/// them: the server and the test are shown, the data file is listed as not shown, and a KEPT that
+/// names it counts while a KEPT silent on it does not (core#1791). On main the named files did not
+/// fit one call, so the rule was asked on the parts again and held unchecked.
+#[test]
+fn core_2058_a_named_file_too_big_to_show_is_listed_and_the_rest_are_shown() {
+    let c = span_change(4000);
+    let judge = SpanJudge::new(", and fixtures/data.json");
+    let r = span_check(
+        &[
+            rule("SPAN", "every handler has a test"),
+            rule("SKIPS-LIST", "every handler has a test"),
+        ],
+        &c,
+        &judge,
+    );
+    let kept = row(&r, "SPAN");
+    assert_eq!(kept.status, RuleStatus::Kept, "{kept:?}");
+    assert!(
+        kept.reason.contains("fixtures/data.json"),
+        "{}",
+        kept.reason
+    );
+    let silent = row(&r, "SKIPS-LIST");
+    assert_eq!(silent.status, RuleStatus::Unchecked, "{silent:?}");
+    assert!(
+        silent
+            .reason
+            .contains("each changed file listed as not shown"),
+        "{}",
+        silent.reason
+    );
+    let seen = judge.seen.lock().unwrap();
+    let scoped: Vec<&String> = seen
+        .iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.starts_with(SCOPE_NOTE) && asked_ids(p) == vec!["SPAN".to_string()])
+        .collect();
+    assert_eq!(scoped.len(), 1, "{}", scoped.len());
+    let p = scoped[0];
+    assert!(p.contains(SERVER_MARK) && p.contains(TEST_MARK), "{p:.300}");
+    assert!(
+        !p.contains("diff --git a/fixtures/data.json"),
+        "too big: not shown"
+    );
+    assert!(!p.contains(DIFF_CUT_MARK), "what is shown is shown whole");
+    assert_eq!(not_shown_list(p), vec!["fixtures/data.json".to_string()]);
+}
+
+/// (core#2058) The bound: a rule is asked on the named files at most 2 times (MAX_SCOPED_CALLS).
+/// A scoped judge that always names one more changed file is shown the first one it names, and
+/// the rule then holds unchecked, naming what it still wanted; the file named last is never shown.
+#[test]
+fn core_2058_the_named_files_grow_at_most_once() {
+    let extra = [
+        ("src/x1.ts", "export const x1 = 'XONEX';"),
+        ("src/x2.ts", "export const x2 = 'XTWOX';"),
+        ("src/x3.ts", "export const x3 = 'XTHREEX';"),
+    ];
+    let c = registry_change(&extra);
+    let judge = NamedJudge::new(registry_part, |p| {
+        let next = [
+            ("XONEX", "src/x1.ts"),
+            ("XTWOX", "src/x2.ts"),
+            ("XTHREEX", "src/x3.ts"),
+        ]
+        .into_iter()
+        .find(|(mark, _)| !p.contains(mark))
+        .map_or("src/x3.ts", |(_, path)| path);
+        format!("UNKNOWN — {next} is changed but not shown, and it is needed")
+    });
+    let r = span_check(
+        &[rule("ENDLESS", "every tool has a contract test")],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "ENDLESS");
+    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
+    assert!(got.reason.contains("src/x2.ts"), "{}", got.reason);
+    // (agy r1) The grown call's reason follows the first scoped one, its lead said once.
+    assert!(
+        got.reason
+            .contains("; shown the files it named, the judge ("),
+        "{}",
+        got.reason
+    );
+    assert_eq!(
+        got.reason.matches("on the files the parts named, ").count(),
+        1,
+        "{}",
+        got.reason
+    );
+    let scoped = judge.scoped_prompts();
+    assert_eq!(MAX_SCOPED_CALLS, 2, "the bound this test pins");
+    assert_eq!(scoped.len(), 2, "at most 2 calls on the named files");
+    assert!(!scoped[0].contains("XONEX") && scoped[1].contains("XONEX"));
+    assert!(scoped
+        .iter()
+        .all(|p| !p.contains("XTWOX") && !p.contains("XTHREEX")));
+}
+
+/// (core#2058) The named files are bounded to the run's changed files (git's own list): a scoped
+/// judge naming a path outside the worktree, an absolute path, or a file the run did not change
+/// gets nothing more shown, and the rule holds after the one scoped call. Green on main too.
+#[test]
+fn core_2058_a_name_outside_the_changed_files_shows_nothing() {
+    let c = registry_change(&[]);
+    let judge = NamedJudge::new(registry_part, |_| {
+        "UNKNOWN — it needs ../../etc/passwd, /etc/passwd, src/../../../etc/passwd and \
+         README.md, which the change does not hold"
+            .into()
+    });
+    let r = span_check(
+        &[rule("OUTSIDE", "every tool has a contract test")],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "OUTSIDE");
+    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
+    let scoped = judge.scoped_prompts();
+    assert_eq!(scoped.len(), 1, "nothing new to show: no second call");
+    assert!(
+        !scoped[0].contains("diff --git a/README.md") && !scoped[0].contains("etc/passwd"),
+        "{:.300}",
+        scoped[0]
+    );
+}
+
+/// (core#2058, agy r1) A scoped judge that names a changed file too big to show beside the others
+/// is not asked again: the call would show nothing new, so the rule holds after the one call.
+#[test]
+fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
+    let c = registry_change(&[]);
+    let judge = NamedJudge::new(registry_part, |_| {
+        "UNKNOWN — fixtures/data.json is changed but not shown, and it is needed".into()
+    });
+    let r = span_check(&[rule("BIG", "every tool has a contract test")], &c, &judge);
+    let got = row(&r, "BIG");
+    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
+    assert_eq!(
+        judge.scoped_prompts().len(),
+        1,
+        "no call that repeats the first"
+    );
+}
+
+fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Scope {
+    let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    Scope {
+        shown: owned(shown),
+        unshown: Vec::new(),
+        asked: 0,
+        groups: groups
+            .iter()
+            .map(|(mine, needed)| Group {
+                mine: owned(mine),
+                needed: owned(needed),
+            })
+            .collect(),
+        mates: Vec::new(),
+        last: owned(last),
+    }
+}
+
+/// `n` bytes of one new file's section.
+fn sized_file(path: &str, n: usize) -> String {
+    let head = new_file(path, "");
+    format!("{head}{}\n", "x".repeat(n.saturating_sub(head.len() + 1)))
+}
+
+/// (core#2058) What one call on the named files shows ([`fit_sections`]).
+#[test]
+fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_spans_each_part() {
+    // (codex r1) A rename's two paths name ONE section, counted once: the rename (20 KiB) and
+    // the test (30 KiB) fit 64 KiB together, though counting the rename twice would not.
+    let rename = format!(
+        "diff --git a/src/old.ts b/src/new.ts\nsimilarity index 90%\nrename from src/old.ts\n\
+         rename to src/new.ts\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1 +1 @@\n+{}\n",
+        "r".repeat(20 * 1024)
+    );
+    let diff = format!("{rename}{}", sized_file("test/new.test.ts", 30 * 1024));
+    let listed = ["src/new.ts", "src/old.ts", "test/new.test.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/new.ts", "src/old.ts", "test/new.test.ts"]);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(slice, diff, "each section once, in the diff's order");
+
+    // (agy r1) When the files grow, the ones the last call showed are kept first: a new file
+    // earlier in the diff that does not fit beside them is listed, never shown in their place.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("src/a.ts", 25 * 1024),
+        sized_file("src/b.ts", 30 * 1024),
+        sized_file("test/b.test.ts", 10 * 1024)
+    );
+    let listed = ["src/a.ts", "src/b.ts", "test/b.test.ts"];
+    let scope = scope_of(&listed, &[], &["src/b.ts", "test/b.test.ts"]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
+    // (codex r2) …and they must ALL fit again: a smaller budget that would drop one of them
+    // makes no call.
+    assert_eq!(fit_sections(&diff, &listed, &scope, 35 * 1024), None);
+
+    // (agy r2) Smallest first: a 45 KiB lockfile a judge named, first in the diff, is listed so
+    // the 5 KiB source and the 20 KiB test the part needs fit 60 KiB together.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("Cargo.lock", 45 * 1024),
+        sized_file("src/server.ts", 5 * 1024),
+        sized_file("test/server.test.ts", 20 * 1024)
+    );
+    let listed = ["Cargo.lock", "src/server.ts", "test/server.test.ts"];
+    let scope = scope_of(
+        &listed,
+        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
+        &[],
+    );
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 60 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
+    assert_eq!(left, vec!["Cargo.lock"]);
+    // (agy r2) A file shown only as an undecided part's mate (no judge named it) comes after
+    // every named file, whatever its size: the 15 KiB source and the 10 KiB test are shown, and
+    // the 45 KiB lockfile is listed.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("Cargo.lock", 45 * 1024),
+        sized_file("src/server.ts", 15 * 1024),
+        sized_file("test/server.test.ts", 10 * 1024)
+    );
+    let mut scope = scope_of(
+        &listed,
+        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
+        &[],
+    );
+    scope.mates = vec!["Cargo.lock".to_string()];
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 58 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
+    assert_eq!(left, vec!["Cargo.lock"]);
+
+    // (agy r1) An undecided part's own file too big to show: no call (the part's doubt would
+    // not be shown), though the test it needed fits.
+    let listed = ["src/handler.ts", "test/handler.test.ts"];
+    let group: &[(&[&str], &[&str])] = &[(&["src/handler.ts"], &["test/handler.test.ts"])];
+    let scope = scope_of(&listed, group, &[]);
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 80 * 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    // …nor when the file outside it that it named does not fit.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 1024),
+        sized_file("test/handler.test.ts", 80 * 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    // Both shown: the call is made.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    assert!(fit_sections(&diff, &listed, &scope, 64 * 1024).is_some());
+    // (agy r2, codex r2) Two parts each need the same too-big test: each part's own file is
+    // "outside" the other, but neither is what the part asked for, so no call is made.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("src/a.ts", 1024),
+        sized_file("src/b.ts", 1024),
+        sized_file("test/big.test.ts", 80 * 1024)
+    );
+    let listed = ["src/a.ts", "src/b.ts", "test/big.test.ts"];
+    let scope = scope_of(
+        &listed,
+        &[
+            (&["src/a.ts"], &["test/big.test.ts"]),
+            (&["src/b.ts"], &["test/big.test.ts"]),
+        ],
+        &[],
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+
+    // (codex r2) A decoy whose own name ends in ` b/<target>` never stands in for the target:
+    // the real section is too big, so the target is listed as not shown, and the decoy is not
+    // picked for it.
+    let decoy = "diff --git a/decoy b/src/a.ts b/decoy b/src/a.ts\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/decoy b/src/a.ts\n@@ -0,0 +1 @@\n+DECOYDECOY\n";
+    let diff = format!(
+        "{decoy}{}{}",
+        sized_file("src/a.ts", 80 * 1024),
+        sized_file("test/a.test.ts", 1024)
+    );
+    let listed = ["decoy b/src/a.ts", "src/a.ts", "test/a.test.ts"];
+    let scope = scope_of(&["src/a.ts", "test/a.test.ts"], &[], &[]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/a.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
+    // …and with the target as a part's own file, no call at all.
+    let scope = scope_of(
+        &["src/a.ts", "test/a.test.ts"],
+        &[(&["src/a.ts"], &["test/a.test.ts"])],
+        &[],
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+
+    // A named path with no section (git quoted its header): no call.
+    let diff = sized_file("src/handler.ts", 1024);
+    let listed = ["src/handler.ts", "src/missing.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
 }
