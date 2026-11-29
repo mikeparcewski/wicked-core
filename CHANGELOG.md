@@ -14,6 +14,34 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.0** — 2026-11-29 — minor release on the train-20 cut 270fe481, carrying 6 PRs since 0.17.0: #2048, #2046, #2049, #2052, #2050, #2054.
+  Minor, not patch: `runEvents` can now reject and its history can hold `eventLogGap` entries (#2052),
+  `unitReassigned` gains `supersededAttempt` and a new `supersededWorkerExited` frame (#2054), and
+  `WICKED_CODEX_WORKTREE_OK` is retired (#2050). The entries below were written from each PR's description.
+
+  - **A run log read is complete or says where it is not** (core#2051, #2052). `runEvents` either resolves with the run's
+    history as of the call, where every hole is an `eventLogGap` entry (`{type, session, reason, dropped, seq, ts}`), or
+    rejects when the engine cannot vouch for the history (the read barrier was not reached, or the log exists and cannot
+    be read). A rejection means "cannot tell", never "nothing happened". Every `seq` a reader sees is durable.
+  - **A superseded worker's exit is a frame** (core#2053, #2054). A reassign of a running unit marks the attempt it
+    replaced (`unitReassigned.supersededAttempt`, `null` when no worker was out). When that worker's result arrives, the
+    engine emits `supersededWorkerExited {session, ord, attempt}` once: from then on it writes nothing more to the
+    worktree. Known limits: descendants that leave the seat's process group (setsid) and Windows, which has no process
+    group.
+  - **The unit timeout is read when each turn starts** (crew#2013, #2050). A saved `WICKED_UNIT_TIMEOUT_SECS` applies from
+    the next turn without a restart; one turn reads it once, so it never gets two limits.
+  - **`WICKED_CODEX_WORKTREE_OK` is retired** (crew#2013, #2050). Every codex seat follows the bench rule on bound
+    host-floor runs; the container floor keeps codex as before.
+  - **A power launch keeps the workflow's unconditional human stop and the steps it reads** (core#2045, #2046). Under the
+    default Power setting, a step whose gate is `human_confirm{unconditional:true}` or higher is never dropped at launch,
+    so a learn job runs scope, research, synthesize and walkthrough (and stops there) before author and review.
+  - **A monitor after a send-back never takes the judge's slot** (core#2044, #2048). In a stand-in run, the judge's verdict
+    counts on the first pass after a send-back; the person no longer has to press "Re-check the rules" at each later
+    rule-checked step.
+  - **The partial-clone warning shows on every read a person sees** (core#2047, #2049). The repo list and the three repo
+    setters carry the `partial_clone_gap` warning while the gap is there; a `git fetch --refetch` that fills the objects
+    drops it within 10 s. The check runs off the actor, on the binding's pool.
+
 - **core-ts 0.17.0** — 2026-11-28 — minor release on the train-19 cut aa0f9746, carrying 10 PRs since 0.16.2: #2021, #2025, #2027, #2023, #2031, #2032, #2033, #2038, #2037, #2040.
   Minor, not patch: #2023 and #2037 add per-repo seat settings to the binding. The entries below were written from each
   PR's changelog entry (from the PR description where it had none).
