@@ -46,6 +46,7 @@ mod repeat_gate;
 pub(crate) mod stand_in_gate;
 #[cfg(test)]
 mod stand_in_packet_tests;
+mod superseded;
 mod team_gate;
 mod worktree_cleanup;
 pub use team_gate::{CONTINUE_WITHOUT_TEAM, TEAM_TRANSPORT_GATE};
@@ -2003,6 +2004,10 @@ pub(crate) fn run(
                         launch_nodes.push(member.to_node());
                     }
                     crate::domain::put_nodes(&mut store, &launch_nodes)?;
+                    // (core#2053) A new life: a worker an earlier life superseded is not this
+                    // life's to report. Here, once the launch is accepted, so a refused relaunch
+                    // leaves the earlier life's report standing.
+                    superseded::new_life(&run_id);
                     emit(
                         &mut subscribers,
                         CoreEvent::SessionStarted {
@@ -2775,6 +2780,25 @@ pub(crate) fn run(
                             ord,
                             attempt,
                             text,
+                        },
+                    );
+                }
+                // (core#2053) A worker superseded by a reassign is gone once its result arrives (a
+                // worker posts it only after its run returned). Said here, before any hand-off or
+                // guard can drop the result; a result back from the actor's own fold hand-off
+                // (`fold_handoff`) already arrived once.
+                let exited = if evidence.fold_handoff.is_none() {
+                    superseded::arrived(&run_id, output.unit_ix, output.attempt, launch_seq)
+                } else {
+                    None
+                };
+                if let Some(ord) = exited {
+                    emit(
+                        &mut subscribers,
+                        CoreEvent::SupersededWorkerExited {
+                            session: run_id.clone(),
+                            ord,
+                            attempt: output.attempt,
                         },
                     );
                 }
@@ -4387,6 +4411,13 @@ pub(crate) fn run(
                         continue;
                     }
                 }
+                // (core#2053) The worker out on the cursor (it carries `session.attempt`) is
+                // superseded: cancelled, never waited for. Its result's arrival is when it is gone,
+                // and says so (`supersededWorkerExited`, top of `ApplyStepResult`). No worker out
+                // (a dispatch probe, a re-route still choosing): none is superseded.
+                let superseded_attempt =
+                    superseded::supersede(&run_id, session.unit_ix, ord, session.attempt)
+                        .then_some(session.attempt);
                 // ── when new_cli: None, re-run the council asynchronously ─────────────────
                 match new_cli {
                     Some(cli) => {
@@ -4417,6 +4448,7 @@ pub(crate) fn run(
                                     session.unit_ix,
                                     &cli,
                                 ),
+                                superseded_attempt,
                             },
                         );
                         // Re-dispatch the cursor unit.
@@ -4480,6 +4512,7 @@ pub(crate) fn run(
                                 new_cli: None,
                                 previous_attempt_reaped,
                                 distinctness_fallback: None,
+                                superseded_attempt,
                             },
                         );
                         let _ = reply.send(Ok(()));
@@ -6361,6 +6394,8 @@ pub(crate) fn launch_run_inner(
         Some((_, id, _)) => Some(id.clone()),
         None => spec.workflow.clone(),
     };
+    // (core#2053) A new life: a worker an earlier life superseded is not this life's to report.
+    superseded::new_life(&run_id);
     pipeline::plan_and_distribute(
         store,
         &spec.clis,
@@ -12295,6 +12330,8 @@ fn reseat_parked_unit(
             new_cli: Some(cli.to_string()),
             previous_attempt_reaped: true,
             distinctness_fallback,
+            // Parked: no worker runs, so none is superseded.
+            superseded_attempt: None,
         },
     );
     Ok(())
@@ -12388,6 +12425,8 @@ fn reseat_off_benched_seat(
             distinctness_fallback: reassign_distinctness(units, unit_ix, &next),
             new_cli: Some(next),
             previous_attempt_reaped: false,
+            // Re-seated before it runs: no worker is superseded.
+            superseded_attempt: None,
         },
     );
     Ok(Reseat::Moved)
@@ -15150,6 +15189,8 @@ fn dispatch_unit_with(
                 session.scope.clone(),
             )
         });
+        // (core#2053) The tool worker is out until its result arrives.
+        superseded::started(run_id, unit_ix, attempt);
         std::thread::spawn(move || {
             let (_apps_token, _apps_binding, apps_env) = match apps_channel {
                 Some((t, b, env)) => (Some(t), Some(b), env),
@@ -15619,6 +15660,8 @@ fn dispatch_unit_with(
     if crate::cli_runner::is_exec_enabled()
         && crate::cli_runner::try_publish_dispatched(&input, agent_review_target.as_deref(), is_acp)
     {
+        // (core#2053) The cli-runner's worker is out until its result arrives.
+        superseded::started(run_id, input.unit_ix, input.attempt);
         return Ok(true);
     }
 
@@ -15660,6 +15703,8 @@ fn dispatch_unit_with(
                 &session.benched_seats,
             ),
         });
+    // (core#2053) The worker is out until its result arrives.
+    superseded::started(run_id, input.unit_ix, input.attempt);
     std::thread::spawn(move || {
         let run_id = input.run_id.clone();
         let ord = input.unit.ord;
@@ -40952,6 +40997,7 @@ mod seat_failover_tests {
             new_cli: Some(next.clone()),
             previous_attempt_reaped: false,
             distinctness_fallback: reassign_distinctness(&units, 1, &next),
+            superseded_attempt: Some(0),
         }
         .to_json();
         assert_eq!(j["distinctnessFallback"], "same_cli_instance");
