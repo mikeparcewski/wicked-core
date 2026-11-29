@@ -6507,8 +6507,10 @@ fn core_1278_scoped_sections_take_each_named_files_whole_section() {
     let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n\
                 diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n\
                 diff --git a/src/a.ts.bak b/src/a.ts.bak\n--- a/src/a.ts.bak\n+++ b/src/a.ts.bak\n@@ -1 +1 @@\n-x\n+y\n";
+    let listed = ["src/a.ts", "old.ts", "new.ts", "src/a.ts.bak"];
     let scoped_sections = |named: &[&str]| {
-        fit_sections(diff, &scope_of(named, &[], &[]), usize::MAX).map(|(slice, _, _)| slice)
+        fit_sections(diff, &listed, &scope_of(named, &[], &[]), usize::MAX)
+            .map(|(slice, _, _)| slice)
     };
     assert_eq!(
         scoped_sections(&["src/a.ts"]).as_deref(),
@@ -7099,13 +7101,20 @@ fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
     );
 }
 
-fn scope_of(shown: &[&str], groups: &[&[&str]], last: &[&str]) -> Scope {
+fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Scope {
     let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
     Scope {
         shown: owned(shown),
         unshown: Vec::new(),
         asked: 0,
-        groups: groups.iter().map(|g| owned(g)).collect(),
+        groups: groups
+            .iter()
+            .map(|(mine, needed)| Group {
+                mine: owned(mine),
+                needed: owned(needed),
+            })
+            .collect(),
+        mates: Vec::new(),
         last: owned(last),
     }
 }
@@ -7127,11 +7136,13 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
         "r".repeat(20 * 1024)
     );
     let diff = format!("{rename}{}", sized_file("test/new.test.ts", 30 * 1024));
-    let scope = scope_of(&["src/new.ts", "src/old.ts", "test/new.test.ts"], &[], &[]);
-    let (slice, fit, left) = fit_sections(&diff, &scope, 64 * 1024).expect("fits");
+    let listed = ["src/new.ts", "src/old.ts", "test/new.test.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
     assert_eq!(fit, vec!["src/new.ts", "src/old.ts", "test/new.test.ts"]);
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(slice, diff, "each section once, in the diff's order");
+
     // (agy r1) When the files grow, the ones the last call showed are kept first: a new file
     // earlier in the diff that does not fit beside them is listed, never shown in their place.
     let diff = format!(
@@ -7140,48 +7151,123 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
         sized_file("src/b.ts", 30 * 1024),
         sized_file("test/b.test.ts", 10 * 1024)
     );
-    let scope = scope_of(
-        &["src/a.ts", "src/b.ts", "test/b.test.ts"],
-        &[],
-        &["src/b.ts", "test/b.test.ts"],
-    );
-    let (slice, fit, left) = fit_sections(&diff, &scope, 50 * 1024).expect("fits");
+    let listed = ["src/a.ts", "src/b.ts", "test/b.test.ts"];
+    let scope = scope_of(&listed, &[], &["src/b.ts", "test/b.test.ts"]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
     assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
     assert_eq!(left, vec!["src/a.ts"]);
     assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
-    // Without a last call, the diff's order: a and b fit, the test does not.
-    let first = scope_of(&["src/a.ts", "src/b.ts", "test/b.test.ts"], &[], &[]);
-    let (_, fit, left) = fit_sections(&diff, &first, 56 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/a.ts", "src/b.ts"]);
-    assert_eq!(left, vec!["test/b.test.ts"]);
+    // (codex r2) …and they must ALL fit again: a smaller budget that would drop one of them
+    // makes no call.
+    assert_eq!(fit_sections(&diff, &listed, &scope, 35 * 1024), None);
+
+    // (agy r2) Smallest first: a 45 KiB lockfile a judge named, first in the diff, is listed so
+    // the 5 KiB source and the 20 KiB test the part needs fit 60 KiB together.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("Cargo.lock", 45 * 1024),
+        sized_file("src/server.ts", 5 * 1024),
+        sized_file("test/server.test.ts", 20 * 1024)
+    );
+    let listed = ["Cargo.lock", "src/server.ts", "test/server.test.ts"];
+    let scope = scope_of(
+        &listed,
+        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
+        &[],
+    );
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 60 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
+    assert_eq!(left, vec!["Cargo.lock"]);
+    // (agy r2) A file shown only as an undecided part's mate (no judge named it) comes after
+    // every named file, whatever its size: the 15 KiB source and the 10 KiB test are shown, and
+    // the 45 KiB lockfile is listed.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("Cargo.lock", 45 * 1024),
+        sized_file("src/server.ts", 15 * 1024),
+        sized_file("test/server.test.ts", 10 * 1024)
+    );
+    let mut scope = scope_of(
+        &listed,
+        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
+        &[],
+    );
+    scope.mates = vec!["Cargo.lock".to_string()];
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 58 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
+    assert_eq!(left, vec!["Cargo.lock"]);
+
     // (agy r1) An undecided part's own file too big to show: no call (the part's doubt would
     // not be shown), though the test it needed fits.
+    let listed = ["src/handler.ts", "test/handler.test.ts"];
+    let group: &[(&[&str], &[&str])] = &[(&["src/handler.ts"], &["test/handler.test.ts"])];
+    let scope = scope_of(&listed, group, &[]);
     let diff = format!(
         "{}{}",
         sized_file("src/handler.ts", 80 * 1024),
         sized_file("test/handler.test.ts", 1024)
     );
-    let scope = scope_of(
-        &["src/handler.ts", "test/handler.test.ts"],
-        &[&["src/handler.ts"]],
-        &[],
-    );
-    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
-    // …and a call showing only a part's own files (nothing from outside it) is not made either.
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    // …nor when the file outside it that it named does not fit.
     let diff = format!(
         "{}{}",
         sized_file("src/handler.ts", 1024),
         sized_file("test/handler.test.ts", 80 * 1024)
     );
-    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
     // Both shown: the call is made.
     let diff = format!(
         "{}{}",
         sized_file("src/handler.ts", 1024),
         sized_file("test/handler.test.ts", 1024)
     );
-    assert!(fit_sections(&diff, &scope, 64 * 1024).is_some());
+    assert!(fit_sections(&diff, &listed, &scope, 64 * 1024).is_some());
+    // (agy r2, codex r2) Two parts each need the same too-big test: each part's own file is
+    // "outside" the other, but neither is what the part asked for, so no call is made.
+    let diff = format!(
+        "{}{}{}",
+        sized_file("src/a.ts", 1024),
+        sized_file("src/b.ts", 1024),
+        sized_file("test/big.test.ts", 80 * 1024)
+    );
+    let listed = ["src/a.ts", "src/b.ts", "test/big.test.ts"];
+    let scope = scope_of(
+        &listed,
+        &[
+            (&["src/a.ts"], &["test/big.test.ts"]),
+            (&["src/b.ts"], &["test/big.test.ts"]),
+        ],
+        &[],
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+
+    // (codex r2) A decoy whose own name ends in ` b/<target>` never stands in for the target:
+    // the real section is too big, so the target is listed as not shown, and the decoy is not
+    // picked for it.
+    let decoy = "diff --git a/decoy b/src/a.ts b/decoy b/src/a.ts\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/decoy b/src/a.ts\n@@ -0,0 +1 @@\n+DECOYDECOY\n";
+    let diff = format!(
+        "{decoy}{}{}",
+        sized_file("src/a.ts", 80 * 1024),
+        sized_file("test/a.test.ts", 1024)
+    );
+    let listed = ["decoy b/src/a.ts", "src/a.ts", "test/a.test.ts"];
+    let scope = scope_of(&["src/a.ts", "test/a.test.ts"], &[], &[]);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/a.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
+    // …and with the target as a part's own file, no call at all.
+    let scope = scope_of(
+        &["src/a.ts", "test/a.test.ts"],
+        &[(&["src/a.ts"], &["test/a.test.ts"])],
+        &[],
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+
     // A named path with no section (git quoted its header): no call.
-    let scope = scope_of(&["src/handler.ts", "src/missing.ts"], &[], &[]);
-    assert_eq!(fit_sections(&diff, &scope, 64 * 1024), None);
+    let diff = sized_file("src/handler.ts", 1024);
+    let listed = ["src/handler.ts", "src/missing.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
 }
