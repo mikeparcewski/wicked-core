@@ -6,7 +6,8 @@ applies here. This file says what this repo is, and wins on any conflict with th
 In-process composition runtime AND the execution engine behind wicked-crew. The full references
 are `README.md`, `DESIGN.md` and `ORCHESTRATOR.md`. The `.product/` design docs (DES-*, REQ-*, ADRs, evidence
 directories) are cited all over the source but are **gitignored** (`.gitignore`
-line 19) and tracked in no commit — a fresh clone has none of them. Treat every
+line 19) and not tracked in the current tree (removed in #562; older commits still hold
+them) — a fresh clone has none of them. Treat every
 `.product/…` path in a comment as a pointer to a local-only artifact that may or
 may not exist on the machine you are reading from, never as something you can
 open to check a claim.
