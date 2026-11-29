@@ -260,6 +260,10 @@ fn dump(core: &Core, run: &str, runner: &HoldRunner) -> String {
         if ty.ends_with("Delta") {
             continue;
         }
+        if ty == "error" || ty == "sessionFailed" {
+            out.push_str(&format!("  {} FULL {}\n", r["seq"], r));
+            continue;
+        }
         out.push_str(&format!(
             "  {} {} ord={} attempt={} newCli={} status={} reason={} error={}\n",
             r["seq"], ty, r["ord"], r["attempt"], r["newCli"], r["status"], r["reason"], r["error"]
