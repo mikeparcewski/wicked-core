@@ -20,14 +20,19 @@ Two release tracks share this file, newest entry first regardless of track:
   `WICKED_CODEX_WORKTREE_OK` is retired (#2050). The entries below were written from each PR's description.
 
   - **A run log read is complete or says where it is not** (core#2051, #2052). `runEvents` either resolves with the run's
-    history as of the call, where every hole is an `eventLogGap` entry (`{type, session, reason, dropped, seq, ts}`), or
-    rejects when the engine cannot vouch for the history (the read barrier was not reached, or the log exists and cannot
-    be read). A rejection means "cannot tell", never "nothing happened". Every `seq` a reader sees is durable.
+    history as of the call, where each hole the log marks is an `eventLogGap` entry (`{type, session, reason, dropped,
+    seq, ts}`), or rejects when the engine cannot vouch for the history (the read barrier was not reached, the log exists
+    and cannot be read, or records were lost that the log does not mark yet). A rejection means "cannot tell", never
+    "nothing happened". Every `seq` a reader sees is durable. Limit: losses still pending when the process exits go with
+    it, so a crash between a lost record and the run's next good write leaves that hole unmarked (no reader was shown it;
+    the next life's first record carries `daemonRestarted: true`).
   - **A superseded worker's exit is a frame** (core#2053, #2054). A reassign of a running unit marks the attempt it
     replaced (`unitReassigned.supersededAttempt`, `null` when no worker was out). When that worker's result arrives, the
-    engine emits `supersededWorkerExited {session, ord, attempt}` once: from then on it writes nothing more to the
-    worktree. Known limits: descendants that leave the seat's process group (setsid) and Windows, which has no process
-    group.
+    engine emits `supersededWorkerExited {session, ord, attempt}` once: from then on nothing that worker ran writes to
+    the worktree, except what its reap does not reach: a descendant that left the seat's process group (`setsid`), a
+    grandchild on a Windows host, a process the kernel could not end within the reap's bound, and the PTY session
+    carrier's terminal. The frame is never emitted for a worker that does not return, nor for one superseded before a
+    daemon restart, so a missing frame means "not known gone".
   - **The unit timeout is read when each turn starts** (crew#2013, #2050). A saved `WICKED_UNIT_TIMEOUT_SECS` applies from
     the next turn without a restart; one turn reads it once, so it never gets two limits.
   - **`WICKED_CODEX_WORKTREE_OK` is retired** (crew#2013, #2050). Every codex seat follows the bench rule on bound
