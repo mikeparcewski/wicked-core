@@ -274,7 +274,7 @@ fn dump(core: &Core, run: &str, runner: &HoldRunner) -> String {
             out.push_str(&format!(
                 "  unit ord={} status={} cli={:?} last_attempt={:?} denial={:?}\n",
                 u.ord,
-                serde_json::to_value(&u.status).unwrap_or_default(),
+                serde_json::to_value(u.status).unwrap_or_default(),
                 u.assigned_cli,
                 u.last_attempt,
                 u.denial_reason
