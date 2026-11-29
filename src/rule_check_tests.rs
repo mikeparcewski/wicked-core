@@ -7029,6 +7029,7 @@ fn core_2058_the_named_files_grow_at_most_once() {
     assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
     assert!(got.reason.contains("src/x2.ts"), "{}", got.reason);
     let scoped = judge.scoped_prompts();
+    assert_eq!(MAX_SCOPED_CALLS, 2, "the bound this test pins");
     assert_eq!(scoped.len(), 2, "at most 2 calls on the named files");
     assert!(!scoped[0].contains("XONEX") && scoped[1].contains("XONEX"));
     assert!(scoped
