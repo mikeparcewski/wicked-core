@@ -26,7 +26,7 @@ So copying is not the job. **Verifying is the job.** This script fails loudly wh
 just installed does not agree with the source it was built from, which turns that whole family from
 a thing you have to remember into a checked property.
 
-Cross-platform per CLAUDE.md: Python rather than shell, ``pathlib`` rather than path strings, and
+Cross-platform (macOS, Linux and Windows): Python rather than shell, ``pathlib`` rather than path strings, and
 the Windows ``.exe`` suffix and install directory handled explicitly rather than assumed away.
 
 Usage
