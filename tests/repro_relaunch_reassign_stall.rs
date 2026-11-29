@@ -420,6 +420,21 @@ fn relaunch_reassign_after_a_plain_life() {
     finish(&core, run, &runner, res);
 }
 
+/// No reassign at all: life 1 completes on attempt 0; relaunch; life 2 runs attempt 0 again.
+#[test]
+fn plain_relaunch_of_a_completed_run() {
+    let run = "repro-plain-twice";
+    let runner = Arc::new(HoldRunner::default());
+    let core = start(run, &runner);
+    core.launch_run(spec(run, None)).expect("launch");
+    if let Err(e) = lives_completed(&core, run, 1, &runner) {
+        finish(&core, run, &runner, Err(e));
+    }
+    core.launch_run(spec(run, None)).expect("relaunch");
+    let res = lives_completed(&core, run, 2, &runner);
+    finish(&core, run, &runner, res);
+}
+
 /// Life 1 reassigned to b; relaunch; life 2 re-routed (`None`) instead.
 #[test]
 fn relaunch_reroute_old_worker_out() {
