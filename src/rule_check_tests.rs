@@ -7197,17 +7197,35 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
     assert_eq!(left, vec!["Cargo.lock"]);
 
-    // (agy r1) An undecided part's own file too big to show: no call (the part's doubt would
-    // not be shown), though the test it needed fits.
+    // (agy r1) An undecided part's own file that fits alone but not beside the rest: no call
+    // (the part's doubt would not be shown), though the test it needed fits.
     let listed = ["src/handler.ts", "test/handler.test.ts"];
     let group: &[(&[&str], &[&str])] = &[(&["src/handler.ts"], &["test/handler.test.ts"])];
     let scope = scope_of(&listed, group, &[]);
     let diff = format!(
         "{}{}",
+        sized_file("src/handler.ts", 60 * 1024),
+        sized_file("test/handler.test.ts", 8 * 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    // (core#2058, t22) An own file bigger than the whole call (a lockfile split across parts):
+    // no call can ever show it, so the call shows the test it needed and lists it.
+    let diff = format!(
+        "{}{}",
         sized_file("src/handler.ts", 80 * 1024),
         sized_file("test/handler.test.ts", 1024)
     );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/handler.test.ts"]);
+    assert_eq!(left, vec!["src/handler.ts"]);
+    // (codex r1) …but bigger than a smaller call's `cap` only (a long file list) is not that:
+    // a 60 KiB own file could fit a call alone, so a 50 KiB call is not made.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 60 * 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 50 * 1024), None);
     // …nor when the file outside it that it named does not fit.
     let diff = format!(
         "{}{}",
@@ -7257,17 +7275,225 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["test/a.test.ts"]);
     assert_eq!(left, vec!["src/a.ts"]);
     assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
-    // …and with the target as a part's own file, no call at all.
+    // …and with the target as a part's own file (too big for any call, core#2058 t22), the
+    // decoy is still never picked for it.
     let scope = scope_of(
         &["src/a.ts", "test/a.test.ts"],
         &[(&["src/a.ts"], &["test/a.test.ts"])],
         &[],
     );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/a.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
 
     // A named path with no section (git quoted its header): no call.
     let diff = sized_file("src/handler.ts", 1024);
     let listed = ["src/handler.ts", "src/missing.ts"];
     let scope = scope_of(&listed, &[], &[]);
     assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+}
+
+// ── core#2058 on train 22: run 0fbb9741's MCP-server change, the lockfile parts ──
+
+/// (core#2058, t22 cert row 2) The change of run 0fbb9741 (crew 0.24.0, core-ts 0.18.1) as
+/// `worktree_diff` wrote it (src/rule_check.rs `worktree_diff`: `git diff --no-color --no-ext-diff
+/// --no-textconv --text -M <base> <tree>`): 28 new files under `mcp-tiny-math/`, in git's order,
+/// each `(path under mcp-tiny-math/, blob, added lines, bytes of its added lines)` as that diff
+/// carries them. The bodies are filler of those exact sizes, so the diff is the run's to the byte
+/// count (355,704) and splits into the run's 7 parts.
+const T22_FILES: &[(&str, &str, usize, usize)] = &[
+    (".env.example", "77bf7f9", 16, 724),
+    (".gitignore", "deed335", 3, 28),
+    ("LICENSE", "fd4af28", 21, 1103),
+    ("LICENSE-HEADER.txt", "eb7a0c3", 2, 86),
+    ("README.md", "39ba0eb", 98, 5304),
+    ("eslint.config.js", "44af1a6", 11, 404),
+    ("mcp-server.config.json", "a36f814", 18, 353),
+    ("package-lock.json", "07b336d", 6608, 242641),
+    ("package.json", "7eb3780", 50, 1490),
+    ("src/auth.ts", "961110e", 115, 5109),
+    ("src/config.ts", "39d00b1", 126, 6308),
+    ("src/http-api.ts", "734ed32", 208, 10878),
+    ("src/logging.ts", "70a7246", 57, 2252),
+    ("src/rest.ts", "f02e684", 204, 9319),
+    ("src/server.ts", "1401465", 55, 2630),
+    ("src/telemetry.ts", "792178d", 72, 3486),
+    ("src/tools/add.ts", "19bf5d4", 27, 1159),
+    ("src/tools/generated.ts", "60aa790", 83, 3729),
+    ("src/tools/registry.ts", "849fb29", 214, 9597),
+    ("test/conformance.test.ts", "3c269d4", 226, 11870),
+    ("test/contract/add.test.ts", "8f28a32", 58, 2250),
+    ("test/global-setup.ts", "d84d9b2", 18, 918),
+    ("test/hardening.test.ts", "f686383", 131, 6601),
+    ("test/rest-api.test.ts", "e5d8c17", 366, 18967),
+    ("test/telemetry.test.ts", "b586470", 51, 2447),
+    ("tools.json", "bcd83b2", 3, 21),
+    ("tsconfig.json", "c13d0eb", 17, 392),
+    ("vitest.config.ts", "1af3f86", 11, 339),
+];
+
+/// [`T22_FILES`] as a change: each file's real `diff --git` header lines, then its added lines.
+fn t22_change() -> Change {
+    let mut diff = String::new();
+    let mut paths: Vec<String> = Vec::new();
+    for (name, blob, n, bytes) in T22_FILES {
+        let p = format!("mcp-tiny-math/{name}");
+        diff.push_str(&format!(
+            "diff --git a/{p} b/{p}\nnew file mode 100644\nindex 0000000..{blob}\n--- /dev/null\n\
+             +++ b/{p}\n@@ -0,0 +1,{n} @@\n"
+        ));
+        // `n` lines of `+<filler>\n`, `bytes` in all.
+        for i in 0..*n {
+            let len = bytes / n + usize::from(i < bytes % n);
+            diff.push('+');
+            diff.push_str(&"x".repeat(len - 2));
+            diff.push('\n');
+        }
+        paths.push(p);
+    }
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    change_of(&diff, &paths)
+}
+
+/// What a codex judge answers for MCPS-1001 and MCPS-1006 on each of the 7 part prompts of
+/// [`t22_change`], verbatim: the engine's own part prompts, dumped by `check` and replayed to
+/// codex on 2026-11-30 (the run does not record per-part answers; its rows keep the first miss,
+/// and the replayed part-1 and part-5 words match those rows). Parts 2-4 hold
+/// `mcp-tiny-math/package-lock.json` alone: on part 2 both rules are UNKNOWN naming the
+/// lockfile and the files elsewhere they need.
+const T22_PART_WORDS: [(&str, &str); 7] = [
+    (
+        r#"UNKNOWN — mcp-tiny-math/mcp-server.config.json:4 declares stdio, but runtime transport selection, the entry point, Node version, fastmcp dependency and honest tool annotations cannot be established. The transport descriptions in mcp-tiny-math/.env.example:6-12 and architecture claims in mcp-tiny-math/README.md:3-5,39-43,74-84 do not establish implementation; mcp-tiny-math/package-lock.json has no contents shown. Needed elsewhere: mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts and mcp-tiny-math/tools.json."#,
+        r#"UNKNOWN — mcp-tiny-math/eslint.config.js:1-11 supplies lint configuration but does not establish the required npm scripts; mcp-tiny-math/README.md:86-87 claims test coverage without supplying tests, and mcp-tiny-math/package-lock.json has no contents shown. Needed to establish tool inventory, contract coverage and example provenance, all required smoke cases, and execution under npm test: mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/tools.json, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts."#,
+    ),
+    (
+        r#"UNKNOWN — mcp-tiny-math/package-lock.json, hunk +1,6608, declares fastmcp, TypeScript tooling and Node >=22.15, but dependency declarations cannot establish the server entry, transport selection or honest tool annotations. Need mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/rest.ts and mcp-tiny-math/tools.json."#,
+        r#"UNKNOWN — mcp-tiny-math/package-lock.json, hunk +1,6608, adds test, lint and TypeScript dependencies but does not establish required scripts, test coverage or execution under npm test. Need mcp-tiny-math/package.json, mcp-tiny-math/eslint.config.js, mcp-tiny-math/tsconfig.json, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/add.ts and mcp-tiny-math/tools.json to assess tool coverage and any available OpenAPI examples."#,
+    ),
+    (
+        r#"N/A — This part of mcp-tiny-math/package-lock.json contains dependency metadata, outside the server implementation, entry point, transport selection and tool annotations governed by this rule; dependency engine ranges do not set the server’s Node version."#,
+        r#"N/A — This part of mcp-tiny-math/package-lock.json records supporting dependencies, including TypeScript ESLint and Vitest packages; it does not modify tool contracts, test cases, test discovery or npm scripts."#,
+    ),
+    (
+        r#"UNKNOWN — mcp-tiny-math/package-lock.json, added node_modules/fastmcp hunk, resolves the npm fastmcp package to 4.30.2, but does not establish its use, the server’s Node requirement, entry point, transport selection, or honest tool annotations. Need mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, and mcp-tiny-math/tools.json."#,
+        r#"N/A — This part changes only dependency records in mcp-tiny-math/package-lock.json; it adds or modifies no tool implementation, contract test, conformance smoke, or npm script. The dependency records are outside those requirements."#,
+    ),
+    (
+        r#"UNKNOWN — mcp-tiny-math/package.json:7–10,37 specifies Node >=22.15, a server entry and fastmcp; mcp-tiny-math/src/config.ts:28,105 accepts and overrides the transport but does not establish its default or actual startup behavior. The excerpt of mcp-tiny-math/package-lock.json is incomplete, and mcp-tiny-math/src/http-api.ts has no displayed contents. Need those complete files plus mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/rest.ts and mcp-tiny-math/tools.json to establish the implementation, default transport, optional httpStream activation and honest annotations for every tool."#,
+        r#"UNKNOWN — mcp-tiny-math/package.json:16–21 supplies typecheck, lint and test scripts, but neither that manifest nor the test dependencies in mcp-tiny-math/package-lock.json establish the required coverage. mcp-tiny-math/src/auth.ts:16–23,105–110 implements missing-secret rejection and HTTP 401 behavior without showing startup integration or tests; mcp-tiny-math/src/http-api.ts has no displayed contents. Need mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/tools.json, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/tsconfig.json and mcp-tiny-math/eslint.config.js to establish complete tool coverage, the required smoke cases and their execution under npm test."#,
+    ),
+    (
+        r#"UNKNOWN — mcp-tiny-math/src/server.ts:3–47 uses TypeScript, FastMCP and a transport conditional, but mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json are needed to establish Node ≥22 and the intended fastmcp package; mcp-tiny-math/src/config.ts and mcp-tiny-math/mcp-server.config.json are needed to establish stdio defaults and explicit httpStream selection. mcp-tiny-math/src/tools/add.ts:19–24 supplies annotations consistent with its implementation. Annotation honesty for mcp-tiny-math/src/tools/generated.ts:21–29,58–79, forwarded by mcp-tiny-math/src/tools/registry.ts:171–181, requires the actual classes and operations in mcp-tiny-math/tools.json."#,
+        r#"UNKNOWN — mcp-tiny-math/test/conformance.test.ts:76–167 covers initialize, tools/list, tools/call, missing credentials and httpStream 401; mcp-tiny-math/test/contract/add.test.ts:25–57 supplies the add contract. mcp-tiny-math/package.json and mcp-tiny-math/vitest.config.ts are missing, so npm test inclusion, the hookup of mcp-tiny-math/test/global-setup.ts:13–18, and the required typecheck/lint/test scripts cannot be established. Contract coverage and OpenAPI-example provenance for tools registered by mcp-tiny-math/src/tools/generated.ts require mcp-tiny-math/tools.json and the unavailable test bodies in mcp-tiny-math/test/hardening.test.ts and mcp-tiny-math/test/rest-api.test.ts."#,
+    ),
+    (
+        r#"UNKNOWN — mcp-tiny-math/tsconfig.json establishes TypeScript with NodeNext, but not Node 22+. mcp-tiny-math/test/rest-api.test.ts uses FastMCP and calls defineTool; mcp-tiny-math/test/hardening.test.ts calls registerGeneratedTools; neither shows the resulting annotation declarations. mcp-tiny-math/tools.json contains no generated tools but does not establish the complete tool inventory. To determine the runtime floor, package identity, entry point, transport defaults and annotation derivation, need mcp-tiny-math/package.json, mcp-tiny-math/package-lock.json, mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts and mcp-tiny-math/src/tools/registry.ts."#,
+        r#"UNKNOWN — mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts provide additional tests; mcp-tiny-math/vitest.config.ts includes test/**/*.test.ts and references global setup. These do not establish every tool’s contract coverage, the required stdio smoke cases or execution under npm test. mcp-tiny-math/tools.json does not establish the complete registered tool inventory, and mcp-tiny-math/tsconfig.json does not establish a typecheck script. Need mcp-tiny-math/package.json, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts and mcp-tiny-math/src/tools/registry.ts."#,
+    ),
+];
+
+/// The judge of the t22 change: the replayed words on each part ([`T22_PART_WORDS`]); on the
+/// named files, KEPT citing `mcp-tiny-math/package.json` when it is shown, ruling out each file
+/// listed as not shown (core#1791), else UNKNOWN naming it. Every prompt is recorded.
+struct T22Judge {
+    seen: Mutex<Vec<String>>,
+}
+
+impl RuleJudge for T22Judge {
+    fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen.lock().unwrap().push(prompt.to_string());
+        let nonce = nonce_of(prompt);
+        let part = prompt
+            .strip_prefix("PART ")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|k| k.parse::<usize>().ok());
+        let package = "diff --git a/mcp-tiny-math/package.json b/mcp-tiny-math/package.json";
+        let mut out = format!("BEGIN VERDICTS {nonce}\n");
+        for id in asked_ids(prompt) {
+            let line = match part {
+                Some(k) if id == "MCPS-1001" => T22_PART_WORDS[k - 1].0.to_string(),
+                Some(k) => T22_PART_WORDS[k - 1].1.to_string(),
+                None if prompt.starts_with(SCOPE_NOTE) && prompt.contains(package) => format!(
+                    "KEPT — mcp-tiny-math/package.json declares what the rule asks{}",
+                    ruled_out(prompt)
+                ),
+                None => "UNKNOWN — need mcp-tiny-math/package.json".to_string(),
+            };
+            out.push_str(&format!("RULE {id}: {line}\n"));
+        }
+        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
+    }
+}
+
+/// (core#2058, t22 cert row 2) On run 0fbb9741's change, parts 2-4 hold only the 242,835-byte
+/// `package-lock.json` section, bigger than any one call. A lockfile part that is UNKNOWN naming
+/// files elsewhere still gets the call on the named files: the lockfile, which no call can
+/// show, is listed as not shown, and the files it named are shown. On core-ts 0.18.1 the part's
+/// own file (the lockfile) had to be shown, so no call was made, the rule went back to the
+/// parts, and MCPS-1001 and MCPS-1006 came back unchecked (the run's rows: "asked alone", never
+/// "on the files the parts named").
+#[test]
+fn core_2058_t22_a_lockfile_part_unsure_still_gets_the_named_files_call() {
+    let c = t22_change();
+    assert_eq!(c.diff.len(), 355_704, "the run's diff, to the byte");
+    let lock = "diff --git a/mcp-tiny-math/package-lock.json b/mcp-tiny-math/package-lock.json\n";
+    let parts = diff_parts_with_files(&c.diff, EVIDENCE_CAP);
+    assert_eq!(parts.len(), 7);
+    assert!(
+        parts[0].1.len() == 8 && parts[0].1[7] == lock,
+        "{:?}",
+        parts[0].1
+    );
+    for (_, files) in &parts[1..4] {
+        assert_eq!(
+            files,
+            &vec![lock.to_string()],
+            "a part of the lockfile alone"
+        );
+    }
+    let judge = T22Judge {
+        seen: Mutex::new(Vec::new()),
+    };
+    let r = span_check(
+        &[
+            rule("MCPS-1001", "An MCP server this platform builds is TypeScript on Node 22 or later using the fastmcp package (punkpeye/fastmcp; not the Python FastMCP), one src/server.ts entry, the stdio transport by default and httpStream behind a flag, and every tool declares its annotations honestly so the broker's class derivation (MCP-D4) reads it as intended."),
+            rule("MCPS-1006", "Every tool has a contract test (from the OpenAPI examples for converted tools, hand-written otherwise) and the server has a stdio conformance smoke covering initialize, tools/list, tools/call, the missing-credential startup failure and the httpStream 401 path, all under npm test, with typecheck, lint and test scripts present so the verify floor runs them."),
+        ],
+        &c,
+        &judge,
+    );
+    for id in ["MCPS-1001", "MCPS-1006"] {
+        let got = row(&r, id);
+        assert_eq!(got.status, RuleStatus::Kept, "{id}: {}", got.reason);
+        assert!(
+            got.reason
+                .contains("on the files the parts named, read together: "),
+            "{id}: {}",
+            got.reason
+        );
+        assert!(got.reason.contains("package-lock.json"), "{}", got.reason);
+    }
+    let seen = judge.seen.lock().unwrap();
+    // (pi r1) The check's own split is the one asserted above: 7 parts, part 2 the lockfile alone.
+    let part2: Vec<&String> = seen
+        .iter()
+        .filter(|p| p.starts_with("PART 2 OF 7 "))
+        .collect();
+    assert!(!part2.is_empty() && seen.iter().all(|p| !p.starts_with("PART 8 ")));
+    for p in part2 {
+        assert_eq!(p.matches("\ndiff --git ").count(), 1, "{:.200}", p);
+        assert!(p.contains(&format!("\n{lock}")));
+    }
+    let scoped: Vec<&String> = seen.iter().filter(|p| p.starts_with(SCOPE_NOTE)).collect();
+    assert!(!scoped.is_empty());
+    for p in scoped {
+        assert!(!p.contains(lock), "the lockfile is never shown");
+        assert!(
+            not_shown_list(p).contains(&"mcp-tiny-math/package-lock.json".to_string()),
+            "{:?}",
+            not_shown_list(p)
+        );
+        assert!(!p.contains(DIFF_CUT_MARK), "shown whole");
+    }
 }

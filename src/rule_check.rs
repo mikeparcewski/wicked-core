@@ -1612,7 +1612,9 @@ struct Scope {
 
 /// (core#2058) What one undecided part needs a call on the named files to show: one of `mine`
 /// (the files of its own it was unsure about: the ones it named, or all it holds when it named
-/// only files elsewhere) and one of `needed` (the files outside it that it named).
+/// only files elsewhere) and one of `needed` (the files outside it that it named). (t22) When
+/// every file in `mine` is bigger than any call ([`EVIDENCE_CAP`]), only one of `needed` is
+/// shown and `mine` is listed as not shown, where a KEPT must name each (core#1791).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Group {
     mine: Vec<String>,
@@ -1627,7 +1629,8 @@ struct Group {
 /// own part (what it needs). An UNKNOWN naming only its own part's files (or none) is doubt a
 /// narrower view cannot settle. (core#2058) One naming only files elsewhere has the files its own
 /// part holds shown beside them: they are what it could not decide (codex r2), and a call that
-/// cannot show one of them beside a file outside them is not made ([`Scope::groups`]). Every other file an UNKNOWN part holds is carried as not shown (coord F1), and a
+/// cannot show one of them beside a file outside them is not made ([`Scope::groups`]), unless
+/// none of them fits any call ([`fit_sections`]). Every other file an UNKNOWN part holds is carried as not shown (coord F1), and a
 /// part holding a file the engine cannot name (git quoted its header) gives no scope. The caller
 /// asks only when every part was read (nothing cut).
 fn part_scope(
@@ -1767,7 +1770,9 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
 /// section does not fit is returned to be listed as not shown. `None`, and no call is made on
 /// the named files, when a named file has no single exact section, when the last call's files
 /// do not all fit, or when what fits leaves an undecided part without one of its own files or
-/// without one of the files outside it that it named (`scope.groups`).
+/// without one of the files outside it that it named (`scope.groups`). (core#2058, t22) A part
+/// whose own files are all bigger than [`EVIDENCE_CAP`] (no call can show them; bigger than
+/// this call's `cap` alone is not enough) needs only one of the files outside it shown.
 fn fit_sections<'a>(
     diff: &str,
     paths: &[&str],
@@ -1833,11 +1838,22 @@ fn fit_sections<'a>(
         .flat_map(|k| sections[*k].1.iter().copied())
         .collect();
     let shows = |list: &[String]| fit.iter().any(|f| list.iter().any(|x| x == f));
+    // (core#2058, t22) A section bigger than EVIDENCE_CAP, the most any call shows (`cap` is
+    // never more, and is less beside a long file list, codex r1): no call can show it. A part
+    // whose own files are all such (a lockfile split across parts) needs only a file it named
+    // elsewhere shown; its own stay listed as not shown, where a KEPT must name each (core#1791).
+    let unshowable = |list: &[String]| {
+        list.iter().all(|f| {
+            sections
+                .iter()
+                .any(|(text, these)| text.len() > EVIDENCE_CAP && these.contains(&f.as_str()))
+        })
+    };
     if fit.is_empty()
         || !scope
             .groups
             .iter()
-            .all(|g| shows(&g.mine) && shows(&g.needed))
+            .all(|g| (shows(&g.mine) || unshowable(&g.mine)) && shows(&g.needed))
     {
         return None;
     }
