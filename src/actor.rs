@@ -37238,6 +37238,8 @@ mod request_changes_tests {
             "the rule rows were probed: {listed:#?}"
         );
         let (scans, session_reads) = (probe.scans.get(), probe.session_reads.get());
+        // The budget: one session read (the read's own) and three scans of the run (its open rows,
+        // its units, and the operator-judgment probe's own read of the open rows for a triage row).
         assert!(
             scans <= 3 && session_reads <= 1 && walks <= 1,
             "one gate read scanned the run's records {scans} times, read its session \

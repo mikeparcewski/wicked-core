@@ -7037,11 +7037,22 @@ mod tests {
         let _ = routing_snapshot();
         let _ = routing_resolved_once(routing_snapshot);
         assert_eq!(walks(), 3, "each later read walks the tree again");
-        assert!(
-            std::panic::catch_unwind(|| routing_resolved_once(|| panic!("a read fails"))).is_err()
-        );
-        let _ = routing_snapshot();
-        assert_eq!(walks(), 4, "a scope that panicked is closed");
+        // A read that fails, before and after it resolved: its scope is closed either way, so each
+        // later question outside a scope walks the tree again (none is answered from a leaked root).
+        for resolve_first in [false, true] {
+            let before = walks();
+            assert!(std::panic::catch_unwind(|| routing_resolved_once(|| {
+                if resolve_first {
+                    let _ = routing_snapshot();
+                }
+                panic!("a read fails")
+            }))
+            .is_err());
+            assert!(ROUTING_ONCE.with(|once| once.borrow().is_none()));
+            let _ = routing_snapshot();
+            let _ = routing_snapshot();
+            assert_eq!(walks(), before + usize::from(resolve_first) + 2);
+        }
     }
 
     /// What distribution judges against: the ladder's root when it has one; nothing — no
