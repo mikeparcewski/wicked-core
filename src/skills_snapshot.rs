@@ -3429,7 +3429,70 @@ pub(crate) fn seat_requirement(
 /// not. The ladder logs its own step; a config error is logged here too, since the refusal it
 /// produces belongs to the launch, not to this call.
 pub(crate) fn routing_snapshot() -> Option<SkillsSnapshot> {
-    routing_root(resolve_ladder(), &mut |line| eprintln!("{line}"))
+    let resolved = ROUTING_ONCE.with(|once| match &*once.borrow() {
+        Some(RoutingOnce::Resolved(root)) => Some(root.clone()),
+        _ => None,
+    });
+    if let Some(root) = resolved {
+        return root;
+    }
+    #[cfg(test)]
+    ROUTING_RESOLVES.with(|c| c.set(c.get() + 1));
+    let root = routing_root(resolve_ladder(), &mut |line| eprintln!("{line}"));
+    ROUTING_ONCE.with(|once| {
+        let mut once = once.borrow_mut();
+        if matches!(*once, Some(RoutingOnce::Open)) {
+            *once = Some(RoutingOnce::Resolved(root.clone()));
+        }
+    });
+    root
+}
+
+/// (crew#1950) The state of a [`routing_resolved_once`] scope on this thread.
+enum RoutingOnce {
+    /// Open, and nothing resolved yet.
+    Open,
+    /// The root its first [`routing_snapshot`] resolved.
+    Resolved(Option<SkillsSnapshot>),
+}
+
+thread_local! {
+    /// `None` outside a [`routing_resolved_once`] scope.
+    static ROUTING_ONCE: std::cell::RefCell<Option<RoutingOnce>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// (crew#1950) Run `f` with [`routing_snapshot`] resolving the ladder at most once. One read that
+/// asks the routing question of several seats and answers (a gate's action list probes every
+/// candidate answer, and a seat check per roster seat) walked the whole skills tree each time: a
+/// file walk per question, which endpoint load multiplies. Within one read the answer is one
+/// answer; nothing outlives `f`, so the next read resolves afresh and sees a newly published
+/// generation. A nested call shares the outer read's root.
+pub(crate) fn routing_resolved_once<T>(f: impl FnOnce() -> T) -> T {
+    struct Close;
+    impl Drop for Close {
+        fn drop(&mut self) {
+            ROUTING_ONCE.with(|once| *once.borrow_mut() = None);
+        }
+    }
+    let opened = ROUTING_ONCE.with(|once| {
+        let mut once = once.borrow_mut();
+        let opened = once.is_none();
+        if opened {
+            *once = Some(RoutingOnce::Open);
+        }
+        opened
+    });
+    // Only the scope that opened closes it (a nested call leaves the outer one open).
+    let _close = if opened { Some(Close) } else { None };
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (crew#1950) How many times [`routing_snapshot`] resolved the ladder on this thread: a test
+    /// counts the skills-tree walks a read makes.
+    pub(crate) static ROUTING_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`routing_snapshot`] on an already-resolved ladder, with its log sink explicit.
@@ -6950,6 +7013,46 @@ mod tests {
             "unknown under the fallback too: existence refuses it at launch"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// (crew#1950) Inside one [`routing_resolved_once`] scope the ladder is resolved once however
+    /// many seat checks ask, a nested scope shares it, and nothing outlives the scope: the next
+    /// read resolves afresh (a generation published between reads is seen).
+    #[test]
+    fn routing_resolves_once_per_scope_and_never_past_it() {
+        let walks = || ROUTING_RESOLVES.with(|c| c.get());
+        ROUTING_RESOLVES.with(|c| c.set(0));
+        let inside = routing_resolved_once(|| {
+            let first = routing_snapshot();
+            let nested = routing_resolved_once(routing_snapshot);
+            let again = routing_snapshot();
+            assert_eq!(first, nested);
+            assert_eq!(first, again);
+            walks()
+        });
+        assert_eq!(
+            inside, 1,
+            "one walk for every question asked inside the scope"
+        );
+        let _ = routing_snapshot();
+        let _ = routing_resolved_once(routing_snapshot);
+        assert_eq!(walks(), 3, "each later read walks the tree again");
+        // A read that fails, before and after it resolved: its scope is closed either way, so each
+        // later question outside a scope walks the tree again (none is answered from a leaked root).
+        for resolve_first in [false, true] {
+            let before = walks();
+            assert!(std::panic::catch_unwind(|| routing_resolved_once(|| {
+                if resolve_first {
+                    let _ = routing_snapshot();
+                }
+                panic!("a read fails")
+            }))
+            .is_err());
+            assert!(ROUTING_ONCE.with(|once| once.borrow().is_none()));
+            let _ = routing_snapshot();
+            let _ = routing_snapshot();
+            assert_eq!(walks(), before + usize::from(resolve_first) + 2);
+        }
     }
 
     /// What distribution judges against: the ladder's root when it has one; nothing — no
