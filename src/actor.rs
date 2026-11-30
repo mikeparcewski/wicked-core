@@ -20565,8 +20565,9 @@ pub(crate) fn confirm_gate_expecting(
     // (core#782) An approve WITH A NOTE at a read-only phase's floor gate is a FLOOR FIX: the
     // note goes to a seat that can write, then only the floor re-runs (`floor_fix_request`) —
     // never appended to the read-only phase, which could not act on it.
-    let floor_fix_route =
-        floor_fix_route_for(&*store, &session, run_id, &decision, adjudication_open)?;
+    // (crew#1950) The run's units as both checks below read them, read once.
+    let units = crate::domain::session_units(&*store, run_id)?;
+    let floor_fix_route = floor_fix_route_for(&session, &units, &decision, adjudication_open);
 
     // (rejudge) The re-judge this answer arms — decided ONCE, here, before the row resolves: a
     // second read after it could refuse an answer whose row is already answered. (DES-RULE-CHECK-001
@@ -20578,6 +20579,7 @@ pub(crate) fn confirm_gate_expecting(
     } = refuse_before_resolving(
         &*store,
         &session,
+        &units,
         run_id,
         &decision,
         actor.as_deref(),
@@ -21744,6 +21746,16 @@ pub(crate) fn rejudge_readiness(
     let session = crate::domain::get_session(store, run_id)?
         .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
     let units = crate::domain::session_units(store, run_id)?;
+    Ok(rejudge_readiness_of(&session, &units))
+}
+
+/// [`rejudge_readiness`] on the run as the caller read it (crew#1950: a gate read probes it on the
+/// read it already holds).
+fn rejudge_readiness_of(
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+) -> crate::domain::RejudgeReadiness {
+    let run_id = session.id.as_str();
     let cursor = units.get(session.unit_ix);
     let no = |why: String| crate::domain::RejudgeReadiness {
         applies: false,
@@ -21754,14 +21766,14 @@ pub(crate) fn rejudge_readiness(
         reason: Some(why),
     };
     let Some(cursor) = cursor else {
-        return Ok(no(format!("run {run_id} has no unit at its cursor")));
+        return no(format!("run {run_id} has no unit at its cursor"));
     };
     let source = cursor.denial.as_ref().map(|d| d.source.as_str());
     if session.status != SessionStatus::AwaitingHuman
         || cursor.status != crate::domain::UnitStatus::Rejected
         || source != Some(crate::domain::DENIAL_SOURCE_JUDGE_UNAVAILABLE)
     {
-        return Ok(no(format!(
+        return no(format!(
             "`{}` answers the gate of a unit no judge could rule on (denial source `{}`); unit {} \
              is {:?}, denied by `{}`",
             crate::workflow::REJUDGE_ACTION,
@@ -21769,20 +21781,20 @@ pub(crate) fn rejudge_readiness(
             cursor.ord,
             cursor.status,
             source.unwrap_or("nothing")
-        )));
+        ));
     }
     if cursor.member_step.is_some()
-        || team_gate::transport_gate_open(&session)
-        || team_gate::dispute_gate_open(&session)
+        || team_gate::transport_gate_open(session)
+        || team_gate::dispute_gate_open(session)
     {
-        return Ok(no(format!(
+        return no(format!(
             "unit {} is held by its team — a team pause takes approve, request changes or reject",
             cursor.ord
-        )));
+        ));
     }
     // The same context the dispatch hands the judge (`dispatch_unit`).
-    let work_authors = pipeline::fallback_work_authors(&units, cursor.ord);
-    let author_binaries = pipeline::work_author_binaries(&units, cursor.ord);
+    let work_authors = pipeline::fallback_work_authors(units, cursor.ord);
+    let author_binaries = pipeline::work_author_binaries(units, cursor.ord);
     let (roster, registry) = judge_registries();
     let pool = crate::cli_runner::judge_fallback_pool(&registry);
     let (eligible, missing) = crate::cli_runner::rejudge_seats(
@@ -21795,14 +21807,14 @@ pub(crate) fn rejudge_readiness(
         &pool,
         &registry,
     );
-    Ok(crate::domain::RejudgeReadiness {
+    crate::domain::RejudgeReadiness {
         applies: true,
         available: !eligible.is_empty(),
         ord: Some(cursor.ord),
         eligible,
         missing,
         reason: cursor.denial_reason.clone(),
-    })
+    }
 }
 
 /// (F23) Whether "redo the QE check" answers `run_id`'s open gate: the cursor unit is the run's QE
@@ -21889,9 +21901,10 @@ fn qe_redo_check(
 /// and why. Carries the reviewed attempt's transcript: the seat does not run again.
 fn rejudge_request(
     store: &dyn GraphStore,
-    run_id: &str,
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
 ) -> anyhow::Result<crate::domain::RequestedRejudge> {
-    let r = rejudge_readiness(store, run_id)?;
+    let r = rejudge_readiness_of(session, units);
     if !r.applies {
         anyhow::bail!(
             "{} — approve (judge it yourself), request changes, or reject",
@@ -21917,7 +21930,7 @@ fn rejudge_request(
             }
         );
     }
-    rejudge_basis(store, run_id, r.eligible)
+    rejudge_basis(store, &session.id, r.eligible)
 }
 
 /// (rejudge) The re-judge of `run_id`'s cursor unit as it stands: the reviewed attempt's captured
@@ -22042,16 +22055,15 @@ fn rule_skip(
 /// reviewed attempt's transcript: the seat does not run again.
 fn rules_recheck_request(
     store: &dyn GraphStore,
-    run_id: &str,
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
     skips: &[(String, String)],
     by: Option<&str>,
 ) -> anyhow::Result<(
     crate::domain::RequestedRejudge,
     Vec<crate::rule_check::RuleSkip>,
 )> {
-    let session = crate::domain::get_session(store, run_id)?
-        .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
-    let units = crate::domain::session_units(store, run_id)?;
+    let run_id = session.id.as_str();
     let cursor = units
         .get(session.unit_ix)
         .ok_or_else(|| anyhow::anyhow!("run {run_id} has no unit at its cursor"))?;
@@ -22091,7 +22103,7 @@ fn rules_recheck_request(
         );
     }
     let at = crate::interaction::now_millis();
-    let rulings_rev = rulings_revision(&session.problem, &session.intent_amendments, &units);
+    let rulings_rev = rulings_revision(&session.problem, &session.intent_amendments, units);
     let attempt = cursor
         .requested_rejudge
         .as_ref()
@@ -22381,22 +22393,19 @@ pub(super) fn current_worktree_tree_readonly(
 /// (core#782) Whether `decision` is a FLOOR FIX: an approve WITH A NOTE at a read-only phase's
 /// floor gate (never at the capped review's adjudication or a team pause).
 pub(crate) fn floor_fix_route_for(
-    store: &dyn GraphStore,
     session: &crate::domain::AgentSession,
-    run_id: &str,
+    units: &[crate::domain::WorkUnit],
     decision: &crate::workflow::HumanDecision,
     adjudication_open: bool,
-) -> anyhow::Result<bool> {
-    Ok(!adjudication_open
+) -> bool {
+    !adjudication_open
         && !team_gate::transport_gate_open(session)
         && !team_gate::dispute_gate_open(session)
         && matches!(
             decision,
             crate::workflow::HumanDecision::Approve { amend: Some(a), .. } if !a.trim().is_empty()
         )
-        && crate::domain::session_units(store, run_id)?
-            .get(session.unit_ix)
-            .is_some_and(floor_fix_applies))
+        && units.get(session.unit_ix).is_some_and(floor_fix_applies)
 }
 
 /// What a gate answer ARMS once [`refuse_before_resolving`] accepts it: the judge re-run a
@@ -22412,11 +22421,13 @@ pub(crate) struct ArmedAnswer {
 /// gate row OPEN (the run stays paused and re-answerable, and the prompts surface keeps showing
 /// it). The same rules are re-derived where the arms execute; these are the gate. READ-ONLY: it is
 /// also how [`gate_actions::gate_actions`] knows which answers the open gate takes — one
-/// predicate, so the published list and the accepted set cannot drift.
+/// predicate, so the published list and the accepted set cannot drift. `units` are the run's units
+/// as the caller read them with `session` (crew#1950: one read for every answer a gate read probes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refuse_before_resolving(
     store: &dyn GraphStore,
     session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
     run_id: &str,
     decision: &crate::workflow::HumanDecision,
     actor: Option<&str>,
@@ -22424,7 +22435,6 @@ pub(crate) fn refuse_before_resolving(
     floor_fix_route: bool,
 ) -> anyhow::Result<ArmedAnswer> {
     let mut armed = ArmedAnswer::default();
-    let units = crate::domain::session_units(store, run_id)?;
     let cursor = units.get(session.unit_ix);
     let cursor_ord = cursor.map(|u| u.ord).unwrap_or(0);
     // (DES-STANDIN-001 §3.10) A `stand_in_needed` gate takes three answers: use stand-ins,
@@ -22487,7 +22497,7 @@ pub(crate) fn refuse_before_resolving(
         && !team_gate::transport_gate_open(session)
         && !team_gate::dispute_gate_open(session)
     {
-        if let Some(why) = cursor.and_then(|u| retry_dead_end(session, &units, u)) {
+        if let Some(why) = cursor.and_then(|u| retry_dead_end(session, units, u)) {
             anyhow::bail!("{why} — send the work back, or stop");
         }
     }
@@ -22531,7 +22541,7 @@ pub(crate) fn refuse_before_resolving(
         };
     if dispute_amend {
         let has_creator = cursor.is_some_and(|c| c.role == crate::workflow::PhaseRole::Creator)
-            || crate::pipeline::most_recent_prior_creator(&units, cursor_ord).is_some();
+            || crate::pipeline::most_recent_prior_creator(units, cursor_ord).is_some();
         if !has_creator {
             anyhow::bail!(
                 "no creator phase precedes unit {cursor_ord} to rework — approve (the work \
@@ -22557,8 +22567,7 @@ pub(crate) fn refuse_before_resolving(
                     if adjudication_open && !a.trim().is_empty() =>
                 {
                     let at = crate::interaction::now_millis();
-                    let rev =
-                        rulings_revision(&session.problem, &session.intent_amendments, &units);
+                    let rev = rulings_revision(&session.problem, &session.intent_amendments, units);
                     open_rule_ids(cursor)
                         .filter(|ids| !ids.is_empty())
                         .and_then(|ids| {
@@ -22610,14 +22619,14 @@ pub(crate) fn refuse_before_resolving(
         crate::workflow::HumanDecision::RequestChanges { .. } => {
             // (core#2005) The unit the send-back reviews, as the rewind reads it: at the terminal
             // gate the cursor is past the last unit, and the work under review is that unit's.
-            let reviewed = send_back_cursor_ix(session, &units).map(|i| &units[i]);
+            let reviewed = send_back_cursor_ix(session, units).map(|i| &units[i]);
             let reviewed_ord = reviewed.map_or(cursor_ord, |u| u.ord);
             // (F-LEARN-2 live, run 55a1fac3) a follow-up on a conversational step is a send-back
             // too: the pre-check refused it before the rewind could route it.
             let has_creator = reviewed
                 .is_some_and(|c| c.role == crate::workflow::PhaseRole::Creator)
-                || crate::pipeline::most_recent_prior_creator(&units, reviewed_ord).is_some()
-                || conversation_target(&units, session.unit_ix).is_some();
+                || crate::pipeline::most_recent_prior_creator(units, reviewed_ord).is_some()
+                || conversation_target(units, session.unit_ix).is_some();
             if !has_creator {
                 if cursor.is_none() && reviewed.is_some() {
                     anyhow::bail!(
@@ -22634,7 +22643,7 @@ pub(crate) fn refuse_before_resolving(
         // can make it — whatever the amend scope, which it supersedes.
         crate::workflow::HumanDecision::Approve { amend: Some(a), .. } if floor_fix_route => {
             if let Some(cursor) = cursor {
-                floor_fix_request(store, session, &units, cursor, a)?;
+                floor_fix_request(store, session, units, cursor, a)?;
             }
         }
         crate::workflow::HumanDecision::Approve {
@@ -22671,17 +22680,17 @@ pub(crate) fn refuse_before_resolving(
         // gave no verdict, QE acceptance is still required, the cap allows it and a reviewer
         // seat can run now.
         crate::workflow::HumanDecision::RetryQe => {
-            qe_redo_check(session, &units, cursor, run_id)?;
+            qe_redo_check(session, units, cursor, run_id)?;
         }
         // (rejudge) Refused unless the cursor unit's gate is a `judge_unavailable` denial AND
         // the engine's judge selection names a seat now — the row stays open otherwise.
         crate::workflow::HumanDecision::Rejudge => {
-            armed.rejudge = Some(rejudge_request(store, run_id)?);
+            armed.rejudge = Some(rejudge_request(store, session, units)?);
         }
         // (DES-RULE-CHECK-001 S2) Refused unless the cursor unit is held `rules_unchecked`
         // and every skip names one of its unchecked rules with a reason.
         crate::workflow::HumanDecision::RecheckRules { skips } => {
-            let (request, rule_skips) = rules_recheck_request(store, run_id, skips, actor)?;
+            let (request, rule_skips) = rules_recheck_request(store, session, units, skips, actor)?;
             armed.rejudge = Some(request);
             armed.rule_skips = rule_skips;
         }
@@ -22736,7 +22745,7 @@ pub(crate) fn refuse_before_resolving(
                 worktree_holds_reviewed_tree(std::path::Path::new(workdir), suggestion)?;
             }
             let has_creator = cursor.role == crate::workflow::PhaseRole::Creator
-                || crate::pipeline::most_recent_prior_creator(&units, cursor_ord).is_some();
+                || crate::pipeline::most_recent_prior_creator(units, cursor_ord).is_some();
             if !has_creator {
                 anyhow::bail!(
                     "no creator phase precedes unit {cursor_ord} to adopt the suggestion — \
@@ -33608,10 +33617,15 @@ mod request_changes_tests {
             reviewed.carried_from = Some(1);
             units[2].team = Some(reviewed.clone());
             put_node(&mut store, units[2].to_node()).unwrap();
+            let session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
             let request = if rules {
-                rules_recheck_request(&store, &run_id, &[], None).unwrap().0
+                rules_recheck_request(&store, &session, &units, &[], None)
+                    .unwrap()
+                    .0
             } else {
-                rejudge_request(&store, &run_id).unwrap()
+                rejudge_request(&store, &session, &units).unwrap()
             };
             assert_eq!(request.team.as_deref(), Some(&reviewed));
         }

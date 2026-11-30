@@ -126,6 +126,11 @@ pub(crate) fn gate_actions(
     store: &dyn GraphStore,
     run_id: &str,
 ) -> anyhow::Result<Option<GateActions>> {
+    // (crew#1950) Every seat check this read makes judges against one resolve of the skills ladder.
+    crate::skills_snapshot::routing_resolved_once(|| listed_actions(store, run_id))
+}
+
+fn listed_actions(store: &dyn GraphStore, run_id: &str) -> anyhow::Result<Option<GateActions>> {
     let session = crate::domain::get_session(store, run_id)?
         .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
     if session.status != SessionStatus::AwaitingHuman
@@ -312,23 +317,24 @@ fn answer_actions(
 ) -> anyhow::Result<Vec<GateAction>> {
     let run_id = session.id.as_str();
     let adjudication_open = gate_kind == crate::review_context::REVIEW_ADJUDICATION_GATE;
+    // (crew#1950) Every probe checks the one read of the run this list was built from: re-reading
+    // it per candidate answer (and per rule row) made one gate read decode the run's records ~70
+    // times.
     let takes = |d: &HumanDecision| -> bool {
         super::team_gate::refuse_answer(session, d).is_ok()
-            && super::floor_fix_route_for(store, session, run_id, d, adjudication_open)
-                .and_then(|floor_fix| {
-                    super::refuse_before_resolving(
-                        store,
-                        session,
-                        run_id,
-                        d,
-                        // The probe answers as someone: a real answer must name its person
-                        // (core#1864), and listing an action never depends on who will answer it.
-                        Some(PROBE),
-                        adjudication_open,
-                        floor_fix,
-                    )
-                })
-                .is_ok()
+            && super::refuse_before_resolving(
+                store,
+                session,
+                units,
+                run_id,
+                d,
+                // The probe answers as someone: a real answer must name its person
+                // (core#1864), and listing an action never depends on who will answer it.
+                Some(PROBE),
+                adjudication_open,
+                super::floor_fix_route_for(session, units, d, adjudication_open),
+            )
+            .is_ok()
     };
     let cursor = units.get(session.unit_ix);
     let mut actions = Vec::new();
@@ -352,7 +358,7 @@ fn answer_actions(
     if let Some(note) = note_rule(takes(&plain), takes(&noted)) {
         let mut a = act("approve", approve_intent, note);
         if note != NoteRule::None
-            && super::floor_fix_route_for(store, session, run_id, &noted, adjudication_open)?
+            && super::floor_fix_route_for(session, units, &noted, adjudication_open)
         {
             a.note_intent = Some("floor_fix".to_string());
         } else if note != NoteRule::None
