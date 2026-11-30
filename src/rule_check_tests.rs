@@ -7497,3 +7497,117 @@ fn core_2058_t22_a_lockfile_part_unsure_still_gets_the_named_files_call() {
         assert!(!p.contains(DIFF_CUT_MARK), "shown whole");
     }
 }
+
+// ── core#2058 on train 22: MCPS-1007, the named files that did not fit the first call ──
+
+/// What a codex judge answers for MCPS-1007 on each part of [`t22_change`]: parts 1 and 5-7
+/// verbatim from the replay of the engine's own part prompts ([`T22_PART_WORDS`]; the replayed
+/// part-5 words match the run's row), parts 2-4 N/A (the run made its call on the named files
+/// for MCPS-1007, which core-ts 0.18.1 made only when no lockfile part was unsure).
+const T22_1007_PART_WORDS: [&str; 7] = [
+    r#"UNKNOWN — mcp-tiny-math/LICENSE:1-21 supplies a license and mcp-tiny-math/eslint.config.js:1 supplies its SPDX header; mcp-tiny-math/LICENSE-HEADER.txt:1-2 does not establish headers on other source files. Telemetry descriptions in mcp-tiny-math/.env.example:15-16 and mcp-tiny-math/README.md:15,65-70 do not establish exporter or logging behavior, and mcp-tiny-math/package-lock.json has no contents shown. Needed to inspect remaining source headers, default SDK/sink wiring, exporter gating and upstream license metadata: mcp-tiny-math/package.json, mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/vitest.config.ts and mcp-tiny-math/tools.json. No NOTICE is listed, but this part does not establish whether the upstream document declares a license and therefore requires one."#,
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    r#"UNKNOWN — mcp-tiny-math/src/auth.ts:1–2 and mcp-tiny-math/src/config.ts:1–2 have SPDX headers, but mcp-tiny-math/src/http-api.ts has no displayed contents. Dependencies in mcp-tiny-math/package.json:23–39 and the partial mcp-tiny-math/package-lock.json do not establish whether telemetry exporters or external logging sinks activate by default. Need mcp-tiny-math/LICENSE, the complete mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/telemetry.ts and mcp-tiny-math/src/server.ts to establish license shipment and endpoint-gated telemetry/logging. Determining whether an upstream license triggers the NOTICE requirement also needs mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts and mcp-tiny-math/tools.json, together with any referenced upstream API document's license declaration."#,
+    r#"UNKNOWN — The supplied source bodies start with SPDX headers, and mcp-tiny-math/src/telemetry.ts:34–55 explicitly gates exporters on an OTLP endpoint for the logging transport in mcp-tiny-math/src/logging.ts:18–25. However, mcp-tiny-math/test/hardening.test.ts has no supplied body, so its header cannot be checked. The remaining source-header checks need mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/eslint.config.js, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts. mcp-tiny-math/LICENSE is also missing from the evidence. The upstream document and its license declaration are unavailable; mcp-tiny-math/README.md, mcp-tiny-math/mcp-server.config.json and mcp-tiny-math/tools.json are needed for upstream identification before deciding whether NOTICE is required."#,
+    r#"UNKNOWN — mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts and mcp-tiny-math/vitest.config.ts all start with SPDX headers. However, the telemetry calls in these tests do not establish that exports and external logging are disabled by default; mcp-tiny-math/test/telemetry.test.ts only exercises export with an explicitly supplied endpoint. Need mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json to inspect initialization and sinks; mcp-tiny-math/LICENSE to verify the shipped license; and mcp-tiny-math/README.md and mcp-tiny-math/mcp-server.config.json to establish upstream provenance. The evidence does not establish whether an upstream API document declares a license and therefore requires a NOTICE."#,
+];
+
+/// The run's own words for MCPS-1007 from its first call on the named files (its row in the
+/// t22 cert evidence, cut at 300 characters by the engine).
+const T22_1007_SCOPED_WORDS: &str = "Missing mcp-tiny-math/src/http-api.ts, \
+     mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, and \
+     mcp-tiny-math/test/rest-api.test.ts are needed to verify SPDX headers; \
+     mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json are needed to assess default \
+     SDK/sink wiring";
+
+/// The four files the run's first call on the named files did not show (52.2 KB together).
+const T22_1007_LEFT: [&str; 4] = [
+    "mcp-tiny-math/src/http-api.ts",
+    "mcp-tiny-math/src/tools/registry.ts",
+    "mcp-tiny-math/test/conformance.test.ts",
+    "mcp-tiny-math/test/rest-api.test.ts",
+];
+
+/// The judge of MCPS-1007 on the t22 change: [`T22_1007_PART_WORDS`] on each part; on the named
+/// files, KEPT once it is shown the four files the first call left out (naming each file listed
+/// as not shown, core#1791), else the run's own words. Every prompt is recorded.
+struct T22Judge1007 {
+    seen: Mutex<Vec<String>>,
+}
+
+impl RuleJudge for T22Judge1007 {
+    fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen.lock().unwrap().push(prompt.to_string());
+        let nonce = nonce_of(prompt);
+        let part = prompt
+            .strip_prefix("PART ")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|k| k.parse::<usize>().ok());
+        let line = match part {
+            Some(k) => T22_1007_PART_WORDS[k - 1].to_string(),
+            None if T22_1007_LEFT
+                .iter()
+                .all(|f| prompt.contains(&format!("diff --git a/{f} b/{f}"))) =>
+            {
+                format!(
+                    "KEPT — mcp-tiny-math/src/http-api.ts and the other files shown start with an \
+                     SPDX header{}",
+                    ruled_out(prompt)
+                )
+            }
+            None => format!("UNKNOWN — {T22_1007_SCOPED_WORDS}"),
+        };
+        let mut out = format!("BEGIN VERDICTS {nonce}\n");
+        for id in asked_ids(prompt) {
+            out.push_str(&format!("RULE {id}: {line}\n"));
+        }
+        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
+    }
+}
+
+/// (core#2058, t22 cert row 2, MCPS-1007) The rule needs every changed source file: 112.9 KB of
+/// named sections against one call's ~62 KB. The first call on the named files shows the 21
+/// smallest and leaves four out (http-api.ts, registry.ts, conformance.test.ts,
+/// rest-api.test.ts); its UNKNOWN names those four. The second call shows those four first,
+/// and the files the first call read whole and the judge did not name are listed as read by a
+/// judge, not as not shown, so a KEPT does not have to rule them out. On core-ts 0.18.1 the four
+/// were never new to `grown_scope` (every named file is in the scope, shown or not) and the
+/// last call's files all had to fit again, so the second call could never show them and the
+/// rule came back unchecked, as in the run.
+#[test]
+fn core_2058_t22_the_named_files_a_full_first_call_left_out_are_shown_next() {
+    let c = t22_change();
+    let judge = T22Judge1007 {
+        seen: Mutex::new(Vec::new()),
+    };
+    let r = span_check(
+        &[rule(
+            "MCPS-1007",
+            "Every source file starts with an SPDX license header and the server ships a \
+             LICENSE; no telemetry or log leaves the process unless the operator sets an OTLP \
+             endpoint, no vendor SDK or third-party sink is wired by default, and a NOTICE names \
+             the upstream API's terms when its document declares a license.",
+        )],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+    let seen = judge.seen.lock().unwrap();
+    let scoped: Vec<&String> = seen.iter().filter(|p| p.starts_with(SCOPE_NOTE)).collect();
+    assert_eq!(scoped.len(), 2, "the named files, then the four left out");
+    let header = |f: &str| format!("diff --git a/{f} b/{f}");
+    for f in T22_1007_LEFT {
+        assert!(
+            !scoped[0].contains(&header(f)),
+            "{f} left out of the first call"
+        );
+        assert!(scoped[1].contains(&header(f)), "{f} shown in the second");
+    }
+    // A file the first call showed whole is not a file the second must rule out.
+    assert!(scoped[0].contains(&header("mcp-tiny-math/src/server.ts")));
+    assert!(!not_shown_list(scoped[1]).contains(&"mcp-tiny-math/src/server.ts".to_string()));
+    assert!(scoped.iter().all(|p| !p.contains(DIFF_CUT_MARK)));
+}
