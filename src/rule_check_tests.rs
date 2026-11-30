@@ -7101,7 +7101,7 @@ fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
     );
 }
 
-fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Scope {
+fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], focus: &[&str]) -> Scope {
     let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
     Scope {
         shown: owned(shown),
@@ -7115,7 +7115,8 @@ fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Sco
             })
             .collect(),
         mates: Vec::new(),
-        last: owned(last),
+        focus: owned(focus),
+        read: Vec::new(),
     }
 }
 
@@ -7143,7 +7144,7 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(slice, diff, "each section once, in the diff's order");
 
-    // (agy r1) When the files grow, the ones the last call showed are kept first: a new file
+    // (agy r1, MCPS-1007) When the files grow, the ones the last judge named come first: a file
     // earlier in the diff that does not fit beside them is listed, never shown in their place.
     let diff = format!(
         "{}{}{}",
@@ -7157,8 +7158,8 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
     assert_eq!(left, vec!["src/a.ts"]);
     assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
-    // (codex r2) …and they must ALL fit again: a smaller budget that would drop one of them
-    // makes no call.
+    // (codex r2) …and they must ALL fit: a smaller budget that would drop one of them makes no
+    // call.
     assert_eq!(fit_sections(&diff, &listed, &scope, 35 * 1024), None);
 
     // (agy r2) Smallest first: a 45 KiB lockfile a judge named, first in the diff, is listed so
@@ -7610,4 +7611,119 @@ fn core_2058_t22_the_named_files_a_full_first_call_left_out_are_shown_next() {
     assert!(scoped[0].contains(&header("mcp-tiny-math/src/server.ts")));
     assert!(!not_shown_list(scoped[1]).contains(&"mcp-tiny-math/src/server.ts".to_string()));
     assert!(scoped.iter().all(|p| !p.contains(DIFF_CUT_MARK)));
+}
+
+/// (core#2058, MCPS-1007, coord ruling 2026-11-30) The scope of the second call on the named
+/// files: every file the last judge named comes first ([`Scope::focus`]); the files the last call
+/// showed that it did not name are carried as read ([`Scope::read`]); a file it was shown and
+/// named is shown again, never carried as read; naming only files it was shown grows nothing.
+#[test]
+fn core_2058_grown_scope_shows_what_the_judge_named_and_carries_what_it_read() {
+    let listed = ["src/a.ts", "src/b.ts", "src/c.ts", "test/d.test.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    let shown_now = ["src/b.ts", "src/c.ts"];
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — needs src/a.ts and test/d.test.ts",
+        &listed,
+        &shown_now,
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["src/a.ts", "test/d.test.ts"]);
+    assert_eq!(g.read, vec!["src/b.ts", "src/c.ts"]);
+    assert_eq!(g.asked, 1);
+    // A shown file it names is doubt: shown again with the files it asked for, never read.
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — src/b.ts is unclear; needs src/a.ts",
+        &listed,
+        &shown_now,
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(g.read, vec!["src/c.ts"]);
+    // Naming only files it was shown, or none: no second call.
+    assert_eq!(
+        grown_scope(&scope, "UNKNOWN — src/b.ts is unclear", &listed, &shown_now),
+        None
+    );
+    assert_eq!(
+        grown_scope(&scope, "UNKNOWN — unclear", &listed, &shown_now),
+        None
+    );
+    // At most MAX_SCOPED_CALLS.
+    let mut spent = scope.clone();
+    spent.asked = MAX_SCOPED_CALLS - 1;
+    assert_eq!(
+        grown_scope(&spent, "UNKNOWN — needs src/a.ts", &listed, &shown_now),
+        None
+    );
+}
+
+/// (core#2058, MCPS-1007) The second call shows the files the last judge named first, fills the
+/// rest with the files the last call read whole, and lists a read file that does not fit as read
+/// by a judge, never as not shown (a KEPT need not rule it out). A named file bigger than any
+/// call is not a must-fit (#2067's bound): it is listed as not shown.
+#[test]
+fn core_2058_a_read_file_that_does_not_fit_is_listed_as_read_not_as_not_shown() {
+    let diff = format!(
+        "{}{}{}{}",
+        sized_file("package-lock.json", 80 * 1024),
+        sized_file("src/a.ts", 30 * 1024),
+        sized_file("src/b.ts", 10 * 1024),
+        sized_file("src/c.ts", 20 * 1024)
+    );
+    let listed = ["package-lock.json", "src/a.ts", "src/b.ts", "src/c.ts"];
+    let mut scope = scope_of(&listed, &[], &["package-lock.json", "src/a.ts"]);
+    scope.read = vec!["src/b.ts".to_string(), "src/c.ts".to_string()];
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(
+        left,
+        vec!["package-lock.json"],
+        "read files are never listed as not shown"
+    );
+    let (_, shown, lead, unshown) =
+        scoped_evidence(&diff, &listed, &scope, "n0", &|_, _| 50 * 1024).expect("call");
+    assert_eq!(shown, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(unshown, vec!["package-lock.json".to_string()]);
+    let read: Vec<&str> = lead
+        .split("READ-")
+        .nth(1)
+        .expect("a read list")
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("READ-"))
+        .collect();
+    assert_eq!(read, vec!["src/c.ts"]);
+    assert_eq!(not_shown_list(&lead), vec!["package-lock.json".to_string()]);
+    // A must-fit file (one it named, within any call) that does not fit: no call.
+    let scope = scope_of(&listed, &[], &["src/a.ts", "src/c.ts"]);
+    assert_eq!(fit_sections(&diff, &listed, &scope, 40 * 1024), None);
+}
+
+/// (core#2058, MCPS-1007) A BROKEN on the first call on the named files is the rule's answer: it
+/// is never carried as read into a second call (there is none).
+#[test]
+fn core_2058_t22_a_broken_on_the_named_files_is_never_carried() {
+    let c = t22_change();
+    let judge = NamedJudge::new(
+        |p| {
+            let k: usize = p[5..6].parse().unwrap();
+            T22_1007_PART_WORDS[k - 1].to_string()
+        },
+        |_| "BROKEN — mcp-tiny-math/src/server.ts has no SPDX header".to_string(),
+    );
+    let r = span_check(
+        &[rule(
+            "MCPS-1007",
+            "every source file starts with an SPDX header",
+        )],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert_eq!(judge.scoped_prompts().len(), 1, "no second call");
+    assert!(judge.scoped_prompts().iter().all(|p| !p.contains("READ-")));
 }
