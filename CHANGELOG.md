@@ -22,7 +22,8 @@ Two release tracks share this file, newest entry first regardless of track:
     part could decide gets one more call on the changed files the part judges named for it. That call now (1) adds the
     part's own files when a judge named only files elsewhere, (2) asks once more, at most 2 calls on named files per
     undecided rule, when the judge names changed files it was not shown, and (3) shows the named files' diff sections
-    whole while they fit, smallest first; a file that does not fit is listed as CHANGED, NOT SHOWN, and a KEPT must name
+    whole while they fit (packed in three tiers, smallest first within each: the files the last call showed, the files a
+    judge named, then the files that share a part with an undecided answer; the chosen sections keep the diff's order); a file that does not fit is listed as CHANGED, NOT SHOWN, and a KEPT must name
     it and say why the rule does not bear on it. Only paths in git's own changed list count, matched whole, so a name the
     judge writes never reaches the filesystem. Limits: a rule that needs a file the run did not change still comes back
     unchecked, naming the file (W6); a rule still naming more files after 2 scoped calls stays unchecked; a file too big
