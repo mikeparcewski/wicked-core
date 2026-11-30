@@ -7543,6 +7543,8 @@ struct T22Judge1007 {
     extra: &'static str,
     fail_read: bool,
     approval: bool,
+    /// The judge's stand-in; the rotation's seats then fail every call on the named files.
+    stand_in: Option<&'static str>,
 }
 
 impl T22Judge1007 {
@@ -7564,6 +7566,9 @@ impl RuleJudge for T22Judge1007 {
             .unwrap()
             .push((seat.to_string(), prompt.to_string()));
         if self.fail_read && prompt.contains("\nREAD-") {
+            return JudgeAnswer::SeatFailed("the seat exited".into());
+        }
+        if self.stand_in.is_some_and(|k| k != seat) && prompt.starts_with(SCOPE_NOTE) {
             return JudgeAnswer::SeatFailed("the seat exited".into());
         }
         let nonce = nonce_of(prompt);
@@ -7600,6 +7605,10 @@ impl RuleJudge for T22Judge1007 {
     fn approval_failure(&self, _seat: &str) -> Option<String> {
         self.approval
             .then(|| "the seat called the creator's provider".to_string())
+    }
+
+    fn stand_in(&self) -> Option<&str> {
+        self.stand_in
     }
 }
 
@@ -7873,7 +7882,57 @@ fn core_2058_every_unknown_line_for_a_rule_counts() {
     assert_eq!(
         p.misses.get("R"),
         Some(&Miss::Unsure(
-            "need src/b.ts; src/a.ts is undecided".to_string()
+            "need src/b.ts\nsrc/a.ts is undecided".to_string()
         ))
     );
+    // (codex r2) A path holding "; " is still named when an earlier line ends in a name it
+    // overlaps, and a shown file named so is never carried as read.
+    let path = "src/a; src/a";
+    let out = format!(
+        "BEGIN VERDICTS n1\nRULE R: UNKNOWN — need src/new.ts; xsrc/a\nRULE R: UNKNOWN — {path}\n\
+         END VERDICTS n1\n"
+    );
+    let listed = [path, "src/new.ts", "src/other.ts"];
+    let p = parse_rule_answers(&out, &["R"], "n1", &listed, None);
+    let Some(Miss::Unsure(words)) = p.misses.get("R") else {
+        panic!("{p:?}")
+    };
+    assert!(names_whole_path(words, path), "{words:?}");
+    assert!(
+        names_whole_path("need xsrc/a; src/a; src/a", path),
+        "overlapping occurrences"
+    );
+    let scope = scope_of(&listed, &[], &[]);
+    let g = grown_scope(&scope, words, &listed, &[path, "src/other.ts"]).expect("grows");
+    assert_eq!(g.read, vec!["src/other.ts"]);
+    // (codex r3) Lines with no words add none: the row still says it gave no reason.
+    let out = "BEGIN VERDICTS n1\nRULE R: UNKNOWN\nRULE R: UNKNOWN\nEND VERDICTS n1\n";
+    let p = parse_rule_answers(out, &["R"], "n1", &listed, None);
+    assert_eq!(p.misses.get("R"), Some(&Miss::Unsure(String::new())));
+}
+
+/// (core#2058 MCPS-1007, codex r2) A first call on the named files answered by the judge's
+/// stand-in (every rotation seat failed): the call carrying its reading goes to the stand-in,
+/// and the rule is kept on it.
+#[test]
+fn core_2058_t22_a_stand_in_reader_is_asked_the_carrying_call() {
+    let judge = T22Judge1007 {
+        stand_in: Some("stand"),
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+    let answered: Vec<String> = judge
+        .scoped()
+        .into_iter()
+        .filter(|(s, _)| s == "stand")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        answered.len(),
+        2,
+        "both calls on the named files went to the stand-in"
+    );
+    assert!(!read_list(&answered[1]).is_empty());
 }

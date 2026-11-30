@@ -2276,9 +2276,15 @@ pub fn parse_rule_answers(
                     (&mut *prev, &answer)
                 {
                     // (core#2058, codex r1) Every UNKNOWN line's words count: a file one names
-                    // is never carried as read because another line did not name it.
-                    w.push_str("; ");
-                    w.push_str(more);
+                    // is never carried as read because another line did not name it. One line
+                    // each (codex r2: no separator a path can hold, so no name straddles two),
+                    // and a line with no words adds none.
+                    if !more.is_empty() {
+                        if !w.is_empty() {
+                            w.push('\n');
+                        }
+                        w.push_str(more);
+                    }
                 } else if *first != status {
                     *prev = Err(Miss::Conflicting {
                         broken: *any_broken,
@@ -2444,7 +2450,9 @@ fn names_whole_path(text: &str, path: &str) -> bool {
         if before_ok && closed_after(&text[at + path.len()..]) {
             return true;
         }
-        from = at + path.len();
+        // (core#2058, codex r2) The next occurrence may overlap this one (`xsrc/a; src/a` holds
+        // `src/a; src/a` twice): step one character, never the whole path.
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -5364,7 +5372,8 @@ fn run_pool(
                         ));
                         continue;
                     }
-                    order.retain(|s| *s == r);
+                    // (codex r2) Even when it is the judge's stand-in, outside the rotation.
+                    order = vec![r];
                 }
                 let mut failures: Vec<String> = Vec::new();
                 let mut got: Option<(String, String)> = None;
