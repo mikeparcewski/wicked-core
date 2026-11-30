@@ -7197,17 +7197,27 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
     assert_eq!(left, vec!["Cargo.lock"]);
 
-    // (agy r1) An undecided part's own file too big to show: no call (the part's doubt would
-    // not be shown), though the test it needed fits.
+    // (agy r1) An undecided part's own file that fits alone but not beside the rest: no call
+    // (the part's doubt would not be shown), though the test it needed fits.
     let listed = ["src/handler.ts", "test/handler.test.ts"];
     let group: &[(&[&str], &[&str])] = &[(&["src/handler.ts"], &["test/handler.test.ts"])];
     let scope = scope_of(&listed, group, &[]);
     let diff = format!(
         "{}{}",
+        sized_file("src/handler.ts", 60 * 1024),
+        sized_file("test/handler.test.ts", 8 * 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    // (core#2058, t22) An own file bigger than the whole call (a lockfile split across parts):
+    // no call can ever show it, so the call shows the test it needed and lists it.
+    let diff = format!(
+        "{}{}",
         sized_file("src/handler.ts", 80 * 1024),
         sized_file("test/handler.test.ts", 1024)
     );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/handler.test.ts"]);
+    assert_eq!(left, vec!["src/handler.ts"]);
     // …nor when the file outside it that it named does not fit.
     let diff = format!(
         "{}{}",
@@ -7257,13 +7267,17 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["test/a.test.ts"]);
     assert_eq!(left, vec!["src/a.ts"]);
     assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
-    // …and with the target as a part's own file, no call at all.
+    // …and with the target as a part's own file (too big for any call, core#2058 t22), the
+    // decoy is still never picked for it.
     let scope = scope_of(
         &["src/a.ts", "test/a.test.ts"],
         &[(&["src/a.ts"], &["test/a.test.ts"])],
         &[],
     );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
+    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
+    assert_eq!(fit, vec!["test/a.test.ts"]);
+    assert_eq!(left, vec!["src/a.ts"]);
+    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
 
     // A named path with no section (git quoted its header): no call.
     let diff = sized_file("src/handler.ts", 1024);
