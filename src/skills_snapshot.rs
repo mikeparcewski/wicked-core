@@ -3429,7 +3429,16 @@ pub(crate) fn seat_requirement(
 /// not. The ladder logs its own step; a config error is logged here too, since the refusal it
 /// produces belongs to the launch, not to this call.
 pub(crate) fn routing_snapshot() -> Option<SkillsSnapshot> {
+    #[cfg(test)]
+    ROUTING_RESOLVES.with(|c| c.set(c.get() + 1));
     routing_root(resolve_ladder(), &mut |line| eprintln!("{line}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (crew#1950) How many times [`routing_snapshot`] resolved the ladder on this thread: a test
+    /// counts the skills-tree walks a read makes.
+    pub(crate) static ROUTING_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`routing_snapshot`] on an already-resolved ladder, with its log sink explicit.

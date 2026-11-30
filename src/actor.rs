@@ -37082,6 +37082,194 @@ mod request_changes_tests {
         );
     }
 
+    mod run_read_probe {
+        use std::cell::Cell;
+        use wicked_estate_core::*;
+
+        /// (crew#1950) Counts the reads of one run's records a read makes: the name-prefix scans of
+        /// the run (each decodes every record named under it — units, outputs, gate rows) and the
+        /// reads of its session node. Writes are refused: a gate read writes nothing.
+        pub(super) struct RunReadProbe {
+            inner: wicked_apps_core::SqliteStore,
+            prefix: String,
+            session: SymbolId,
+            pub scans: Cell<usize>,
+            pub session_reads: Cell<usize>,
+        }
+
+        impl RunReadProbe {
+            pub fn new(inner: wicked_apps_core::SqliteStore, run_id: &str) -> Self {
+                Self {
+                    inner,
+                    prefix: format!("{run_id}:"),
+                    session: wicked_apps_core::synthetic_symbol(
+                        wicked_apps_core::AGENT_SESSION,
+                        run_id,
+                    ),
+                    scans: Cell::new(0),
+                    session_reads: Cell::new(0),
+                }
+            }
+        }
+
+        macro_rules! forward {
+            ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+                $(fn $name(&self, $($arg: $ty),*) -> $ret {
+                    GraphRead::$name(&self.inner, $($arg),*)
+                })*
+            };
+        }
+        macro_rules! refuse {
+            ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+                $(fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    let _ = ($($arg,)*);
+                    panic!("a gate read writes nothing ({})", stringify!($name))
+                })*
+            };
+        }
+
+        impl GraphRead for RunReadProbe {
+            forward! {
+                capabilities() -> StoreCapabilities;
+                find_symbols(query: &SymbolQuery) -> Result<Vec<Node>>;
+                neighbors(id: &SymbolId, dir: Direction) -> Result<Vec<Edge>>;
+                traverse(start: &SymbolId, spec: &TraversalSpec) -> Result<Subgraph>;
+                all_nodes() -> Result<Vec<Node>>;
+                all_edges() -> Result<Vec<Edge>>;
+                unresolved_refs_for_name(name: &str) -> Result<Vec<UnresolvedRef>>;
+                file_digest(file: &str) -> Result<Option<String>>;
+                indexed_files() -> Result<Vec<String>>;
+                file_git_sha(file: &str) -> Result<Option<String>>;
+                repo_info() -> Result<Option<RepoInfo>>;
+                edge_history(file: &str) -> Result<Vec<HistoricalEdge>>;
+                file_content(file: &str) -> Result<Option<String>>;
+                symbol_source(node: &Node) -> Result<Option<String>>;
+                changes_since(cursor: u64) -> Result<Vec<Change>>;
+                node_semantics(symbol: &SymbolId) -> Result<Option<NodeSemantics>>;
+                find_by_requirement(requirement: &str) -> Result<Vec<Node>>;
+                annotations(symbol: &SymbolId) -> Result<Vec<Annotation>>;
+                annotations_by_type(ty: &str) -> Result<Vec<(SymbolId, Annotation)>>;
+                annotations_stale_since(cutoff: i64) -> Result<Vec<(SymbolId, Annotation)>>;
+                symbol_epoch(id: &SymbolId) -> Result<Option<u64>>;
+                edge_supports(source: &SymbolId, target: &SymbolId, kind: &EdgeKind) -> Result<Vec<EdgeSupport>>;
+                support_generation(owner: &SupportOwner) -> Result<Option<u64>>;
+                support_owners() -> Result<Vec<SupportOwnerState>>;
+                stats() -> Result<GraphStats>;
+            }
+            fn get_node(&self, id: &SymbolId) -> Result<Option<Node>> {
+                if *id == self.session {
+                    self.session_reads.set(self.session_reads.get() + 1);
+                }
+                self.inner.get_node(id)
+            }
+            fn find_symbols_by_name_prefix(
+                &self,
+                prefix: &str,
+                limit: Option<usize>,
+            ) -> Result<Vec<Node>> {
+                if prefix.eq_ignore_ascii_case(&self.prefix) {
+                    self.scans.set(self.scans.get() + 1);
+                }
+                self.inner.find_symbols_by_name_prefix(prefix, limit)
+            }
+        }
+
+        impl GraphWrite for RunReadProbe {
+            refuse! {
+                begin_batch() -> Result<()>;
+                commit_batch() -> Result<()>;
+                upsert_nodes(nodes: &[Node]) -> Result<()>;
+                upsert_edges(edges: &[Edge]) -> Result<()>;
+                upsert_unresolved_refs(refs: &[UnresolvedRef]) -> Result<()>;
+                remove_file(file: &str) -> Result<()>;
+                set_file_digest(file: &str, digest: &str) -> Result<()>;
+                set_repo_info(info: &RepoInfo) -> Result<()>;
+                set_file_content(file: &str, text: &str) -> Result<()>;
+                prune_dangling_edges() -> Result<usize>;
+                log_change(op: ChangeOp, target: &str) -> Result<()>;
+                set_node_semantics(symbol: &SymbolId, description: Option<&str>, requirement: Option<&str>, validation: Option<&ValidationClaim>) -> Result<()>;
+                annotate(symbol: &SymbolId, annotation: Annotation) -> Result<()>;
+                delete_annotations(symbol: &SymbolId, ty: Option<&str>, key: &str) -> Result<usize>;
+                replace_edge_supports(owner: &SupportOwner, generation: u64, facts: &[SupportFact]) -> Result<SupportReplacement>;
+            }
+        }
+    }
+
+    /// (crew#1950) A gate card's read of an escalation gate reads the run a fixed number of times,
+    /// never once per candidate answer or per rule row. Every read of the run's units decodes
+    /// every record named under the run (`domain::run_unit_nodes`: its units, their outputs and
+    /// its gate rows), so re-reading the run in each answer's pre-check made `GET /runs/:id/gate`
+    /// take 1.5-3.6 s on a quiet host and up to 13.7 s under load, on a 13-step run held at an
+    /// escalation gate after its review was rejected (23 rule rows). Counted on the J4 gate's own
+    /// rows, not timed.
+    #[test]
+    fn crew1950_a_gate_read_reads_the_run_a_fixed_number_of_times() {
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let run_id = format!("crew1950-{}", std::process::id());
+        seed_core1836_j4(&mut store, &run_id);
+        // The held review runs a skill, as every governed step does (run 20cee0fc's review named
+        // `wicked-garden-qe-observability-test-engineer`): a seat check then consults the skills.
+        let mut review = crate::domain::session_units(&store, &run_id).unwrap()[3].clone();
+        review.skill_ref = Some("wicked-garden-qe-observability-test-engineer".into());
+        put_node(&mut store, review.to_node()).unwrap();
+        let probe = run_read_probe::RunReadProbe::new(store, &run_id);
+        crate::skills_snapshot::ROUTING_RESOLVES.with(|c| c.set(0));
+        let listed = gate_actions::gate_actions(&probe, &run_id)
+            .unwrap()
+            .expect("a gate is open");
+        let walks = crate::skills_snapshot::ROUTING_RESOLVES.with(|c| c.get());
+        assert_eq!(listed.gate_kind, "escalation");
+        assert!(
+            action(&listed, crate::rule_check::SKIP_ACTION).is_some(),
+            "the rule rows were probed: {listed:#?}"
+        );
+        let (scans, session_reads) = (probe.scans.get(), probe.session_reads.get());
+        assert!(
+            scans <= 3 && session_reads <= 1 && walks <= 1,
+            "one gate read scanned the run's records {scans} times, read its session \
+             {session_reads} times and walked the skills tree {walks} times: the pre-checks \
+             re-read them per candidate answer"
+        );
+    }
+
+    /// (core#1836) J4's shape: the fix (creator, claude) done, the review (evaluator, codex) held by
+    /// the rule check on the J4 certification gate's own rows
+    /// (`tests/fixtures/core1836-gate-seq208-rules.json`), roster claude + codex + pi, the
+    /// distinct-evaluator contract on, its escalation gate open before unit 4.
+    fn seed_core1836_j4(store: &mut dyn GraphStore, run_id: &str) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/core1836-gate-seq208-rules.json"
+        ))
+        .unwrap();
+        let rows: Vec<crate::rule_check::RuleVerdict> =
+            serde_json::from_value(fixture["rules"].clone()).expect("the wire rows parse");
+        let reviewed: String = serde_json::from_value(fixture["reviewerOutput"].clone()).unwrap();
+        seed_bug_with_deliver(store, run_id);
+        let mut session = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        session.unit_ix = 3;
+        session.clis = vec!["claude".into(), "codex".into(), "pi".into()];
+        session.assurance = crate::assurance::RunAssurance::new(None, false);
+        put_node(store, session.to_node()).unwrap();
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        units[2].authored_by = vec!["claude".into()];
+        put_node(store, units[2].to_node()).unwrap();
+        let review = &mut units[3];
+        review.assigned_cli = Some("codex".into());
+        review.status = UnitStatus::Rejected;
+        let report = crate::rule_check::RuleCheckReport {
+            rows: rows.clone(),
+            ..Default::default()
+        };
+        let hold = report.hold().expect("the disputed rule holds");
+        review.denial_reason = Some(hold.reason.clone());
+        review.denial = Some(hold);
+        review.rule_check = Some(report);
+        put_node(store, review.to_node()).unwrap();
+        let review = review.clone();
+        persist_rejected_transcript(store, &session, &review, &reviewed);
+        open_row(store, run_id, 4, "escalation");
+    }
+
     /// (core#1836) The J4 certification gate's own rows (run edb67a40, gateEvaluated seq 208, as
     /// the engine wrote them: `tests/fixtures/core1836-gate-seq208-rules.json`): POL-2101 disputed
     /// beside RVWL-1002, a process rule's unchecked row that never holds the gate. The card said
@@ -37096,45 +37284,16 @@ mod request_changes_tests {
         let rows: Vec<crate::rule_check::RuleVerdict> =
             serde_json::from_value(fixture["rules"].clone()).expect("the wire rows parse");
         let held: Vec<String> = serde_json::from_value(fixture["denialRuleIds"].clone()).unwrap();
-        let reviewed: String = serde_json::from_value(fixture["reviewerOutput"].clone()).unwrap();
-        // J4's shape: the fix (creator, claude) done, the review (evaluator, codex) held by the
-        // rule check, roster claude + codex + pi, the distinct-evaluator contract on.
-        let seed = |store: &mut dyn GraphStore, run_id: &str| {
-            seed_bug_with_deliver(store, run_id);
-            let mut session = crate::domain::get_session(store, run_id).unwrap().unwrap();
-            session.unit_ix = 3;
-            session.clis = vec!["claude".into(), "codex".into(), "pi".into()];
-            session.assurance = crate::assurance::RunAssurance::new(None, false);
-            put_node(store, session.to_node()).unwrap();
-            let mut units = crate::domain::session_units(store, run_id).unwrap();
-            units[2].authored_by = vec!["claude".into()];
-            put_node(store, units[2].to_node()).unwrap();
-            let review = &mut units[3];
-            review.assigned_cli = Some("codex".into());
-            review.status = UnitStatus::Rejected;
-            let report = crate::rule_check::RuleCheckReport {
-                rows: rows.clone(),
-                ..Default::default()
-            };
-            let hold = report.hold().expect("the disputed rule holds");
-            review.denial_reason = Some(hold.reason.clone());
-            review.denial = Some(hold);
-            review.rule_check = Some(report);
-            put_node(store, review.to_node()).unwrap();
-            let review = review.clone();
-            persist_rejected_transcript(store, &session, &review, &reviewed);
-            open_row(store, run_id, 4, "escalation");
-        };
         let mut store = open_store(Some(":memory:")).unwrap();
         let run_id = format!("core1836-{}", std::process::id());
-        seed(&mut store, &run_id);
+        seed_core1836_j4(&mut store, &run_id);
         let unit = crate::domain::session_units(&store, &run_id).unwrap()[3].clone();
         let denial = unit.denial.as_ref().unwrap();
         assert_eq!(denial.rule_ids, held, "the hold is the payload's");
         assert!(denial
             .reason
             .starts_with("1 steering rule(s) need you: POL-2101 DISPUTED"));
-        let listed = listed_is_accepted("rules-core1836-j4", &seed);
+        let listed = listed_is_accepted("rules-core1836-j4", &seed_core1836_j4);
         assert_eq!(
             action(&listed, crate::rule_check::SKIP_ACTION)
                 .unwrap()
