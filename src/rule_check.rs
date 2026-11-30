@@ -1636,13 +1636,18 @@ struct Scope {
     /// [`Scope::focus`]. A judge that saw a break answers BROKEN, so an UNKNOWN naming none of
     /// them found none in them (coord ruling 2026-11-30).
     read: Vec<String>,
+    /// (core#2058 MCPS-1007, codex r1) The seat that read [`Scope::read`]: the call is asked of
+    /// it alone.
+    reader: Option<String>,
 }
 
 /// (core#2058) What one undecided part needs a call on the named files to show: one of `mine`
 /// (the files of its own it was unsure about: the ones it named, or all it holds when it named
 /// only files elsewhere) and one of `needed` (the files outside it that it named). (t22) When
 /// every file in `mine` is bigger than any call ([`EVIDENCE_CAP`]), only one of `needed` is
-/// shown and `mine` is listed as not shown, where a KEPT must name each (core#1791).
+/// shown and `mine` is listed as not shown, where a KEPT must name each (core#1791). (MCPS-1007)
+/// On a second call, a file the last call showed whole and its judge did not name ([`Scope::read`])
+/// counts as shown for either side: a judge on this rule saw it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Group {
     mine: Vec<String>,
@@ -1741,6 +1746,7 @@ fn part_scope(
         groups,
         focus: Vec::new(),
         read: Vec::new(),
+        reader: None,
     })
 }
 
@@ -1776,11 +1782,10 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
         .map(String::as_str)
         .chain(named.iter().copied())
         .collect();
-    let read: BTreeSet<&str> = scope
-        .read
+    // Only what the last call showed whole (pi r1: never an older call's reading).
+    let read: BTreeSet<&str> = shown_now
         .iter()
-        .map(String::as_str)
-        .chain(shown_now.iter().copied())
+        .copied()
         .filter(|f| !named.contains(f))
         .collect();
     Some(Scope {
@@ -1791,6 +1796,7 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
         groups: scope.groups.clone(),
         focus: named.into_iter().map(str::to_string).collect(),
         read: read.into_iter().map(str::to_string).collect(),
+        reader: None,
     })
 }
 
@@ -1798,16 +1804,17 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
 /// rename's two paths name one section, codex r1) and each picked by its EXACT header (codex r2:
 /// `a/<n> b/<other>` or `a/<other> b/<n>` with the other side a changed path in git's own list,
 /// [`header_partner`]; a header that is not one plain pair is never picked, so a decoy named
-/// `x b/<n>` cannot stand in for `<n>`). Packed into `cap` bytes in three tiers, smallest first
+/// `x b/<n>` cannot stand in for `<n>`). Packed into `cap` bytes in four tiers, smallest first
 /// within each (agy r2: a big lockfile never pushes out a source and its test): on a grown call,
 /// the files its last judge named ([`Scope::focus`]), which must ALL fit (codex r2), then the
-/// files the last call read whole ([`Scope::read`]); the files a judge named; the files shown
-/// only as an undecided part's mates. A file read whole that does not fit is not returned: it
+/// files the last call read whole ([`Scope::read`]); the other files a judge named; the files
+/// shown only as an undecided part's mates. A file read whole that does not fit is not returned: it
 /// is listed as read, never as not shown. Shown in the diff's order. A named file whose
 /// section does not fit is returned to be listed as not shown. `None`, and no call is made on
-/// the named files, when a named file has no single exact section, when the last call's files
-/// do not all fit, or when what fits (or was read whole) leaves an undecided part without one of its own files or
-/// without one of the files outside it that it named (`scope.groups`). (core#2058, t22) A part
+/// the named files, when a named file has no single exact section, when the files the last judge
+/// named ([`Scope::focus`]) do not all fit, or when what fits (or the last call read whole, which
+/// a judge on this rule saw) leaves an undecided part without one of its own files or without one
+/// of the files outside it that it named (`scope.groups`). (core#2058, t22) A part
 /// whose own files are all bigger than [`EVIDENCE_CAP`] (no call can show them; bigger than
 /// this call's `cap` alone is not enough) needs only one of the files outside it shown.
 fn fit_sections<'a>(
@@ -1877,6 +1884,7 @@ fn fit_sections<'a>(
         .iter()
         .flat_map(|k| sections[*k].1.iter().copied())
         .collect();
+    // A file the last call showed whole that its judge did not name (`Scope::read`): seen.
     let read = |f: &str| scope.read.iter().any(|r| r == f);
     let shows = |list: &[String]| list.iter().any(|x| fit.contains(x.as_str()) || read(x));
     // (core#2058, t22) A section bigger than EVIDENCE_CAP, the most any call shows (`cap` is
@@ -2264,6 +2272,13 @@ pub fn parse_rule_answers(
                 // differs voids it, and so does a same-status line that does not count.
                 if let Err(Miss::Conflicting { broken: b }) = prev {
                     *b = *any_broken;
+                } else if let (Err(Miss::Unsure(w)), Err(Miss::Unsure(more))) =
+                    (&mut *prev, &answer)
+                {
+                    // (core#2058, codex r1) Every UNKNOWN line's words count: a file one names
+                    // is never carried as read because another line did not name it.
+                    w.push_str("; ");
+                    w.push_str(more);
                 } else if *first != status {
                     *prev = Err(Miss::Conflicting {
                         broken: *any_broken,
@@ -5334,6 +5349,23 @@ fn run_pool(
                     let seat = order.remove(at);
                     order.push(seat);
                 }
+                // (core#2058 MCPS-1007, codex r1) A call carrying files as read by a judge goes to
+                // that judge alone (never another seat or the stand-in), so the verdict is one
+                // judge's, and the row's judge is every seat that read its evidence.
+                let reader = retry
+                    .as_ref()
+                    .and_then(|r| r.scope.as_ref())
+                    .and_then(|s| s.reader.as_ref());
+                if let Some(r) = reader {
+                    if pool.dead.lock().unwrap().contains(r) {
+                        unanswered(format!(
+                            "the judge ({r}) that read the files carried as read could not be asked \
+                             again"
+                        ));
+                        continue;
+                    }
+                    order.retain(|s| *s == r);
+                }
                 let mut failures: Vec<String> = Vec::new();
                 let mut got: Option<(String, String)> = None;
                 // (core#1949) The judge's stand-in comes after the rotation, and only once every
@@ -5342,7 +5374,11 @@ fn run_pool(
                     let dead = pool.dead.lock().unwrap();
                     input.seats.iter().all(|s| dead.contains(s))
                 };
-                let fallback = std::iter::once_with(|| stand_in.as_ref().filter(|_| lost()));
+                let fallback = std::iter::once_with(|| {
+                    stand_in
+                        .as_ref()
+                        .filter(|_| reader.is_none() && lost())
+                });
                 for seat in order.into_iter().chain(fallback.flatten()) {
                     if pool.dead.lock().unwrap().contains(seat) {
                         continue;
@@ -5799,24 +5835,34 @@ fn run_pool(
                                 }
                                 // (agy r1) Only when that call would show a file this one
                                 // did not: never a call that repeats this one.
+                                // (MCPS-1007, codex r1) Never from a seat whose answers do not
+                                // count (its reading would be carried), and the next call goes
+                                // to the seat that read the files it carries ([`Scope::reader`]).
                                 (
                                     Some(Retry {
                                         scope: Some(scope), ..
                                     }),
                                     Some((_, shown_now, _, _)),
                                     Miss::Unsure(words),
-                                ) => grown_scope(scope, words, &paths, shown_now).filter(|g| {
-                                    scoped_evidence(
-                                        &input.change.diff,
-                                        &paths,
-                                        g,
-                                        &nonce,
-                                        &cap_beside,
-                                    )
-                                    .is_some_and(
-                                        |(_, fit, _, _)| fit.iter().any(|f| !shown_now.contains(f)),
-                                    )
-                                }),
+                                ) if approval_failure.is_none() => {
+                                    grown_scope(scope, words, &paths, shown_now)
+                                        .filter(|g| {
+                                            scoped_evidence(
+                                                &input.change.diff,
+                                                &paths,
+                                                g,
+                                                &nonce,
+                                                &cap_beside,
+                                            )
+                                            .is_some_and(|(_, fit, _, _)| {
+                                                fit.iter().any(|f| !shown_now.contains(f))
+                                            })
+                                        })
+                                        .map(|mut g| {
+                                            g.reader = (!g.read.is_empty()).then(|| seat.clone());
+                                            g
+                                        })
+                                }
                                 _ => None,
                             };
                             l.insert(

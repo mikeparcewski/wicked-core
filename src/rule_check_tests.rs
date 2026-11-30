@@ -7117,6 +7117,7 @@ fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], focus: &[&str]) -> Sc
         mates: Vec::new(),
         focus: owned(focus),
         read: Vec::new(),
+        reader: None,
     }
 }
 
@@ -7533,39 +7534,111 @@ const T22_1007_LEFT: [&str; 4] = [
 
 /// The judge of MCPS-1007 on the t22 change: [`T22_1007_PART_WORDS`] on each part; on the named
 /// files, KEPT once it is shown the four files the first call left out (naming each file listed
-/// as not shown, core#1791), else the run's own words. Every prompt is recorded.
+/// as not shown, core#1791), else the run's own words (and `extra`, a second UNKNOWN line, when
+/// set). `fail_read` fails the seat asked a call that carries files as read; `approval` makes
+/// every seat's answers not count. Every prompt is recorded with its seat.
+#[derive(Default)]
 struct T22Judge1007 {
-    seen: Mutex<Vec<String>>,
+    seen: Mutex<Vec<(String, String)>>,
+    extra: &'static str,
+    fail_read: bool,
+    approval: bool,
+}
+
+impl T22Judge1007 {
+    fn scoped(&self) -> Vec<(String, String)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.starts_with(SCOPE_NOTE))
+            .cloned()
+            .collect()
+    }
 }
 
 impl RuleJudge for T22Judge1007 {
-    fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
-        self.seen.lock().unwrap().push(prompt.to_string());
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((seat.to_string(), prompt.to_string()));
+        if self.fail_read && prompt.contains("\nREAD-") {
+            return JudgeAnswer::SeatFailed("the seat exited".into());
+        }
         let nonce = nonce_of(prompt);
         let part = prompt
             .strip_prefix("PART ")
             .and_then(|r| r.split(' ').next())
             .and_then(|k| k.parse::<usize>().ok());
-        let line = match part {
-            Some(k) => T22_1007_PART_WORDS[k - 1].to_string(),
+        let mut lines = match part {
+            Some(k) => vec![T22_1007_PART_WORDS[k - 1].to_string()],
             None if T22_1007_LEFT
                 .iter()
                 .all(|f| prompt.contains(&format!("diff --git a/{f} b/{f}"))) =>
             {
-                format!(
+                vec![format!(
                     "KEPT — mcp-tiny-math/src/http-api.ts and the other files shown start with an \
                      SPDX header{}",
                     ruled_out(prompt)
-                )
+                )]
             }
-            None => format!("UNKNOWN — {T22_1007_SCOPED_WORDS}"),
+            None => vec![format!("UNKNOWN — {T22_1007_SCOPED_WORDS}")],
         };
+        if part.is_none() && !self.extra.is_empty() && lines[0].starts_with("UNKNOWN") {
+            lines.push(format!("UNKNOWN — {}", self.extra));
+        }
         let mut out = format!("BEGIN VERDICTS {nonce}\n");
         for id in asked_ids(prompt) {
-            out.push_str(&format!("RULE {id}: {line}\n"));
+            for line in &lines {
+                out.push_str(&format!("RULE {id}: {line}\n"));
+            }
         }
         JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
     }
+
+    fn approval_failure(&self, _seat: &str) -> Option<String> {
+        self.approval
+            .then(|| "the seat called the creator's provider".to_string())
+    }
+}
+
+/// [`T22Judge1007`]'s MCPS-1007 check on [`t22_change`].
+fn t22_check_1007(judge: &T22Judge1007) -> RuleCheckReport {
+    span_check(
+        &[rule(
+            "MCPS-1007",
+            "Every source file starts with an SPDX license header and the server ships a \
+             LICENSE; no telemetry or log leaves the process unless the operator sets an OTLP \
+             endpoint, no vendor SDK or third-party sink is wired by default, and a NOTICE names \
+             the upstream API's terms when its document declares a license.",
+        )],
+        &t22_change(),
+        judge,
+    )
+}
+
+/// The files a call on the named files lists as read by a judge.
+fn read_list(prompt: &str) -> Vec<String> {
+    match prompt.split("\nREAD-").nth(1) {
+        Some(list) => list
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("READ-"))
+            .map(str::to_string)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The changed files whose whole section a prompt shows.
+fn shown_files(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|l| l.strip_prefix("diff --git a/"))
+        .filter_map(|l| l.rsplit(" b/").next())
+        .map(str::to_string)
+        .collect()
 }
 
 /// (core#2058, t22 cert row 2, MCPS-1007) The rule needs every changed source file: 112.9 KB of
@@ -7579,38 +7652,43 @@ impl RuleJudge for T22Judge1007 {
 /// rule came back unchecked, as in the run.
 #[test]
 fn core_2058_t22_the_named_files_a_full_first_call_left_out_are_shown_next() {
-    let c = t22_change();
-    let judge = T22Judge1007 {
-        seen: Mutex::new(Vec::new()),
-    };
-    let r = span_check(
-        &[rule(
-            "MCPS-1007",
-            "Every source file starts with an SPDX license header and the server ships a \
-             LICENSE; no telemetry or log leaves the process unless the operator sets an OTLP \
-             endpoint, no vendor SDK or third-party sink is wired by default, and a NOTICE names \
-             the upstream API's terms when its document declares a license.",
-        )],
-        &c,
-        &judge,
-    );
+    let judge = T22Judge1007::default();
+    let r = t22_check_1007(&judge);
     let got = row(&r, "MCPS-1007");
     assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
-    let seen = judge.seen.lock().unwrap();
-    let scoped: Vec<&String> = seen.iter().filter(|p| p.starts_with(SCOPE_NOTE)).collect();
+    let scoped = judge.scoped();
     assert_eq!(scoped.len(), 2, "the named files, then the four left out");
+    let (first, second) = (&scoped[0].1, &scoped[1].1);
     let header = |f: &str| format!("diff --git a/{f} b/{f}");
     for f in T22_1007_LEFT {
         assert!(
-            !scoped[0].contains(&header(f)),
+            !first.contains(&header(f)),
             "{f} left out of the first call"
         );
-        assert!(scoped[1].contains(&header(f)), "{f} shown in the second");
+        assert!(second.contains(&header(f)), "{f} shown in the second");
     }
-    // A file the first call showed whole is not a file the second must rule out.
-    assert!(scoped[0].contains(&header("mcp-tiny-math/src/server.ts")));
-    assert!(!not_shown_list(scoped[1]).contains(&"mcp-tiny-math/src/server.ts".to_string()));
-    assert!(scoped.iter().all(|p| !p.contains(DIFF_CUT_MARK)));
+    // (codex r1) Read = what the first call showed whole, less what its judge named and what the
+    // second call shows again; none of it is listed as not shown.
+    let (shown1, shown2) = (shown_files(first), shown_files(second));
+    let want: Vec<String> = shown1
+        .iter()
+        .filter(|f| !f.ends_with("/package.json") && !shown2.contains(f))
+        .cloned()
+        .collect();
+    assert!(!want.is_empty());
+    assert_eq!(read_list(second), want);
+    assert!(want.iter().all(|f| !not_shown_list(second).contains(f)));
+    assert!(read_list(first).is_empty());
+    // (codex r1) One judge read it all: the second call went to the seat that answered the first.
+    assert_eq!(scoped[0].0, scoped[1].0);
+    // (pi r1) The lockfile it also named is bigger than any call, so it is listed, not a must-fit.
+    let lock = "diff --git a/mcp-tiny-math/package-lock.json b/mcp-tiny-math/package-lock.json";
+    assert!(T22_FILES
+        .iter()
+        .any(|(n, _, _, bytes)| *n == "package-lock.json" && *bytes > EVIDENCE_CAP));
+    assert!(!second.contains(lock));
+    assert!(not_shown_list(second).contains(&"mcp-tiny-math/package-lock.json".to_string()));
+    assert!(scoped.iter().all(|(_, p)| !p.contains(DIFF_CUT_MARK)));
 }
 
 /// (core#2058, MCPS-1007, coord ruling 2026-11-30) The scope of the second call on the named
@@ -7726,4 +7804,76 @@ fn core_2058_t22_a_broken_on_the_named_files_is_never_carried() {
     assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
     assert_eq!(judge.scoped_prompts().len(), 1, "no second call");
     assert!(judge.scoped_prompts().iter().all(|p| !p.contains("READ-")));
+}
+
+/// (core#2058 MCPS-1007, codex r1) A second UNKNOWN line naming a file the first call showed: the
+/// file is shown again in the second call, never carried as read (every UNKNOWN line's words
+/// count; the parser kept only the first line's).
+#[test]
+fn core_2058_t22_a_shown_file_any_unknown_line_names_is_never_read() {
+    let judge = T22Judge1007 {
+        extra: "mcp-tiny-math/src/server.ts is still undecided",
+        ..Default::default()
+    };
+    let _ = t22_check_1007(&judge);
+    let scoped = judge.scoped();
+    assert_eq!(scoped.len(), 2);
+    let server = "mcp-tiny-math/src/server.ts";
+    assert!(shown_files(&scoped[0].1).contains(&server.to_string()));
+    assert!(
+        shown_files(&scoped[1].1).contains(&server.to_string()),
+        "shown again"
+    );
+    assert!(!read_list(&scoped[1].1).contains(&server.to_string()));
+}
+
+/// (core#2058 MCPS-1007, codex r1) A seat whose answers do not count never has its reading
+/// carried: no second call is made, and the rule holds unchecked.
+#[test]
+fn core_2058_t22_a_seat_whose_answers_do_not_count_carries_nothing() {
+    let judge = T22Judge1007 {
+        approval: true,
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
+    assert_eq!(judge.scoped().len(), 1, "no second call");
+}
+
+/// (core#2058 MCPS-1007, codex r1) A call carrying files as read goes to the judge that read
+/// them alone: when that seat fails, no other seat (nor the stand-in) is asked it, and the rule
+/// holds unchecked.
+#[test]
+fn core_2058_t22_a_carried_reading_is_asked_of_its_reader_alone() {
+    let judge = T22Judge1007 {
+        fail_read: true,
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
+    let scoped = judge.scoped();
+    let reads: Vec<&String> = scoped
+        .iter()
+        .filter(|(_, p)| p.contains("\nREAD-"))
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(
+        reads,
+        vec![&scoped[0].0],
+        "only the reader was asked the carrying call"
+    );
+}
+
+/// (core#2058, codex r1) Every UNKNOWN line for a rule counts: their words are joined.
+#[test]
+fn core_2058_every_unknown_line_for_a_rule_counts() {
+    let out = "BEGIN VERDICTS n1\nRULE R: UNKNOWN — need src/b.ts\nRULE R: UNKNOWN — src/a.ts is \
+               undecided\nEND VERDICTS n1\n";
+    let p = parse_rule_answers(out, &["R"], "n1", &["src/a.ts", "src/b.ts"], None);
+    assert_eq!(
+        p.misses.get("R"),
+        Some(&Miss::Unsure(
+            "need src/b.ts; src/a.ts is undecided".to_string()
+        ))
+    );
 }
