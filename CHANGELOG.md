@@ -14,6 +14,21 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.1** — 2026-11-30 — patch release on the train-22 cut fd3a714f, carrying 1 PR since 0.18.0: #2059 (#2060, the
+  AGENTS.md instruction file, is docs only). Patch, not minor: the fix is inside the engine's rule check, and the binding's
+  TypeScript surface does not change. The entry below was written from the PR's description.
+
+  - **The rule judge is shown the changed files it names** (core#2058, #2059). When a change is judged in parts, a rule no
+    part could decide gets one more call on the changed files the part judges named for it. That call now (1) adds the
+    part's own files when a judge named only files elsewhere, (2) asks once more, at most 2 calls on named files per
+    undecided rule, when the judge names changed files it was not shown, and (3) shows the named files' diff sections
+    whole while they fit (packed in three tiers, smallest first within each: the files the last call showed, the files a
+    judge named, then the files that share a part with an undecided answer; the chosen sections keep the diff's order); a file that does not fit is listed as CHANGED, NOT SHOWN, and a KEPT must name
+    it and say why the rule does not bear on it. Only paths in git's own changed list count, matched whole, so a name the
+    judge writes never reaches the filesystem. Limits: a rule that needs a file the run did not change still comes back
+    unchecked, naming the file (W6); a rule still naming more files after 2 scoped calls stays unchecked; a file too big
+    for any call alone is listed and never shown.
+
 - **core-ts 0.18.0** — 2026-11-29 — minor release on the train-20 cut 270fe481, carrying 6 PRs since 0.17.0: #2048, #2046, #2049, #2052, #2050, #2054.
   Minor, not patch: `runEvents` can now reject and its history can hold `eventLogGap` entries (#2052),
   `unitReassigned` gains `supersededAttempt` and a new `supersededWorkerExited` frame (#2054), and
