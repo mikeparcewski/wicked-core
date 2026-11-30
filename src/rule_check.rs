@@ -1612,7 +1612,9 @@ struct Scope {
 
 /// (core#2058) What one undecided part needs a call on the named files to show: one of `mine`
 /// (the files of its own it was unsure about: the ones it named, or all it holds when it named
-/// only files elsewhere) and one of `needed` (the files outside it that it named).
+/// only files elsewhere) and one of `needed` (the files outside it that it named). (t22) When
+/// every file in `mine` is bigger than any call ([`EVIDENCE_CAP`]), only one of `needed` is
+/// shown and `mine` is listed as not shown, where a KEPT must name each (core#1791).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Group {
     mine: Vec<String>,
@@ -1768,9 +1770,9 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
 /// section does not fit is returned to be listed as not shown. `None`, and no call is made on
 /// the named files, when a named file has no single exact section, when the last call's files
 /// do not all fit, or when what fits leaves an undecided part without one of its own files or
-/// without one of the files outside it that it named (`scope.groups`). (core#2058, t22) Own
-/// files whose section is bigger than `cap` can never be shown, so a part whose own files are
-/// all such needs only one of the files outside it shown.
+/// without one of the files outside it that it named (`scope.groups`). (core#2058, t22) A part
+/// whose own files are all bigger than [`EVIDENCE_CAP`] (no call can show them; bigger than
+/// this call's `cap` alone is not enough) needs only one of the files outside it shown.
 fn fit_sections<'a>(
     diff: &str,
     paths: &[&str],
@@ -1836,14 +1838,15 @@ fn fit_sections<'a>(
         .flat_map(|k| sections[*k].1.iter().copied())
         .collect();
     let shows = |list: &[String]| fit.iter().any(|f| list.iter().any(|x| x == f));
-    // (core#2058, t22) A section bigger than this whole call: no call can show it. A part whose
-    // own files are all such (a lockfile split across parts) needs only a file it named elsewhere
-    // shown; its own stay listed as not shown, where a KEPT must rule each out (core#1791).
+    // (core#2058, t22) A section bigger than EVIDENCE_CAP, the most any call shows (`cap` is
+    // never more, and is less beside a long file list, codex r1): no call can show it. A part
+    // whose own files are all such (a lockfile split across parts) needs only a file it named
+    // elsewhere shown; its own stay listed as not shown, where a KEPT must name each (core#1791).
     let unshowable = |list: &[String]| {
         list.iter().all(|f| {
             sections
                 .iter()
-                .any(|(text, these)| text.len() > cap && these.contains(&f.as_str()))
+                .any(|(text, these)| text.len() > EVIDENCE_CAP && these.contains(&f.as_str()))
         })
     };
     if fit.is_empty()

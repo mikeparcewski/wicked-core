@@ -7218,6 +7218,14 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     let (_, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
     assert_eq!(fit, vec!["test/handler.test.ts"]);
     assert_eq!(left, vec!["src/handler.ts"]);
+    // (codex r1) …but bigger than a smaller call's `cap` only (a long file list) is not that:
+    // a 60 KiB own file could fit a call alone, so a 50 KiB call is not made.
+    let diff = format!(
+        "{}{}",
+        sized_file("src/handler.ts", 60 * 1024),
+        sized_file("test/handler.test.ts", 1024)
+    );
+    assert_eq!(fit_sections(&diff, &listed, &scope, 50 * 1024), None);
     // …nor when the file outside it that it named does not fit.
     let diff = format!(
         "{}{}",
@@ -7467,6 +7475,16 @@ fn core_2058_t22_a_lockfile_part_unsure_still_gets_the_named_files_call() {
         assert!(got.reason.contains("package-lock.json"), "{}", got.reason);
     }
     let seen = judge.seen.lock().unwrap();
+    // (pi r1) The check's own split is the one asserted above: 7 parts, part 2 the lockfile alone.
+    let part2: Vec<&String> = seen
+        .iter()
+        .filter(|p| p.starts_with("PART 2 OF 7 "))
+        .collect();
+    assert!(!part2.is_empty() && seen.iter().all(|p| !p.starts_with("PART 8 ")));
+    for p in part2 {
+        assert_eq!(p.matches("\ndiff --git ").count(), 1, "{:.200}", p);
+        assert!(p.contains(&format!("\n{lock}")));
+    }
     let scoped: Vec<&String> = seen.iter().filter(|p| p.starts_with(SCOPE_NOTE)).collect();
     assert!(!scoped.is_empty());
     for p in scoped {
