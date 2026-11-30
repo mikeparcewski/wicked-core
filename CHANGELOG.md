@@ -14,6 +14,21 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.2** — 2026-11-30 — patch release on the train-23 cut d1ec77a1, carrying 1 PR since 0.18.1: #2063 (#2064 is
+  the 0.18.1 lockfile re-stamp). Patch, not minor: the change is inside the engine's gate read, and the binding's
+  TypeScript surface (`index.d.ts`) does not change. The entry below was written from the PR's description.
+
+  - **A gate read reads the run and the skills once** (crew#1950, #2063). One `gateActions` read probes every candidate
+    answer through the decision path's pre-checks, and each probe re-read the run's records, its session and the whole
+    skills tree; on a run parked at an escalation gate that took seconds under endpoint load. `refuse_before_resolving`,
+    `floor_fix_route_for`, `rules_recheck_request` and `rejudge_request` now take the session and units their caller
+    already read, and `skills_snapshot::routing_resolved_once` resolves the skills ladder once per read (a thread-local
+    scope; nothing is cached past the read, nested scopes share the outer one, and the scope closes on unwind). On a copy
+    of a real escalation gate's records (debug build, with stand-in references and output records) one read went from 70
+    scans of the run, 26 session reads and 6 skills walks (917 ms) to 3, 1 and 1 (66 ms). The action list is unchanged.
+    Limit: on a `judge_unavailable` gate with an eligible judge, `rejudge_basis` still re-reads the run once (one fixed
+    extra read, W6).
+
 - **core-ts 0.18.1** — 2026-11-30 — patch release on the train-22 cut fd3a714f, carrying 1 PR since 0.18.0: #2059 (#2060, the
   AGENTS.md instruction file, is docs only). Patch, not minor: the fix is inside the engine's rule check, and the binding's
   TypeScript surface does not change. The entry below was written from the PR's description.
