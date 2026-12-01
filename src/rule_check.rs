@@ -1396,8 +1396,8 @@ fn prompt_was_cut(text: &str, nonce: &str) -> bool {
 /// to [`JUDGE_PROMPT_MAX`] instead.
 pub const PROMPT_BUDGET: usize = 112 * 1024;
 /// (core#2058) The longest prompt a rule-check judge call is sent: the whole change beside its
-/// rules. A longer one (a long changed-file list or instructions beside a full batch) is not sent:
-/// its rules are asked again alone, and a rule still too long alone is unchecked, saying so.
+/// rules. The batches are sized to stay within it ([`batches_for`]); a prompt still longer (one
+/// rule too long alone) is not sent, and its rule is unchecked, saying so.
 const JUDGE_PROMPT_MAX: usize = EVIDENCE_CAP + PROMPT_BUDGET;
 /// The prompt's own words, the floor line and the answer frame.
 const PROMPT_OVERHEAD: usize = 6 * 1024;
@@ -1406,7 +1406,8 @@ const PROMPT_OVERHEAD: usize = 6 * 1024;
 /// [`EVIDENCE_CAP`].
 const MIN_EVIDENCE: usize = 16 * 1024;
 
-/// (core#1746) A prompt as a seat can receive it: one process argument, which cannot hold a NUL. A
+/// (core#1746) A prompt as a seat can receive it: on an argv-only seat one process argument, which
+/// cannot hold a NUL (core#2058: claude, codex and pi read it on stdin). A
 /// binary file in the change (diffed `--text`) carries NULs; an argument holding one reaches the
 /// container floor's seat as the literal `<string-with-nul>` (std's `Command` placeholder, read back
 /// by `k8s::seat::finalize`), and a host spawn refuses it. Each NUL becomes U+001A SUB, ASCII's
@@ -1425,9 +1426,12 @@ fn seat_text(text: String) -> String {
 pub const CLAIM_SEP: &str = " ‖ ";
 
 /// Split `ids` into batches of at most `size` rules whose texts fit [`PROMPT_BUDGET`] beside
-/// [`PROMPT_OVERHEAD`] and [`MIN_EVIDENCE`]. A rule too long for that is a batch alone.
-fn batches_for(texts: &[usize], size: usize) -> Vec<Vec<usize>> {
-    let room = PROMPT_BUDGET - PROMPT_OVERHEAD - MIN_EVIDENCE;
+/// [`PROMPT_OVERHEAD`], [`MIN_EVIDENCE`] and the person's `instructions`, so that a batch's prompt
+/// beside a diff of at most [`EVIDENCE_CAP`] stays within [`JUDGE_PROMPT_MAX`] (core#2058). A rule
+/// too long for that is a batch alone.
+fn batches_for(texts: &[usize], size: usize, instructions: Option<&str>) -> Vec<Vec<usize>> {
+    let room = (PROMPT_BUDGET - PROMPT_OVERHEAD - MIN_EVIDENCE)
+        .saturating_sub(instructions.map_or(0, str::len));
     let mut out: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut bytes = 0usize;
@@ -2135,8 +2139,9 @@ pub fn stub_rule_verdicts(prompt: &str) -> Option<String> {
 }
 
 /// The judge prompt for one batch: the rules whole, the evidence fenced as data, the answers
-/// framed by `nonce`. A diff over [`EVIDENCE_CAP`] is cut (a delivery check; a review check never
-/// sends one).
+/// framed by `nonce`. A review diff is never cut (one over [`EVIDENCE_CAP`] is sent to no judge); a
+/// delivery text is cut to [`EVIDENCE_CAP`], or less where the rest of the prompt leaves less room
+/// in [`JUDGE_PROMPT_MAX`].
 #[cfg(test)]
 pub fn prompt(
     batch: &[(&ConformanceRule, &str)],
@@ -4196,7 +4201,11 @@ fn judge_rows(
             .filter(|i| pending[*i].subject == s)
             .collect()
     };
-    let change = of(EvidenceSubject::Change);
+    // (core#2058) A change in review over EVIDENCE_CAP goes to no judge, in any round: its rules
+    // are unchecked, saying its size and the cap.
+    let over = input.stage == CheckStage::Review && input.change.diff.len() > EVIDENCE_CAP;
+    let (barred, change): (Vec<usize>, Vec<usize>) =
+        of(EvidenceSubject::Change).into_iter().partition(|_| over);
     let others: Vec<Vec<usize>> = [EvidenceSubject::Process, EvidenceSubject::Record]
         .into_iter()
         .map(of)
@@ -4207,7 +4216,7 @@ fn judge_rows(
         .iter()
         .map(|i| rule_text(pending[*i].rule).len() + pending[*i].note.len())
         .collect();
-    let mut batches: Vec<Vec<usize>> = batches_for(&texts, size.max(1))
+    let mut batches: Vec<Vec<usize>> = batches_for(&texts, size.max(1), input.instructions)
         .into_iter()
         .map(|b| b.into_iter().map(|j| change[j]).collect())
         .collect();
@@ -4229,6 +4238,16 @@ fn judge_rows(
         pool,
     );
     let (mut answered, mut why) = (round.answered, round.why);
+    for i in &barred {
+        why.insert(
+            *i,
+            format!(
+                "the change is {} bytes, more than the {EVIDENCE_CAP} bytes one judge call holds, \
+                 so no judge read it",
+                input.change.diff.len()
+            ),
+        );
+    }
     // (F20, F22) Each rule left unanswered is asked alone, on a seat other than the one whose answer
     // did not count (or that ran out of time) when another is live. A miss that carried a BROKEN
     // is not asked again: no other seat may answer it away (deny-dominates). (core#1958) Nor is a
@@ -4239,7 +4258,7 @@ fn judge_rows(
         input.stage == CheckStage::Review && pending[i].subject == EvidenceSubject::Process
     };
     let unasked: Vec<usize> = (0..pending.len())
-        .filter(|i| !answered.contains_key(i))
+        .filter(|i| !answered.contains_key(i) && !barred.contains(i))
         .filter(|i| !round.left.get(i).is_some_and(|l| l.holds))
         .collect();
     let missing: Vec<Batch> = unasked
@@ -4291,7 +4310,9 @@ fn judge_rows(
     };
     // (core#1958) A process rule at review is not asked again alone here either: it never blocks.
     let last: Vec<Batch> = (0..pending.len())
-        .filter(|i| !answered.contains_key(i) && !held.contains(i) && !reported(*i))
+        .filter(|i| {
+            !answered.contains_key(i) && !held.contains(i) && !reported(*i) && !barred.contains(i)
+        })
         .map(|i| (vec![i], None))
         .collect();
     if stand_in.is_some() && !last.is_empty() && !pool.stopped() && lost_all() {
@@ -4589,20 +4610,8 @@ fn run_pool(
                 // The records a record call cut (a cut record proves presence, never absence).
                 let mut cut_records: Vec<usize> = Vec::new();
                 // (core#2058) A change on review is judged WHOLE: each batch is one call showing
-                // every changed line, with no parts and no call on a subset of its files. A change
-                // bigger than one call holds ([`EVIDENCE_CAP`]) is not sent at all: its rules stay
-                // unchecked, saying its size and the limit.
-                if subject == EvidenceSubject::Change
-                    && input.stage == CheckStage::Review
-                    && input.change.diff.len() > EVIDENCE_CAP
-                {
-                    unanswered(format!(
-                        "the change is {} bytes, more than the {EVIDENCE_CAP} bytes one judge call \
-                         holds, so no judge read it",
-                        input.change.diff.len()
-                    ));
-                    continue;
-                }
+                // every changed line, with no parts and no call on a subset of its files (one
+                // bigger than one call holds is barred in `judge_rows`).
                 // Every prompt a seat is handed passes `seat_text` (core#1746).
                 let text = seat_text(match subject {
                     EvidenceSubject::Change => prompt_for(
@@ -4718,8 +4727,8 @@ fn run_pool(
                             if subject == EvidenceSubject::Change {
                                 ids.iter()
                                     .filter_map(|id| {
-                                        // Undecided, or waived where the council is not shown
-                                        // (codex r4): no claims, the dispute holds.
+                                        // Only a BROKEN carries claims (undecided or waived:
+                                        // none, and the dispute holds, codex r4).
                                         let a = parsed
                                             .answers
                                             .get(*id)

@@ -5733,11 +5733,11 @@ fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
     assert_eq!(r.calls, 1, "five rules are one batch, answered in one call");
 }
 
-/// (core#2058, agy r1) A batch whose prompt passes [`JUDGE_PROMPT_MAX`] (a full batch of rules
-/// and the person's long instructions beside a change near the cap) is not sent as one call: each
-/// of its rules is asked alone, on the whole change, and is answered.
+/// (core#2058, agy r1 and r2) Rules whose one prompt would pass [`JUDGE_PROMPT_MAX`] (a full batch
+/// of rules and the person's long instructions beside a change near the cap) are batched apart in
+/// the first round, each on the whole change, so none loses its retry round.
 #[test]
-fn core_2058_a_batch_past_the_prompt_limit_is_asked_rule_by_rule() {
+fn core_2058_batches_beside_long_instructions_stay_within_the_prompt_limit() {
     let diff = format!("{DIFF}{}", big_file("gen/big.json", 17_200, 30));
     assert!(diff.len() <= EVIDENCE_CAP && diff.len() > EVIDENCE_CAP - 16 * 1024);
     let c = change_of(&diff, &["src/add.rs", "gen/big.json"]);
@@ -5807,6 +5807,10 @@ fn core_2058_a_batch_past_the_prompt_limit_is_asked_rule_by_rule() {
         sizes.iter().all(|n| n + 44 * 1024 > JUDGE_PROMPT_MAX),
         "the two together pass the limit: {sizes:?}"
     );
+    assert_eq!(
+        r.waves, 1,
+        "both asked in the first round, not the alone round"
+    );
 }
 
 /// (core#2058) A change in review over [`EVIDENCE_CAP`] is sent to no judge: each rule is unchecked,
@@ -5828,7 +5832,8 @@ fn core_2058_a_change_over_the_cap_is_unchecked_naming_its_size_and_the_cap() {
         "{}",
         got.reason
     );
-    assert_eq!(r.calls, 0);
+    assert_eq!((r.calls, r.waves), (0, 0), "no call and no round (agy r2)");
+    assert!(!got.reason.contains("alone"), "{}", got.reason);
     assert!(judge.prompts.lock().unwrap().is_empty());
     // At the cap it is sent, whole, in one call.
     let fits = &diff[..diff[..EVIDENCE_CAP].rfind('\n').unwrap() + 1];
