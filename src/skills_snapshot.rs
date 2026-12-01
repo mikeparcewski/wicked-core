@@ -2330,6 +2330,8 @@ pub(crate) fn simplify_verbatim_str(s: &str) -> String {
 /// the path-derived name (`wicked-garden-<dir joined by ->`): a divergence is a defect, not an
 /// alias.
 fn load_published(var: &'static str, named: &Path) -> Result<SkillsSnapshot, SkillsError> {
+    #[cfg(test)]
+    PUBLISHED_LOADS.with(|c| c.set(c.get() + 1));
     let config_err = |why: String| SkillsError::Config {
         var,
         path: named.to_path_buf(),
@@ -3493,6 +3495,8 @@ thread_local! {
     /// (crew#1950) How many times [`routing_snapshot`] resolved the ladder on this thread: a test
     /// counts the skills-tree walks a read makes.
     pub(crate) static ROUTING_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// (crew#1950) How many times a published generation was loaded and verified on this thread.
+    pub(crate) static PUBLISHED_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`routing_snapshot`] on an already-resolved ladder, with its log sink explicit.
