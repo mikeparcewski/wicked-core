@@ -3581,8 +3581,14 @@ fn published_for_reads() -> Option<Result<Ladder, SkillsError>> {
     }
     let loaded = load_published(SKILLS_SNAPSHOT_ENV, &named);
     // One entry per process: what this load verified replaces it, and a load that failed (or
-    // whose stamp moved during the load) drops it, so the next read verifies again.
-    let keep = match &loaded {
+    // whose stamp moved during the load) drops it, so the next read verifies again. A load that
+    // ends after another generation was named leaves the entry alone (a later read's): checked
+    // under the lock, so a later read's store cannot land between the check and this one's.
+    let mut kept = VERIFIED_FOR_READS.lock().unwrap_or_else(|p| p.into_inner());
+    if env_path(SKILLS_SNAPSHOT_ENV).ok().flatten().as_deref() != Some(named.as_path()) {
+        return Some(loaded.map(Ladder::Root));
+    }
+    *kept = match &loaded {
         Ok(snapshot) if generation_stamp(&named).as_ref() == Some(&stamp) => {
             Some(VerifiedForReads {
                 named,
@@ -3592,7 +3598,7 @@ fn published_for_reads() -> Option<Result<Ladder, SkillsError>> {
         }
         _ => None,
     };
-    *VERIFIED_FOR_READS.lock().unwrap_or_else(|p| p.into_inner()) = keep;
+    drop(kept);
     Some(loaded.map(Ladder::Root))
 }
 
