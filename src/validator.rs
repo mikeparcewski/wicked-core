@@ -9471,11 +9471,26 @@ mod budget_tests {
             .contains("CRITERION: the criterion"));
     }
 
-    /// (core#2058, coord R-B) On a Linux host an argv-only seat (copilot, opencode, agy) is never
+    /// A custom seat whose CLI takes its prompt only as an argument (no stdin rule, `SeatCli::Other`).
+    fn argv_only_seat() -> AgenticCli {
+        let mut c = wicked_council::registry::builtin()
+            .into_iter()
+            .find(|c| c.key == "codex")
+            .expect("codex is built in");
+        c.key = "mycli".into();
+        c.display_name = "mycli".into();
+        c.binary = "mycli".into();
+        c.headless_invocation = "mycli --ask {PROMPT}".into();
+        c.acp = None;
+        c
+    }
+
+    /// (core#2058, coord R-B) On a Linux host an argv-only seat (a custom CLI, agy) is never
     /// started for a prompt over the 128 KiB one argument holds (the spawn would fail): it fails as
-    /// a seat, naming itself and the limit, and nothing is launched. A stdin seat, a seat container
-    /// (core#1228 carries the prompt in a file) and macOS (1 MiB of arguments) are unaffected;
-    /// Windows counts its 32,767 UTF-16 units.
+    /// a seat, naming itself and the limit, and nothing is launched. A stdin seat (claude, codex,
+    /// pi, and since fold C copilot and opencode), a seat container (core#1228 carries the prompt
+    /// in a file) and macOS (1 MiB of arguments) are unaffected; Windows counts its 32,767 UTF-16
+    /// units.
     #[test]
     fn an_argv_only_judge_seat_is_not_started_past_the_hosts_argument_limit() {
         use crate::workflow::{StepOutput, StepRunner};
@@ -9499,7 +9514,8 @@ mod budget_tests {
                 }
             }
         }
-        let builtin = wicked_council::registry::builtin();
+        let mut builtin = wicked_council::registry::builtin();
+        builtin.push(argv_only_seat());
         let seat = |key: &str| {
             builtin
                 .iter()
@@ -9508,7 +9524,7 @@ mod budget_tests {
         };
         let big = "x".repeat(200 * 1024);
         let fits = "x".repeat(128 * 1024 - 1);
-        for key in ["copilot", "opencode", "agy"] {
+        for key in ["mycli", "agy"] {
             let spy = Spy(Default::default());
             let got = run_rule_judge_on(&big, seat(key), &spy, None, "linux", false);
             let crate::rule_check::JudgeAnswer::SeatFailed(why) = got else {
@@ -9530,7 +9546,7 @@ mod budget_tests {
                 argv_prompt_refusal(seat(key), &"é".repeat(20_000), "windows", false).is_none()
             );
         }
-        for key in ["claude", "codex", "pi"] {
+        for key in ["claude", "codex", "pi", "copilot", "opencode"] {
             let spy = Spy(Default::default());
             let got = run_rule_judge_on(&big, seat(key), &spy, None, "linux", false);
             assert!(
@@ -9542,8 +9558,8 @@ mod budget_tests {
     }
 
     /// (core#2058) The rule judge's prompt holds the whole change, past one argv argument: it rides
-    /// stdin on every seat whose CLI reads its prompt there (claude, codex, pi), and argv on the
-    /// others, as the wrapped runner classifies the seat's binary.
+    /// stdin on every seat whose CLI reads its prompt there (claude, codex, pi, copilot, opencode),
+    /// and argv on the others, as the wrapped runner classifies the seat's binary.
     #[test]
     fn a_rule_judge_prompt_rides_stdin_where_the_seat_reads_it() {
         use crate::workflow::{StepOutput, StepRunner};
@@ -9567,13 +9583,16 @@ mod budget_tests {
                 }
             }
         }
-        let builtin = wicked_council::registry::builtin();
+        let mut builtin = wicked_council::registry::builtin();
+        builtin.push(argv_only_seat());
         for (key, stdin) in [
             ("claude", true),
             ("codex", true),
             ("pi", true),
-            ("opencode", false),
+            ("copilot", true),
+            ("opencode", true),
             ("agy", false),
+            ("mycli", false),
         ] {
             let seat = builtin
                 .iter()

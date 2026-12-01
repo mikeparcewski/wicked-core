@@ -5870,8 +5870,9 @@ fn core_2058_batches_beside_long_instructions_stay_within_the_prompt_limit() {
 }
 
 /// (core#2058, coord R-B) On a Linux host, a 200 KB change whose first judge seat takes its prompt
-/// only as an argument (copilot) goes to the next seat that reads stdin (codex), and copilot is
-/// never started; with only argv seats left, the rule is unchecked, naming each seat and the limit.
+/// only as an argument (a custom CLI) goes to the next seat that reads stdin (codex), and the
+/// argv-only seat is never started; with only argv seats left, the rule is unchecked, naming each
+/// seat and the limit. (Fold C: copilot and opencode read stdin now, so custom seats stand in.)
 #[test]
 fn core_2058_on_linux_an_argv_only_judge_passes_a_big_change_to_a_stdin_seat() {
     struct LinuxSeats {
@@ -5915,7 +5916,16 @@ fn core_2058_on_linux_an_argv_only_judge_passes_a_big_change_to_a_stdin_seat() {
     assert!(diff.len() > 128 * 1024);
     let c = change_of(&diff, &["src/add.rs", "gen/big.json"]);
     let rules = [rule("R1", "add() takes typed numbers")];
-    let builtin = wicked_council::registry::builtin();
+    let mut builtin = wicked_council::registry::builtin();
+    for key in ["mycli", "othercli"] {
+        let mut c = builtin.iter().find(|c| c.key == "codex").unwrap().clone();
+        c.key = key.into();
+        c.display_name = key.into();
+        c.binary = key.into();
+        c.headless_invocation = format!("{key} --ask {{PROMPT}}");
+        c.acp = None;
+        builtin.push(c);
+    }
     let on = |keys: &[&str]| -> (RuleCheckReport, Vec<String>) {
         let judge = LinuxSeats {
             seats: keys
@@ -5957,7 +5967,7 @@ fn core_2058_on_linux_an_argv_only_judge_passes_a_big_change_to_a_stdin_seat() {
         let started = judge.started.into_inner().unwrap();
         (r, started)
     };
-    let (r, started) = on(&["copilot", "codex"]);
+    let (r, started) = on(&["mycli", "codex"]);
     assert_eq!(
         row(&r, "R1").status,
         RuleStatus::Kept,
@@ -5968,14 +5978,14 @@ fn core_2058_on_linux_an_argv_only_judge_passes_a_big_change_to_a_stdin_seat() {
     assert_eq!(
         started,
         vec!["codex".to_string()],
-        "copilot is never started"
+        "the argv-only seat is never started"
     );
-    assert_eq!(r.refused, vec!["copilot".to_string()]);
-    let (r, started) = on(&["copilot", "opencode"]);
+    assert_eq!(r.refused, vec!["mycli".to_string()]);
+    let (r, started) = on(&["mycli", "othercli"]);
     let got = row(&r, "R1");
     assert_eq!(got.status, RuleStatus::Unchecked);
     assert!(started.is_empty(), "{started:?}");
-    for key in ["copilot", "opencode"] {
+    for key in ["mycli", "othercli"] {
         assert!(
             got.reason.contains(&format!("seat `{key}`")),
             "{}",

@@ -1409,7 +1409,7 @@ const PROMPT_OVERHEAD: usize = 6 * 1024;
 const MIN_EVIDENCE: usize = 16 * 1024;
 
 /// (core#1746) A prompt as a seat can receive it: on an argv-only seat one process argument, which
-/// cannot hold a NUL (core#2058: claude, codex and pi read it on stdin). A
+/// cannot hold a NUL (core#2058: claude, codex, pi, copilot and opencode read it on stdin). A
 /// binary file in the change (diffed `--text`) carries NULs; an argument holding one reaches the
 /// container floor's seat as the literal `<string-with-nul>` (std's `Command` placeholder, read back
 /// by `k8s::seat::finalize`), and a host spawn refuses it. Each NUL becomes U+001A SUB, ASCII's
