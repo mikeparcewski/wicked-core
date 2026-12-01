@@ -1445,6 +1445,22 @@ fn on_a_cut_diff_only_a_broken_verdict_counts() {
         st("K").reason
     );
     assert_eq!(st("B").status, RuleStatus::Broken);
+    // (core#2058, agy r1) The delivery cut leaves room for the rest of the prompt: long
+    // instructions beside a text over the cap still give a prompt within one judge call.
+    let r = rule("K", "k");
+    let long = "Say why. ".repeat(15_000);
+    let p = prompt_for(
+        &[(&r, "")],
+        &c.diff,
+        &[],
+        None,
+        Some(&long),
+        "n1",
+        CheckStage::Delivery,
+    );
+    assert!(long.len() > PROMPT_BUDGET);
+    assert!(p.len() <= JUDGE_PROMPT_MAX, "{}", p.len());
+    assert!(prompt_was_cut(&p, "n1"));
 }
 
 // ── The person's instruction against a rule (E7 rerun e1892573, operator: "flag it; you confirm") ──
@@ -5356,7 +5372,7 @@ fn a_quote_across_a_nul_counts_as_the_seat_read_it() {
     ));
 }
 
-// ── core#1278 item 4: a rule whose evidence spans the parts is read on the files they named ──
+// ── core#2058: the check as a review step runs it, on two judge seats ──
 
 fn span_check(rules: &[ConformanceRule], c: &Change, judge: &dyn RuleJudge) -> RuleCheckReport {
     let f = job_facts(&bug_steps(), None, None, c);
@@ -5715,6 +5731,82 @@ fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
         "every call shows the whole change"
     );
     assert_eq!(r.calls, 1, "five rules are one batch, answered in one call");
+}
+
+/// (core#2058, agy r1) A batch whose prompt passes [`JUDGE_PROMPT_MAX`] (a full batch of rules
+/// and the person's long instructions beside a change near the cap) is not sent as one call: each
+/// of its rules is asked alone, on the whole change, and is answered.
+#[test]
+fn core_2058_a_batch_past_the_prompt_limit_is_asked_rule_by_rule() {
+    let diff = format!("{DIFF}{}", big_file("gen/big.json", 17_200, 30));
+    assert!(diff.len() <= EVIDENCE_CAP && diff.len() > EVIDENCE_CAP - 16 * 1024);
+    let c = change_of(&diff, &["src/add.rs", "gen/big.json"]);
+    let rules = [
+        rule("A", &format!("a {}", "a".repeat(44 * 1024))),
+        rule("B", &format!("b {}", "b".repeat(44 * 1024))),
+    ];
+    let said = format!("Keep the change small. {}", "Mind the tests. ".repeat(2200));
+    let judge = Fake::new(&[
+        ("A", "KEPT — src/add.rs:1 typed"),
+        ("B", "KEPT — src/add.rs:1 typed"),
+    ]);
+    let f = job_facts(&bug_steps(), None, None, &c);
+    let seats = vec!["codex".to_string(), "pi".to_string()];
+    let r = check(
+        &CheckInput {
+            seat_attempt: None,
+            rulings: &[],
+            rules: &rules,
+            facts: &f,
+            change: &c,
+            floor: None,
+            prior: None,
+            skips: &[],
+            seats: &seats,
+            no_seat: None,
+            base: "b0",
+            instructions: Some(&said),
+            engine_record: None,
+            creator_records: None,
+            reviewer_record: None,
+            no_agent_code: false,
+            stage: CheckStage::Review,
+            deliver_tokens: &[],
+            deferred: &[],
+            settled: &[],
+            carried: &[],
+            same_change: &[],
+        },
+        &judge,
+        &NoMachine,
+    );
+    for id in ["A", "B"] {
+        assert_eq!(
+            row(&r, id).status,
+            RuleStatus::Kept,
+            "{}",
+            row(&r, id).reason
+        );
+    }
+    let prompts = judge.prompts.lock().unwrap();
+    let sizes: Vec<usize> = prompts.iter().map(|(_, p)| p.len()).collect();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "one call per rule, none for the batch: {sizes:?}"
+    );
+    for (_, p) in prompts.iter() {
+        assert!(p.len() <= JUDGE_PROMPT_MAX, "{}", p.len());
+        assert!(p.contains(&diff), "the whole change");
+        assert_eq!(
+            usize::from(p.contains("RULE A (")) + usize::from(p.contains("RULE B (")),
+            1
+        );
+    }
+    assert!(
+        sizes.iter().all(|n| n + 44 * 1024 > JUDGE_PROMPT_MAX),
+        "the two together pass the limit: {sizes:?}"
+    );
 }
 
 /// (core#2058) A change in review over [`EVIDENCE_CAP`] is sent to no judge: each rule is unchecked,

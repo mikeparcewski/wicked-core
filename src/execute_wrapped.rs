@@ -8742,6 +8742,12 @@ pub(crate) fn prompt_on_stdin() -> bool {
 /// template or prompt could hold as a whole argument).
 const STDIN_PROMPT_SLOT: &str = "\u{1}wicked-prompt-on-stdin\u{1}";
 
+/// Whether [`stdin_prompt_argv`] converts this seat's argv for a prompt on stdin.
+pub(crate) fn takes_prompt_on_stdin(seat: wicked_apps_core::spawn::SeatCli) -> bool {
+    use wicked_apps_core::spawn::SeatCli;
+    matches!(seat, SeatCli::Claude | SeatCli::Codex | SeatCli::Pi)
+}
+
 /// (DES-j6-build C0a) The argv of a unit whose prompt rides stdin, from the argv
 /// [`build_argv`] built with [`STDIN_PROMPT_SLOT`] as its prompt. Three seats are converted, each by
 /// its own verified rule: claude gets no prompt argument (`claude -p` reads its prompt from stdin
@@ -8755,12 +8761,6 @@ const STDIN_PROMPT_SLOT: &str = "\u{1}wicked-prompt-on-stdin\u{1}";
 /// keep their flags clear of it. `Err` for any other seat (copilot's `-p` needs a value, agy's
 /// carrier needs argv, opencode is not verified), and for a template that places the prompt more
 /// than once or joins it to other text.
-/// Whether [`stdin_prompt_argv`] converts this seat's argv for a prompt on stdin.
-pub(crate) fn takes_prompt_on_stdin(seat: wicked_apps_core::spawn::SeatCli) -> bool {
-    use wicked_apps_core::spawn::SeatCli;
-    matches!(seat, SeatCli::Claude | SeatCli::Codex | SeatCli::Pi)
-}
-
 pub(crate) fn stdin_prompt_argv(
     argv: &mut Vec<String>,
     seat: wicked_apps_core::spawn::SeatCli,

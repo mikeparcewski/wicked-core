@@ -380,7 +380,10 @@ printf '%s\n' '{{"type":"agent_end","messages":[{{"role":"assistant","content":[
         .into_iter()
         .find(|c| c.key == "pi")
         .expect("pi is built in");
-    seat.headless_invocation = format!("{} -p {{PROMPT}}", bin.display());
+    // The built-in template, with only its binary at the stand-in.
+    let template = seat.headless_invocation.clone();
+    assert!(template.starts_with("pi "), "{template}");
+    seat.headless_invocation = format!("{}{}", bin.display(), &template[2..]);
     let prompt = prompt_of(200 * 1024);
     let (tx, _rx) = std::sync::mpsc::channel();
     let runner = WrappedCliStepRunner::with_tx(tx);
@@ -393,6 +396,11 @@ printf '%s\n' '{{"type":"agent_end","messages":[{{"role":"assistant","content":[
     };
     assert!(out.contains("RULE R1: KEPT - src/a.rs:1"), "{out}");
     assert!(argv.starts_with("[-p]"), "{argv}");
+    assert!(argv.contains("[--mode][json]"), "pi's JSON mode: {argv}");
+    assert!(
+        !argv.contains("[-]") && !argv.contains("[--]"),
+        "no prompt token left: {argv}"
+    );
     assert!(!argv.contains("<long>"), "the prompt rode argv: {argv}");
     assert!(fed.len() >= 200 * 1024, "{} bytes on stdin", fed.len());
     assert!(

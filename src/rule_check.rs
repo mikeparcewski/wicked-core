@@ -92,7 +92,8 @@ pub const MAX_PARALLEL: usize = 3;
 pub const MAX_WAVES: usize = 2;
 /// (core#2058) The most diff bytes one judge call shows. A change in review over it is not sent to
 /// a judge (its rules are unchecked, saying so); a delivery diff over it is cut, and then only a
-/// BROKEN counts. 512 KiB is about 130-175K tokens, inside the codex and pi seats' windows.
+/// BROKEN counts. 512 KiB is about 130K-175K tokens at 3-4 bytes a token, about 250K on a dense
+/// change (codex's gpt-6.1-sol window is 500K; pi's depends on its model).
 pub const EVIDENCE_CAP: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -342,9 +343,9 @@ pub struct RuleVerdict {
     /// A broken `error` / `critical` rule is reworked. Absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waivable: Option<bool>,
-    /// (core#1789) On a fresh judge BROKEN: the changed files its claims named, each checked when
-    /// it ruled (every changed file a breaking part's claim names is one that part showed; no
-    /// part was undecided or WAIVED; nothing was cut). A council on a change too big for a ballot is shown these.
+    /// (core#1789) On a fresh judge BROKEN: the changed files its claims named, from the one call
+    /// that showed it the whole change (core#2058), checked against git's changed list when it
+    /// ruled. A council on a change too big for a ballot is shown these.
     /// Not recorded: a row read back from the store has none, and its dispute holds as before.
     #[serde(skip)]
     pub claim_files: Option<Vec<String>>,
@@ -1390,16 +1391,19 @@ fn prompt_was_cut(text: &str, nonce: &str) -> bool {
     text.contains(&format!("{DIFF_CUT_MARK} ({nonce})"))
 }
 
-/// The words beside a judge call's evidence (the rules of a batch, the step records, a council
-/// ballot's body) are kept under this many bytes.
+/// The budget a batch's rule texts are split by ([`batches_for`]), a step-record prompt is cut to,
+/// and a council ballot must fit (it may ride one argv argument). A rule-check judge call is held
+/// to [`JUDGE_PROMPT_MAX`] instead.
 pub const PROMPT_BUDGET: usize = 112 * 1024;
 /// (core#2058) The longest prompt a rule-check judge call is sent: the whole change beside its
-/// rules. A longer one (a change list or instructions past it) is not sent, and its rules are
-/// unchecked, saying so.
+/// rules. A longer one (a long changed-file list or instructions beside a full batch) is not sent:
+/// its rules are asked again alone, and a rule still too long alone is unchecked, saying so.
 const JUDGE_PROMPT_MAX: usize = EVIDENCE_CAP + PROMPT_BUDGET;
 /// The prompt's own words, the floor line and the answer frame.
 const PROMPT_OVERHEAD: usize = 6 * 1024;
-/// The least diff a batch shows; a batch whose rules leave less is split.
+/// The room a batch's rules leave in [`PROMPT_BUDGET`] for the rest of the prompt's words (the
+/// changed-file list, the floor, the person's instructions), beside a diff of at most
+/// [`EVIDENCE_CAP`].
 const MIN_EVIDENCE: usize = 16 * 1024;
 
 /// (core#1746) A prompt as a seat can receive it: one process argument, which cannot hold a NUL. A
@@ -1420,8 +1424,8 @@ fn seat_text(text: String) -> String {
 /// council needs a changed file named in each.
 pub const CLAIM_SEP: &str = " ‖ ";
 
-/// Split `ids` into batches of at most `size` rules whose texts fit the prompt beside at least
-/// [`MIN_EVIDENCE`] of diff. A rule too long for that is a batch alone.
+/// Split `ids` into batches of at most `size` rules whose texts fit [`PROMPT_BUDGET`] beside
+/// [`PROMPT_OVERHEAD`] and [`MIN_EVIDENCE`]. A rule too long for that is a batch alone.
 fn batches_for(texts: &[usize], size: usize) -> Vec<Vec<usize>> {
     let room = PROMPT_BUDGET - PROMPT_OVERHEAD - MIN_EVIDENCE;
     let mut out: Vec<Vec<usize>> = Vec::new();
@@ -2255,7 +2259,18 @@ pub fn prompt_for(
         CheckStage::Review => changed_files_block(paths, &fence),
         CheckStage::Delivery => String::new(),
     };
-    let cap = EVIDENCE_CAP;
+    // A review diff is never cut (one over EVIDENCE_CAP is sent to no judge); a delivery text is
+    // cut so the whole prompt stays within JUDGE_PROMPT_MAX.
+    let cap = match stage {
+        CheckStage::Review => EVIDENCE_CAP,
+        CheckStage::Delivery => EVIDENCE_CAP.min(
+            JUDGE_PROMPT_MAX
+                .saturating_sub(
+                    PROMPT_OVERHEAD + rules.len() + floor.len() + instructions.map_or(0, str::len),
+                )
+                .max(4 * 1024),
+        ),
+    };
     let (shown, note) = if diff.len() > cap {
         let mut end = cap;
         while !diff.is_char_boundary(end) {
@@ -2712,8 +2727,8 @@ impl Evidence {
     /// claims; the other reading (KEPT or N/A, on the whole change) stands for the rest.
     ///
     /// The claims are the reviewer's BROKEN lines ([`CLAIM_SEP`]), each naming a changed file, or
-    /// the judge's, as the engine checked them when it judged ([`RuleVerdict::claim_files`]):
-    /// every part that broke the rule named a file that part showed, and no part was undecided.
+    /// the judge's, as the engine checked them when it judged ([`RuleVerdict::claim_files`]): the
+    /// changed files a BROKEN named, read from one call that showed the whole change (core#2058).
     /// `None` (the dispute holds as before) otherwise: a judge row read back from the store
     /// carries no claims, and a ruling on files other than a claim's could clear a break the
     /// council was never shown (codex r2). Also `None` unless each file named has exactly one
