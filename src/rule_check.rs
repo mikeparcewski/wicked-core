@@ -1679,7 +1679,7 @@ fn part_scope(
         paths
             .iter()
             .copied()
-            .filter(|p| p.len() >= 3 && names_whole_path(w, p))
+            .filter(|p| names_whole_path(w, p))
             .collect()
     };
     let mut named: BTreeSet<&str> = BTreeSet::new();
@@ -1765,7 +1765,7 @@ fn grown_scope(scope: &Scope, words: &str, paths: &[&str], shown_now: &[&str]) -
     let named: BTreeSet<&str> = paths
         .iter()
         .copied()
-        .filter(|p| p.len() >= 3 && names_whole_path(words, p))
+        .filter(|p| names_whole_path(words, p))
         .collect();
     if named.iter().all(|p| shown_now.contains(p)) {
         return None;
@@ -2379,6 +2379,11 @@ fn rule_line<'a>(
 /// at a sentence end, before whitespace, the text's end or closing punctuation (`see src/a.rs.`).
 /// A dash opens one only after whitespace, and a Markdown line anchor (`#L10-L20`) may follow one.
 fn names_whole_path(text: &str, path: &str) -> bool {
+    !whole_path_at(text, path).is_empty()
+}
+
+/// (core#2068) Where `text` names `path` whole ([`names_whole_path`]): each occurrence's start.
+fn whole_path_at(text: &str, path: &str) -> Vec<usize> {
     // Opens a path when it stands before one.
     let opens = |c: char| {
         c.is_whitespace()
@@ -2443,18 +2448,113 @@ fn names_whole_path(text: &str, path: &str) -> bool {
             Some(c) => opens(c),
         }
     };
-    let mut from = 0;
+    let (mut from, mut found) = (0, Vec::new());
     while let Some(i) = text[from..].find(path) {
         let at = from + i;
         let before_ok = opened_before(&text[..at]);
         if before_ok && closed_after(&text[at + path.len()..]) {
-            return true;
+            found.push(at);
         }
         // (core#2058, codex r2) The next occurrence may overlap this one (`xsrc/a; src/a` holds
         // `src/a; src/a` twice): step one character, never the whole path.
         from = at + text[at..].chars().next().map_or(1, char::len_utf8);
     }
-    false
+    found
+}
+
+/// (core#2068) Words a judge uses to admit it did not review a file. A KEPT that says one in the
+/// clause naming a file listed as not shown has not ruled that file out. A fixed list: other
+/// wording for the same admission passes (a known limit).
+const NOT_REVIEWED: &[&str] = &[
+    "unreviewed",
+    "not reviewed",
+    "not been reviewed",
+    "not read",
+    "unread",
+    "did not see",
+    "could not see",
+    "cannot see",
+    "can't see",
+    "not inspected",
+    "uninspected",
+    "not examined",
+    "unexamined",
+    "unverified",
+    "not verified",
+    "cannot verify",
+    "could not verify",
+    "can't verify",
+    "cannot tell",
+    "can't tell",
+    "cannot determine",
+    "could not determine",
+    "not checked",
+    "unchecked",
+];
+
+/// (core#2068) How a KEPT's `cite` treats `file`, a changed file listed as not shown (`paths`:
+/// git's changed list). `None` when it does not name it: a mention inside a whole naming of a
+/// longer changed file name (`test/covers src/a.ts` for `src/a.ts`) does not count. `Some(false)`
+/// when a clause naming it admits the file was not reviewed ([`NOT_REVIEWED`]). Else
+/// `Some(true)`. A clause ends at `;`, a line end, or `.`, `!` or `?` before whitespace or the
+/// end, except inside a whole naming of a changed file. An admission inside the file's own name
+/// (`src/unreviewed.ts`) is not one; one inside another name still counts (fail closed).
+fn rules_out(cite: &str, file: &str, paths: &[&str]) -> Option<bool> {
+    let own = whole_path_at(cite, file);
+    let decoys: Vec<(usize, usize)> = paths
+        .iter()
+        .filter(|p| p.len() > file.len() && p.contains(file))
+        .flat_map(|p| whole_path_at(cite, p).into_iter().map(|s| (s, s + p.len())))
+        .collect();
+    let named: Vec<usize> = own
+        .iter()
+        .copied()
+        .filter(|&at| !decoys.iter().any(|&(s, e)| s <= at && at + file.len() <= e))
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut in_name = vec![false; cite.len()];
+    for p in paths.iter().chain([&file]) {
+        for s in whole_path_at(cite, p) {
+            in_name[s..s + p.len()].fill(true);
+        }
+    }
+    let ends_at = |i: usize, c: char| {
+        !in_name[i]
+            && (matches!(c, ';' | '\n')
+                || (matches!(c, '.' | '!' | '?')
+                    && cite[i + c.len_utf8()..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)))
+    };
+    // ASCII lowercase keeps every byte offset; the phrases are ASCII, `'` also matched as `’`.
+    let lower = cite.to_ascii_lowercase();
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    let admits = named.iter().any(|&at| {
+        let start = cite[..at]
+            .char_indices()
+            .rfind(|(i, c)| ends_at(*i, *c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let after = at + file.len();
+        let end = cite[after..]
+            .char_indices()
+            .find(|(i, c)| ends_at(after + i, *c))
+            .map_or(cite.len(), |(i, _)| after + i);
+        NOT_REVIEWED
+            .iter()
+            .flat_map(|w| [w.to_string(), w.replace('\'', "\u{2019}")])
+            .any(|w| {
+                lower[start..end].match_indices(&w).any(|(i, _)| {
+                    let (i, j) = (start + i, start + i + w.len());
+                    !own.iter().any(|&s| s <= i && j <= s + file.len())
+                        && edge(lower[..i].chars().next_back())
+                        && edge(lower[j..].chars().next())
+                })
+            })
+    });
+    Some(!admits)
 }
 
 /// (core#1803, codex r1) What follows a Markdown line anchor at the start of `rest` (`#L10`,
@@ -5731,22 +5831,44 @@ fn run_pool(
                                 // and not shown is the scoped judge's call, so its KEPT names each
                                 // one: silence on a listed file (missed, or talked out of by text
                                 // planted in the change) is no answer.
+                                // (core#2068) A mention inside another changed file's name is no
+                                // naming, and a clause naming one that admits it was not reviewed
+                                // does not rule it out.
                                 Some(ans)
                                     if ans.status == RuleStatus::Kept
                                         && unshown.iter().any(|f| {
                                             // The judge's own words, never the engine's lead
                                             // (codex r1: a file named `together`).
-                                            !names_whole_path(
+                                            rules_out(
                                                 ans.cite
                                                     .strip_prefix(SCOPED_CITE)
                                                     .unwrap_or(&ans.cite),
                                                 f,
+                                                &paths,
                                             )
+                                            .is_none()
                                         }) =>
                                 {
                                     Miss::Barred(
                                         "its KEPT did not name, by its whole path, each changed \
                                          file listed as not shown",
+                                    )
+                                }
+                                Some(ans)
+                                    if ans.status == RuleStatus::Kept
+                                        && unshown.iter().any(|f| {
+                                            rules_out(
+                                                ans.cite
+                                                    .strip_prefix(SCOPED_CITE)
+                                                    .unwrap_or(&ans.cite),
+                                                f,
+                                                &paths,
+                                            ) == Some(false)
+                                        }) =>
+                                {
+                                    Miss::Barred(
+                                        "its KEPT names a changed file listed as not shown only to \
+                                         say it was not reviewed",
                                     )
                                 }
                                 Some(ans)

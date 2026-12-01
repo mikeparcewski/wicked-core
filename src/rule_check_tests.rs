@@ -8014,3 +8014,66 @@ fn core_2068_an_unknown_naming_a_short_path_names_it() {
     assert_eq!(g.focus, vec!["go", "src/later.rs"]);
     assert_eq!(g.read, vec!["src/a.ts"], "go is never read");
 }
+/// (core#2068, codex r1 and r2) The shapes the first fix let through or wrongly refused: an
+/// overlapping decoy, an admission past a `;` or `. ` inside another changed file's name, an
+/// admission word inside a file name, and another changed name that only starts like the text.
+#[test]
+fn core_2068_rules_out_reads_file_names_as_names() {
+    // A decoy whose name holds the file twice, overlapping: the second copy is not a naming.
+    let (f, decoy) = ("src/a; src/a", "xsrc/a; src/a; src/a");
+    assert_eq!(
+        rules_out("xsrc/a; src/a; src/a is data outside scope", f, &[f, decoy]),
+        None
+    );
+    // Punctuation inside another changed file's name does not end the clause.
+    for other in ["src/b; c.ts", "src/b. c.ts"] {
+        let cite = format!("src/a.ts and {other} are unreviewed");
+        assert_eq!(
+            rules_out(&cite, "src/a.ts", &["src/a.ts", other]),
+            Some(false),
+            "{cite}"
+        );
+    }
+    // An admission word inside a file name is no admission.
+    let f = "src/unreviewed.ts";
+    assert_eq!(
+        rules_out("src/unreviewed.ts is data outside scope", f, &[f]),
+        Some(true)
+    );
+    // (codex r2) Inside another changed file's name, it still counts: a changed name never
+    // erases the judge's own words (fail closed).
+    assert_eq!(
+        rules_out(
+            "src/a.ts sits beside src/not read.ts, both data outside scope",
+            "src/a.ts",
+            &["src/a.ts", "src/not read.ts"]
+        ),
+        Some(false)
+    );
+    for other in ["not reviewed", "not", "unreviewed"] {
+        for cite in ["src/a.ts is not reviewed", "src/a.ts is unreviewed"] {
+            assert_eq!(
+                rules_out(cite, "src/a.ts", &["src/a.ts", other]),
+                Some(false),
+                "{other:?}: {cite}"
+            );
+        }
+    }
+    assert_eq!(
+        rules_out(
+            "src/a.ts is data, can\u{2019}t verify it",
+            "src/a.ts",
+            &["src/a.ts"]
+        ),
+        Some(false)
+    );
+    // Another changed name the text only starts like is not a decoy.
+    assert_eq!(
+        rules_out(
+            "src/a.ts is generated metadata outside scope",
+            "src/a.ts",
+            &["src/a.ts", "src/a.ts is generate"]
+        ),
+        Some(true)
+    );
+}
