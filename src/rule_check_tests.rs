@@ -7936,3 +7936,81 @@ fn core_2058_t22_a_stand_in_reader_is_asked_the_carrying_call() {
     );
     assert!(!read_list(&answered[1]).is_empty());
 }
+
+// ── core#2068: a KEPT on the named files rules each not-shown file out ──
+
+/// (core#2068) [`registry_change`] with the parts' named-files call answered `kept` (the line's
+/// tail after `KEPT — `): the row of `every tool has a contract test` on it.
+fn kept_on_named_files(extra: &[(&str, &str)], kept: &'static str) -> RuleVerdict {
+    let c = registry_change(extra);
+    let judge = NamedJudge::new(registry_part, move |_| format!("KEPT — {kept}"));
+    let r = span_check(
+        &[rule("MCPS-1006", "every tool has a contract test")],
+        &c,
+        &judge,
+    );
+    assert_eq!(
+        judge.scoped_prompts().len(),
+        1,
+        "one call on the named files"
+    );
+    assert!(
+        not_shown_list(&judge.scoped_prompts()[0]).contains(&"src/tools/registry.ts".to_string())
+    );
+    row(&r, "MCPS-1006").clone()
+}
+
+/// (core#2068, codex on #2067) A KEPT that names a not-shown file only to admit it was not
+/// reviewed does not rule it out: it is not counted.
+#[test]
+fn core_2068_a_kept_admitting_a_not_shown_file_unreviewed_is_not_counted() {
+    let got = kept_on_named_files(
+        &[],
+        "test/server.test.ts covers src/server.ts; src/tools/registry.ts remains unreviewed; \
+         fixtures/data.json is data the rule does not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
+}
+
+/// (core#2068, codex on #2067) A not-shown file's path inside another changed file's name
+/// (`test/covers src/tools/registry.ts`) does not name it: the KEPT is not counted.
+#[test]
+fn core_2068_a_not_shown_path_inside_another_changed_name_is_not_named() {
+    let got = kept_on_named_files(
+        &[("test/covers src/tools/registry.ts", "fixture")],
+        "test/server.test.ts covers src/server.ts; test/covers src/tools/registry.ts is a \
+         fixture the rule does not bear on; fixtures/data.json is data the rule does not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
+}
+
+/// (core#2068) A KEPT that rules each not-shown file out is counted, "not shown" in its words
+/// included.
+#[test]
+fn core_2068_a_kept_ruling_each_not_shown_file_out_is_counted() {
+    let got = kept_on_named_files(
+        &[],
+        "test/server.test.ts covers src/server.ts; src/tools/registry.ts (not shown) lists \
+         names only, which the rule does not bear on; fixtures/data.json is data the rule does \
+         not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+}
+
+/// (core#2068, coord R-B on #2069) A changed file with a short path (`go`) that an UNKNOWN names
+/// is named: it is shown again in the second call, never carried as read. Paths under 3 bytes
+/// did not count, so `go` was carried as read and the rule could come back KEPT.
+#[test]
+fn core_2068_an_unknown_naming_a_short_path_names_it() {
+    let listed = ["go", "src/a.ts", "src/later.rs"];
+    let scope = scope_of(&listed, &[], &[]);
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — go is undecided; need src/later.rs",
+        &listed,
+        &["go", "src/a.ts"],
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["go", "src/later.rs"]);
+    assert_eq!(g.read, vec!["src/a.ts"], "go is never read");
+}
