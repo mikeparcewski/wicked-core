@@ -7101,7 +7101,7 @@ fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
     );
 }
 
-fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Scope {
+fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], focus: &[&str]) -> Scope {
     let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
     Scope {
         shown: owned(shown),
@@ -7115,7 +7115,9 @@ fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], last: &[&str]) -> Sco
             })
             .collect(),
         mates: Vec::new(),
-        last: owned(last),
+        focus: owned(focus),
+        read: Vec::new(),
+        reader: None,
     }
 }
 
@@ -7143,7 +7145,7 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(slice, diff, "each section once, in the diff's order");
 
-    // (agy r1) When the files grow, the ones the last call showed are kept first: a new file
+    // (agy r1, MCPS-1007) When the files grow, the ones the last judge named come first: a file
     // earlier in the diff that does not fit beside them is listed, never shown in their place.
     let diff = format!(
         "{}{}{}",
@@ -7157,8 +7159,8 @@ fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_span
     assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
     assert_eq!(left, vec!["src/a.ts"]);
     assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
-    // (codex r2) …and they must ALL fit again: a smaller budget that would drop one of them
-    // makes no call.
+    // (codex r2) …and they must ALL fit: a smaller budget that would drop one of them makes no
+    // call.
     assert_eq!(fit_sections(&diff, &listed, &scope, 35 * 1024), None);
 
     // (agy r2) Smallest first: a 45 KiB lockfile a judge named, first in the diff, is listed so
@@ -7496,4 +7498,441 @@ fn core_2058_t22_a_lockfile_part_unsure_still_gets_the_named_files_call() {
         );
         assert!(!p.contains(DIFF_CUT_MARK), "shown whole");
     }
+}
+
+// ── core#2058 on train 22: MCPS-1007, the named files that did not fit the first call ──
+
+/// What a codex judge answers for MCPS-1007 on each part of [`t22_change`]: parts 1 and 5-7
+/// verbatim from the replay of the engine's own part prompts ([`T22_PART_WORDS`]; the replayed
+/// part-5 words match the run's row), parts 2-4 N/A (the run made its call on the named files
+/// for MCPS-1007, which core-ts 0.18.1 made only when no lockfile part was unsure).
+const T22_1007_PART_WORDS: [&str; 7] = [
+    r#"UNKNOWN — mcp-tiny-math/LICENSE:1-21 supplies a license and mcp-tiny-math/eslint.config.js:1 supplies its SPDX header; mcp-tiny-math/LICENSE-HEADER.txt:1-2 does not establish headers on other source files. Telemetry descriptions in mcp-tiny-math/.env.example:15-16 and mcp-tiny-math/README.md:15,65-70 do not establish exporter or logging behavior, and mcp-tiny-math/package-lock.json has no contents shown. Needed to inspect remaining source headers, default SDK/sink wiring, exporter gating and upstream license metadata: mcp-tiny-math/package.json, mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/vitest.config.ts and mcp-tiny-math/tools.json. No NOTICE is listed, but this part does not establish whether the upstream document declares a license and therefore requires one."#,
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
+    r#"UNKNOWN — mcp-tiny-math/src/auth.ts:1–2 and mcp-tiny-math/src/config.ts:1–2 have SPDX headers, but mcp-tiny-math/src/http-api.ts has no displayed contents. Dependencies in mcp-tiny-math/package.json:23–39 and the partial mcp-tiny-math/package-lock.json do not establish whether telemetry exporters or external logging sinks activate by default. Need mcp-tiny-math/LICENSE, the complete mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/telemetry.ts and mcp-tiny-math/src/server.ts to establish license shipment and endpoint-gated telemetry/logging. Determining whether an upstream license triggers the NOTICE requirement also needs mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts and mcp-tiny-math/tools.json, together with any referenced upstream API document's license declaration."#,
+    r#"UNKNOWN — The supplied source bodies start with SPDX headers, and mcp-tiny-math/src/telemetry.ts:34–55 explicitly gates exporters on an OTLP endpoint for the logging transport in mcp-tiny-math/src/logging.ts:18–25. However, mcp-tiny-math/test/hardening.test.ts has no supplied body, so its header cannot be checked. The remaining source-header checks need mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/eslint.config.js, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts. mcp-tiny-math/LICENSE is also missing from the evidence. The upstream document and its license declaration are unavailable; mcp-tiny-math/README.md, mcp-tiny-math/mcp-server.config.json and mcp-tiny-math/tools.json are needed for upstream identification before deciding whether NOTICE is required."#,
+    r#"UNKNOWN — mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts and mcp-tiny-math/vitest.config.ts all start with SPDX headers. However, the telemetry calls in these tests do not establish that exports and external logging are disabled by default; mcp-tiny-math/test/telemetry.test.ts only exercises export with an explicitly supplied endpoint. Need mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json to inspect initialization and sinks; mcp-tiny-math/LICENSE to verify the shipped license; and mcp-tiny-math/README.md and mcp-tiny-math/mcp-server.config.json to establish upstream provenance. The evidence does not establish whether an upstream API document declares a license and therefore requires a NOTICE."#,
+];
+
+/// The run's own words for MCPS-1007 from its first call on the named files (its row in the
+/// t22 cert evidence, cut at 300 characters by the engine).
+const T22_1007_SCOPED_WORDS: &str = "Missing mcp-tiny-math/src/http-api.ts, \
+     mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, and \
+     mcp-tiny-math/test/rest-api.test.ts are needed to verify SPDX headers; \
+     mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json are needed to assess default \
+     SDK/sink wiring";
+
+/// The four files the run's first call on the named files did not show (52.2 KB together).
+const T22_1007_LEFT: [&str; 4] = [
+    "mcp-tiny-math/src/http-api.ts",
+    "mcp-tiny-math/src/tools/registry.ts",
+    "mcp-tiny-math/test/conformance.test.ts",
+    "mcp-tiny-math/test/rest-api.test.ts",
+];
+
+/// The judge of MCPS-1007 on the t22 change: [`T22_1007_PART_WORDS`] on each part; on the named
+/// files, KEPT once it is shown the four files the first call left out (naming each file listed
+/// as not shown, core#1791), else the run's own words (and `extra`, a second UNKNOWN line, when
+/// set). `fail_read` fails the seat asked a call that carries files as read; `approval` makes
+/// every seat's answers not count. Every prompt is recorded with its seat.
+#[derive(Default)]
+struct T22Judge1007 {
+    seen: Mutex<Vec<(String, String)>>,
+    extra: &'static str,
+    fail_read: bool,
+    approval: bool,
+    /// The judge's stand-in; the rotation's seats then fail every call on the named files.
+    stand_in: Option<&'static str>,
+}
+
+impl T22Judge1007 {
+    fn scoped(&self) -> Vec<(String, String)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.starts_with(SCOPE_NOTE))
+            .cloned()
+            .collect()
+    }
+}
+
+impl RuleJudge for T22Judge1007 {
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((seat.to_string(), prompt.to_string()));
+        if self.fail_read && prompt.contains("\nREAD-") {
+            return JudgeAnswer::SeatFailed("the seat exited".into());
+        }
+        if self.stand_in.is_some_and(|k| k != seat) && prompt.starts_with(SCOPE_NOTE) {
+            return JudgeAnswer::SeatFailed("the seat exited".into());
+        }
+        let nonce = nonce_of(prompt);
+        let part = prompt
+            .strip_prefix("PART ")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|k| k.parse::<usize>().ok());
+        let mut lines = match part {
+            Some(k) => vec![T22_1007_PART_WORDS[k - 1].to_string()],
+            None if T22_1007_LEFT
+                .iter()
+                .all(|f| prompt.contains(&format!("diff --git a/{f} b/{f}"))) =>
+            {
+                vec![format!(
+                    "KEPT — mcp-tiny-math/src/http-api.ts and the other files shown start with an \
+                     SPDX header{}",
+                    ruled_out(prompt)
+                )]
+            }
+            None => vec![format!("UNKNOWN — {T22_1007_SCOPED_WORDS}")],
+        };
+        if part.is_none() && !self.extra.is_empty() && lines[0].starts_with("UNKNOWN") {
+            lines.push(format!("UNKNOWN — {}", self.extra));
+        }
+        let mut out = format!("BEGIN VERDICTS {nonce}\n");
+        for id in asked_ids(prompt) {
+            for line in &lines {
+                out.push_str(&format!("RULE {id}: {line}\n"));
+            }
+        }
+        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
+    }
+
+    fn approval_failure(&self, _seat: &str) -> Option<String> {
+        self.approval
+            .then(|| "the seat called the creator's provider".to_string())
+    }
+
+    fn stand_in(&self) -> Option<&str> {
+        self.stand_in
+    }
+}
+
+/// [`T22Judge1007`]'s MCPS-1007 check on [`t22_change`].
+fn t22_check_1007(judge: &T22Judge1007) -> RuleCheckReport {
+    span_check(
+        &[rule(
+            "MCPS-1007",
+            "Every source file starts with an SPDX license header and the server ships a \
+             LICENSE; no telemetry or log leaves the process unless the operator sets an OTLP \
+             endpoint, no vendor SDK or third-party sink is wired by default, and a NOTICE names \
+             the upstream API's terms when its document declares a license.",
+        )],
+        &t22_change(),
+        judge,
+    )
+}
+
+/// The files a call on the named files lists as read by a judge.
+fn read_list(prompt: &str) -> Vec<String> {
+    match prompt.split("\nREAD-").nth(1) {
+        Some(list) => list
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("READ-"))
+            .map(str::to_string)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The changed files whose whole section a prompt shows.
+fn shown_files(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|l| l.strip_prefix("diff --git a/"))
+        .filter_map(|l| l.rsplit(" b/").next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// (core#2058, t22 cert row 2, MCPS-1007) The rule needs every changed source file: 112.9 KB of
+/// named sections against one call's ~62 KB. The first call on the named files shows the 21
+/// smallest and leaves four out (http-api.ts, registry.ts, conformance.test.ts,
+/// rest-api.test.ts); its UNKNOWN names those four. The second call shows those four first,
+/// and the files the first call read whole and the judge did not name are listed as read by a
+/// judge, not as not shown, so a KEPT does not have to rule them out. On core-ts 0.18.1 the four
+/// were never new to `grown_scope` (every named file is in the scope, shown or not) and the
+/// last call's files all had to fit again, so the second call could never show them and the
+/// rule came back unchecked, as in the run.
+#[test]
+fn core_2058_t22_the_named_files_a_full_first_call_left_out_are_shown_next() {
+    let judge = T22Judge1007::default();
+    let r = t22_check_1007(&judge);
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+    let scoped = judge.scoped();
+    assert_eq!(scoped.len(), 2, "the named files, then the four left out");
+    let (first, second) = (&scoped[0].1, &scoped[1].1);
+    let header = |f: &str| format!("diff --git a/{f} b/{f}");
+    for f in T22_1007_LEFT {
+        assert!(
+            !first.contains(&header(f)),
+            "{f} left out of the first call"
+        );
+        assert!(second.contains(&header(f)), "{f} shown in the second");
+    }
+    // (codex r1) Read = what the first call showed whole, less what its judge named and what the
+    // second call shows again; none of it is listed as not shown.
+    let (shown1, shown2) = (shown_files(first), shown_files(second));
+    let want: Vec<String> = shown1
+        .iter()
+        .filter(|f| !f.ends_with("/package.json") && !shown2.contains(f))
+        .cloned()
+        .collect();
+    assert!(!want.is_empty());
+    assert_eq!(read_list(second), want);
+    assert!(want.iter().all(|f| !not_shown_list(second).contains(f)));
+    assert!(read_list(first).is_empty());
+    // (codex r1) One judge read it all: the second call went to the seat that answered the first.
+    assert_eq!(scoped[0].0, scoped[1].0);
+    // (pi r1) The lockfile it also named is bigger than any call, so it is listed, not a must-fit.
+    let lock = "diff --git a/mcp-tiny-math/package-lock.json b/mcp-tiny-math/package-lock.json";
+    assert!(T22_FILES
+        .iter()
+        .any(|(n, _, _, bytes)| *n == "package-lock.json" && *bytes > EVIDENCE_CAP));
+    assert!(!second.contains(lock));
+    assert!(not_shown_list(second).contains(&"mcp-tiny-math/package-lock.json".to_string()));
+    assert!(scoped.iter().all(|(_, p)| !p.contains(DIFF_CUT_MARK)));
+}
+
+/// (core#2058, MCPS-1007, coord ruling 2026-11-30) The scope of the second call on the named
+/// files: every file the last judge named comes first ([`Scope::focus`]); the files the last call
+/// showed that it did not name are carried as read ([`Scope::read`]); a file it was shown and
+/// named is shown again, never carried as read; naming only files it was shown grows nothing.
+#[test]
+fn core_2058_grown_scope_shows_what_the_judge_named_and_carries_what_it_read() {
+    let listed = ["src/a.ts", "src/b.ts", "src/c.ts", "test/d.test.ts"];
+    let scope = scope_of(&listed, &[], &[]);
+    let shown_now = ["src/b.ts", "src/c.ts"];
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — needs src/a.ts and test/d.test.ts",
+        &listed,
+        &shown_now,
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["src/a.ts", "test/d.test.ts"]);
+    assert_eq!(g.read, vec!["src/b.ts", "src/c.ts"]);
+    assert_eq!(g.asked, 1);
+    // A shown file it names is doubt: shown again with the files it asked for, never read.
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — src/b.ts is unclear; needs src/a.ts",
+        &listed,
+        &shown_now,
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(g.read, vec!["src/c.ts"]);
+    // Naming only files it was shown, or none: no second call.
+    assert_eq!(
+        grown_scope(&scope, "UNKNOWN — src/b.ts is unclear", &listed, &shown_now),
+        None
+    );
+    assert_eq!(
+        grown_scope(&scope, "UNKNOWN — unclear", &listed, &shown_now),
+        None
+    );
+    // At most MAX_SCOPED_CALLS.
+    let mut spent = scope.clone();
+    spent.asked = MAX_SCOPED_CALLS - 1;
+    assert_eq!(
+        grown_scope(&spent, "UNKNOWN — needs src/a.ts", &listed, &shown_now),
+        None
+    );
+}
+
+/// (core#2058, MCPS-1007) The second call shows the files the last judge named first, fills the
+/// rest with the files the last call read whole, and lists a read file that does not fit as read
+/// by a judge, never as not shown (a KEPT need not rule it out). A named file bigger than any
+/// call is not a must-fit (#2067's bound): it is listed as not shown.
+#[test]
+fn core_2058_a_read_file_that_does_not_fit_is_listed_as_read_not_as_not_shown() {
+    let diff = format!(
+        "{}{}{}{}",
+        sized_file("package-lock.json", 80 * 1024),
+        sized_file("src/a.ts", 30 * 1024),
+        sized_file("src/b.ts", 10 * 1024),
+        sized_file("src/c.ts", 20 * 1024)
+    );
+    let listed = ["package-lock.json", "src/a.ts", "src/b.ts", "src/c.ts"];
+    let mut scope = scope_of(&listed, &[], &["package-lock.json", "src/a.ts"]);
+    scope.read = vec!["src/b.ts".to_string(), "src/c.ts".to_string()];
+    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
+    assert_eq!(fit, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(
+        left,
+        vec!["package-lock.json"],
+        "read files are never listed as not shown"
+    );
+    let (_, shown, lead, unshown) =
+        scoped_evidence(&diff, &listed, &scope, "n0", &|_, _| 50 * 1024).expect("call");
+    assert_eq!(shown, vec!["src/a.ts", "src/b.ts"]);
+    assert_eq!(unshown, vec!["package-lock.json".to_string()]);
+    let read: Vec<&str> = lead
+        .split("READ-")
+        .nth(1)
+        .expect("a read list")
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("READ-"))
+        .collect();
+    assert_eq!(read, vec!["src/c.ts"]);
+    assert_eq!(not_shown_list(&lead), vec!["package-lock.json".to_string()]);
+    // A must-fit file (one it named, within any call) that does not fit: no call.
+    let scope = scope_of(&listed, &[], &["src/a.ts", "src/c.ts"]);
+    assert_eq!(fit_sections(&diff, &listed, &scope, 40 * 1024), None);
+}
+
+/// (core#2058, MCPS-1007) A BROKEN on the first call on the named files is the rule's answer: it
+/// is never carried as read into a second call (there is none).
+#[test]
+fn core_2058_t22_a_broken_on_the_named_files_is_never_carried() {
+    let c = t22_change();
+    let judge = NamedJudge::new(
+        |p| {
+            let k: usize = p[5..6].parse().unwrap();
+            T22_1007_PART_WORDS[k - 1].to_string()
+        },
+        |_| "BROKEN — mcp-tiny-math/src/server.ts has no SPDX header".to_string(),
+    );
+    let r = span_check(
+        &[rule(
+            "MCPS-1007",
+            "every source file starts with an SPDX header",
+        )],
+        &c,
+        &judge,
+    );
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert_eq!(judge.scoped_prompts().len(), 1, "no second call");
+    assert!(judge.scoped_prompts().iter().all(|p| !p.contains("READ-")));
+}
+
+/// (core#2058 MCPS-1007, codex r1) A second UNKNOWN line naming a file the first call showed: the
+/// file is shown again in the second call, never carried as read (every UNKNOWN line's words
+/// count; the parser kept only the first line's).
+#[test]
+fn core_2058_t22_a_shown_file_any_unknown_line_names_is_never_read() {
+    let judge = T22Judge1007 {
+        extra: "mcp-tiny-math/src/server.ts is still undecided",
+        ..Default::default()
+    };
+    let _ = t22_check_1007(&judge);
+    let scoped = judge.scoped();
+    assert_eq!(scoped.len(), 2);
+    let server = "mcp-tiny-math/src/server.ts";
+    assert!(shown_files(&scoped[0].1).contains(&server.to_string()));
+    assert!(
+        shown_files(&scoped[1].1).contains(&server.to_string()),
+        "shown again"
+    );
+    assert!(!read_list(&scoped[1].1).contains(&server.to_string()));
+}
+
+/// (core#2058 MCPS-1007, codex r1) A seat whose answers do not count never has its reading
+/// carried: no second call is made, and the rule holds unchecked.
+#[test]
+fn core_2058_t22_a_seat_whose_answers_do_not_count_carries_nothing() {
+    let judge = T22Judge1007 {
+        approval: true,
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
+    assert_eq!(judge.scoped().len(), 1, "no second call");
+}
+
+/// (core#2058 MCPS-1007, codex r1) A call carrying files as read goes to the judge that read
+/// them alone: when that seat fails, no other seat (nor the stand-in) is asked it, and the rule
+/// holds unchecked.
+#[test]
+fn core_2058_t22_a_carried_reading_is_asked_of_its_reader_alone() {
+    let judge = T22Judge1007 {
+        fail_read: true,
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
+    let scoped = judge.scoped();
+    let reads: Vec<&String> = scoped
+        .iter()
+        .filter(|(_, p)| p.contains("\nREAD-"))
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(
+        reads,
+        vec![&scoped[0].0],
+        "only the reader was asked the carrying call"
+    );
+}
+
+/// (core#2058, codex r1) Every UNKNOWN line for a rule counts: their words are joined.
+#[test]
+fn core_2058_every_unknown_line_for_a_rule_counts() {
+    let out = "BEGIN VERDICTS n1\nRULE R: UNKNOWN — need src/b.ts\nRULE R: UNKNOWN — src/a.ts is \
+               undecided\nEND VERDICTS n1\n";
+    let p = parse_rule_answers(out, &["R"], "n1", &["src/a.ts", "src/b.ts"], None);
+    assert_eq!(
+        p.misses.get("R"),
+        Some(&Miss::Unsure(
+            "need src/b.ts\nsrc/a.ts is undecided".to_string()
+        ))
+    );
+    // (codex r2) A path holding "; " is still named when an earlier line ends in a name it
+    // overlaps, and a shown file named so is never carried as read.
+    let path = "src/a; src/a";
+    let out = format!(
+        "BEGIN VERDICTS n1\nRULE R: UNKNOWN — need src/new.ts; xsrc/a\nRULE R: UNKNOWN — {path}\n\
+         END VERDICTS n1\n"
+    );
+    let listed = [path, "src/new.ts", "src/other.ts"];
+    let p = parse_rule_answers(&out, &["R"], "n1", &listed, None);
+    let Some(Miss::Unsure(words)) = p.misses.get("R") else {
+        panic!("{p:?}")
+    };
+    assert!(names_whole_path(words, path), "{words:?}");
+    assert!(
+        names_whole_path("need xsrc/a; src/a; src/a", path),
+        "overlapping occurrences"
+    );
+    let scope = scope_of(&listed, &[], &[]);
+    let g = grown_scope(&scope, words, &listed, &[path, "src/other.ts"]).expect("grows");
+    assert_eq!(g.read, vec!["src/other.ts"]);
+    // (codex r3) Lines with no words add none: the row still says it gave no reason.
+    let out = "BEGIN VERDICTS n1\nRULE R: UNKNOWN\nRULE R: UNKNOWN\nEND VERDICTS n1\n";
+    let p = parse_rule_answers(out, &["R"], "n1", &listed, None);
+    assert_eq!(p.misses.get("R"), Some(&Miss::Unsure(String::new())));
+}
+
+/// (core#2058 MCPS-1007, codex r2) A first call on the named files answered by the judge's
+/// stand-in (every rotation seat failed): the call carrying its reading goes to the stand-in,
+/// and the rule is kept on it.
+#[test]
+fn core_2058_t22_a_stand_in_reader_is_asked_the_carrying_call() {
+    let judge = T22Judge1007 {
+        stand_in: Some("stand"),
+        ..Default::default()
+    };
+    let r = t22_check_1007(&judge);
+    let got = row(&r, "MCPS-1007");
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+    let answered: Vec<String> = judge
+        .scoped()
+        .into_iter()
+        .filter(|(s, _)| s == "stand")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        answered.len(),
+        2,
+        "both calls on the named files went to the stand-in"
+    );
+    assert!(!read_list(&answered[1]).is_empty());
 }
