@@ -7936,3 +7936,183 @@ fn core_2058_t22_a_stand_in_reader_is_asked_the_carrying_call() {
     );
     assert!(!read_list(&answered[1]).is_empty());
 }
+
+// ── core#2068: a KEPT on the named files rules each not-shown file out ──
+
+/// (core#2068) [`registry_change`] with the parts' named-files call answered `kept` (the line's
+/// tail after `KEPT — `): the row of `every tool has a contract test` on it.
+fn kept_on_named_files(extra: &[(&str, &str)], kept: &'static str) -> RuleVerdict {
+    let c = registry_change(extra);
+    let judge = NamedJudge::new(registry_part, move |_| format!("KEPT — {kept}"));
+    let r = span_check(
+        &[rule("MCPS-1006", "every tool has a contract test")],
+        &c,
+        &judge,
+    );
+    assert_eq!(
+        judge.scoped_prompts().len(),
+        1,
+        "one call on the named files"
+    );
+    assert!(
+        not_shown_list(&judge.scoped_prompts()[0]).contains(&"src/tools/registry.ts".to_string())
+    );
+    row(&r, "MCPS-1006").clone()
+}
+
+/// (core#2068, codex on #2067) A KEPT that names a not-shown file only to admit it was not
+/// reviewed does not rule it out: it is not counted.
+#[test]
+fn core_2068_a_kept_admitting_a_not_shown_file_unreviewed_is_not_counted() {
+    let got = kept_on_named_files(
+        &[],
+        "test/server.test.ts covers src/server.ts; src/tools/registry.ts remains unreviewed; \
+         fixtures/data.json is data the rule does not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
+}
+
+/// (core#2068, codex on #2067) A not-shown file's path inside another changed file's name
+/// (`test/covers src/tools/registry.ts`) does not name it: the KEPT is not counted.
+#[test]
+fn core_2068_a_not_shown_path_inside_another_changed_name_is_not_named() {
+    let got = kept_on_named_files(
+        &[("test/covers src/tools/registry.ts", "fixture")],
+        "test/server.test.ts covers src/server.ts; test/covers src/tools/registry.ts is a \
+         fixture the rule does not bear on; fixtures/data.json is data the rule does not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
+}
+
+/// (core#2068) A KEPT that rules each not-shown file out is counted, "not shown" in its words
+/// included.
+#[test]
+fn core_2068_a_kept_ruling_each_not_shown_file_out_is_counted() {
+    let got = kept_on_named_files(
+        &[],
+        "test/server.test.ts covers src/server.ts; src/tools/registry.ts (not shown) lists \
+         names only, which the rule does not bear on; fixtures/data.json is data the rule does \
+         not bear on",
+    );
+    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
+}
+
+/// (core#2068, coord R-B on #2069) A changed file with a short path (`go`) that an UNKNOWN names
+/// is named: it is shown again in the second call, never carried as read. Paths under 3 bytes
+/// did not count, so `go` was carried as read and the rule could come back KEPT.
+#[test]
+fn core_2068_an_unknown_naming_a_short_path_names_it() {
+    let listed = ["go", "src/a.ts", "src/later.rs"];
+    let scope = scope_of(&listed, &[], &[]);
+    let g = grown_scope(
+        &scope,
+        "UNKNOWN — go is undecided; need src/later.rs",
+        &listed,
+        &["go", "src/a.ts"],
+    )
+    .expect("grows");
+    assert_eq!(g.focus, vec!["go", "src/later.rs"]);
+    assert_eq!(g.read, vec!["src/a.ts"], "go is never read");
+}
+/// (core#2068, codex r1 to r3) The review's shapes: an overlapping decoy; an admission past a
+/// `;` or `. ` inside another changed file's name; an admission word inside a file name, which
+/// counts (fail closed); and another changed name that only starts like the text.
+#[test]
+fn core_2068_rules_out_reads_file_names_as_names() {
+    // A decoy whose name holds the file twice, overlapping: the second copy is not a naming.
+    let (f, decoy) = ("src/a; src/a", "xsrc/a; src/a; src/a");
+    assert_eq!(
+        rules_out("xsrc/a; src/a; src/a is data outside scope", f, &[f, decoy]),
+        None
+    );
+    // Punctuation inside another changed file's name does not end the clause.
+    for other in ["src/b; c.ts", "src/b. c.ts"] {
+        let cite = format!("src/a.ts and {other} are unreviewed");
+        assert_eq!(
+            rules_out(&cite, "src/a.ts", &["src/a.ts", other]),
+            Some(false),
+            "{cite}"
+        );
+    }
+    // (codex r3) An admission word counts inside a file name too, the file's own included: a
+    // file named for the phrase could otherwise hide the judge's own admission (fail closed).
+    let f = "src/unreviewed.ts";
+    assert_eq!(
+        rules_out("src/unreviewed.ts is data outside scope", f, &[f]),
+        Some(false)
+    );
+    for f in ["unreviewed", "not reviewed"] {
+        let cite = format!("src/a.ts is safe; {f} is {f}");
+        assert_eq!(rules_out(&cite, f, &["src/a.ts", f]), Some(false), "{cite}");
+    }
+    // (codex r2) Inside another changed file's name, it still counts: a changed name never
+    // erases the judge's own words (fail closed).
+    assert_eq!(
+        rules_out(
+            "src/a.ts sits beside src/not read.ts, both data outside scope",
+            "src/a.ts",
+            &["src/a.ts", "src/not read.ts"]
+        ),
+        Some(false)
+    );
+    for other in ["not reviewed", "not", "unreviewed"] {
+        for cite in ["src/a.ts is not reviewed", "src/a.ts is unreviewed"] {
+            assert_eq!(
+                rules_out(cite, "src/a.ts", &["src/a.ts", other]),
+                Some(false),
+                "{other:?}: {cite}"
+            );
+        }
+    }
+    assert_eq!(
+        rules_out(
+            "src/a.ts is data, can\u{2019}t verify it",
+            "src/a.ts",
+            &["src/a.ts"]
+        ),
+        Some(false)
+    );
+    // Another changed name the text only starts like is not a decoy.
+    assert_eq!(
+        rules_out(
+            "src/a.ts is generated metadata outside scope",
+            "src/a.ts",
+            &["src/a.ts", "src/a.ts is generate"]
+        ),
+        Some(true)
+    );
+}
+
+/// (core#2068, codex r3) A BROKEN claim naming a changed file with a short path (`go`) names it:
+/// the engine records it among the claim files, so a council is never drawn on the other file
+/// alone.
+#[test]
+fn core_2068_a_broken_claim_naming_a_short_path_names_it() {
+    let go = "diff --git a/go b/go\n--- a/go\n+++ b/go\n@@ -1 +1 @@\n-x\n+y\n";
+    let c = change_of(&format!("{DIFF}{go}"), &["src/add.rs", "go"]);
+    let judge = Fake::new(&[("R1", "BROKEN — go is untyped; src/add.rs calls it")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert_eq!(
+        got.claim_files,
+        Some(vec!["go".to_string(), "src/add.rs".to_string()])
+    );
+}
+
+/// (core#2068, codex r4) A short path counts beside a longer one, never alone: a BROKEN claim
+/// whose only changed name is a short word of prose (`a`) gives no claim files.
+#[test]
+fn core_2068_a_claim_naming_only_a_short_path_gives_no_claim_files() {
+    let a = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+    let c = change_of(&format!("{DIFF}{a}"), &["src/add.rs", "a"]);
+    let judge = Fake::new(&[("R1", "BROKEN — a new endpoint skips authentication")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert!(
+        got.claim_files.as_ref().is_none_or(Vec::is_empty),
+        "{:?}",
+        got.claim_files
+    );
+}

@@ -856,3 +856,41 @@ fn the_rework_brief_names_a_rule_the_council_kept_over_the_reviewer() {
     quiet.council.as_mut().unwrap().positions[1].status = RuleStatus::Kept;
     assert!(council_kept_notes(Some(&report(vec![quiet]))).is_none());
 }
+
+/// (core#2068, codex r3) A reviewer's BROKEN claim naming a changed file with a short path (`go`)
+/// names it: the council is shown it beside the other file the claim names, never the other alone.
+#[test]
+fn core_2068_a_reviewer_claim_naming_a_short_path_shows_it() {
+    let go = "diff --git a/go b/go\n--- a/go\n+++ b/go\n@@ -1 +1 @@\n-x\n+y\n";
+    let big = big_change(false);
+    let c = change_of(
+        &format!("{go}{}", big.diff),
+        &["go", "src/add.rs", "gen/big.json"],
+    );
+    let (row, pos) = split(
+        (RuleStatus::Kept, "part 1 of 3: src/add.rs:1 typed"),
+        (RuleStatus::Broken, "go is untyped; src/add.rs calls it"),
+    );
+    let (_, shown) = Evidence::of_named_files(&row, &c, None, &pos).expect("scoped");
+    assert_eq!(shown, vec!["go".to_string(), "src/add.rs".to_string()]);
+}
+
+/// (core#2068, codex r4) A reviewer claim whose only changed name is a short word of prose (`a`)
+/// names no file: no scope, the dispute holds.
+#[test]
+fn core_2068_a_reviewer_claim_naming_only_a_short_path_gives_no_scope() {
+    let a = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+    let big = big_change(false);
+    let c = change_of(
+        &format!("{a}{}", big.diff),
+        &["a", "src/add.rs", "gen/big.json"],
+    );
+    let (row, pos) = split(
+        (RuleStatus::Kept, "part 1 of 3: src/add.rs:1 typed"),
+        (
+            RuleStatus::Broken,
+            &format!("src/add.rs:1 untyped{CLAIM_SEP}a new endpoint skips authentication"),
+        ),
+    );
+    assert!(Evidence::of_named_files(&row, &c, None, &pos).is_none());
+}
