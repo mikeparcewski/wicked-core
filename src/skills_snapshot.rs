@@ -2330,6 +2330,8 @@ pub(crate) fn simplify_verbatim_str(s: &str) -> String {
 /// the path-derived name (`wicked-garden-<dir joined by ->`): a divergence is a defect, not an
 /// alias.
 fn load_published(var: &'static str, named: &Path) -> Result<SkillsSnapshot, SkillsError> {
+    #[cfg(test)]
+    PUBLISHED_LOADS.with(|c| c.set(c.get() + 1));
     let config_err = |why: String| SkillsError::Config {
         var,
         path: named.to_path_buf(),
@@ -3438,7 +3440,12 @@ pub(crate) fn routing_snapshot() -> Option<SkillsSnapshot> {
     }
     #[cfg(test)]
     ROUTING_RESOLVES.with(|c| c.set(c.get() + 1));
-    let root = routing_root(resolve_ladder(), &mut |line| eprintln!("{line}"));
+    let reading = ROUTING_ONCE.with(|once| matches!(*once.borrow(), Some(RoutingOnce::Open)));
+    let ladder = match reading.then(published_for_reads).flatten() {
+        Some(ladder) => ladder,
+        None => resolve_ladder(),
+    };
+    let root = routing_root(ladder, &mut |line| eprintln!("{line}"));
     ROUTING_ONCE.with(|once| {
         let mut once = once.borrow_mut();
         if matches!(*once, Some(RoutingOnce::Open)) {
@@ -3466,8 +3473,15 @@ thread_local! {
 /// asks the routing question of several seats and answers (a gate's action list probes every
 /// candidate answer, and a seat check per roster seat) walked the whole skills tree each time: a
 /// file walk per question, which endpoint load multiplies. Within one read the answer is one
-/// answer; nothing outlives `f`, so the next read resolves afresh and sees a newly published
-/// generation. A nested call shares the outer read's root.
+/// answer; nothing of the scope outlives `f`. A nested call shares the outer read's root.
+///
+/// Across reads, a PUBLISHED generation this scope verified is reused while it is still the one
+/// named and its `snapshot.json` and root are unchanged ([`published_for_reads`]): crew publishes
+/// each generation immutable and locked read-only, and a new one is a new path, so a newly
+/// published generation is still seen by the next read. A file below the root edited in place
+/// with the index untouched is not looked for: crew never does that, and treats it as a modified
+/// snapshot (`skills/store.ts` `verifyCurrent`). Only the gate's advisory list of answers reads in
+/// this scope (`gate_actions`); the answer itself, a launch and a spawn resolve the ladder afresh.
 pub(crate) fn routing_resolved_once<T>(f: impl FnOnce() -> T) -> T {
     struct Close;
     impl Drop for Close {
@@ -3493,6 +3507,99 @@ thread_local! {
     /// (crew#1950) How many times [`routing_snapshot`] resolved the ladder on this thread: a test
     /// counts the skills-tree walks a read makes.
     pub(crate) static ROUTING_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// (crew#1950) How many times a published generation was loaded and verified on this thread
+    /// (the generation a gate read keeps is shared by every thread).
+    pub(crate) static PUBLISHED_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// (crew#1950, t23) The published generation a gate read verified last, and the stamp it was
+/// verified at. Loading one opens every `SKILL.md` and lists every directory of the generation
+/// (1822 entries on a selftest daemon), and under endpoint load each open waits: a gate read on
+/// a skill step took 0.2-1.8 s, all of it in `open`, for a tree that does not change between
+/// reads.
+struct VerifiedForReads {
+    named: PathBuf,
+    stamp: GenerationStamp,
+    snapshot: SkillsSnapshot,
+}
+
+static VERIFIED_FOR_READS: std::sync::Mutex<Option<VerifiedForReads>> = std::sync::Mutex::new(None);
+
+/// What tells a published generation apart from another at the same path or its index rewritten:
+/// the named root's and its `snapshot.json`'s identity, size and modification time, read by stat
+/// (no open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenerationStamp {
+    root: FileStamp,
+    index: FileStamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    ino: (u64, u64),
+}
+
+/// `None` when the platform gives no modification time: such a generation is never kept.
+fn file_stamp(m: std::fs::Metadata) -> Option<FileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    Some(FileStamp {
+        len: m.len(),
+        modified: m.modified().ok()?,
+        #[cfg(unix)]
+        ino: (m.dev(), m.ino()),
+    })
+}
+
+fn generation_stamp(named: &Path) -> Option<GenerationStamp> {
+    Some(GenerationStamp {
+        root: file_stamp(std::fs::metadata(named).ok()?)?,
+        index: file_stamp(std::fs::metadata(named.join(SNAPSHOT_INDEX)).ok()?)?,
+    })
+}
+
+/// The ladder for a gate read when crew names a published generation: the one an earlier read
+/// verified, while it is still the one named and its stamp is unchanged; else loaded and verified
+/// here, and kept when it loads and its stamp held across the load. `None` when no generation is
+/// named (or its name or stamp cannot be read): the caller resolves the ladder as before. A
+/// generation that fails to load is answered with its error, and the kept one is dropped. Reads that miss at
+/// the same moment each load it (crew already shares one gate read per run).
+fn published_for_reads() -> Option<Result<Ladder, SkillsError>> {
+    let named = env_path(SKILLS_SNAPSHOT_ENV).ok().flatten()?;
+    let stamp = generation_stamp(&named)?;
+    {
+        let kept = VERIFIED_FOR_READS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(kept) = kept
+            .as_ref()
+            .filter(|k| k.named == named && k.stamp == stamp)
+        {
+            return Some(Ok(Ladder::Root(kept.snapshot.clone())));
+        }
+    }
+    let loaded = load_published(SKILLS_SNAPSHOT_ENV, &named);
+    // One entry per process: what this load verified replaces it, and a load that failed (or
+    // whose stamp moved during the load) drops it, so the next read verifies again. A load that
+    // ends after another generation was named leaves the entry alone (a later read's): checked
+    // under the lock, so a later read's store cannot land between the check and this one's.
+    let mut kept = VERIFIED_FOR_READS.lock().unwrap_or_else(|p| p.into_inner());
+    if env_path(SKILLS_SNAPSHOT_ENV).ok().flatten().as_deref() != Some(named.as_path()) {
+        return Some(loaded.map(Ladder::Root));
+    }
+    *kept = match &loaded {
+        Ok(snapshot) if generation_stamp(&named).as_ref() == Some(&stamp) => {
+            Some(VerifiedForReads {
+                named,
+                stamp,
+                snapshot: snapshot.clone(),
+            })
+        }
+        _ => None,
+    };
+    drop(kept);
+    Some(loaded.map(Ladder::Root))
 }
 
 /// [`routing_snapshot`] on an already-resolved ladder, with its log sink explicit.

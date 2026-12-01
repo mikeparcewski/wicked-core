@@ -345,6 +345,42 @@ fn session_detail_answers_one_run_off_the_actor() {
 /// (core#1795) A gate card's read of the answers a gate takes does not wait for the actor: it is
 /// answered from the read model while a long command holds the actor, and it is the list the
 /// actor's own fold gives on the same store.
+/// (crew#1950) The gate's `record` read on a pooled connection still sees what was committed
+/// after the connection was opened: a gate row opened between two reads is in the second.
+#[test]
+fn interaction_requests_see_a_row_committed_after_the_last_read() {
+    let (dir, db) = temp_db("interactions");
+    seed(&db);
+    let core = crate::Core::spawn_with_engine(
+        db.clone(),
+        Arc::new(NoCouncil),
+        Arc::new(crate::workflow::StubStepRunner),
+    );
+    core.ping();
+    let open = Some(crate::InteractionStatus::Open);
+    assert_eq!(
+        core.interaction_requests(Some("run-a"), open)
+            .map(|r| r.len()),
+        Some(0)
+    );
+    {
+        let mut w = wicked_apps_core::open_store(Some(&db)).unwrap();
+        let gate = crate::interaction::open_gate("run-a", 2, None, "the gate", "escalation", 1);
+        crate::domain::put_node(&mut w, gate.to_node()).unwrap();
+    }
+    let rows = core
+        .interaction_requests(Some("run-a"), open)
+        .expect("answered from the read model");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the row committed after the last read: {rows:?}"
+    );
+    assert_eq!(rows[0].ord, Some(2));
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn gate_actions_answer_while_the_actor_is_held() {
     let (dir, db) = temp_db("gate");
@@ -387,12 +423,13 @@ fn gate_actions_answer_while_the_actor_is_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const READ_ONLY_METHODS: [&str; 5] = [
+const READ_ONLY_METHODS: [&str; 6] = [
     "sessions",
     "sessions_detail",
     "session_detail",
     "run_team",
     "gate_actions",
+    "interaction_requests",
 ];
 
 /// `(method, line)` for each line of `lib` inside a `fn`.

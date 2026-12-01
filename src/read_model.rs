@@ -153,6 +153,25 @@ impl ReadModel {
     /// actor": this store has no read model, the connection could not be opened, or the read
     /// failed (the connection is then dropped and reopened next time).
     pub(crate) fn read<T>(&self, f: impl FnOnce(&SqliteStore) -> anyhow::Result<T>) -> Option<T> {
+        self.read_within(self.budget, f)
+    }
+
+    /// (crew#1950) [`ReadModel::read`] without waiting for a moment between commands: the last
+    /// committed state, as a read-only open of the store reads it, on a pooled connection. For a
+    /// read that never waited for the actor before (crew's gate `record` read), so a long command
+    /// adds nothing to it.
+    pub(crate) fn read_committed<T>(
+        &self,
+        f: impl FnOnce(&SqliteStore) -> anyhow::Result<T>,
+    ) -> Option<T> {
+        self.read_within(Duration::ZERO, f)
+    }
+
+    fn read_within<T>(
+        &self,
+        budget: Duration,
+        f: impl FnOnce(&SqliteStore) -> anyhow::Result<T>,
+    ) -> Option<T> {
         let path = self.path.as_deref()?;
         // A stopped actor answers every read with its own error ("core actor stopped"), as before;
         // the connections go with it, so nothing of this core holds the store open after it.
@@ -173,7 +192,7 @@ impl ReadModel {
             Some(store) => store,
             None => wicked_apps_core::open_store_ro(Some(path)).ok()?,
         };
-        let out = self.read_on(&mut store, f);
+        let out = self.read_on(&mut store, budget, f);
         // A stop seen at any point closes the pool, whatever this read answered.
         if self.actor.is_stopped() {
             self.close_idle();
@@ -201,9 +220,10 @@ impl ReadModel {
     fn read_on<T>(
         &self,
         store: &mut SqliteStore,
+        budget: Duration,
         f: impl FnOnce(&SqliteStore) -> anyhow::Result<T>,
     ) -> Option<T> {
-        let deadline = Instant::now() + self.budget;
+        let deadline = Instant::now() + budget;
         loop {
             let quiet = self
                 .actor
@@ -346,6 +366,35 @@ mod tests {
         assert_eq!(
             n, 3,
             "never the half-written state: the read waited the command out"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (crew#1950) A committed-state read does not wait for the actor to be between commands: with
+    /// a command running and a 30 s budget, `read` would wait the budget out; `read_committed`
+    /// answers at once, from the last committed state.
+    #[test]
+    fn a_committed_read_does_not_wait_out_a_running_command() {
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-read-model-committed-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("core.db");
+        drop(wicked_apps_core::open_store(Some(db.to_str().unwrap())).unwrap());
+        let actor = Arc::new(crate::actor_stats::ActorStats::starting());
+        actor.started_up();
+        let mut rm = ReadModel::for_store(db.to_str().unwrap(), actor.clone());
+        rm.budget = Duration::from_secs(30);
+        let _running =
+            crate::actor_stats::Timed::start(&actor, "Test", 0, Duration::from_secs(3600));
+        let t = Instant::now();
+        assert_eq!(rm.read_committed(|_| Ok("read")), Some("read"));
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_secs(10),
+            "the committed read waited for the running command ({took:?})"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

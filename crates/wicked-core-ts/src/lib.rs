@@ -2501,16 +2501,10 @@ impl Core {
         session_id: Option<String>,
         status: Option<String>,
     ) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
         let db_path = self.db_path.clone();
         task(move || {
-            let status = match status.as_deref() {
-                Some(s) => Some(wicked_core::InteractionStatus::parse(s).map_err(err)?),
-                None => None,
-            };
-            let store = wicked_apps_core::open_store_ro(Some(db_path.as_str())).map_err(err)?;
-            let requests = wicked_core::list_interactions(&store, session_id.as_deref(), status)
-                .map_err(err)?;
-            serde_json::to_string(&requests).map_err(err)
+            interaction_requests_json(&core, &db_path, session_id.as_deref(), status.as_deref())
         })
     }
 
@@ -3568,9 +3562,64 @@ impl Drop for Subscription {
     }
 }
 
+/// The body of `Core.interactionRequests`: from the core's read model (a pooled connection, no
+/// open of the store file, crew#1950), else from a read-only open of the store as before.
+fn interaction_requests_json(
+    core: &wicked_core::Core,
+    db_path: &str,
+    session_id: Option<&str>,
+    status: Option<&str>,
+) -> napi::Result<String> {
+    let status = match status {
+        Some(s) => Some(wicked_core::InteractionStatus::parse(s).map_err(err)?),
+        None => None,
+    };
+    let requests = match core.interaction_requests(session_id, status) {
+        Some(requests) => requests,
+        None => {
+            let store = wicked_apps_core::open_store_ro(Some(db_path)).map_err(err)?;
+            wicked_core::list_interactions(&store, session_id, status).map_err(err)?
+        }
+    };
+    serde_json::to_string(&requests).map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (crew#1950, t23) `Core.interactionRequests` is the `record` part of every
+    /// `GET /runs/:id/gate`, and it opened the store file afresh on each call. Under endpoint load a
+    /// fresh open waits: on a selftest daemon it took the record part to 1.0 s at load 24 while
+    /// the pooled run view in the same read took 7 ms. A read opens no store file once the core's
+    /// read model holds a connection: it still answers after the file is moved away.
+    #[cfg(unix)]
+    #[test]
+    fn interaction_requests_open_no_store_file_per_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-core-ts-ir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("core.db").to_string_lossy().into_owned();
+        drop(wicked_apps_core::open_store(Some(db.as_str())).unwrap());
+        let core = wicked_core::Core::spawn(db.clone());
+        core.ping();
+        let read = || interaction_requests_json(&core, &db, Some("run-r"), Some("open"));
+        assert_eq!(read().unwrap(), "[]");
+        std::fs::rename(&db, dir.join("moved.db")).unwrap();
+        assert_eq!(
+            read().map_err(|e| e.to_string()),
+            Ok("[]".to_string()),
+            "a read after the first opened the store file again"
+        );
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// wicked-crew#1481: `Core.indexBudget` carries the engine's one formula on the wire (no TS
     /// copy): a tree that is not there is the floor, 138 s.

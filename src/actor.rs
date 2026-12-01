@@ -37248,6 +37248,112 @@ mod request_changes_tests {
         );
     }
 
+    /// (crew#1950, t23) A gate read on a step that runs a skill verified the published skills
+    /// generation crew names (`WICKED_SKILLS_SNAPSHOT`) on EVERY read: an open of every `SKILL.md`
+    /// and a listing of every directory, which under endpoint load took a read of run 20cee0fc's
+    /// gate to 2.4 s and a selftest daemon's to 4.6 s. Reads reuse the generation an earlier read
+    /// verified while it is the one named and its index is unchanged; a newly named generation, or
+    /// a rewritten index, is what the next read judges against; one that fails its verify is
+    /// never served; a check outside a gate read (an answer, a launch) still loads it afresh.
+    ///
+    /// Loads are counted on this thread only, and only as "at most": the kept generation is shared
+    /// by every thread, so another test's gate read may load it first. Freshness is asserted on
+    /// what a read judges against (this fixture's answers do not change with portability: a
+    /// reassign target is not filtered by it).
+    #[test]
+    fn crew1950_gate_reads_reuse_the_published_generation_they_verified() {
+        use crate::skills_snapshot::test_support::{gen_dir, scratch, snapshot_root_with};
+        use crate::skills_snapshot::{
+            routing_resolved_once, routing_snapshot, SKILLS_SNAPSHOT_ENV,
+        };
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(SKILLS_SNAPSHOT_ENV, v),
+                    None => std::env::remove_var(SKILLS_SNAPSHOT_ENV),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(SKILLS_SNAPSHOT_ENV));
+        const SKILL: &str = "wicked-garden-qe-observability-test-engineer";
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let run_id = format!("crew1950-reuse-{}", std::process::id());
+        seed_core1836_j4(&mut store, &run_id);
+        let mut review = crate::domain::session_units(&store, &run_id).unwrap()[3].clone();
+        review.skill_ref = Some(SKILL.into());
+        put_node(&mut store, review.to_node()).unwrap();
+        let probe = run_read_probe::RunReadProbe::new(store, &run_id);
+        let base = scratch("crew1950-reuse");
+        let publish = |gen: &str, portable: bool| {
+            snapshot_root_with(
+                &gen_dir(&base, gen),
+                gen,
+                &[("qe-observability-test-engineer", SKILL, portable, &[])],
+            )
+        };
+        let loads = || crate::skills_snapshot::PUBLISHED_LOADS.with(|c| c.get());
+        let read = || {
+            gate_actions::gate_actions(&probe, &run_id)
+                .unwrap()
+                .expect("a gate is open")
+        };
+        // The generation a gate read's seat checks judge against, and the skill's portability.
+        let judged = || {
+            routing_resolved_once(routing_snapshot)
+                .map(|s| (s.gen.clone(), s.skill(SKILL).map(|e| e.portable)))
+        };
+
+        // Generation 7: two gate reads and a read-scope check verify it at most once.
+        std::env::set_var(SKILLS_SNAPSHOT_ENV, publish("7", true));
+        let before = loads();
+        let first = read();
+        let second = read();
+        assert_eq!(judged(), Some((Some("7".to_string()), Some(true))));
+        assert!(
+            loads() - before <= 1,
+            "two gate reads and a check of one unchanged generation verified it {} times",
+            loads() - before
+        );
+        assert_eq!(first, second, "a reused generation gives the same answers");
+
+        // Outside a gate read (an answer, a launch) the ladder is resolved afresh.
+        let outside = loads();
+        let _ = routing_snapshot();
+        assert_eq!(loads() - outside, 1, "a check outside a gate read loads it");
+
+        // Generation 8 (a new publish, a new path): Claude-only. The next read judges against it.
+        std::env::set_var(SKILLS_SNAPSHOT_ENV, publish("8", false));
+        read();
+        assert_eq!(judged(), Some((Some("8".to_string()), Some(false))));
+
+        // Generation 8's index rewritten in place (now portable): the next read judges against it.
+        publish("8", true);
+        read();
+        assert_eq!(judged(), Some((Some("8".to_string()), Some(true))));
+
+        // Its index rewritten to name a skill the tree does not hold: the verify fails, the read
+        // judges against no generation, and no later read is answered from the one kept before.
+        let gen8 = gen_dir(&base, "8");
+        let index = std::fs::read_to_string(gen8.join("snapshot.json")).unwrap();
+        std::fs::write(
+            gen8.join("snapshot.json"),
+            index.replace("qe-observability-test-engineer\"", "qe-gone\""),
+        )
+        .unwrap();
+        assert!(read().actions.iter().any(|a| a.action == "approve"));
+        assert_eq!(
+            judged(),
+            None,
+            "a generation that fails its verify is not served"
+        );
+        assert_eq!(judged(), None, "nor served by a later read");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// (core#1836) J4's shape: the fix (creator, claude) done, the review (evaluator, codex) held by
     /// the rule check on the J4 certification gate's own rows
     /// (`tests/fixtures/core1836-gate-seq208-rules.json`), roster claude + codex + pi, the
