@@ -2392,6 +2392,21 @@ impl Core {
             .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
     }
 
+    /// (crew#1950) The durable interaction requests ([`list_interactions`]) answered off the actor
+    /// from the read model, on one of its pooled connections, so a read opens no store file:
+    /// crew's `GET /runs/:id/gate` reads them on every request, and under endpoint load a fresh
+    /// read-only open of the store took that part to 1.0 s while the pooled run view beside it
+    /// took 7 ms. `None` when this store has no read model or the read fails: the caller then
+    /// opens the store read-only itself, as before.
+    pub fn interaction_requests(
+        &self,
+        session_id: Option<&str>,
+        status: Option<InteractionStatus>,
+    ) -> Option<Vec<InteractionRequest>> {
+        let read = |s: &wicked_apps_core::SqliteStore| list_interactions(s, session_id, status);
+        self.run_read_model.read(read)
+    }
+
     /// (core#1346) One run's session + its ordered units, or `None` for a run the store does not
     /// hold: the per-run read behind a run page's poll, so a read about one run never folds every
     /// run on the store ([`Core::sessions_detail`]).

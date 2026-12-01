@@ -387,12 +387,13 @@ fn gate_actions_answer_while_the_actor_is_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const READ_ONLY_METHODS: [&str; 5] = [
+const READ_ONLY_METHODS: [&str; 6] = [
     "sessions",
     "sessions_detail",
     "session_detail",
     "run_team",
     "gate_actions",
+    "interaction_requests",
 ];
 
 /// `(method, line)` for each line of `lib` inside a `fn`.

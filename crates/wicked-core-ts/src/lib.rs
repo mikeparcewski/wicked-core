@@ -3562,9 +3562,10 @@ impl Drop for Subscription {
     }
 }
 
-/// The body of `Core.interactionRequests`.
+/// The body of `Core.interactionRequests`: from the core's read model (a pooled connection, no
+/// open of the store file, crew#1950), else from a read-only open of the store as before.
 fn interaction_requests_json(
-    _core: &wicked_core::Core,
+    core: &wicked_core::Core,
     db_path: &str,
     session_id: Option<&str>,
     status: Option<&str>,
@@ -3573,8 +3574,13 @@ fn interaction_requests_json(
         Some(s) => Some(wicked_core::InteractionStatus::parse(s).map_err(err)?),
         None => None,
     };
-    let store = wicked_apps_core::open_store_ro(Some(db_path)).map_err(err)?;
-    let requests = wicked_core::list_interactions(&store, session_id, status).map_err(err)?;
+    let requests = match core.interaction_requests(session_id, status) {
+        Some(requests) => requests,
+        None => {
+            let store = wicked_apps_core::open_store_ro(Some(db_path)).map_err(err)?;
+            wicked_core::list_interactions(&store, session_id, status).map_err(err)?
+        }
+    };
     serde_json::to_string(&requests).map_err(err)
 }
 
