@@ -2538,19 +2538,19 @@ fn rules_out(cite: &str, file: &str, paths: &[&str]) -> Option<bool> {
                         .next()
                         .is_none_or(char::is_whitespace)))
     };
+    // Each clause end found once (every end is one ASCII byte); a naming's clause by search.
+    let ends: Vec<usize> = cite
+        .char_indices()
+        .filter(|(i, c)| ends_at(*i, *c))
+        .map(|(i, _)| i)
+        .collect();
     let clauses: BTreeSet<(usize, usize)> = named
         .iter()
         .map(|&at| {
-            let start = cite[..at]
-                .char_indices()
-                .rfind(|(i, c)| ends_at(*i, *c))
-                .map_or(0, |(i, c)| i + c.len_utf8());
-            let after = at + file.len();
-            let end = cite[after..]
-                .char_indices()
-                .find(|(i, c)| ends_at(after + i, *c))
-                .map_or(cite.len(), |(i, _)| after + i);
-            (start, end)
+            let k = ends.partition_point(|&e| e < at);
+            let start = k.checked_sub(1).map_or(0, |k| ends[k] + 1);
+            let j = ends.partition_point(|&e| e < at + file.len());
+            (start, ends.get(j).copied().unwrap_or(cite.len()))
         })
         .collect();
     // ASCII lowercase keeps every byte offset; the phrases are ASCII, `'` also matched as `’`.
@@ -3428,7 +3428,9 @@ impl Evidence {
                         .collect()
                 };
                 let claims: Vec<Vec<&str>> = reviewer.cite.split(CLAIM_SEP).map(named_in).collect();
-                if claims.iter().any(Vec::is_empty) {
+                // (core#2068, codex r4) A short path counts beside a longer one, never alone: a
+                // lone short word of prose (`a`) is no claim.
+                if claims.iter().any(|c| c.iter().all(|f| f.len() < 3)) {
                     return None;
                 }
                 claims.into_iter().flatten().collect()
@@ -5752,7 +5754,10 @@ fn run_pool(
                                                 .copied()
                                                 .filter(|f| names_whole_path(claim, f))
                                                 .collect();
-                                            if hit.is_empty() || hit.iter().any(|f| !on.contains(f))
+                                            // (core#2068, codex r4) A short path counts
+                                            // beside a longer one, never alone.
+                                            if hit.iter().all(|f| f.len() < 3)
+                                                || hit.iter().any(|f| !on.contains(f))
                                             {
                                                 return None;
                                             }

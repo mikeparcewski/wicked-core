@@ -8099,3 +8099,20 @@ fn core_2068_a_broken_claim_naming_a_short_path_names_it() {
         Some(vec!["go".to_string(), "src/add.rs".to_string()])
     );
 }
+
+/// (core#2068, codex r4) A short path counts beside a longer one, never alone: a BROKEN claim
+/// whose only changed name is a short word of prose (`a`) gives no claim files.
+#[test]
+fn core_2068_a_claim_naming_only_a_short_path_gives_no_claim_files() {
+    let a = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+    let c = change_of(&format!("{DIFF}{a}"), &["src/add.rs", "a"]);
+    let judge = Fake::new(&[("R1", "BROKEN — a new endpoint skips authentication")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert!(
+        got.claim_files.as_ref().is_none_or(Vec::is_empty),
+        "{:?}",
+        got.claim_files
+    );
+}
