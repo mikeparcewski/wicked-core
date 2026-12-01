@@ -2497,19 +2497,28 @@ const NOT_REVIEWED: &[&str] = &[
 /// longer changed file name (`test/covers src/a.ts` for `src/a.ts`) does not count. `Some(false)`
 /// when a clause naming it admits the file was not reviewed ([`NOT_REVIEWED`]). Else
 /// `Some(true)`. A clause ends at `;`, a line end, or `.`, `!` or `?` before whitespace or the
-/// end, except inside a whole naming of a changed file. An admission inside the file's own name
-/// (`src/unreviewed.ts`) is not one; one inside another name still counts (fail closed).
+/// end, except inside a whole naming of a changed file. Any admission phrase in the clause
+/// counts, inside a file name too (fail closed: `src/unreviewed.ts` is never ruled out).
 fn rules_out(cite: &str, file: &str, paths: &[&str]) -> Option<bool> {
     let own = whole_path_at(cite, file);
-    let decoys: Vec<(usize, usize)> = paths
+    let mut decoy = vec![false; own.len()];
+    for p in paths
         .iter()
         .filter(|p| p.len() > file.len() && p.contains(file))
-        .flat_map(|p| whole_path_at(cite, p).into_iter().map(|s| (s, s + p.len())))
-        .collect();
+    {
+        // Ascending starts: the one span that could hold `at` is the first at or after `lo`.
+        let starts = whole_path_at(cite, p);
+        for (k, &at) in own.iter().enumerate() {
+            let lo = (at + file.len()).saturating_sub(p.len());
+            let i = starts.partition_point(|&s| s < lo);
+            decoy[k] |= starts.get(i).is_some_and(|&s| s <= at);
+        }
+    }
     let named: Vec<usize> = own
         .iter()
-        .copied()
-        .filter(|&at| !decoys.iter().any(|&(s, e)| s <= at && at + file.len() <= e))
+        .zip(&decoy)
+        .filter(|(_, d)| !**d)
+        .map(|(at, _)| *at)
         .collect();
     if named.is_empty() {
         return None;
@@ -2529,28 +2538,32 @@ fn rules_out(cite: &str, file: &str, paths: &[&str]) -> Option<bool> {
                         .next()
                         .is_none_or(char::is_whitespace)))
     };
+    let clauses: BTreeSet<(usize, usize)> = named
+        .iter()
+        .map(|&at| {
+            let start = cite[..at]
+                .char_indices()
+                .rfind(|(i, c)| ends_at(*i, *c))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let after = at + file.len();
+            let end = cite[after..]
+                .char_indices()
+                .find(|(i, c)| ends_at(after + i, *c))
+                .map_or(cite.len(), |(i, _)| after + i);
+            (start, end)
+        })
+        .collect();
     // ASCII lowercase keeps every byte offset; the phrases are ASCII, `'` also matched as `’`.
     let lower = cite.to_ascii_lowercase();
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-    let admits = named.iter().any(|&at| {
-        let start = cite[..at]
-            .char_indices()
-            .rfind(|(i, c)| ends_at(*i, *c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let after = at + file.len();
-        let end = cite[after..]
-            .char_indices()
-            .find(|(i, c)| ends_at(after + i, *c))
-            .map_or(cite.len(), |(i, _)| after + i);
+    let admits = clauses.iter().any(|&(start, end)| {
         NOT_REVIEWED
             .iter()
             .flat_map(|w| [w.to_string(), w.replace('\'', "\u{2019}")])
             .any(|w| {
                 lower[start..end].match_indices(&w).any(|(i, _)| {
-                    let (i, j) = (start + i, start + i + w.len());
-                    !own.iter().any(|&s| s <= i && j <= s + file.len())
-                        && edge(lower[..i].chars().next_back())
-                        && edge(lower[j..].chars().next())
+                    edge(lower[..start + i].chars().next_back())
+                        && edge(lower[start + i + w.len()..].chars().next())
                 })
             })
     });
@@ -3405,12 +3418,7 @@ impl Evidence {
         let by = |who: &str| positions.iter().find(|p| p.by == who);
         let (judge, reviewer) = (by(BY_RULE_JUDGE)?, by(BY_REVIEWER)?);
         let not_broken = |s: RuleStatus| matches!(s, RuleStatus::Kept | RuleStatus::NotApplicable);
-        let all: Vec<&str> = change
-            .paths
-            .iter()
-            .map(|(f, _)| f.as_str())
-            .filter(|f| f.len() >= 3)
-            .collect();
+        let all: Vec<&str> = change.paths.iter().map(|(f, _)| f.as_str()).collect();
         let named: BTreeSet<&str> =
             if reviewer.status == RuleStatus::Broken && not_broken(judge.status) {
                 let named_in = |text: &str| -> Vec<&str> {
@@ -5742,9 +5750,7 @@ fn run_pool(
                                             let hit: Vec<&str> = paths
                                                 .iter()
                                                 .copied()
-                                                .filter(|f| {
-                                                    f.len() >= 3 && names_whole_path(claim, f)
-                                                })
+                                                .filter(|f| names_whole_path(claim, f))
                                                 .collect();
                                             if hit.is_empty() || hit.iter().any(|f| !on.contains(f))
                                             {

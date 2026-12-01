@@ -856,3 +856,21 @@ fn the_rework_brief_names_a_rule_the_council_kept_over_the_reviewer() {
     quiet.council.as_mut().unwrap().positions[1].status = RuleStatus::Kept;
     assert!(council_kept_notes(Some(&report(vec![quiet]))).is_none());
 }
+
+/// (core#2068, codex r3) A reviewer's BROKEN claim naming a changed file with a short path (`go`)
+/// names it: the council is shown it beside the other file the claim names, never the other alone.
+#[test]
+fn core_2068_a_reviewer_claim_naming_a_short_path_shows_it() {
+    let go = "diff --git a/go b/go\n--- a/go\n+++ b/go\n@@ -1 +1 @@\n-x\n+y\n";
+    let big = big_change(false);
+    let c = change_of(
+        &format!("{go}{}", big.diff),
+        &["go", "src/add.rs", "gen/big.json"],
+    );
+    let (row, pos) = split(
+        (RuleStatus::Kept, "part 1 of 3: src/add.rs:1 typed"),
+        (RuleStatus::Broken, "go is untyped; src/add.rs calls it"),
+    );
+    let (_, shown) = Evidence::of_named_files(&row, &c, None, &pos).expect("scoped");
+    assert_eq!(shown, vec!["go".to_string(), "src/add.rs".to_string()]);
+}

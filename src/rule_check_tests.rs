@@ -8014,9 +8014,9 @@ fn core_2068_an_unknown_naming_a_short_path_names_it() {
     assert_eq!(g.focus, vec!["go", "src/later.rs"]);
     assert_eq!(g.read, vec!["src/a.ts"], "go is never read");
 }
-/// (core#2068, codex r1 and r2) The shapes the first fix let through or wrongly refused: an
-/// overlapping decoy, an admission past a `;` or `. ` inside another changed file's name, an
-/// admission word inside a file name, and another changed name that only starts like the text.
+/// (core#2068, codex r1 to r3) The review's shapes: an overlapping decoy; an admission past a
+/// `;` or `. ` inside another changed file's name; an admission word inside a file name, which
+/// counts (fail closed); and another changed name that only starts like the text.
 #[test]
 fn core_2068_rules_out_reads_file_names_as_names() {
     // A decoy whose name holds the file twice, overlapping: the second copy is not a naming.
@@ -8034,12 +8034,17 @@ fn core_2068_rules_out_reads_file_names_as_names() {
             "{cite}"
         );
     }
-    // An admission word inside a file name is no admission.
+    // (codex r3) An admission word counts inside a file name too, the file's own included: a
+    // file named for the phrase could otherwise hide the judge's own admission (fail closed).
     let f = "src/unreviewed.ts";
     assert_eq!(
         rules_out("src/unreviewed.ts is data outside scope", f, &[f]),
-        Some(true)
+        Some(false)
     );
+    for f in ["unreviewed", "not reviewed"] {
+        let cite = format!("src/a.ts is safe; {f} is {f}");
+        assert_eq!(rules_out(&cite, f, &["src/a.ts", f]), Some(false), "{cite}");
+    }
     // (codex r2) Inside another changed file's name, it still counts: a changed name never
     // erases the judge's own words (fail closed).
     assert_eq!(
@@ -8075,5 +8080,22 @@ fn core_2068_rules_out_reads_file_names_as_names() {
             &["src/a.ts", "src/a.ts is generate"]
         ),
         Some(true)
+    );
+}
+
+/// (core#2068, codex r3) A BROKEN claim naming a changed file with a short path (`go`) names it:
+/// the engine records it among the claim files, so a council is never drawn on the other file
+/// alone.
+#[test]
+fn core_2068_a_broken_claim_naming_a_short_path_names_it() {
+    let go = "diff --git a/go b/go\n--- a/go\n+++ b/go\n@@ -1 +1 @@\n-x\n+y\n";
+    let c = change_of(&format!("{DIFF}{go}"), &["src/add.rs", "go"]);
+    let judge = Fake::new(&[("R1", "BROKEN — go is untyped; src/add.rs calls it")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert_eq!(
+        got.claim_files,
+        Some(vec!["go".to_string(), "src/add.rs".to_string()])
     );
 }
