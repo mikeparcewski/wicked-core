@@ -8116,3 +8116,192 @@ fn core_2068_a_claim_naming_only_a_short_path_gives_no_claim_files() {
         got.claim_files
     );
 }
+
+// ── core#2058 on train 23: run 0f762901's Test round 3, replayed offline ──
+
+/// (core#2058, t23 round 3) Each rule's recorded words, per step, verbatim from run 0f762901's
+/// Test rule check (gateEvaluated seq 842, `assurance.rules[].reason`; the engine cuts each at
+/// 300 characters with `…`): the parts' first miss, the call on the files the parts named, and the
+/// call shown the files it named.
+const T23_R3_WORDS: &[(&str, [&str; 3])] = &[
+    (
+        "POL-2101",
+        [
+            r#"mcp-tiny-math/src/http-api.ts duplicates result conversion and mcp-tiny-math/src/tools/registry.ts implements catalog, timeout and rate-limit behavior; need mcp-tiny-math/package.json, mcp-tiny-math/package-lock.json and mcp-tiny-math/README.md to assess pinned built-ins and stated reasons. mcp-tiny…"#,
+            r#"mcp-tiny-math/src/http-api.ts and mcp-tiny-math/src/tools/registry.ts add framework integration and custom execution logic, but mcp-tiny-math/package-lock.json is missing, preventing verification against resolved library versions. Missing mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-…"#,
+            r#"Missing mcp-tiny-math/package-lock.json, needed to establish the resolved stack versions when assessing built-in capabilities, and mcp-tiny-math/src/tools/math.ts, whose tool registration is called by mcp-tiny-math/src/server.ts:31 and must be examined for library substitutions or duplicated built-i…"#,
+        ],
+    ),
+    (
+        "MCPS-1004",
+        [
+            r#"mcp-tiny-math/.env.example:4 names TINY_MATH_TOKEN and mcp-tiny-math/mcp-server.config.json:7-12 supplies authentication configuration; enforcement and credential protection require mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/http-api.ts, mc…"#,
+            r#"Missing mcp-tiny-math/src/http-api.ts, which mcp-tiny-math/src/server.ts mounts for REST access to tools. Its authentication and enforcement of each tool’s canAccess must be inspected to determine whether every tool entry point is authenticated."#,
+            r#"Missing mcp-tiny-math/tools.json, loaded by mcp-tiny-math/src/tools/generated.ts:32–34 to define tools and their argument schemas and request mappings; its contents are needed to check for embedded secrets or credential tool arguments."#,
+        ],
+    ),
+    (
+        "MCPS-1001",
+        [
+            r#"mcp-tiny-math/mcp-server.config.json:4 defaults to stdio; runtime, framework, entry point, transport selection and annotations require mcp-tiny-math/package.json, mcp-tiny-math/package-lock.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src…"#,
+            r#"mcp-tiny-math/src/tools/generated.ts assigns annotations from tool classes but delegates execution to unseen mcp-tiny-math/src/rest.ts; its implementation is needed to verify that read-class tools honestly declare readOnlyHint. Unseen mcp-tiny-math/package-lock.json is also needed to verify the reso…"#,
+            r#"mcp-tiny-math/package.json, mcp-tiny-math/src/server.ts, and mcp-tiny-math/src/tools/math.ts show TypeScript, Node >=22.15, fastmcp, a single entry, stdio by default, opt-in httpStream, and honest add annotations. Missing mcp-tiny-math/package-lock.json is needed to verify the resolved fastmcp packa…"#,
+        ],
+    ),
+    (
+        "MCPS-1003",
+        [
+            r#"mcp-tiny-math/README.md:15 describes stderr logging but cannot establish implementation; dependencies and logging paths require mcp-tiny-math/package.json, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/http-api.ts and mcp-tiny-math/src/t…"#,
+            r#"mcp-tiny-math/src/logging.ts implements the required logging stack, mcp-tiny-math/src/tools/registry.ts carries child loggers in AsyncLocalStorage, and mcp-tiny-math/src/server.ts routes FastMCP and startup errors through LogLayer. However, missing mcp-tiny-math/src/auth.ts and mcp-tiny-math/src/con…"#,
+            r#"mcp-tiny-math/src/logging.ts configures the required plugins, transports and AsyncLocalStorage; mcp-tiny-math/src/tools/registry.ts creates per-call child loggers; mcp-tiny-math/src/server.ts routes FastMCP and startup logs through LogLayer. Missing mcp-tiny-math/mcp-server.config.json is needed to …"#,
+        ],
+    ),
+    (
+        "MCPS-1007",
+        [
+            r#"mcp-tiny-math/LICENSE supplies MIT terms and mcp-tiny-math/eslint.config.js:1 has an SPDX header. Remaining headers and default telemetry/log egress require mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts,…"#,
+            r#"Missing diffs for mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, and mcp-tiny-math/test/rest-api.test.ts prevent verifying that every added source file starts with an SPDX license header."#,
+            r#"mcp-tiny-math/mcp-server.config.json and mcp-tiny-math/.env.example are changed but not shown; their endpoint settings are needed to determine whether telemetry or logs leave the process by default."#,
+        ],
+    ),
+];
+
+/// (core#2058, t23 J6b round 3) Run 0f762901's change at its Test round 3 as `worktree_diff`
+/// wrote it (src/rule_check.rs `worktree_diff`: `git diff --no-color --no-ext-diff --no-textconv
+/// --text -M <base> <tree>`, with `core.quotepath=false`): base 2c1ffafa against the gate's tree
+/// d4ee763a (gateEvaluated seq 842 `assurance.tree`), read from the run's own repository, and
+/// git's `--name-only -z` list. 30 new files, 360,267 bytes; `package-lock.json` alone is 242,829.
+fn t23_r3_change() -> Change {
+    let diff = include_str!("../tests/fixtures/core-2058-t23-r3/change.diff");
+    let paths: Vec<&str> = include_str!("../tests/fixtures/core-2058-t23-r3/paths.txt")
+        .lines()
+        .collect();
+    Change {
+        tree: Some("d4ee763a23037584402922a4b6493abf8b8c1f26".to_string()),
+        ..change_of(diff, &paths)
+    }
+}
+
+/// Each changed file's whole diff section in [`t23_r3_change`].
+fn t23_r3_sections() -> &'static Vec<(String, String)> {
+    static S: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let c = t23_r3_change();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in c.diff.split_inclusive('\n') {
+            if let Some(h) = line.strip_prefix("diff --git a/") {
+                let p = h.split(" b/").next().unwrap_or("").to_string();
+                out.push((p, String::new()));
+            }
+            if let Some((_, text)) = out.last_mut() {
+                text.push_str(line);
+            }
+        }
+        out
+    })
+}
+
+/// The judge of the t23 round-3 replay, from the run's own words ([`T23_R3_WORDS`]). What a rule
+/// needs is the changed files those words name, step by step: on a part, the parts' words; on
+/// the first call that is not a part, the second step's; on any later one, the third's. A call
+/// that does not show (whole) a file its step names is answered UNKNOWN with that step's words;
+/// one that shows them, but not every file all three steps name, is UNKNOWN naming the rest (what
+/// the judge went on to find it needed); one that shows every one of them is KEPT, ruling out
+/// each file listed as not shown (core#1791). Every prompt is recorded.
+struct T23R3Judge {
+    seen: Mutex<Vec<String>>,
+    calls: Mutex<HashMap<String, usize>>,
+}
+
+impl RuleJudge for T23R3Judge {
+    fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
+        self.seen.lock().unwrap().push(prompt.to_string());
+        let nonce = nonce_of(prompt);
+        let sections = t23_r3_sections();
+        let shown: BTreeSet<&str> = sections
+            .iter()
+            .filter(|(_, text)| prompt.contains(text.as_str()))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let part = prompt.starts_with("PART ");
+        let mut out = format!("BEGIN VERDICTS {nonce}\n");
+        for id in asked_ids(prompt) {
+            let Some((_, words)) = T23_R3_WORDS.iter().find(|(r, _)| *r == id) else {
+                out.push_str(&format!("RULE {id}: N/A — outside this replay\n"));
+                continue;
+            };
+            let k = if part {
+                0
+            } else {
+                let mut m = self.calls.lock().unwrap();
+                let n = m.entry(id.clone()).or_insert(0);
+                *n += 1;
+                (*n).min(2)
+            };
+            let needs = |upto: usize| -> BTreeSet<&str> {
+                sections
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .filter(|p| words[..=upto].iter().any(|w| names_whole_path(w, p)))
+                    .collect()
+            };
+            let missing =
+                |upto: usize| -> Vec<&str> { needs(upto).difference(&shown).copied().collect() };
+            let line = if !missing(k).is_empty() {
+                format!("UNKNOWN — {}", words[k])
+            } else if !missing(2).is_empty() {
+                format!("UNKNOWN — Missing {}.", missing(2).join(", "))
+            } else {
+                let cited: Vec<&str> = needs(2).into_iter().collect();
+                format!(
+                    "KEPT — {} show the rule kept{}",
+                    cited.join(", "),
+                    ruled_out(prompt)
+                )
+            };
+            out.push_str(&format!("RULE {id}: {line}\n"));
+        }
+        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
+    }
+}
+
+/// (core#2058, t23 J6b Test round 3, gateEvaluated seq 842) Run 0f762901's own change, replayed
+/// offline through the check with the run's own words. After the rework the change is 7 parts,
+/// and the files the judge names for each of these rules, at each step, outgrow what at most two
+/// calls on the named files can show: on core-ts 0.18.3 MCPS-1001, MCPS-1003, MCPS-1004,
+/// MCPS-1007 and POL-2101 came back unchecked, the judge "shown the files it named" still naming
+/// changed files it was not shown (`package-lock.json`, `tools.json`, `.env.example`, ...). The
+/// judge for a rule must get the files it names, within the run's tree (#2058's close rule).
+#[test]
+fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
+    let c = t23_r3_change();
+    assert_eq!(c.diff.len(), 360_267, "the run's diff, to the byte");
+    assert_eq!(c.paths.len(), 30);
+    assert_eq!(
+        diff_parts(&c.diff, EVIDENCE_CAP).len(),
+        7,
+        "the run's 7 parts"
+    );
+    let pack = crate::steering_packs::shipped_pack_rules();
+    let rules: Vec<ConformanceRule> = T23_R3_WORDS
+        .iter()
+        .map(|(id, _)| {
+            pack.iter()
+                .find(|r| r.id == *id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} ships"))
+        })
+        .collect();
+    let judge = T23R3Judge {
+        seen: Mutex::new(Vec::new()),
+        calls: Mutex::new(HashMap::new()),
+    };
+    let r = span_check(&rules, &c, &judge);
+    let got: Vec<String> = T23_R3_WORDS
+        .iter()
+        .map(|(id, _)| format!("{id} {:?}: {}", row(&r, id).status, row(&r, id).reason))
+        .collect();
+    for (id, _) in T23_R3_WORDS {
+        assert_eq!(row(&r, id).status, RuleStatus::Kept, "{got:#?}");
+    }
+}
