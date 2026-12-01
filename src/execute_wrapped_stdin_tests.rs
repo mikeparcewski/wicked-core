@@ -76,13 +76,18 @@ fn a_stdin_prompt_leaves_no_prompt_argument_for_claude_and_a_dash_for_codex() {
     assert!(refused("claude --prompt={PROMPT}", SeatCli::Claude).contains("own argument"));
     assert!(refused("claude -p {PROMPT} {PROMPT}", SeatCli::Claude).contains("2 times"));
     assert!(refused("codex exec {PROMPT} {PROMPT}", SeatCli::Codex).contains("2 times"));
+    // (core#2058) pi, like claude: no message argument, so `pi -p` reads its message from stdin.
+    assert_eq!(
+        conv("pi -p {PROMPT}", SeatCli::Pi),
+        Ok((s(&["pi", "-p"]), None))
+    );
     for (template, seat) in [
         ("agy -p {PROMPT}", SeatCli::Agy),
-        ("pi -p {PROMPT}", SeatCli::Pi),
         ("copilot -p {PROMPT}", SeatCli::Copilot),
+        ("opencode run {PROMPT}", SeatCli::Opencode),
     ] {
         assert!(
-            refused(template, seat).contains("only claude and codex"),
+            refused(template, seat).contains("only claude, codex and pi"),
             "{template}"
         );
     }
@@ -304,6 +309,96 @@ fn a_150_kb_prompt_reaches_a_tool_less_claude_and_a_read_only_codex_on_stdin_byt
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (core#2058) The rule judge's whole-change prompt (here 200 KB, past the 128 KiB one Linux argv
+/// argument holds) reaches a pi seat through the real judge call and the wrapped runner on stdin:
+/// `pi -p` keeps no message argument (pi reads a piped stdin as its message), the prompt arrives
+/// whole, and the judge's `RULE` line comes back through pi's JSON adapter.
+#[cfg(unix)]
+#[test]
+fn a_200_kb_rule_judge_prompt_reaches_a_pi_seat_on_stdin() {
+    struct Var(&'static str, Option<std::ffi::OsString>);
+    impl Drop for Var {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+    let set = |k: &'static str, v: Option<&std::ffi::OsStr>| {
+        let prev = std::env::var_os(k);
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+        Var(k, prev)
+    };
+    let _env = crate::test_env::ENV_LOCK
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!(
+        "wicked-stdin-pi-judge-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let _snapshot = set(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV, None);
+    let _floor = set(
+        crate::container_floor::SEAT_FLOOR_ENV,
+        Some(std::ffi::OsStr::new("host")),
+    );
+    let _config = set(
+        crate::acp_runner::CLAUDE_CONFIG_DIR_ENV,
+        Some(dir.join("config").as_os_str()),
+    );
+    // A stand-in pi: its argv (a long argument shown as `<long>`) and its piped stdin to files,
+    // then pi's own JSON stream for one answered turn.
+    let bin = dir.join("pi");
+    crate::test_env::install_stub(
+        &bin,
+        &format!(
+            r#"#!/bin/sh
+d='{d}'
+out=""
+for a in "$@"; do
+  n=$(printf '%s' "$a" | wc -c | tr -d ' ')
+  if [ "$n" -gt 4096 ]; then a="<long>"; fi
+  out="$out[$a]"
+done
+printf '%s' "$out" > "$d/pi.argv"
+if [ -p /dev/stdin ]; then cat > "$d/pi.stdin"; fi
+printf '%s\n' '{{"type":"session","id":"s1"}}'
+printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"RULE R1: KEPT - src/a.rs:1"}}]}}}}'
+printf '%s\n' '{{"type":"agent_end","messages":[{{"role":"assistant","content":[],"stopReason":"stop"}}]}}'
+"#,
+            d = dir.display()
+        ),
+    );
+    let mut seat = wicked_council::registry::builtin()
+        .into_iter()
+        .find(|c| c.key == "pi")
+        .expect("pi is built in");
+    seat.headless_invocation = format!("{} -p {{PROMPT}}", bin.display());
+    let prompt = prompt_of(200 * 1024);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let runner = WrappedCliStepRunner::with_tx(tx);
+    let answer = crate::validator::run_rule_judge(&prompt, &seat, &runner, None);
+    let argv = std::fs::read_to_string(dir.join("pi.argv")).unwrap_or_default();
+    let fed = std::fs::read(dir.join("pi.stdin")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let crate::rule_check::JudgeAnswer::Answered(out) = answer else {
+        panic!("{answer:?}")
+    };
+    assert!(out.contains("RULE R1: KEPT - src/a.rs:1"), "{out}");
+    assert!(argv.starts_with("[-p]"), "{argv}");
+    assert!(!argv.contains("<long>"), "the prompt rode argv: {argv}");
+    assert!(fed.len() >= 200 * 1024, "{} bytes on stdin", fed.len());
+    assert!(
+        memchr::memmem::find(&fed, prompt.as_bytes()).is_some(),
+        "the judge's prompt is on stdin whole"
+    );
 }
 
 /// A seat that exits 0 without reading its whole prompt has not answered it: the launch reports

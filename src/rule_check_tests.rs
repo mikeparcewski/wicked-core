@@ -856,7 +856,7 @@ fn the_prompt_carries_every_rule_field_whole_and_fences_the_diff() {
     assert!(p.contains("fn add(a: i32"));
     let big = format!("diff --git a/a.rs b/a.rs\n{}", "+x\n".repeat(EVIDENCE_CAP));
     let p = prompt(&[(&r, "")], &big, None, None, "n");
-    assert!(p.len() < PROMPT_BUDGET, "one argv argument");
+    assert!(p.len() < JUDGE_PROMPT_MAX, "within one judge call");
     assert!(p.contains("answer UNKNOWN"));
 }
 
@@ -1380,10 +1380,10 @@ fn a_seat_that_failed_is_not_asked_again_by_a_machine_fallback() {
     );
 }
 
-/// codex r2: a rule too long to send in one argument is never sent; it is unchecked, saying why.
+/// codex r2: a rule too long to send in one judge call is never sent; it is unchecked, saying why.
 #[test]
-fn a_rule_too_long_for_one_argument_is_unchecked_and_never_sent() {
-    let giant = rule("GIANT", &"x".repeat(PROMPT_BUDGET + 1));
+fn a_rule_too_long_for_one_call_is_unchecked_and_never_sent() {
+    let giant = rule("GIANT", &"x".repeat(JUDGE_PROMPT_MAX + 1));
     let judge = Fake::new(&[("GIANT", "KEPT — src/add.rs")]);
     let r = run(&[giant], &judge, None);
     assert_eq!(r.rows[0].status, RuleStatus::Unchecked);
@@ -1408,24 +1408,34 @@ fn the_judge_sees_the_engines_match_facts() {
     );
 }
 
-/// pi r2: on a diff too large for one call, a KEPT or N/A is not a verdict (what the judge did not
-/// see may break the rule); a BROKEN still is.
+/// pi r2: on a text too large for one call, a KEPT or N/A is not a verdict (what the judge did not
+/// see may break the rule); a BROKEN still is. (core#2058) Only a delivery check cuts: a change in
+/// review over the cap is sent to no judge.
 #[test]
 fn on_a_cut_diff_only_a_broken_verdict_counts() {
-    // (core#1474) Bigger than MAX_PARTS parts can show: the part beyond them is cut.
-    let big = format!("{DIFF}{}", "+x\n".repeat(EVIDENCE_CAP * 3));
-    let c = change_of(&big, &["src/add.rs"]);
+    let pr = format!(
+        "Fix sum()\n\n{}",
+        "sum() skipped the first element.\n".repeat(20_000)
+    );
+    assert!(pr.len() > EVIDENCE_CAP);
+    let c = Change {
+        diff: pr.clone(),
+        paths: Vec::new(),
+        raw: pr.into_bytes(),
+        tree: None,
+    };
     let judge = Fake::new(&[
-        ("K", "KEPT — src/add.rs looks fine"),
-        ("B", "BROKEN — src/add.rs:1 unsafe"),
+        ("K", "N/A — the description is not about it"),
+        ("B", "BROKEN — the description names no issue"),
     ]);
-    let r = run_on(
+    let deferred = vec!["K".to_string(), "B".to_string()];
+    let r = run_stage(
         &[rule("K", "k"), rule("B", "b")],
         &c,
         &judge,
-        &NoMachine,
-        None,
+        CheckStage::Delivery,
         &[],
+        &deferred,
     );
     let st = |id: &str| r.rows.iter().find(|x| x.rule_id == id).unwrap().clone();
     assert_eq!(st("K").status, RuleStatus::Unchecked);
@@ -4527,7 +4537,7 @@ fn core1381_the_substance_judge_is_told_text_only_changes_are_not_applicable() {
     );
 }
 
-// ── core#1474 v2: the judge reads every changed line, in parts when the change is big ──
+// ── core#1474 v2, core#2058: the judge reads every changed line, in one call ──
 
 /// A file section of `n` added lines of `width` bytes each.
 fn big_file(path: &str, n: usize, width: usize) -> String {
@@ -4537,127 +4547,6 @@ fn big_file(path: &str, n: usize, width: usize) -> String {
         s.push_str(&format!("+{:0w$}\n", i, w = width.saturating_sub(2)));
     }
     s
-}
-
-/// Every diff line needs its own occurrence; repeated headers in the parts may be left over.
-fn parts_omit_nothing(diff: &str, parts: &[String]) -> Result<(), String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for line in parts.iter().flat_map(|part| part.lines()) {
-        *counts.entry(line.to_string()).or_default() += 1;
-    }
-    for line in diff.lines() {
-        match counts.get_mut(line) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => return Err(format!("missing occurrence of line: {line:?}")),
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn core_1474_parts_leave_nothing_out_and_repeat_each_files_header() {
-    let hunk = format!("@@ -0,0 +1,3000 @@\n{}", "+x\n".repeat(3000));
-    let repeated = format!(
-        "diff --git a/repeated.txt b/repeated.txt\n--- a/repeated.txt\n+++ b/repeated.txt\n{hunk}{hunk}"
-    );
-    let diff = format!(
-        "{}{}{}{repeated}",
-        big_file("Cargo.lock", 9000, 30),
-        DIFF,
-        big_file("src/gen.rs", 3000, 40)
-    );
-    let cap = 4 * 1024;
-    let parts = diff_parts(&diff, cap);
-    assert!(parts.len() > 3, "{}", parts.len());
-    for p in &parts {
-        assert!(p.len() <= cap, "{}", p.len());
-        assert!(
-            p.starts_with("diff --git "),
-            "every part names its file: {}",
-            &p[..60]
-        );
-    }
-    assert_eq!(parts_omit_nothing(&diff, &parts), Ok(()));
-    // A broken splitter keeps just one of the repeated added lines across all parts.
-    let broken_splitter = |diff: &str| {
-        let mut kept = false;
-        diff_parts(diff, cap)
-            .into_iter()
-            .map(|part| {
-                let mut broken = String::new();
-                for line in part.split_inclusive('\n') {
-                    if line == "+x\n" {
-                        if kept {
-                            continue;
-                        }
-                        kept = true;
-                    }
-                    broken.push_str(line);
-                }
-                broken
-            })
-            .collect::<Vec<String>>()
-    };
-    assert!(parts_omit_nothing(&diff, &broken_splitter(&diff)).is_err());
-    assert!(
-        diff_parts(DIFF, cap) == vec![DIFF.to_string()],
-        "a small change is one part"
-    );
-}
-
-#[test]
-fn core_1474_part_answers_combine_broken_first_then_misses_then_kept() {
-    let a = |st: RuleStatus, c: &str| Answer {
-        status: st,
-        cite: c.into(),
-    };
-    let p = |ans: &[(&str, Answer)], miss: &[(&str, Miss)]| Parsed {
-        answers: ans
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-        misses: miss
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-    };
-    let parts = vec![
-        p(
-            &[
-                ("B", a(RuleStatus::NotApplicable, "n")),
-                ("K", a(RuleStatus::Kept, "src/add.rs")),
-                ("U", a(RuleStatus::Kept, "src/add.rs")),
-            ],
-            &[],
-        ),
-        p(
-            &[
-                ("K", a(RuleStatus::NotApplicable, "n")),
-                ("N", a(RuleStatus::NotApplicable, "n")),
-            ],
-            &[("U", Miss::Unsure("?".into()))],
-        ),
-        p(
-            &[
-                ("B", a(RuleStatus::Broken, "src/x.rs: no test")),
-                ("N", a(RuleStatus::NotApplicable, "n")),
-            ],
-            &[],
-        ),
-    ];
-    let c = combine_parts(&parts, &["B", "K", "U", "N"], 3);
-    assert_eq!(c.answers["B"].status, RuleStatus::Broken);
-    assert!(
-        c.answers["B"].cite.starts_with("part 3 of 3:"),
-        "{}",
-        c.answers["B"].cite
-    );
-    assert_eq!(c.answers["K"].status, RuleStatus::Kept);
-    assert!(
-        matches!(c.misses["U"], Miss::Unsure(_)),
-        "a part that could not decide leaves it unanswered"
-    );
-    assert_eq!(c.answers["N"].status, RuleStatus::NotApplicable);
 }
 
 /// (core#1789, codex r1 and r2) Two BROKEN lines on one rule both stand, in a judge's answer and in
@@ -4685,10 +4574,10 @@ fn core_1789_every_broken_line_is_kept_in_the_reading() {
     );
 }
 
-/// (core#1474) The issue's case: a 250 KB lock and a code change. Every rule is answered on the
-/// whole change (no cut), in parts, each part named to the judge; a BROKEN in the lock's part counts.
+/// (core#1474, core#2058) The issue's case: a 250 KB lock and a code change. Every rule is answered
+/// on the whole change in one call (no cut, no parts); a BROKEN in the lock counts.
 #[test]
-fn core_1474_a_lockfile_heavy_diff_is_judged_whole_in_parts() {
+fn core_2058_a_lockfile_heavy_diff_is_judged_whole_in_one_call() {
     struct PartJudge(Mutex<Vec<String>>);
     impl RuleJudge for PartJudge {
         fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
@@ -4766,33 +4655,17 @@ fn core_1474_a_lockfile_heavy_diff_is_judged_whole_in_parts() {
         row(&r, "R2")
     );
     let prompts = judge.0.lock().unwrap();
+    assert_eq!(prompts.len(), 1, "one call for the batch");
+    assert_eq!((r.calls, r.waves), (1, 1));
+    assert!(!prompts[0].contains(DIFF_CUT_MARK), "nothing cut");
     assert!(
-        prompts.len() >= 4 && prompts.len() <= MAX_PARTS,
-        "{}",
-        prompts.len()
-    );
-    assert_eq!(r.calls, prompts.len() as u32);
-    // (core#1958) The first part, then the rest up to MAX_PARALLEL at once.
-    assert_eq!(
-        r.waves as usize,
-        1 + (prompts.len() - 1).div_ceil(MAX_PARALLEL)
-    );
-    assert!(
-        prompts.iter().all(|p| p.starts_with("PART ")),
-        "each part is named"
-    );
-    assert!(
-        prompts.iter().all(|p| !p.contains(DIFF_CUT_MARK)),
-        "nothing cut"
-    );
-    assert!(
-        prompts.iter().any(|p| p.contains("evil.example")),
-        "the lock is read"
+        prompts[0].contains(&diff),
+        "the whole change, byte for byte"
     );
 }
 
 /// (core#1474 v2) The twelve ways the omission design hid a change from the judge, each padded past
-/// one part: every one's content reaches a judge prompt.
+/// what one call held before core#2058: every one's content reaches a judge prompt.
 #[test]
 fn core_1474_no_change_is_ever_hidden_from_the_judge() {
     let cases: &[(&str, &str)] = &[
@@ -4857,688 +4730,6 @@ fn core_1474_no_change_is_ever_hidden_from_the_judge() {
             "{path}: the change reaches the judge"
         );
     }
-}
-
-/// (core#1474 v2) A seat that cannot answer a later part ends the batch like a timeout: its rules
-/// are asked again on another seat, which reads every part.
-#[test]
-fn core_1474_a_part_the_seat_cannot_answer_moves_the_batch_to_another_seat() {
-    struct FailsPart2(Mutex<Vec<(String, String)>>);
-    impl RuleJudge for FailsPart2 {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            self.0
-                .lock()
-                .unwrap()
-                .push((seat.to_string(), prompt[..12].to_string()));
-            if seat == "codex" && prompt.starts_with("PART 2 ") {
-                return JudgeAnswer::TimedOut("timed out".into());
-            }
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: N/A — not touched\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    let judge = FailsPart2(Mutex::new(Vec::new()));
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("R1", "x")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &judge,
-        &NoMachine,
-    );
-    assert_eq!(
-        r.rows[0].status,
-        RuleStatus::NotApplicable,
-        "{:?}",
-        r.rows[0]
-    );
-    let calls = judge.0.lock().unwrap();
-    assert_eq!(r.calls, calls.len() as u32);
-    // (core#1958) Each round asks its first part, then the rest up to MAX_PARALLEL at once.
-    let n: usize = calls[0]
-        .1
-        .strip_prefix("PART 1 OF ")
-        .and_then(|t| t.split(' ').next())
-        .and_then(|t| t.parse().ok())
-        .expect("the part count");
-    assert_eq!(calls.len(), 2 * n, "each round reads every part: {calls:?}");
-    assert_eq!(
-        r.waves as usize,
-        2 * (1 + (n - 1).div_ceil(MAX_PARALLEL)),
-        "both rounds include their parts"
-    );
-    assert!(
-        calls
-            .iter()
-            .any(|(s, p)| s == "pi" && p.starts_with("PART 2 ")),
-        "{calls:?}"
-    );
-}
-
-/// (core#1958) A change judged in parts: parts 2..N go to the seat that answered part 1 at once
-/// (at most `MAX_PARALLEL` in flight), not one after another, so a batch costs
-/// 1 + ceil((N-1)/MAX_PARALLEL) rounds of seat calls, not N. Its rules are still answered on every
-/// part, by one seat.
-#[test]
-fn parts_after_the_first_are_asked_at_once_on_the_same_seat_1958() {
-    struct Overlap {
-        seats: Mutex<Vec<String>>,
-        in_flight: AtomicU32,
-        most: AtomicU32,
-        parts: AtomicU32,
-    }
-    impl RuleJudge for Overlap {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            self.seats.lock().unwrap().push(seat.to_string());
-            let later = prompt.starts_with("PART ") && !prompt.starts_with("PART 1 OF ");
-            if let Some(rest) = prompt.strip_prefix("PART 1 OF ") {
-                let n: u32 = rest
-                    .split(' ')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .expect("the part count");
-                self.parts.store(n, Ordering::SeqCst);
-            }
-            if later {
-                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.most.fetch_max(now, Ordering::SeqCst);
-                // Wait (bounded) for a second later part to be in flight beside this one: asked
-                // one after another, none ever is.
-                let until = Instant::now() + Duration::from_secs(3);
-                while self.most.load(Ordering::SeqCst) < 2 && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: N/A — not touched\n"));
-            }
-            if later {
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    let judge = Overlap {
-        seats: Mutex::new(Vec::new()),
-        in_flight: AtomicU32::new(0),
-        most: AtomicU32::new(0),
-        parts: AtomicU32::new(0),
-    };
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("R1", "x")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &judge,
-        &NoMachine,
-    );
-    let n = judge.parts.load(Ordering::SeqCst) as usize;
-    assert!((3..=MAX_PARTS).contains(&n), "a change of {n} parts");
-    assert_eq!(
-        r.rows[0].status,
-        RuleStatus::NotApplicable,
-        "{:?}",
-        r.rows[0]
-    );
-    assert_eq!(
-        r.rows[0].evidence_complete,
-        Some(true),
-        "every part was read"
-    );
-    let seats_asked = judge.seats.lock().unwrap();
-    assert_eq!(seats_asked.len(), n, "one call per part: {seats_asked:?}");
-    assert!(
-        seats_asked.iter().all(|s| s == &seats_asked[0]),
-        "one seat reads every part: {seats_asked:?}"
-    );
-    assert!(
-        judge.most.load(Ordering::SeqCst) >= 2,
-        "the later parts are asked at once, not one after another"
-    );
-    assert_eq!(
-        r.waves as usize,
-        1 + (n - 1).div_ceil(MAX_PARALLEL),
-        "the first part, then the rest {MAX_PARALLEL} at a time"
-    );
-}
-
-/// (core#1958) Parts asked at once share the check's call slots: with several batches in parts,
-/// never more than `MAX_PARALLEL` judge calls are in flight at any moment, and every rule is still
-/// answered on every part.
-#[test]
-fn parts_at_once_never_exceed_the_checks_call_slots_1958() {
-    struct Counted {
-        in_flight: AtomicU32,
-        most: AtomicU32,
-        calls: AtomicU32,
-    }
-    impl RuleJudge for Counted {
-        fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.most.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(30));
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: N/A — not touched\n"));
-            }
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    let rules: Vec<ConformanceRule> = (0..20).map(|i| rule(&format!("R{i}"), "x")).collect();
-    let judge = Counted {
-        in_flight: AtomicU32::new(0),
-        most: AtomicU32::new(0),
-        calls: AtomicU32::new(0),
-    };
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &rules,
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &judge,
-        &NoMachine,
-    );
-    assert_eq!(r.rows.len(), 20);
-    assert!(
-        r.rows
-            .iter()
-            .all(|row| row.status == RuleStatus::NotApplicable
-                && row.evidence_complete == Some(true)),
-        "{:?}",
-        r.rows
-    );
-    assert!(r.calls > 3, "several batches, each in parts: {}", r.calls);
-    assert_eq!(r.calls, judge.calls.load(Ordering::SeqCst));
-    let most = judge.most.load(Ordering::SeqCst) as usize;
-    assert!(
-        (2..=MAX_PARALLEL).contains(&most),
-        "at most {MAX_PARALLEL} calls in flight, saw {most}"
-    );
-}
-
-/// (core#1958, codex r1) A later part asked on a helper thread still counts toward the seat's
-/// independence: its launch receipt reaches the worker that reads the batch's approvals, so a seat
-/// whose later part called the work's provider does not approve (it is benched; another seat
-/// judges the rule), as when the worker ran every part itself.
-#[test]
-fn a_later_parts_provider_receipt_still_disqualifies_its_approval_1958() {
-    const SHARED: &str = "rule-1958-shared.example:443";
-    struct Sharing;
-    impl RuleJudge for Sharing {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            if seat == "codex" && prompt.starts_with("PART 2 OF ") {
-                crate::observed_provider::record_receipt(seat, Some(vec![SHARED.to_string()]));
-            }
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: N/A — not touched\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-        fn approval_failure(&self, seat: &str) -> Option<String> {
-            crate::observed_provider::observed_this_thread(seat)
-                .iter()
-                .any(|p| p == SHARED)
-                .then(|| "observed calling the work's provider".to_string())
-        }
-    }
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("R1", "x")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &Sharing,
-        &NoMachine,
-    );
-    assert_eq!(
-        r.rows[0].status,
-        RuleStatus::NotApplicable,
-        "{:?}",
-        r.rows[0]
-    );
-    assert_eq!(
-        r.rows[0].judge.as_deref(),
-        Some("pi"),
-        "codex's approval does not stand: {:?}",
-        r.rows[0]
-    );
-    assert!(r.refused.contains(&"codex".to_string()), "{:?}", r.refused);
-}
-
-/// (core#1958, codex r1) A later part's seat failure is published when its call returns, even
-/// when an earlier part's timeout ends the read before it: the seat is benched for the check.
-#[test]
-fn a_later_parts_seat_failure_is_published_past_an_earlier_timeout_1958() {
-    struct Scripted;
-    impl RuleJudge for Scripted {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            if seat == "codex" && prompt.starts_with("PART 2 OF ") {
-                return JudgeAnswer::TimedOut("timed out".into());
-            }
-            if seat == "codex" && prompt.starts_with("PART 3 OF ") {
-                return JudgeAnswer::SeatFailed("not signed in".into());
-            }
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: N/A — not touched\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("R1", "x")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &Scripted,
-        &NoMachine,
-    );
-    assert!(r.refused.contains(&"codex".to_string()), "{:?}", r.refused);
-    assert_eq!(
-        r.rows[0].status,
-        RuleStatus::NotApplicable,
-        "{:?}",
-        r.rows[0]
-    );
-    assert_eq!(r.rows[0].judge.as_deref(), Some("pi"), "{:?}", r.rows[0]);
-}
-
-/// (core#1958, codex r2) A higher part that fails first never keeps a lower part of its round from
-/// being asked: part 3's BROKEN is read (after part 2), kept and marked cut when part 4's seat
-/// fails, as the serial read kept it.
-#[test]
-fn a_higher_parts_seat_failure_never_drops_a_lower_parts_broken_1958() {
-    struct Reversed;
-    impl RuleJudge for Reversed {
-        fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
-            let line = if prompt.starts_with("PART 2 OF ") {
-                // Answers last: parts 3 and 4 are back before it.
-                std::thread::sleep(Duration::from_millis(150));
-                "N/A — not touched"
-            } else if prompt.starts_with("PART 3 OF ") {
-                "BROKEN — b.json: unsafe"
-            } else if prompt.starts_with("PART 4 OF ") {
-                return JudgeAnswer::SeatFailed("not signed in".into());
-            } else {
-                "N/A — not touched"
-            };
-            let nonce = nonce_of(prompt);
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: {line}\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let diff = format!(
-        "{}{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30),
-        big_file("c.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json", "c.json"]);
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("R1", "x")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &Reversed,
-        &NoMachine,
-    );
-    assert!(r.parts >= 4, "{}", r.parts);
-    assert_eq!(r.rows[0].status, RuleStatus::Broken, "{:?}", r.rows[0]);
-    assert_eq!(r.rows[0].evidence_complete, Some(false), "{:?}", r.rows[0]);
-    assert!(r.refused.contains(&"codex".to_string()), "{:?}", r.refused);
-}
-
-/// (codex on #1514 v2) Parts and failures never lose what was found or hide what changed:
-/// - a BROKEN in part 1 survives part 2 timing out (no passing retry elsewhere), marked not whole;
-/// - a later part's seat failure benches the seat for the check (`refused`);
-/// - a cite names the true part count, and the report the parts the change needs;
-/// - a very long file header never crowds the change out of a part.
-#[test]
-fn core_1474_parts_keep_a_broken_name_the_total_and_never_lose_the_change() {
-    struct Scripted {
-        seen: Mutex<Vec<(String, String)>>,
-        part2: JudgeAnswer,
-    }
-    impl RuleJudge for Scripted {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            self.seen
-                .lock()
-                .unwrap()
-                .push((seat.to_string(), prompt.to_string()));
-            if seat == "codex" && prompt.starts_with("PART 2 ") {
-                return self.part2.clone();
-            }
-            let nonce = nonce_of(prompt);
-            let line = if prompt.starts_with("PART 1 ") && seat == "codex" {
-                "BROKEN — a.json: unsafe"
-            } else {
-                "N/A — not touched"
-            };
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: {line}\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let run_with = |judge: &Scripted, c: &Change| {
-        let f = job_facts(&bug_steps(), None, None, c);
-        let seats = vec!["codex".to_string(), "pi".to_string()];
-        check(
-            &CheckInput {
-                seat_attempt: None,
-                rulings: &[],
-                rules: &[rule("R1", "x")],
-                facts: &f,
-                change: c,
-                floor: None,
-                prior: None,
-                skips: &[],
-                seats: &seats,
-                no_seat: None,
-                base: "b0",
-                instructions: None,
-                engine_record: None,
-                creator_records: None,
-                reviewer_record: None,
-                no_agent_code: false,
-                stage: CheckStage::Review,
-                deliver_tokens: &[],
-                deferred: &[],
-                settled: &[],
-                carried: &[],
-                same_change: &[],
-            },
-            judge,
-            &NoMachine,
-        )
-    };
-    let diff = format!(
-        "{}{}",
-        big_file("a.json", 4000, 30),
-        big_file("b.json", 4000, 30)
-    );
-    let c = change_of(&diff, &["a.json", "b.json"]);
-    for part2 in [
-        JudgeAnswer::TimedOut("timed out".into()),
-        JudgeAnswer::SeatFailed("not signed in".into()),
-    ] {
-        let judge = Scripted {
-            seen: Mutex::new(Vec::new()),
-            part2: part2.clone(),
-        };
-        let r = run_with(&judge, &c);
-        assert_eq!(
-            r.rows[0].status,
-            RuleStatus::Broken,
-            "{part2:?}: {:?}",
-            r.rows[0]
-        );
-        assert_eq!(
-            r.rows[0].evidence_complete,
-            Some(false),
-            "not every part was read"
-        );
-        assert!(r.parts >= 4, "{}", r.parts);
-        // (core#1958) The later parts are asked at once, so the parts asked beside the failed
-        // second one may be calls too (one admitted after a seat failure or a stop is not); none
-        // of them is read past it.
-        let beside = (r.parts as usize - 1).min(MAX_PARALLEL);
-        assert!(
-            (2..=1 + beside).contains(&(r.calls as usize)),
-            "the first part, then the failed second part and those asked with it: {}",
-            r.calls
-        );
-        assert_eq!(r.waves, 2, "the failed part attempt counts too");
-        if matches!(part2, JudgeAnswer::SeatFailed(_)) {
-            assert!(r.refused.contains(&"codex".to_string()), "{:?}", r.refused);
-        }
-    }
-    // The cite names the true total, also past the cap.
-    let a = |st: RuleStatus| Answer {
-        status: st,
-        cite: "x".into(),
-    };
-    let parts = vec![Parsed {
-        answers: [("B".to_string(), a(RuleStatus::Broken))].into(),
-        misses: BTreeMap::new(),
-    }];
-    assert!(combine_parts(&parts, &["B"], 12).answers["B"]
-        .cite
-        .starts_with("part 1 of 12:"));
-    // A 3,900-byte path: every part still carries the changed lines, never only the header.
-    let long = format!("{}/x.json", "d".repeat(3900));
-    let diff = big_file(&long, 2000, 30);
-    let parts = diff_parts(&diff, 12 * 1024);
-    let added = |s: &str| {
-        s.lines()
-            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-            .count()
-    };
-    assert_eq!(
-        parts.iter().map(|p| added(p)).sum::<usize>(),
-        2000,
-        "every changed line is in a part"
-    );
-    for p in &parts {
-        assert!(p.len() <= 12 * 1024, "{}", p.len());
-    }
-    // No part is bigger than the budget, so the prompt never cuts a part (the change is never
-    // crowded out by a header the prompt truncates).
-}
-
-/// (codex r2 on #1514 v2) A line near or over the budget is never cut away: every byte of it reaches
-/// a part no bigger than the budget; and two long paths sharing a prefix keep apart in the
-/// continuation lines (the file's own name is kept).
-#[test]
-fn core_1474_long_lines_and_long_paths_survive_the_parts() {
-    let cap = 64 * 1024;
-    for n in [cap - 10, cap + 5000, 3 * cap] {
-        let payload = format!("{}END-MARKER", "x".repeat(n));
-        let diff = format!(
-            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+{payload}\n{}",
-            big_file("b.txt", 100, 30)
-        );
-        let parts = diff_parts(&diff, cap);
-        assert!(parts.iter().all(|p| p.len() <= cap), "{n}");
-        let total_x: usize = parts.iter().map(|p| p.matches('x').count()).sum();
-        assert!(total_x >= n, "{n}: every byte of the line is in a part");
-        assert!(
-            parts.iter().any(|p| p.contains("END-MARKER")),
-            "{n}: its end too"
-        );
-    }
-    let prefix = "d".repeat(6000);
-    let diff = format!(
-        "{}{}",
-        big_file(&format!("{prefix}/safe_config.rs"), 3000, 30),
-        big_file(&format!("{prefix}/sensitive_config.rs"), 3000, 30)
-    );
-    let parts = diff_parts(&diff, 16 * 1024);
-    let continued: Vec<&str> = parts
-        .iter()
-        .filter_map(|p| p.lines().next().filter(|l| l.starts_with("[continued:")))
-        .collect();
-    assert!(continued
-        .iter()
-        .any(|l| l.contains("safe_config.rs") && !l.contains("sensitive")));
-    assert!(continued.iter().any(|l| l.contains("sensitive_config.rs")));
 }
 
 // ── core#1493: a person's skip carries to the run's later steps on the same evidence ──
@@ -6106,14 +5297,14 @@ fn a_binary_file_in_the_change_reaches_the_judge_whole_and_the_rule_is_judged() 
     }
 }
 
-/// (core#1746, codex review) A change big enough to be judged in parts, with the binary hunk's NULs
-/// in its LAST part, and a rule the batch leaves out so it is asked alone: every part of every call
-/// reaches the seat whole, with each NUL shown as SUB (one byte for one, nothing deleted).
+/// (core#1746, codex review; core#2058) A big change (past the 128 KiB one argv argument holds),
+/// with the binary hunk's NULs at its end, and a rule the batch leaves out so it is asked alone: every
+/// call reaches the seat whole, with each NUL shown as SUB (one byte for one, nothing deleted).
 #[test]
-fn a_binary_hunk_in_a_later_part_and_an_alone_retry_reach_the_judge_whole() {
+fn a_binary_hunk_at_the_end_of_a_big_change_and_an_alone_retry_reach_the_judge_whole() {
     let big = big_file("scripts/data.txt", 7000, 30);
     let diff = format!("{big}{BINARY_DIFF}");
-    assert!(diff.len() > 2 * EVIDENCE_CAP, "judged in parts");
+    assert!(diff.len() > 128 * 1024, "past one argv argument");
     let paths = [
         "scripts/data.txt",
         "scripts/bump.py",
@@ -6140,7 +5331,7 @@ fn a_binary_hunk_in_a_later_part_and_an_alone_retry_reach_the_judge_whole() {
         .iter()
         .filter(|(_, p)| p.contains("RULE STACK-2 (") && !p.contains("RULE STACK-1 ("))
         .count();
-    assert!(alone >= 2, "STACK-2 was asked alone, in parts ({alone})");
+    assert_eq!(alone, 1, "STACK-2 was asked alone, once");
     let shown = "+\u{f3}\r\n\u{1a}\u{1a}\u{1a}\u{1a}c\u{1a}\u{1a}after-the-nul tomllib\n";
     let mut with_hunk = 0;
     for (_, p) in prompts.iter() {
@@ -6151,7 +5342,7 @@ fn a_binary_hunk_in_a_later_part_and_an_alone_retry_reach_the_judge_whole() {
             with_hunk += 1;
         }
     }
-    assert!(with_hunk >= 2, "the hunk's part, in the batch and alone");
+    assert_eq!(with_hunk, 2, "the hunk, in the batch and alone");
 }
 
 /// (core#1746, codex review) A quote is checked against the text as the seat read it: a KEPT that
@@ -6166,116 +5357,6 @@ fn a_quote_across_a_nul_counts_as_the_seat_read_it() {
 }
 
 // ── core#1278 item 4: a rule whose evidence spans the parts is read on the files they named ──
-
-/// A judge that decides each rule only when it sees the server and its test together: KEPT then,
-/// UNKNOWN (naming both files, and `extra`'s words) when it sees one of them, N/A on a part with
-/// neither. Rule by rule: `NAMES-NOTHING`'s UNKNOWN on the server's part names no file; `QUIET`
-/// gets no line on a part that shows the test alone; `OWN-ONLY`'s UNKNOWN names only the file its
-/// part shows; `ELSEWHERE-ONLY`'s names only the file outside it, and a view of the test alone
-/// keeps it; `SCOPED-NA` is N/A when asked on the named files. On the named files a KEPT names each
-/// file listed as not shown (core#1791), except `SKIPS-LIST`'s, which is silent on them. Every
-/// prompt is recorded with its seat.
-struct SpanJudge {
-    seen: Mutex<Vec<(String, String)>>,
-    extra: &'static str,
-    server: &'static str,
-}
-
-impl SpanJudge {
-    fn new(extra: &'static str) -> Self {
-        SpanJudge {
-            seen: Mutex::new(Vec::new()),
-            extra,
-            server: "src/server.ts",
-        }
-    }
-}
-
-const SERVER_MARK: &str = "ZZSERVERZZ";
-const TEST_MARK: &str = "QQTESTQQ";
-
-impl RuleJudge for SpanJudge {
-    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((seat.to_string(), prompt.to_string()));
-        let nonce = nonce_of(prompt);
-        let (server, test) = (prompt.contains(SERVER_MARK), prompt.contains(TEST_MARK));
-        let scoped = prompt.starts_with(SCOPE_NOTE);
-        let s = self.server;
-        let mut out = format!("BEGIN VERDICTS {nonce}\n");
-        for id in asked_ids(prompt) {
-            let line = match (id.as_str(), server, test) {
-                ("SCOPED-NA", _, _) if scoped => "N/A — these files are not about it".to_string(),
-                (id, true, true) => {
-                    // (core#1791) The scoped judge rules out each file listed as not shown.
-                    let ruled_out: String = match prompt.split("NOTSHOWN-").nth(1) {
-                        Some(list) if id != "SKIPS-LIST" => list
-                            .lines()
-                            .skip(1)
-                            .take_while(|l| !l.starts_with("NOTSHOWN-"))
-                            .map(|f| format!("; {f} is data the rule does not bear on"))
-                            .collect(),
-                        _ => String::new(),
-                    };
-                    format!("KEPT — test/server.test.ts covers the handler {s} adds{ruled_out}")
-                }
-                ("QUIET", false, true) => continue,
-                ("NAMES-NOTHING", true, false) => {
-                    "UNKNOWN — the rest is somewhere else".to_string()
-                }
-                ("OWN-ONLY", true, false) => {
-                    format!("UNKNOWN — {s} does not show how the handler checks its caller")
-                }
-                ("OWN-ONLY", false, true) => "N/A — this part does not touch it".to_string(),
-                ("ELSEWHERE-ONLY", true, false) => {
-                    "UNKNOWN — it needs test/server.test.ts".to_string()
-                }
-                ("ELSEWHERE-ONLY", false, true) => {
-                    "KEPT — test/server.test.ts has a test".to_string()
-                }
-                (_, true, false) | (_, false, true) => format!(
-                    "UNKNOWN — this part shows only one of {s} and test/server.test.ts; the rule \
-                     needs both{}",
-                    self.extra
-                ),
-                _ => "N/A — this part does not touch it".to_string(),
-            };
-            out.push_str(&format!("RULE {id}: {line}\n"));
-        }
-        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-    }
-}
-
-/// The server (its header as git writes it), `filler` lines of data between it and its test, then
-/// the test: the two land in different parts.
-fn span_change_at(filler: usize, server_path: &str, server_header: &str) -> Change {
-    span_change_with(filler, server_path, server_header, "fixtures/data.json")
-}
-
-/// [`span_change_at`] with the data file between the server and its test at `data`.
-fn span_change_with(filler: usize, server_path: &str, server_header: &str, data: &str) -> Change {
-    let server = format!(
-        "{server_header}\nnew file mode 100644\n--- /dev/null\n+++ b/{server_path}\n@@ -0,0 +1 @@\n\
-         +export const handler = () => '{SERVER_MARK}';\n"
-    );
-    let test = format!(
-        "diff --git a/test/server.test.ts b/test/server.test.ts\nnew file mode 100644\n--- \
-         /dev/null\n+++ b/test/server.test.ts\n@@ -0,0 +1 @@\n+test('handler', () => \
-         expect(handler()).toBe('{TEST_MARK}'));\n"
-    );
-    let diff = format!("{server}{}{test}", big_file(data, filler, 30));
-    change_of(&diff, &[server_path, data, "test/server.test.ts"])
-}
-
-fn span_change(filler: usize) -> Change {
-    span_change_at(
-        filler,
-        "src/server.ts",
-        "diff --git a/src/server.ts b/src/server.ts",
-    )
-}
 
 fn span_check(rules: &[ConformanceRule], c: &Change, judge: &dyn RuleJudge) -> RuleCheckReport {
     let f = job_facts(&bug_steps(), None, None, c);
@@ -6310,394 +5391,6 @@ fn span_check(rules: &[ConformanceRule], c: &Change, judge: &dyn RuleJudge) -> R
     )
 }
 
-/// (core#1278 item 4, the MCP-server run 6679b515) A change too big for one call, read in parts: the
-/// rule's server is in the first part and its test in the last, so each part is UNKNOWN on it,
-/// naming the file it lacks. Every part was read and none broke it, so it is asked again alone on
-/// the two files the parts named, in ONE call, and that call keeps it. On main the alone retry
-/// re-read the same parts, was UNKNOWN again, and the rule held for a person on every check.
-#[test]
-fn core_1278_a_rule_the_parts_cannot_decide_alone_is_kept_on_the_files_they_named() {
-    let c = span_change(4000);
-    assert!(c.diff.len() > EVIDENCE_CAP, "{}", c.diff.len());
-    let judge = SpanJudge::new("");
-    let r = span_check(&[rule("SPAN", "every handler has a test")], &c, &judge);
-    let row = row(&r, "SPAN");
-    assert_eq!(row.status, RuleStatus::Kept, "{row:?}");
-    assert_eq!(row.evidence_complete, Some(true), "{row:?}");
-    assert!(
-        row.reason
-            .starts_with("on the files the parts named, read together: test/server.test.ts"),
-        "{}",
-        row.reason
-    );
-    let seen = judge.seen.lock().unwrap();
-    let parts = seen.iter().filter(|(_, p)| p.starts_with("PART ")).count();
-    assert!((2..=MAX_PARTS).contains(&parts), "{parts}");
-    let scoped: Vec<&(String, String)> = seen
-        .iter()
-        .filter(|(_, p)| p.starts_with(SCOPE_NOTE))
-        .collect();
-    assert_eq!(scoped.len(), 1, "one call on the named files");
-    let (seat, p) = scoped[0];
-    assert_eq!(seat, "pi", "asked again on another seat");
-    assert!(p.contains(SERVER_MARK) && p.contains(TEST_MARK), "{p:.200}");
-    // (coord F1) The data file the undecided parts held is listed as not shown, never shown.
-    assert!(
-        !p.contains("diff --git a/fixtures/data.json"),
-        "a file no part named is not shown"
-    );
-    let list = p.split("NOTSHOWN-").nth(1).expect("the not-shown list");
-    assert!(list.contains("fixtures/data.json\n"), "{list}");
-    assert!(!p.contains(DIFF_CUT_MARK), "shown whole");
-    assert_eq!(r.calls, seen.len() as u32);
-}
-
-/// (core#1278 item 4) Fail closed: a rule whose pages were not all shown, or not all answered, or
-/// whose parts did not say what they need elsewhere, is never asked on the named files, so it still
-/// holds (the same judge keeps it whenever it sees both files together); and on the named files,
-/// N/A does not count. (core#2058: an UNKNOWN naming only a file elsewhere, and named files too big
-/// for one call together, are now asked on the named files: see the core_2058 tests.)
-#[test]
-fn core_1278_a_rule_whose_pages_were_not_all_shown_still_holds() {
-    let holds = |r: &RuleCheckReport, id: &str, judge: &SpanJudge| {
-        let row = row(r, id);
-        assert_eq!(row.status, RuleStatus::Unchecked, "{id}: {row:?}");
-        assert!(
-            !judge
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(_, p)| p.starts_with(SCOPE_NOTE) && asked_ids(p).contains(&id.to_string())),
-            "{id} was never asked on the named files"
-        );
-    };
-    // 1. More parts than MAX_PARTS: the pages past them, the test's among them, are never shown.
-    let c = span_change(24_000);
-    let judge = SpanJudge::new("");
-    let r = span_check(&[rule("SPAN", "every handler has a test")], &c, &judge);
-    assert!(r.parts as usize > MAX_PARTS, "{}", r.parts);
-    holds(&r, "SPAN", &judge);
-    assert!(
-        !judge
-            .seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, p)| p.contains(TEST_MARK)),
-        "the test's page was never shown"
-    );
-    // 2. A part that gave no line for the rule: that page was not judged for it.
-    let c = span_change(4000);
-    let judge = SpanJudge::new("");
-    let r = span_check(
-        &[
-            rule("QUIET", "every handler has a test"),
-            rule("NAMES-NOTHING", "the handler is documented"),
-            rule("OWN-ONLY", "every handler checks its caller"),
-        ],
-        &c,
-        &judge,
-    );
-    holds(&r, "QUIET", &judge);
-    // 3. A part whose UNKNOWN names no changed file (the other part's names both): what that
-    // part needed is not known.
-    holds(&r, "NAMES-NOTHING", &judge);
-    // 4. (codex r1) An UNKNOWN naming only the file its own part shows: its doubt is not about
-    // evidence elsewhere, and that file alone cannot settle it.
-    holds(&r, "OWN-ONLY", &judge);
-    // 6. (codex r1) A named file git quoted the header of has no header the engine can match, so
-    // it is neither the part's own file nor a section it could show (scoped_sections gives none
-    // for it: see the unit test below).
-    let c = span_change_at(
-        4000,
-        "src/a\"b.ts",
-        "diff --git \"a/src/a\\\"b.ts\" \"b/src/a\\\"b.ts\"",
-    );
-    let judge = SpanJudge {
-        server: "src/a\"b.ts",
-        ..SpanJudge::new("")
-    };
-    let r = span_check(&[rule("SPAN", "every handler has a test")], &c, &judge);
-    holds(&r, "SPAN", &judge);
-    // 7. (codex r1) On the named files, N/A does not count: the parts found the rule touched.
-    let c = span_change(4000);
-    let judge = SpanJudge::new("");
-    let r = span_check(&[rule("SCOPED-NA", "every handler has a test")], &c, &judge);
-    let row = row(&r, "SCOPED-NA");
-    assert_eq!(row.status, RuleStatus::Unchecked, "{row:?}");
-    assert!(
-        row.reason.contains("only KEPT or BROKEN counts"),
-        "{}",
-        row.reason
-    );
-}
-
-/// (core#1791) On the named files, a KEPT that does not name a file listed as changed and not
-/// shown is not counted: whether the rule bears on that file is the judge's call, and silence (a
-/// missed list, or text planted in the change) is no answer, so the rule holds for a person. The
-/// same judge naming the listed file keeps it (the test above).
-#[test]
-fn core_1791_a_scoped_kept_silent_on_a_not_shown_file_is_not_counted() {
-    let c = span_change(4000);
-    let judge = SpanJudge::new("");
-    let r = span_check(
-        &[rule("SKIPS-LIST", "every handler has a test")],
-        &c,
-        &judge,
-    );
-    let got = row(&r, "SKIPS-LIST");
-    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
-    assert!(
-        got.reason.contains("each changed file listed as not shown"),
-        "{}",
-        got.reason
-    );
-    let seen = judge.seen.lock().unwrap();
-    let scoped: Vec<&String> = seen
-        .iter()
-        .map(|(_, p)| p)
-        .filter(|p| p.starts_with(SCOPE_NOTE))
-        .collect();
-    assert_eq!(scoped.len(), 1, "asked once on the named files");
-    let list = scoped[0]
-        .split("NOTSHOWN-")
-        .nth(1)
-        .expect("the not-shown list");
-    assert!(list.contains("fixtures/data.json\n"), "{list}");
-    // (codex r1) The engine's own lead on a scoped cite ("…, read together: …") names no file for
-    // the judge: a not-shown file named `together` is still unaddressed.
-    let c = span_change_with(
-        4000,
-        "src/server.ts",
-        "diff --git a/src/server.ts b/src/server.ts",
-        "together",
-    );
-    let judge2 = SpanJudge::new("");
-    let r = span_check(
-        &[rule("SKIPS-LIST", "every handler has a test")],
-        &c,
-        &judge2,
-    );
-    let row2 = row(&r, "SKIPS-LIST");
-    assert_eq!(row2.status, RuleStatus::Unchecked, "{row2:?}");
-    assert!(
-        judge2
-            .seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, p)| p.starts_with(SCOPE_NOTE) && p.contains("\ntogether\n")),
-        "asked on the named files with `together` listed as not shown"
-    );
-    // The judge is told a KEPT names each listed file.
-    assert!(
-        scoped[0].contains("A KEPT names EACH of them"),
-        "{:.400}",
-        scoped[0]
-    );
-}
-
-/// (core#1278 item 4) The named files' sections, whole, in the diff's order; either side of a
-/// rename names its section; a path inside a longer one does not; a named path with no section
-/// (a quoted header) gives none. (core#2058: read through [`fit_sections`], which replaced
-/// `scoped_sections`.)
-#[test]
-fn core_1278_scoped_sections_take_each_named_files_whole_section() {
-    let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n\
-                diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n\
-                diff --git a/src/a.ts.bak b/src/a.ts.bak\n--- a/src/a.ts.bak\n+++ b/src/a.ts.bak\n@@ -1 +1 @@\n-x\n+y\n";
-    let listed = ["src/a.ts", "old.ts", "new.ts", "src/a.ts.bak"];
-    let scoped_sections = |named: &[&str]| {
-        fit_sections(diff, &listed, &scope_of(named, &[], &[]), usize::MAX)
-            .map(|(slice, _, _)| slice)
-    };
-    assert_eq!(
-        scoped_sections(&["src/a.ts"]).as_deref(),
-        Some("diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+A\n")
-    );
-    assert!(scoped_sections(&["old.ts"])
-        .unwrap()
-        .contains("rename to new.ts"));
-    assert!(scoped_sections(&["new.ts"])
-        .unwrap()
-        .contains("rename from old.ts"));
-    assert_eq!(scoped_sections(&["src/b.ts"]), None);
-    assert_eq!(scoped_sections(&["src/a.ts", "src/b.ts"]), None);
-    // (coord F3) Only a `diff --git` line names a file, never a part's repeated header text.
-    assert!(!header_names(
-        "[continued: …g/dir/src/a.ts]\n",
-        "very/long/dir/src/a.ts"
-    ));
-    assert!(!header_names(
-        "+diff --git a/src/a.ts b/src/a.ts\n",
-        "src/a.ts"
-    ));
-}
-
-/// (core#1278 item 4, coord F1) A part shows two handlers and its UNKNOWN names one of them and the
-/// test it needs. The other handler is not shown on the scoped call, but it is listed there as
-/// changed and not shown, so the judge asks for it; without the list the scoped judge would keep
-/// the rule on the named handler and its test. (core#2058) The engine then shows it the handler it
-/// asked for, and the judge finds the rule broken: that handler has no test. On main the rule held
-/// unchecked after the one scoped call.
-#[test]
-fn core_1278_a_file_an_undecided_part_showed_but_did_not_name_is_listed_as_not_shown() {
-    struct TwoHandlers(Mutex<Vec<(String, String)>>);
-    impl RuleJudge for TwoHandlers {
-        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-            self.0
-                .lock()
-                .unwrap()
-                .push((seat.to_string(), prompt.to_string()));
-            let nonce = nonce_of(prompt);
-            let (a, test) = (prompt.contains("AAHANDLERAA"), prompt.contains(TEST_MARK));
-            let line = if prompt.starts_with(SCOPE_NOTE) && prompt.contains("no test for me") {
-                "BROKEN — src/b.ts adds a handler and no test covers it"
-            } else if prompt.starts_with(SCOPE_NOTE) {
-                // The judge on the named files reads the not-shown list.
-                match prompt.split("NOTSHOWN-").nth(1) {
-                    Some(list) if list.contains("src/b.ts") => {
-                        "UNKNOWN — src/b.ts is changed and not shown; it needs its own test"
-                    }
-                    _ => "KEPT — test/a.test.ts covers src/a.ts",
-                }
-            } else if a {
-                "UNKNOWN — src/a.ts needs its test test/a.test.ts"
-            } else if test {
-                "UNKNOWN — test/a.test.ts needs the handler src/a.ts"
-            } else {
-                "N/A — this part does not touch it"
-            };
-            let mut out = format!("BEGIN VERDICTS {nonce}\n");
-            for id in asked_ids(prompt) {
-                out.push_str(&format!("RULE {id}: {line}\n"));
-            }
-            JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-        }
-    }
-    let file = |path: &str, body: &str| {
-        format!(
-            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n\
-             @@ -0,0 +1 @@\n+{body}\n"
-        )
-    };
-    let diff = format!(
-        "{}{}{}{}",
-        file("src/a.ts", "export const a = () => 'AAHANDLERAA';"),
-        file("src/b.ts", "export const b = () => 'no test for me';"),
-        big_file("fixtures/data.json", 4000, 30),
-        file(
-            "test/a.test.ts",
-            &format!("test('a', () => '{TEST_MARK}');")
-        ),
-    );
-    let c = change_of(
-        &diff,
-        &[
-            "src/a.ts",
-            "src/b.ts",
-            "fixtures/data.json",
-            "test/a.test.ts",
-        ],
-    );
-    let judge = TwoHandlers(Mutex::new(Vec::new()));
-    let f = job_facts(&bug_steps(), None, None, &c);
-    let seats = vec!["codex".to_string(), "pi".to_string()];
-    let r = check(
-        &CheckInput {
-            seat_attempt: None,
-            rulings: &[],
-            rules: &[rule("EVERY", "every handler has a test")],
-            facts: &f,
-            change: &c,
-            floor: None,
-            prior: None,
-            skips: &[],
-            seats: &seats,
-            no_seat: None,
-            base: "b0",
-            instructions: None,
-            engine_record: None,
-            creator_records: None,
-            reviewer_record: None,
-            no_agent_code: false,
-            stage: CheckStage::Review,
-            deliver_tokens: &[],
-            deferred: &[],
-            settled: &[],
-            carried: &[],
-            same_change: &[],
-        },
-        &judge,
-        &NoMachine,
-    );
-    let row = row(&r, "EVERY");
-    assert_eq!(row.status, RuleStatus::Broken, "{row:?}");
-    assert!(
-        row.reason.contains("src/b.ts adds a handler"),
-        "{}",
-        row.reason
-    );
-    let seen = judge.0.lock().unwrap();
-    let scoped: Vec<&String> = seen
-        .iter()
-        .map(|(_, p)| p)
-        .filter(|p| p.starts_with(SCOPE_NOTE))
-        .collect();
-    assert_eq!(
-        scoped.len(),
-        2,
-        "asked on the named files, then on the file it named"
-    );
-    // (core#2058) The second call shows the handler the first asked for, no longer listed.
-    assert!(scoped[1].contains("no test for me"), "{:.300}", scoped[1]);
-    let again = scoped[1].split("NOTSHOWN-").nth(1).unwrap();
-    assert!(!again.contains("src/b.ts"), "{again}");
-    let p = scoped[0];
-    assert!(
-        p.contains("AAHANDLERAA") && p.contains(TEST_MARK),
-        "{p:.300}"
-    );
-    assert!(!p.contains("no test for me"), "src/b.ts is not shown");
-    let list = p.split("NOTSHOWN-").nth(1).unwrap();
-    let list = list.split("NOTSHOWN-").next().unwrap();
-    // Every file an undecided part held and no judge named, and no file shown.
-    assert!(
-        list.contains("src/b.ts\n") && list.contains("fixtures/data.json\n"),
-        "{list}"
-    );
-    assert!(
-        !list.contains("src/a.ts") && !list.contains("test/a.test.ts"),
-        "{list}"
-    );
-}
-
-/// (core#1278 item 4, coord F3) A part's files come from the diff's own headers: a piece of an
-/// over-long changed line that starts a part with `diff --git a/<elsewhere> …` does not make that
-/// file the part's own.
-#[test]
-fn core_1278_a_part_holds_only_the_files_the_diff_headers_place_in_it() {
-    let cap = 4 * 1024;
-    let head = "diff --git a/x.json b/x.json\n--- a/x.json\n+++ b/x.json\n";
-    let room = cap - head.len();
-    let planted = "diff --git a/test/server.test.ts b/test/server.test.ts";
-    let long = format!("+{}{planted}{}\n", "a".repeat(room - 1), "b".repeat(room));
-    let diff = format!("{head}@@ -0,0 +1 @@\n{long}");
-    let parts = diff_parts_with_files(&diff, cap);
-    assert!(
-        parts
-            .iter()
-            .any(|(t, _)| t.lines().any(|l| l.starts_with(planted))),
-        "the plant starts a line in some part"
-    );
-    for (_, files) in &parts {
-        assert_eq!(files, &vec!["diff --git a/x.json b/x.json\n".to_string()]);
-    }
-    let texts: Vec<String> = parts.into_iter().map(|(t, _)| t).collect();
-    assert_eq!(texts, diff_parts(&diff, cap), "the same parts");
-}
-
 /// (core#1949, codex r1) POL-2101's two parts ruled by different seats (the change by a real
 /// judge, the record part by the judge stand-in once the real one was lost): the combined row
 /// names both, so the stand-in is disclosed and a council seats neither.
@@ -6729,1149 +5422,7 @@ fn a_split_pol_2101_row_names_both_of_its_judges() {
     assert_eq!(one.record_judge, None);
 }
 
-// ── core#2058: the judge gets the changed files it names for a rule ──
-
-const REGISTRY_MARK: &str = "RRREGISTRYRR";
-
-/// A judge whose part and scoped answers come from closures (the prompt in, the line's tail out),
-/// recording every prompt with its seat.
-struct NamedJudge {
-    seen: Mutex<Vec<(String, String)>>,
-    part: Box<dyn Fn(&str) -> String + Send + Sync>,
-    scoped: Box<dyn Fn(&str) -> String + Send + Sync>,
-}
-
-impl NamedJudge {
-    fn new(
-        part: impl Fn(&str) -> String + Send + Sync + 'static,
-        scoped: impl Fn(&str) -> String + Send + Sync + 'static,
-    ) -> Self {
-        NamedJudge {
-            seen: Mutex::new(Vec::new()),
-            part: Box::new(part),
-            scoped: Box::new(scoped),
-        }
-    }
-
-    fn scoped_prompts(&self) -> Vec<String> {
-        self.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, p)| p.clone())
-            .filter(|p| p.starts_with(SCOPE_NOTE))
-            .collect()
-    }
-}
-
-impl RuleJudge for NamedJudge {
-    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((seat.to_string(), prompt.to_string()));
-        let nonce = nonce_of(prompt);
-        let line = if prompt.starts_with(SCOPE_NOTE) {
-            (self.scoped)(prompt)
-        } else {
-            (self.part)(prompt)
-        };
-        let mut out = format!("BEGIN VERDICTS {nonce}\n");
-        for id in asked_ids(prompt) {
-            out.push_str(&format!("RULE {id}: {line}\n"));
-        }
-        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-    }
-}
-
-/// The files a scoped prompt lists as changed and not shown.
-fn not_shown_list(prompt: &str) -> Vec<String> {
-    match prompt.split("NOTSHOWN-").nth(1) {
-        Some(list) => list
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.starts_with("NOTSHOWN-"))
-            .map(str::to_string)
-            .collect(),
-        None => Vec::new(),
-    }
-}
-
-/// What a scoped KEPT adds to rule out each file listed as not shown (core#1791).
-fn ruled_out(prompt: &str) -> String {
-    not_shown_list(prompt)
-        .iter()
-        .map(|f| format!("; {f} is data the rule does not bear on"))
-        .collect()
-}
-
-/// One new file's whole diff section.
-fn new_file(path: &str, body: &str) -> String {
-    format!(
-        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n\
-         @@ -0,0 +1 @@\n+{body}\n"
-    )
-}
-
-/// The t20 MCP-server shape: a server and the registry of its tools in the first part, a data
-/// file too big for one call, then the test in the last part. `extra` adds small changed files
-/// beside the registry.
-fn registry_change(extra: &[(&str, &str)]) -> Change {
-    let mut diff = new_file(
-        "src/server.ts",
-        &format!("export const server = () => '{SERVER_MARK}';"),
-    );
-    diff.push_str(&new_file(
-        "src/tools/registry.ts",
-        &format!("export const tools = ['add', 'sub']; // {REGISTRY_MARK}"),
-    ));
-    for (path, body) in extra {
-        diff.push_str(&new_file(path, body));
-    }
-    diff.push_str(&big_file("fixtures/data.json", 4000, 30));
-    diff.push_str(&new_file(
-        "test/server.test.ts",
-        &format!("test('add', () => '{TEST_MARK}');"),
-    ));
-    let mut paths = vec!["src/server.ts", "src/tools/registry.ts"];
-    paths.extend(extra.iter().map(|(p, _)| *p));
-    paths.extend(["fixtures/data.json", "test/server.test.ts"]);
-    let c = change_of(&diff, &paths);
-    assert!(c.diff.len() > EVIDENCE_CAP, "{}", c.diff.len());
-    c
-}
-
-/// The parts of [`registry_change`]: each is UNKNOWN naming the server and its test (never the
-/// registry), N/A on a part with neither.
-fn registry_part(prompt: &str) -> String {
-    match (prompt.contains(SERVER_MARK), prompt.contains(TEST_MARK)) {
-        (true, false) => {
-            "UNKNOWN — src/server.ts registers the tools; it needs test/server.test.ts".into()
-        }
-        (false, true) => "UNKNOWN — test/server.test.ts needs src/server.ts".into(),
-        _ => "N/A — this part does not touch it".into(),
-    }
-}
-
-/// (core#2058, the t20 MCP-server leg, MCPS-1006 at Test and Security) A change too big for one
-/// call: the parts name the server and its test, and the scoped call on those two answers UNKNOWN
-/// because the tool registry, a changed file listed as not shown, is needed to know every tool.
-/// The engine shows it the registry on a second scoped call, which rules: KEPT with one judge,
-/// BROKEN with one that finds a tool without a test. On main the scoped call was one shot and the
-/// rule came back unchecked ("nobody could rule") on every check.
-#[test]
-fn core_2058_a_changed_file_the_scoped_judge_names_is_shown_to_it() {
-    for breaks in [false, true] {
-        let c = registry_change(&[]);
-        let judge = NamedJudge::new(registry_part, move |p| {
-            if !p.contains(REGISTRY_MARK) {
-                "UNKNOWN — src/tools/registry.ts is changed but not shown; its tool list is \
-                 needed to establish that every tool has a contract test"
-                    .into()
-            } else if breaks {
-                "BROKEN — src/tools/registry.ts lists the tool sub, and test/server.test.ts \
-                 has no test for it"
-                    .into()
-            } else {
-                format!(
-                    "KEPT — test/server.test.ts covers every tool src/tools/registry.ts lists{}",
-                    ruled_out(p)
-                )
-            }
-        });
-        let r = span_check(
-            &[rule("MCPS-1006", "every tool has a contract test")],
-            &c,
-            &judge,
-        );
-        let got = row(&r, "MCPS-1006");
-        let want = if breaks {
-            RuleStatus::Broken
-        } else {
-            RuleStatus::Kept
-        };
-        assert_eq!(got.status, want, "breaks={breaks}: {got:?}");
-        assert!(
-            got.reason
-                .contains("on the files the parts named, read together: "),
-            "{}",
-            got.reason
-        );
-        let scoped = judge.scoped_prompts();
-        assert_eq!(scoped.len(), 2, "the named files, then the file it named");
-        assert!(!scoped[0].contains(REGISTRY_MARK), "not shown at first");
-        assert!(
-            not_shown_list(&scoped[0]).contains(&"src/tools/registry.ts".to_string()),
-            "listed as not shown at first"
-        );
-        let second = &scoped[1];
-        assert!(
-            second.contains(REGISTRY_MARK)
-                && second.contains(SERVER_MARK)
-                && second.contains(TEST_MARK),
-            "{second:.300}"
-        );
-        assert_eq!(
-            not_shown_list(second),
-            vec!["fixtures/data.json".to_string()],
-            "the registry is shown, no longer listed"
-        );
-        assert!(!second.contains(DIFF_CUT_MARK), "shown whole");
-        assert_eq!(r.calls, judge.seen.lock().unwrap().len() as u32);
-    }
-}
-
-/// (core#2058, G1) A part whose UNKNOWN names only a file elsewhere: the engine shows that file
-/// together with the files the part itself holds (what it could not decide), so nothing it was
-/// unsure about is dropped, and the judge keeps the rule on the handler and its test. The data
-/// file the part also holds is too big to show beside them, so it is listed as not shown, and the
-/// KEPT names it. On main this rule had no scope and held unchecked.
-#[test]
-fn core_2058_an_unknown_naming_only_a_file_elsewhere_is_asked_with_its_own_files() {
-    let c = span_change(4000);
-    let judge = SpanJudge::new("");
-    let r = span_check(
-        &[rule("ELSEWHERE-ONLY", "every handler has a test")],
-        &c,
-        &judge,
-    );
-    let got = row(&r, "ELSEWHERE-ONLY");
-    assert_eq!(got.status, RuleStatus::Kept, "{got:?}");
-    let seen = judge.seen.lock().unwrap();
-    let scoped: Vec<&String> = seen
-        .iter()
-        .map(|(_, p)| p)
-        .filter(|p| p.starts_with(SCOPE_NOTE))
-        .collect();
-    assert_eq!(scoped.len(), 1, "{}", scoped.len());
-    assert!(
-        scoped[0].contains(SERVER_MARK) && scoped[0].contains(TEST_MARK),
-        "the handler it was unsure about is shown beside the test"
-    );
-    assert!(!scoped[0].contains("diff --git a/fixtures/data.json"));
-    assert_eq!(
-        not_shown_list(scoped[0]),
-        vec!["fixtures/data.json".to_string()]
-    );
-}
-
-/// (core#2058, G3) The parts name the server, its test and a data file too big to show beside
-/// them: the server and the test are shown, the data file is listed as not shown, and a KEPT that
-/// names it counts while a KEPT silent on it does not (core#1791). On main the named files did not
-/// fit one call, so the rule was asked on the parts again and held unchecked.
-#[test]
-fn core_2058_a_named_file_too_big_to_show_is_listed_and_the_rest_are_shown() {
-    let c = span_change(4000);
-    let judge = SpanJudge::new(", and fixtures/data.json");
-    let r = span_check(
-        &[
-            rule("SPAN", "every handler has a test"),
-            rule("SKIPS-LIST", "every handler has a test"),
-        ],
-        &c,
-        &judge,
-    );
-    let kept = row(&r, "SPAN");
-    assert_eq!(kept.status, RuleStatus::Kept, "{kept:?}");
-    assert!(
-        kept.reason.contains("fixtures/data.json"),
-        "{}",
-        kept.reason
-    );
-    let silent = row(&r, "SKIPS-LIST");
-    assert_eq!(silent.status, RuleStatus::Unchecked, "{silent:?}");
-    assert!(
-        silent
-            .reason
-            .contains("each changed file listed as not shown"),
-        "{}",
-        silent.reason
-    );
-    let seen = judge.seen.lock().unwrap();
-    let scoped: Vec<&String> = seen
-        .iter()
-        .map(|(_, p)| p)
-        .filter(|p| p.starts_with(SCOPE_NOTE) && asked_ids(p) == vec!["SPAN".to_string()])
-        .collect();
-    assert_eq!(scoped.len(), 1, "{}", scoped.len());
-    let p = scoped[0];
-    assert!(p.contains(SERVER_MARK) && p.contains(TEST_MARK), "{p:.300}");
-    assert!(
-        !p.contains("diff --git a/fixtures/data.json"),
-        "too big: not shown"
-    );
-    assert!(!p.contains(DIFF_CUT_MARK), "what is shown is shown whole");
-    assert_eq!(not_shown_list(p), vec!["fixtures/data.json".to_string()]);
-}
-
-/// (core#2058) The bound: a rule is asked on the named files at most 2 times (MAX_SCOPED_CALLS).
-/// A scoped judge that always names one more changed file is shown the first one it names, and
-/// the rule then holds unchecked, naming what it still wanted; the file named last is never shown.
-#[test]
-fn core_2058_the_named_files_grow_at_most_once() {
-    let extra = [
-        ("src/x1.ts", "export const x1 = 'XONEX';"),
-        ("src/x2.ts", "export const x2 = 'XTWOX';"),
-        ("src/x3.ts", "export const x3 = 'XTHREEX';"),
-    ];
-    let c = registry_change(&extra);
-    let judge = NamedJudge::new(registry_part, |p| {
-        let next = [
-            ("XONEX", "src/x1.ts"),
-            ("XTWOX", "src/x2.ts"),
-            ("XTHREEX", "src/x3.ts"),
-        ]
-        .into_iter()
-        .find(|(mark, _)| !p.contains(mark))
-        .map_or("src/x3.ts", |(_, path)| path);
-        format!("UNKNOWN — {next} is changed but not shown, and it is needed")
-    });
-    let r = span_check(
-        &[rule("ENDLESS", "every tool has a contract test")],
-        &c,
-        &judge,
-    );
-    let got = row(&r, "ENDLESS");
-    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
-    assert!(got.reason.contains("src/x2.ts"), "{}", got.reason);
-    // (agy r1) The grown call's reason follows the first scoped one, its lead said once.
-    assert!(
-        got.reason
-            .contains("; shown the files it named, the judge ("),
-        "{}",
-        got.reason
-    );
-    assert_eq!(
-        got.reason.matches("on the files the parts named, ").count(),
-        1,
-        "{}",
-        got.reason
-    );
-    let scoped = judge.scoped_prompts();
-    assert_eq!(MAX_SCOPED_CALLS, 2, "the bound this test pins");
-    assert_eq!(scoped.len(), 2, "at most 2 calls on the named files");
-    assert!(!scoped[0].contains("XONEX") && scoped[1].contains("XONEX"));
-    assert!(scoped
-        .iter()
-        .all(|p| !p.contains("XTWOX") && !p.contains("XTHREEX")));
-}
-
-/// (core#2058) The named files are bounded to the run's changed files (git's own list): a scoped
-/// judge naming a path outside the worktree, an absolute path, or a file the run did not change
-/// gets nothing more shown, and the rule holds after the one scoped call. Green on main too.
-#[test]
-fn core_2058_a_name_outside_the_changed_files_shows_nothing() {
-    let c = registry_change(&[]);
-    let judge = NamedJudge::new(registry_part, |_| {
-        "UNKNOWN — it needs ../../etc/passwd, /etc/passwd, src/../../../etc/passwd and \
-         README.md, which the change does not hold"
-            .into()
-    });
-    let r = span_check(
-        &[rule("OUTSIDE", "every tool has a contract test")],
-        &c,
-        &judge,
-    );
-    let got = row(&r, "OUTSIDE");
-    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
-    let scoped = judge.scoped_prompts();
-    assert_eq!(scoped.len(), 1, "nothing new to show: no second call");
-    assert!(
-        !scoped[0].contains("diff --git a/README.md") && !scoped[0].contains("etc/passwd"),
-        "{:.300}",
-        scoped[0]
-    );
-}
-
-/// (core#2058, agy r1) A scoped judge that names a changed file too big to show beside the others
-/// is not asked again: the call would show nothing new, so the rule holds after the one call.
-#[test]
-fn core_2058_naming_a_file_too_big_to_show_asks_no_second_call() {
-    let c = registry_change(&[]);
-    let judge = NamedJudge::new(registry_part, |_| {
-        "UNKNOWN — fixtures/data.json is changed but not shown, and it is needed".into()
-    });
-    let r = span_check(&[rule("BIG", "every tool has a contract test")], &c, &judge);
-    let got = row(&r, "BIG");
-    assert_eq!(got.status, RuleStatus::Unchecked, "{got:?}");
-    assert_eq!(
-        judge.scoped_prompts().len(),
-        1,
-        "no call that repeats the first"
-    );
-}
-
-fn scope_of(shown: &[&str], groups: &[(&[&str], &[&str])], focus: &[&str]) -> Scope {
-    let owned = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
-    Scope {
-        shown: owned(shown),
-        unshown: Vec::new(),
-        asked: 0,
-        groups: groups
-            .iter()
-            .map(|(mine, needed)| Group {
-                mine: owned(mine),
-                needed: owned(needed),
-            })
-            .collect(),
-        mates: Vec::new(),
-        focus: owned(focus),
-        read: Vec::new(),
-        reader: None,
-    }
-}
-
-/// `n` bytes of one new file's section.
-fn sized_file(path: &str, n: usize) -> String {
-    let head = new_file(path, "");
-    format!("{head}{}\n", "x".repeat(n.saturating_sub(head.len() + 1)))
-}
-
-/// (core#2058) What one call on the named files shows ([`fit_sections`]).
-#[test]
-fn core_2058_fit_sections_counts_each_section_once_keeps_what_was_shown_and_spans_each_part() {
-    // (codex r1) A rename's two paths name ONE section, counted once: the rename (20 KiB) and
-    // the test (30 KiB) fit 64 KiB together, though counting the rename twice would not.
-    let rename = format!(
-        "diff --git a/src/old.ts b/src/new.ts\nsimilarity index 90%\nrename from src/old.ts\n\
-         rename to src/new.ts\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1 +1 @@\n+{}\n",
-        "r".repeat(20 * 1024)
-    );
-    let diff = format!("{rename}{}", sized_file("test/new.test.ts", 30 * 1024));
-    let listed = ["src/new.ts", "src/old.ts", "test/new.test.ts"];
-    let scope = scope_of(&listed, &[], &[]);
-    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/new.ts", "src/old.ts", "test/new.test.ts"]);
-    assert!(left.is_empty(), "{left:?}");
-    assert_eq!(slice, diff, "each section once, in the diff's order");
-
-    // (agy r1, MCPS-1007) When the files grow, the ones the last judge named come first: a file
-    // earlier in the diff that does not fit beside them is listed, never shown in their place.
-    let diff = format!(
-        "{}{}{}",
-        sized_file("src/a.ts", 25 * 1024),
-        sized_file("src/b.ts", 30 * 1024),
-        sized_file("test/b.test.ts", 10 * 1024)
-    );
-    let listed = ["src/a.ts", "src/b.ts", "test/b.test.ts"];
-    let scope = scope_of(&listed, &[], &["src/b.ts", "test/b.test.ts"]);
-    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/b.ts", "test/b.test.ts"]);
-    assert_eq!(left, vec!["src/a.ts"]);
-    assert!(slice.starts_with("diff --git a/src/b.ts"), "{slice:.60}");
-    // (codex r2) …and they must ALL fit: a smaller budget that would drop one of them makes no
-    // call.
-    assert_eq!(fit_sections(&diff, &listed, &scope, 35 * 1024), None);
-
-    // (agy r2) Smallest first: a 45 KiB lockfile a judge named, first in the diff, is listed so
-    // the 5 KiB source and the 20 KiB test the part needs fit 60 KiB together.
-    let diff = format!(
-        "{}{}{}",
-        sized_file("Cargo.lock", 45 * 1024),
-        sized_file("src/server.ts", 5 * 1024),
-        sized_file("test/server.test.ts", 20 * 1024)
-    );
-    let listed = ["Cargo.lock", "src/server.ts", "test/server.test.ts"];
-    let scope = scope_of(
-        &listed,
-        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
-        &[],
-    );
-    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 60 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
-    assert_eq!(left, vec!["Cargo.lock"]);
-    // (agy r2) A file shown only as an undecided part's mate (no judge named it) comes after
-    // every named file, whatever its size: the 15 KiB source and the 10 KiB test are shown, and
-    // the 45 KiB lockfile is listed.
-    let diff = format!(
-        "{}{}{}",
-        sized_file("Cargo.lock", 45 * 1024),
-        sized_file("src/server.ts", 15 * 1024),
-        sized_file("test/server.test.ts", 10 * 1024)
-    );
-    let mut scope = scope_of(
-        &listed,
-        &[(&["Cargo.lock", "src/server.ts"], &["test/server.test.ts"])],
-        &[],
-    );
-    scope.mates = vec!["Cargo.lock".to_string()];
-    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 58 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/server.ts", "test/server.test.ts"]);
-    assert_eq!(left, vec!["Cargo.lock"]);
-
-    // (agy r1) An undecided part's own file that fits alone but not beside the rest: no call
-    // (the part's doubt would not be shown), though the test it needed fits.
-    let listed = ["src/handler.ts", "test/handler.test.ts"];
-    let group: &[(&[&str], &[&str])] = &[(&["src/handler.ts"], &["test/handler.test.ts"])];
-    let scope = scope_of(&listed, group, &[]);
-    let diff = format!(
-        "{}{}",
-        sized_file("src/handler.ts", 60 * 1024),
-        sized_file("test/handler.test.ts", 8 * 1024)
-    );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
-    // (core#2058, t22) An own file bigger than the whole call (a lockfile split across parts):
-    // no call can ever show it, so the call shows the test it needed and lists it.
-    let diff = format!(
-        "{}{}",
-        sized_file("src/handler.ts", 80 * 1024),
-        sized_file("test/handler.test.ts", 1024)
-    );
-    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
-    assert_eq!(fit, vec!["test/handler.test.ts"]);
-    assert_eq!(left, vec!["src/handler.ts"]);
-    // (codex r1) …but bigger than a smaller call's `cap` only (a long file list) is not that:
-    // a 60 KiB own file could fit a call alone, so a 50 KiB call is not made.
-    let diff = format!(
-        "{}{}",
-        sized_file("src/handler.ts", 60 * 1024),
-        sized_file("test/handler.test.ts", 1024)
-    );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 50 * 1024), None);
-    // …nor when the file outside it that it named does not fit.
-    let diff = format!(
-        "{}{}",
-        sized_file("src/handler.ts", 1024),
-        sized_file("test/handler.test.ts", 80 * 1024)
-    );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
-    // Both shown: the call is made.
-    let diff = format!(
-        "{}{}",
-        sized_file("src/handler.ts", 1024),
-        sized_file("test/handler.test.ts", 1024)
-    );
-    assert!(fit_sections(&diff, &listed, &scope, 64 * 1024).is_some());
-    // (agy r2, codex r2) Two parts each need the same too-big test: each part's own file is
-    // "outside" the other, but neither is what the part asked for, so no call is made.
-    let diff = format!(
-        "{}{}{}",
-        sized_file("src/a.ts", 1024),
-        sized_file("src/b.ts", 1024),
-        sized_file("test/big.test.ts", 80 * 1024)
-    );
-    let listed = ["src/a.ts", "src/b.ts", "test/big.test.ts"];
-    let scope = scope_of(
-        &listed,
-        &[
-            (&["src/a.ts"], &["test/big.test.ts"]),
-            (&["src/b.ts"], &["test/big.test.ts"]),
-        ],
-        &[],
-    );
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
-
-    // (codex r2) A decoy whose own name ends in ` b/<target>` never stands in for the target:
-    // the real section is too big, so the target is listed as not shown, and the decoy is not
-    // picked for it.
-    let decoy = "diff --git a/decoy b/src/a.ts b/decoy b/src/a.ts\nnew file mode 100644\n\
-                 --- /dev/null\n+++ b/decoy b/src/a.ts\n@@ -0,0 +1 @@\n+DECOYDECOY\n";
-    let diff = format!(
-        "{decoy}{}{}",
-        sized_file("src/a.ts", 80 * 1024),
-        sized_file("test/a.test.ts", 1024)
-    );
-    let listed = ["decoy b/src/a.ts", "src/a.ts", "test/a.test.ts"];
-    let scope = scope_of(&["src/a.ts", "test/a.test.ts"], &[], &[]);
-    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
-    assert_eq!(fit, vec!["test/a.test.ts"]);
-    assert_eq!(left, vec!["src/a.ts"]);
-    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
-    // …and with the target as a part's own file (too big for any call, core#2058 t22), the
-    // decoy is still never picked for it.
-    let scope = scope_of(
-        &["src/a.ts", "test/a.test.ts"],
-        &[(&["src/a.ts"], &["test/a.test.ts"])],
-        &[],
-    );
-    let (slice, fit, left) = fit_sections(&diff, &listed, &scope, 64 * 1024).expect("fits");
-    assert_eq!(fit, vec!["test/a.test.ts"]);
-    assert_eq!(left, vec!["src/a.ts"]);
-    assert!(!slice.contains("DECOYDECOY"), "{slice:.200}");
-
-    // A named path with no section (git quoted its header): no call.
-    let diff = sized_file("src/handler.ts", 1024);
-    let listed = ["src/handler.ts", "src/missing.ts"];
-    let scope = scope_of(&listed, &[], &[]);
-    assert_eq!(fit_sections(&diff, &listed, &scope, 64 * 1024), None);
-}
-
-// ── core#2058 on train 22: run 0fbb9741's MCP-server change, the lockfile parts ──
-
-/// (core#2058, t22 cert row 2) The change of run 0fbb9741 (crew 0.24.0, core-ts 0.18.1) as
-/// `worktree_diff` wrote it (src/rule_check.rs `worktree_diff`: `git diff --no-color --no-ext-diff
-/// --no-textconv --text -M <base> <tree>`): 28 new files under `mcp-tiny-math/`, in git's order,
-/// each `(path under mcp-tiny-math/, blob, added lines, bytes of its added lines)` as that diff
-/// carries them. The bodies are filler of those exact sizes, so the diff is the run's to the byte
-/// count (355,704) and splits into the run's 7 parts.
-const T22_FILES: &[(&str, &str, usize, usize)] = &[
-    (".env.example", "77bf7f9", 16, 724),
-    (".gitignore", "deed335", 3, 28),
-    ("LICENSE", "fd4af28", 21, 1103),
-    ("LICENSE-HEADER.txt", "eb7a0c3", 2, 86),
-    ("README.md", "39ba0eb", 98, 5304),
-    ("eslint.config.js", "44af1a6", 11, 404),
-    ("mcp-server.config.json", "a36f814", 18, 353),
-    ("package-lock.json", "07b336d", 6608, 242641),
-    ("package.json", "7eb3780", 50, 1490),
-    ("src/auth.ts", "961110e", 115, 5109),
-    ("src/config.ts", "39d00b1", 126, 6308),
-    ("src/http-api.ts", "734ed32", 208, 10878),
-    ("src/logging.ts", "70a7246", 57, 2252),
-    ("src/rest.ts", "f02e684", 204, 9319),
-    ("src/server.ts", "1401465", 55, 2630),
-    ("src/telemetry.ts", "792178d", 72, 3486),
-    ("src/tools/add.ts", "19bf5d4", 27, 1159),
-    ("src/tools/generated.ts", "60aa790", 83, 3729),
-    ("src/tools/registry.ts", "849fb29", 214, 9597),
-    ("test/conformance.test.ts", "3c269d4", 226, 11870),
-    ("test/contract/add.test.ts", "8f28a32", 58, 2250),
-    ("test/global-setup.ts", "d84d9b2", 18, 918),
-    ("test/hardening.test.ts", "f686383", 131, 6601),
-    ("test/rest-api.test.ts", "e5d8c17", 366, 18967),
-    ("test/telemetry.test.ts", "b586470", 51, 2447),
-    ("tools.json", "bcd83b2", 3, 21),
-    ("tsconfig.json", "c13d0eb", 17, 392),
-    ("vitest.config.ts", "1af3f86", 11, 339),
-];
-
-/// [`T22_FILES`] as a change: each file's real `diff --git` header lines, then its added lines.
-fn t22_change() -> Change {
-    let mut diff = String::new();
-    let mut paths: Vec<String> = Vec::new();
-    for (name, blob, n, bytes) in T22_FILES {
-        let p = format!("mcp-tiny-math/{name}");
-        diff.push_str(&format!(
-            "diff --git a/{p} b/{p}\nnew file mode 100644\nindex 0000000..{blob}\n--- /dev/null\n\
-             +++ b/{p}\n@@ -0,0 +1,{n} @@\n"
-        ));
-        // `n` lines of `+<filler>\n`, `bytes` in all.
-        for i in 0..*n {
-            let len = bytes / n + usize::from(i < bytes % n);
-            diff.push('+');
-            diff.push_str(&"x".repeat(len - 2));
-            diff.push('\n');
-        }
-        paths.push(p);
-    }
-    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-    change_of(&diff, &paths)
-}
-
-/// What a codex judge answers for MCPS-1001 and MCPS-1006 on each of the 7 part prompts of
-/// [`t22_change`], verbatim: the engine's own part prompts, dumped by `check` and replayed to
-/// codex on 2026-11-30 (the run does not record per-part answers; its rows keep the first miss,
-/// and the replayed part-1 and part-5 words match those rows). Parts 2-4 hold
-/// `mcp-tiny-math/package-lock.json` alone: on part 2 both rules are UNKNOWN naming the
-/// lockfile and the files elsewhere they need.
-const T22_PART_WORDS: [(&str, &str); 7] = [
-    (
-        r#"UNKNOWN — mcp-tiny-math/mcp-server.config.json:4 declares stdio, but runtime transport selection, the entry point, Node version, fastmcp dependency and honest tool annotations cannot be established. The transport descriptions in mcp-tiny-math/.env.example:6-12 and architecture claims in mcp-tiny-math/README.md:3-5,39-43,74-84 do not establish implementation; mcp-tiny-math/package-lock.json has no contents shown. Needed elsewhere: mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts and mcp-tiny-math/tools.json."#,
-        r#"UNKNOWN — mcp-tiny-math/eslint.config.js:1-11 supplies lint configuration but does not establish the required npm scripts; mcp-tiny-math/README.md:86-87 claims test coverage without supplying tests, and mcp-tiny-math/package-lock.json has no contents shown. Needed to establish tool inventory, contract coverage and example provenance, all required smoke cases, and execution under npm test: mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/tools.json, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts."#,
-    ),
-    (
-        r#"UNKNOWN — mcp-tiny-math/package-lock.json, hunk +1,6608, declares fastmcp, TypeScript tooling and Node >=22.15, but dependency declarations cannot establish the server entry, transport selection or honest tool annotations. Need mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/rest.ts and mcp-tiny-math/tools.json."#,
-        r#"UNKNOWN — mcp-tiny-math/package-lock.json, hunk +1,6608, adds test, lint and TypeScript dependencies but does not establish required scripts, test coverage or execution under npm test. Need mcp-tiny-math/package.json, mcp-tiny-math/eslint.config.js, mcp-tiny-math/tsconfig.json, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/add.ts and mcp-tiny-math/tools.json to assess tool coverage and any available OpenAPI examples."#,
-    ),
-    (
-        r#"N/A — This part of mcp-tiny-math/package-lock.json contains dependency metadata, outside the server implementation, entry point, transport selection and tool annotations governed by this rule; dependency engine ranges do not set the server’s Node version."#,
-        r#"N/A — This part of mcp-tiny-math/package-lock.json records supporting dependencies, including TypeScript ESLint and Vitest packages; it does not modify tool contracts, test cases, test discovery or npm scripts."#,
-    ),
-    (
-        r#"UNKNOWN — mcp-tiny-math/package-lock.json, added node_modules/fastmcp hunk, resolves the npm fastmcp package to 4.30.2, but does not establish its use, the server’s Node requirement, entry point, transport selection, or honest tool annotations. Need mcp-tiny-math/package.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, and mcp-tiny-math/tools.json."#,
-        r#"N/A — This part changes only dependency records in mcp-tiny-math/package-lock.json; it adds or modifies no tool implementation, contract test, conformance smoke, or npm script. The dependency records are outside those requirements."#,
-    ),
-    (
-        r#"UNKNOWN — mcp-tiny-math/package.json:7–10,37 specifies Node >=22.15, a server entry and fastmcp; mcp-tiny-math/src/config.ts:28,105 accepts and overrides the transport but does not establish its default or actual startup behavior. The excerpt of mcp-tiny-math/package-lock.json is incomplete, and mcp-tiny-math/src/http-api.ts has no displayed contents. Need those complete files plus mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/tsconfig.json, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/rest.ts and mcp-tiny-math/tools.json to establish the implementation, default transport, optional httpStream activation and honest annotations for every tool."#,
-        r#"UNKNOWN — mcp-tiny-math/package.json:16–21 supplies typecheck, lint and test scripts, but neither that manifest nor the test dependencies in mcp-tiny-math/package-lock.json establish the required coverage. mcp-tiny-math/src/auth.ts:16–23,105–110 implements missing-secret rejection and HTTP 401 behavior without showing startup integration or tests; mcp-tiny-math/src/http-api.ts has no displayed contents. Need mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/tools.json, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/tsconfig.json and mcp-tiny-math/eslint.config.js to establish complete tool coverage, the required smoke cases and their execution under npm test."#,
-    ),
-    (
-        r#"UNKNOWN — mcp-tiny-math/src/server.ts:3–47 uses TypeScript, FastMCP and a transport conditional, but mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json are needed to establish Node ≥22 and the intended fastmcp package; mcp-tiny-math/src/config.ts and mcp-tiny-math/mcp-server.config.json are needed to establish stdio defaults and explicit httpStream selection. mcp-tiny-math/src/tools/add.ts:19–24 supplies annotations consistent with its implementation. Annotation honesty for mcp-tiny-math/src/tools/generated.ts:21–29,58–79, forwarded by mcp-tiny-math/src/tools/registry.ts:171–181, requires the actual classes and operations in mcp-tiny-math/tools.json."#,
-        r#"UNKNOWN — mcp-tiny-math/test/conformance.test.ts:76–167 covers initialize, tools/list, tools/call, missing credentials and httpStream 401; mcp-tiny-math/test/contract/add.test.ts:25–57 supplies the add contract. mcp-tiny-math/package.json and mcp-tiny-math/vitest.config.ts are missing, so npm test inclusion, the hookup of mcp-tiny-math/test/global-setup.ts:13–18, and the required typecheck/lint/test scripts cannot be established. Contract coverage and OpenAPI-example provenance for tools registered by mcp-tiny-math/src/tools/generated.ts require mcp-tiny-math/tools.json and the unavailable test bodies in mcp-tiny-math/test/hardening.test.ts and mcp-tiny-math/test/rest-api.test.ts."#,
-    ),
-    (
-        r#"UNKNOWN — mcp-tiny-math/tsconfig.json establishes TypeScript with NodeNext, but not Node 22+. mcp-tiny-math/test/rest-api.test.ts uses FastMCP and calls defineTool; mcp-tiny-math/test/hardening.test.ts calls registerGeneratedTools; neither shows the resulting annotation declarations. mcp-tiny-math/tools.json contains no generated tools but does not establish the complete tool inventory. To determine the runtime floor, package identity, entry point, transport defaults and annotation derivation, need mcp-tiny-math/package.json, mcp-tiny-math/package-lock.json, mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts and mcp-tiny-math/src/tools/registry.ts."#,
-        r#"UNKNOWN — mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts provide additional tests; mcp-tiny-math/vitest.config.ts includes test/**/*.test.ts and references global setup. These do not establish every tool’s contract coverage, the required stdio smoke cases or execution under npm test. mcp-tiny-math/tools.json does not establish the complete registered tool inventory, and mcp-tiny-math/tsconfig.json does not establish a typecheck script. Need mcp-tiny-math/package.json, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts and mcp-tiny-math/src/tools/registry.ts."#,
-    ),
-];
-
-/// The judge of the t22 change: the replayed words on each part ([`T22_PART_WORDS`]); on the
-/// named files, KEPT citing `mcp-tiny-math/package.json` when it is shown, ruling out each file
-/// listed as not shown (core#1791), else UNKNOWN naming it. Every prompt is recorded.
-struct T22Judge {
-    seen: Mutex<Vec<String>>,
-}
-
-impl RuleJudge for T22Judge {
-    fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
-        self.seen.lock().unwrap().push(prompt.to_string());
-        let nonce = nonce_of(prompt);
-        let part = prompt
-            .strip_prefix("PART ")
-            .and_then(|r| r.split(' ').next())
-            .and_then(|k| k.parse::<usize>().ok());
-        let package = "diff --git a/mcp-tiny-math/package.json b/mcp-tiny-math/package.json";
-        let mut out = format!("BEGIN VERDICTS {nonce}\n");
-        for id in asked_ids(prompt) {
-            let line = match part {
-                Some(k) if id == "MCPS-1001" => T22_PART_WORDS[k - 1].0.to_string(),
-                Some(k) => T22_PART_WORDS[k - 1].1.to_string(),
-                None if prompt.starts_with(SCOPE_NOTE) && prompt.contains(package) => format!(
-                    "KEPT — mcp-tiny-math/package.json declares what the rule asks{}",
-                    ruled_out(prompt)
-                ),
-                None => "UNKNOWN — need mcp-tiny-math/package.json".to_string(),
-            };
-            out.push_str(&format!("RULE {id}: {line}\n"));
-        }
-        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-    }
-}
-
-/// (core#2058, t22 cert row 2) On run 0fbb9741's change, parts 2-4 hold only the 242,835-byte
-/// `package-lock.json` section, bigger than any one call. A lockfile part that is UNKNOWN naming
-/// files elsewhere still gets the call on the named files: the lockfile, which no call can
-/// show, is listed as not shown, and the files it named are shown. On core-ts 0.18.1 the part's
-/// own file (the lockfile) had to be shown, so no call was made, the rule went back to the
-/// parts, and MCPS-1001 and MCPS-1006 came back unchecked (the run's rows: "asked alone", never
-/// "on the files the parts named").
-#[test]
-fn core_2058_t22_a_lockfile_part_unsure_still_gets_the_named_files_call() {
-    let c = t22_change();
-    assert_eq!(c.diff.len(), 355_704, "the run's diff, to the byte");
-    let lock = "diff --git a/mcp-tiny-math/package-lock.json b/mcp-tiny-math/package-lock.json\n";
-    let parts = diff_parts_with_files(&c.diff, EVIDENCE_CAP);
-    assert_eq!(parts.len(), 7);
-    assert!(
-        parts[0].1.len() == 8 && parts[0].1[7] == lock,
-        "{:?}",
-        parts[0].1
-    );
-    for (_, files) in &parts[1..4] {
-        assert_eq!(
-            files,
-            &vec![lock.to_string()],
-            "a part of the lockfile alone"
-        );
-    }
-    let judge = T22Judge {
-        seen: Mutex::new(Vec::new()),
-    };
-    let r = span_check(
-        &[
-            rule("MCPS-1001", "An MCP server this platform builds is TypeScript on Node 22 or later using the fastmcp package (punkpeye/fastmcp; not the Python FastMCP), one src/server.ts entry, the stdio transport by default and httpStream behind a flag, and every tool declares its annotations honestly so the broker's class derivation (MCP-D4) reads it as intended."),
-            rule("MCPS-1006", "Every tool has a contract test (from the OpenAPI examples for converted tools, hand-written otherwise) and the server has a stdio conformance smoke covering initialize, tools/list, tools/call, the missing-credential startup failure and the httpStream 401 path, all under npm test, with typecheck, lint and test scripts present so the verify floor runs them."),
-        ],
-        &c,
-        &judge,
-    );
-    for id in ["MCPS-1001", "MCPS-1006"] {
-        let got = row(&r, id);
-        assert_eq!(got.status, RuleStatus::Kept, "{id}: {}", got.reason);
-        assert!(
-            got.reason
-                .contains("on the files the parts named, read together: "),
-            "{id}: {}",
-            got.reason
-        );
-        assert!(got.reason.contains("package-lock.json"), "{}", got.reason);
-    }
-    let seen = judge.seen.lock().unwrap();
-    // (pi r1) The check's own split is the one asserted above: 7 parts, part 2 the lockfile alone.
-    let part2: Vec<&String> = seen
-        .iter()
-        .filter(|p| p.starts_with("PART 2 OF 7 "))
-        .collect();
-    assert!(!part2.is_empty() && seen.iter().all(|p| !p.starts_with("PART 8 ")));
-    for p in part2 {
-        assert_eq!(p.matches("\ndiff --git ").count(), 1, "{:.200}", p);
-        assert!(p.contains(&format!("\n{lock}")));
-    }
-    let scoped: Vec<&String> = seen.iter().filter(|p| p.starts_with(SCOPE_NOTE)).collect();
-    assert!(!scoped.is_empty());
-    for p in scoped {
-        assert!(!p.contains(lock), "the lockfile is never shown");
-        assert!(
-            not_shown_list(p).contains(&"mcp-tiny-math/package-lock.json".to_string()),
-            "{:?}",
-            not_shown_list(p)
-        );
-        assert!(!p.contains(DIFF_CUT_MARK), "shown whole");
-    }
-}
-
-// ── core#2058 on train 22: MCPS-1007, the named files that did not fit the first call ──
-
-/// What a codex judge answers for MCPS-1007 on each part of [`t22_change`]: parts 1 and 5-7
-/// verbatim from the replay of the engine's own part prompts ([`T22_PART_WORDS`]; the replayed
-/// part-5 words match the run's row), parts 2-4 N/A (the run made its call on the named files
-/// for MCPS-1007, which core-ts 0.18.1 made only when no lockfile part was unsure).
-const T22_1007_PART_WORDS: [&str; 7] = [
-    r#"UNKNOWN — mcp-tiny-math/LICENSE:1-21 supplies a license and mcp-tiny-math/eslint.config.js:1 supplies its SPDX header; mcp-tiny-math/LICENSE-HEADER.txt:1-2 does not establish headers on other source files. Telemetry descriptions in mcp-tiny-math/.env.example:15-16 and mcp-tiny-math/README.md:15,65-70 do not establish exporter or logging behavior, and mcp-tiny-math/package-lock.json has no contents shown. Needed to inspect remaining source headers, default SDK/sink wiring, exporter gating and upstream license metadata: mcp-tiny-math/package.json, mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, mcp-tiny-math/test/contract/add.test.ts, mcp-tiny-math/test/global-setup.ts, mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts, mcp-tiny-math/vitest.config.ts and mcp-tiny-math/tools.json. No NOTICE is listed, but this part does not establish whether the upstream document declares a license and therefore requires one."#,
-    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
-    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
-    "N/A — this part holds only dependency metadata in mcp-tiny-math/package-lock.json, outside the rule",
-    r#"UNKNOWN — mcp-tiny-math/src/auth.ts:1–2 and mcp-tiny-math/src/config.ts:1–2 have SPDX headers, but mcp-tiny-math/src/http-api.ts has no displayed contents. Dependencies in mcp-tiny-math/package.json:23–39 and the partial mcp-tiny-math/package-lock.json do not establish whether telemetry exporters or external logging sinks activate by default. Need mcp-tiny-math/LICENSE, the complete mcp-tiny-math/src/http-api.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/telemetry.ts and mcp-tiny-math/src/server.ts to establish license shipment and endpoint-gated telemetry/logging. Determining whether an upstream license triggers the NOTICE requirement also needs mcp-tiny-math/mcp-server.config.json, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/add.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts and mcp-tiny-math/tools.json, together with any referenced upstream API document's license declaration."#,
-    r#"UNKNOWN — The supplied source bodies start with SPDX headers, and mcp-tiny-math/src/telemetry.ts:34–55 explicitly gates exporters on an OTLP endpoint for the logging transport in mcp-tiny-math/src/logging.ts:18–25. However, mcp-tiny-math/test/hardening.test.ts has no supplied body, so its header cannot be checked. The remaining source-header checks need mcp-tiny-math/src/auth.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/eslint.config.js, mcp-tiny-math/vitest.config.ts, mcp-tiny-math/test/rest-api.test.ts and mcp-tiny-math/test/telemetry.test.ts. mcp-tiny-math/LICENSE is also missing from the evidence. The upstream document and its license declaration are unavailable; mcp-tiny-math/README.md, mcp-tiny-math/mcp-server.config.json and mcp-tiny-math/tools.json are needed for upstream identification before deciding whether NOTICE is required."#,
-    r#"UNKNOWN — mcp-tiny-math/test/hardening.test.ts, mcp-tiny-math/test/rest-api.test.ts, mcp-tiny-math/test/telemetry.test.ts and mcp-tiny-math/vitest.config.ts all start with SPDX headers. However, the telemetry calls in these tests do not establish that exports and external logging are disabled by default; mcp-tiny-math/test/telemetry.test.ts only exercises export with an explicitly supplied endpoint. Need mcp-tiny-math/src/telemetry.ts, mcp-tiny-math/src/logging.ts, mcp-tiny-math/src/rest.ts, mcp-tiny-math/src/tools/generated.ts, mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/src/server.ts, mcp-tiny-math/src/config.ts, mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json to inspect initialization and sinks; mcp-tiny-math/LICENSE to verify the shipped license; and mcp-tiny-math/README.md and mcp-tiny-math/mcp-server.config.json to establish upstream provenance. The evidence does not establish whether an upstream API document declares a license and therefore requires a NOTICE."#,
-];
-
-/// The run's own words for MCPS-1007 from its first call on the named files (its row in the
-/// t22 cert evidence, cut at 300 characters by the engine).
-const T22_1007_SCOPED_WORDS: &str = "Missing mcp-tiny-math/src/http-api.ts, \
-     mcp-tiny-math/src/tools/registry.ts, mcp-tiny-math/test/conformance.test.ts, and \
-     mcp-tiny-math/test/rest-api.test.ts are needed to verify SPDX headers; \
-     mcp-tiny-math/package.json and mcp-tiny-math/package-lock.json are needed to assess default \
-     SDK/sink wiring";
-
-/// The four files the run's first call on the named files did not show (52.2 KB together).
-const T22_1007_LEFT: [&str; 4] = [
-    "mcp-tiny-math/src/http-api.ts",
-    "mcp-tiny-math/src/tools/registry.ts",
-    "mcp-tiny-math/test/conformance.test.ts",
-    "mcp-tiny-math/test/rest-api.test.ts",
-];
-
-/// The judge of MCPS-1007 on the t22 change: [`T22_1007_PART_WORDS`] on each part; on the named
-/// files, KEPT once it is shown the four files the first call left out (naming each file listed
-/// as not shown, core#1791), else the run's own words (and `extra`, a second UNKNOWN line, when
-/// set). `fail_read` fails the seat asked a call that carries files as read; `approval` makes
-/// every seat's answers not count. Every prompt is recorded with its seat.
-#[derive(Default)]
-struct T22Judge1007 {
-    seen: Mutex<Vec<(String, String)>>,
-    extra: &'static str,
-    fail_read: bool,
-    approval: bool,
-    /// The judge's stand-in; the rotation's seats then fail every call on the named files.
-    stand_in: Option<&'static str>,
-}
-
-impl T22Judge1007 {
-    fn scoped(&self) -> Vec<(String, String)> {
-        self.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, p)| p.starts_with(SCOPE_NOTE))
-            .cloned()
-            .collect()
-    }
-}
-
-impl RuleJudge for T22Judge1007 {
-    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((seat.to_string(), prompt.to_string()));
-        if self.fail_read && prompt.contains("\nREAD-") {
-            return JudgeAnswer::SeatFailed("the seat exited".into());
-        }
-        if self.stand_in.is_some_and(|k| k != seat) && prompt.starts_with(SCOPE_NOTE) {
-            return JudgeAnswer::SeatFailed("the seat exited".into());
-        }
-        let nonce = nonce_of(prompt);
-        let part = prompt
-            .strip_prefix("PART ")
-            .and_then(|r| r.split(' ').next())
-            .and_then(|k| k.parse::<usize>().ok());
-        let mut lines = match part {
-            Some(k) => vec![T22_1007_PART_WORDS[k - 1].to_string()],
-            None if T22_1007_LEFT
-                .iter()
-                .all(|f| prompt.contains(&format!("diff --git a/{f} b/{f}"))) =>
-            {
-                vec![format!(
-                    "KEPT — mcp-tiny-math/src/http-api.ts and the other files shown start with an \
-                     SPDX header{}",
-                    ruled_out(prompt)
-                )]
-            }
-            None => vec![format!("UNKNOWN — {T22_1007_SCOPED_WORDS}")],
-        };
-        if part.is_none() && !self.extra.is_empty() && lines[0].starts_with("UNKNOWN") {
-            lines.push(format!("UNKNOWN — {}", self.extra));
-        }
-        let mut out = format!("BEGIN VERDICTS {nonce}\n");
-        for id in asked_ids(prompt) {
-            for line in &lines {
-                out.push_str(&format!("RULE {id}: {line}\n"));
-            }
-        }
-        JudgeAnswer::Answered(out + &format!("END VERDICTS {nonce}\n"))
-    }
-
-    fn approval_failure(&self, _seat: &str) -> Option<String> {
-        self.approval
-            .then(|| "the seat called the creator's provider".to_string())
-    }
-
-    fn stand_in(&self) -> Option<&str> {
-        self.stand_in
-    }
-}
-
-/// [`T22Judge1007`]'s MCPS-1007 check on [`t22_change`].
-fn t22_check_1007(judge: &T22Judge1007) -> RuleCheckReport {
-    span_check(
-        &[rule(
-            "MCPS-1007",
-            "Every source file starts with an SPDX license header and the server ships a \
-             LICENSE; no telemetry or log leaves the process unless the operator sets an OTLP \
-             endpoint, no vendor SDK or third-party sink is wired by default, and a NOTICE names \
-             the upstream API's terms when its document declares a license.",
-        )],
-        &t22_change(),
-        judge,
-    )
-}
-
-/// The files a call on the named files lists as read by a judge.
-fn read_list(prompt: &str) -> Vec<String> {
-    match prompt.split("\nREAD-").nth(1) {
-        Some(list) => list
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.starts_with("READ-"))
-            .map(str::to_string)
-            .collect(),
-        None => Vec::new(),
-    }
-}
-
-/// The changed files whose whole section a prompt shows.
-fn shown_files(prompt: &str) -> Vec<String> {
-    prompt
-        .lines()
-        .filter_map(|l| l.strip_prefix("diff --git a/"))
-        .filter_map(|l| l.rsplit(" b/").next())
-        .map(str::to_string)
-        .collect()
-}
-
-/// (core#2058, t22 cert row 2, MCPS-1007) The rule needs every changed source file: 112.9 KB of
-/// named sections against one call's ~62 KB. The first call on the named files shows the 21
-/// smallest and leaves four out (http-api.ts, registry.ts, conformance.test.ts,
-/// rest-api.test.ts); its UNKNOWN names those four. The second call shows those four first,
-/// and the files the first call read whole and the judge did not name are listed as read by a
-/// judge, not as not shown, so a KEPT does not have to rule them out. On core-ts 0.18.1 the four
-/// were never new to `grown_scope` (every named file is in the scope, shown or not) and the
-/// last call's files all had to fit again, so the second call could never show them and the
-/// rule came back unchecked, as in the run.
-#[test]
-fn core_2058_t22_the_named_files_a_full_first_call_left_out_are_shown_next() {
-    let judge = T22Judge1007::default();
-    let r = t22_check_1007(&judge);
-    let got = row(&r, "MCPS-1007");
-    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
-    let scoped = judge.scoped();
-    assert_eq!(scoped.len(), 2, "the named files, then the four left out");
-    let (first, second) = (&scoped[0].1, &scoped[1].1);
-    let header = |f: &str| format!("diff --git a/{f} b/{f}");
-    for f in T22_1007_LEFT {
-        assert!(
-            !first.contains(&header(f)),
-            "{f} left out of the first call"
-        );
-        assert!(second.contains(&header(f)), "{f} shown in the second");
-    }
-    // (codex r1) Read = what the first call showed whole, less what its judge named and what the
-    // second call shows again; none of it is listed as not shown.
-    let (shown1, shown2) = (shown_files(first), shown_files(second));
-    let want: Vec<String> = shown1
-        .iter()
-        .filter(|f| !f.ends_with("/package.json") && !shown2.contains(f))
-        .cloned()
-        .collect();
-    assert!(!want.is_empty());
-    assert_eq!(read_list(second), want);
-    assert!(want.iter().all(|f| !not_shown_list(second).contains(f)));
-    assert!(read_list(first).is_empty());
-    // (codex r1) One judge read it all: the second call went to the seat that answered the first.
-    assert_eq!(scoped[0].0, scoped[1].0);
-    // (pi r1) The lockfile it also named is bigger than any call, so it is listed, not a must-fit.
-    let lock = "diff --git a/mcp-tiny-math/package-lock.json b/mcp-tiny-math/package-lock.json";
-    assert!(T22_FILES
-        .iter()
-        .any(|(n, _, _, bytes)| *n == "package-lock.json" && *bytes > EVIDENCE_CAP));
-    assert!(!second.contains(lock));
-    assert!(not_shown_list(second).contains(&"mcp-tiny-math/package-lock.json".to_string()));
-    assert!(scoped.iter().all(|(_, p)| !p.contains(DIFF_CUT_MARK)));
-}
-
-/// (core#2058, MCPS-1007, coord ruling 2026-11-30) The scope of the second call on the named
-/// files: every file the last judge named comes first ([`Scope::focus`]); the files the last call
-/// showed that it did not name are carried as read ([`Scope::read`]); a file it was shown and
-/// named is shown again, never carried as read; naming only files it was shown grows nothing.
-#[test]
-fn core_2058_grown_scope_shows_what_the_judge_named_and_carries_what_it_read() {
-    let listed = ["src/a.ts", "src/b.ts", "src/c.ts", "test/d.test.ts"];
-    let scope = scope_of(&listed, &[], &[]);
-    let shown_now = ["src/b.ts", "src/c.ts"];
-    let g = grown_scope(
-        &scope,
-        "UNKNOWN — needs src/a.ts and test/d.test.ts",
-        &listed,
-        &shown_now,
-    )
-    .expect("grows");
-    assert_eq!(g.focus, vec!["src/a.ts", "test/d.test.ts"]);
-    assert_eq!(g.read, vec!["src/b.ts", "src/c.ts"]);
-    assert_eq!(g.asked, 1);
-    // A shown file it names is doubt: shown again with the files it asked for, never read.
-    let g = grown_scope(
-        &scope,
-        "UNKNOWN — src/b.ts is unclear; needs src/a.ts",
-        &listed,
-        &shown_now,
-    )
-    .expect("grows");
-    assert_eq!(g.focus, vec!["src/a.ts", "src/b.ts"]);
-    assert_eq!(g.read, vec!["src/c.ts"]);
-    // Naming only files it was shown, or none: no second call.
-    assert_eq!(
-        grown_scope(&scope, "UNKNOWN — src/b.ts is unclear", &listed, &shown_now),
-        None
-    );
-    assert_eq!(
-        grown_scope(&scope, "UNKNOWN — unclear", &listed, &shown_now),
-        None
-    );
-    // At most MAX_SCOPED_CALLS.
-    let mut spent = scope.clone();
-    spent.asked = MAX_SCOPED_CALLS - 1;
-    assert_eq!(
-        grown_scope(&spent, "UNKNOWN — needs src/a.ts", &listed, &shown_now),
-        None
-    );
-}
-
-/// (core#2058, MCPS-1007) The second call shows the files the last judge named first, fills the
-/// rest with the files the last call read whole, and lists a read file that does not fit as read
-/// by a judge, never as not shown (a KEPT need not rule it out). A named file bigger than any
-/// call is not a must-fit (#2067's bound): it is listed as not shown.
-#[test]
-fn core_2058_a_read_file_that_does_not_fit_is_listed_as_read_not_as_not_shown() {
-    let diff = format!(
-        "{}{}{}{}",
-        sized_file("package-lock.json", 80 * 1024),
-        sized_file("src/a.ts", 30 * 1024),
-        sized_file("src/b.ts", 10 * 1024),
-        sized_file("src/c.ts", 20 * 1024)
-    );
-    let listed = ["package-lock.json", "src/a.ts", "src/b.ts", "src/c.ts"];
-    let mut scope = scope_of(&listed, &[], &["package-lock.json", "src/a.ts"]);
-    scope.read = vec!["src/b.ts".to_string(), "src/c.ts".to_string()];
-    let (_, fit, left) = fit_sections(&diff, &listed, &scope, 50 * 1024).expect("fits");
-    assert_eq!(fit, vec!["src/a.ts", "src/b.ts"]);
-    assert_eq!(
-        left,
-        vec!["package-lock.json"],
-        "read files are never listed as not shown"
-    );
-    let (_, shown, lead, unshown) =
-        scoped_evidence(&diff, &listed, &scope, "n0", &|_, _| 50 * 1024).expect("call");
-    assert_eq!(shown, vec!["src/a.ts", "src/b.ts"]);
-    assert_eq!(unshown, vec!["package-lock.json".to_string()]);
-    let read: Vec<&str> = lead
-        .split("READ-")
-        .nth(1)
-        .expect("a read list")
-        .lines()
-        .skip(1)
-        .take_while(|l| !l.starts_with("READ-"))
-        .collect();
-    assert_eq!(read, vec!["src/c.ts"]);
-    assert_eq!(not_shown_list(&lead), vec!["package-lock.json".to_string()]);
-    // A must-fit file (one it named, within any call) that does not fit: no call.
-    let scope = scope_of(&listed, &[], &["src/a.ts", "src/c.ts"]);
-    assert_eq!(fit_sections(&diff, &listed, &scope, 40 * 1024), None);
-}
-
-/// (core#2058, MCPS-1007) A BROKEN on the first call on the named files is the rule's answer: it
-/// is never carried as read into a second call (there is none).
-#[test]
-fn core_2058_t22_a_broken_on_the_named_files_is_never_carried() {
-    let c = t22_change();
-    let judge = NamedJudge::new(
-        |p| {
-            let k: usize = p[5..6].parse().unwrap();
-            T22_1007_PART_WORDS[k - 1].to_string()
-        },
-        |_| "BROKEN — mcp-tiny-math/src/server.ts has no SPDX header".to_string(),
-    );
-    let r = span_check(
-        &[rule(
-            "MCPS-1007",
-            "every source file starts with an SPDX header",
-        )],
-        &c,
-        &judge,
-    );
-    let got = row(&r, "MCPS-1007");
-    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
-    assert_eq!(judge.scoped_prompts().len(), 1, "no second call");
-    assert!(judge.scoped_prompts().iter().all(|p| !p.contains("READ-")));
-}
-
-/// (core#2058 MCPS-1007, codex r1) A second UNKNOWN line naming a file the first call showed: the
-/// file is shown again in the second call, never carried as read (every UNKNOWN line's words
-/// count; the parser kept only the first line's).
-#[test]
-fn core_2058_t22_a_shown_file_any_unknown_line_names_is_never_read() {
-    let judge = T22Judge1007 {
-        extra: "mcp-tiny-math/src/server.ts is still undecided",
-        ..Default::default()
-    };
-    let _ = t22_check_1007(&judge);
-    let scoped = judge.scoped();
-    assert_eq!(scoped.len(), 2);
-    let server = "mcp-tiny-math/src/server.ts";
-    assert!(shown_files(&scoped[0].1).contains(&server.to_string()));
-    assert!(
-        shown_files(&scoped[1].1).contains(&server.to_string()),
-        "shown again"
-    );
-    assert!(!read_list(&scoped[1].1).contains(&server.to_string()));
-}
-
-/// (core#2058 MCPS-1007, codex r1) A seat whose answers do not count never has its reading
-/// carried: no second call is made, and the rule holds unchecked.
-#[test]
-fn core_2058_t22_a_seat_whose_answers_do_not_count_carries_nothing() {
-    let judge = T22Judge1007 {
-        approval: true,
-        ..Default::default()
-    };
-    let r = t22_check_1007(&judge);
-    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
-    assert_eq!(judge.scoped().len(), 1, "no second call");
-}
-
-/// (core#2058 MCPS-1007, codex r1) A call carrying files as read goes to the judge that read
-/// them alone: when that seat fails, no other seat (nor the stand-in) is asked it, and the rule
-/// holds unchecked.
-#[test]
-fn core_2058_t22_a_carried_reading_is_asked_of_its_reader_alone() {
-    let judge = T22Judge1007 {
-        fail_read: true,
-        ..Default::default()
-    };
-    let r = t22_check_1007(&judge);
-    assert_eq!(row(&r, "MCPS-1007").status, RuleStatus::Unchecked);
-    let scoped = judge.scoped();
-    let reads: Vec<&String> = scoped
-        .iter()
-        .filter(|(_, p)| p.contains("\nREAD-"))
-        .map(|(s, _)| s)
-        .collect();
-    assert_eq!(
-        reads,
-        vec![&scoped[0].0],
-        "only the reader was asked the carrying call"
-    );
-}
+// ── core#2058: every UNKNOWN line counts ──
 
 /// (core#2058, codex r1) Every UNKNOWN line for a rule counts: their words are joined.
 #[test]
@@ -7886,7 +5437,7 @@ fn core_2058_every_unknown_line_for_a_rule_counts() {
         ))
     );
     // (codex r2) A path holding "; " is still named when an earlier line ends in a name it
-    // overlaps, and a shown file named so is never carried as read.
+    // overlaps.
     let path = "src/a; src/a";
     let out = format!(
         "BEGIN VERDICTS n1\nRULE R: UNKNOWN — need src/new.ts; xsrc/a\nRULE R: UNKNOWN — {path}\n\
@@ -7902,185 +5453,10 @@ fn core_2058_every_unknown_line_for_a_rule_counts() {
         names_whole_path("need xsrc/a; src/a; src/a", path),
         "overlapping occurrences"
     );
-    let scope = scope_of(&listed, &[], &[]);
-    let g = grown_scope(&scope, words, &listed, &[path, "src/other.ts"]).expect("grows");
-    assert_eq!(g.read, vec!["src/other.ts"]);
     // (codex r3) Lines with no words add none: the row still says it gave no reason.
     let out = "BEGIN VERDICTS n1\nRULE R: UNKNOWN\nRULE R: UNKNOWN\nEND VERDICTS n1\n";
     let p = parse_rule_answers(out, &["R"], "n1", &listed, None);
     assert_eq!(p.misses.get("R"), Some(&Miss::Unsure(String::new())));
-}
-
-/// (core#2058 MCPS-1007, codex r2) A first call on the named files answered by the judge's
-/// stand-in (every rotation seat failed): the call carrying its reading goes to the stand-in,
-/// and the rule is kept on it.
-#[test]
-fn core_2058_t22_a_stand_in_reader_is_asked_the_carrying_call() {
-    let judge = T22Judge1007 {
-        stand_in: Some("stand"),
-        ..Default::default()
-    };
-    let r = t22_check_1007(&judge);
-    let got = row(&r, "MCPS-1007");
-    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
-    let answered: Vec<String> = judge
-        .scoped()
-        .into_iter()
-        .filter(|(s, _)| s == "stand")
-        .map(|(_, p)| p)
-        .collect();
-    assert_eq!(
-        answered.len(),
-        2,
-        "both calls on the named files went to the stand-in"
-    );
-    assert!(!read_list(&answered[1]).is_empty());
-}
-
-// ── core#2068: a KEPT on the named files rules each not-shown file out ──
-
-/// (core#2068) [`registry_change`] with the parts' named-files call answered `kept` (the line's
-/// tail after `KEPT — `): the row of `every tool has a contract test` on it.
-fn kept_on_named_files(extra: &[(&str, &str)], kept: &'static str) -> RuleVerdict {
-    let c = registry_change(extra);
-    let judge = NamedJudge::new(registry_part, move |_| format!("KEPT — {kept}"));
-    let r = span_check(
-        &[rule("MCPS-1006", "every tool has a contract test")],
-        &c,
-        &judge,
-    );
-    assert_eq!(
-        judge.scoped_prompts().len(),
-        1,
-        "one call on the named files"
-    );
-    assert!(
-        not_shown_list(&judge.scoped_prompts()[0]).contains(&"src/tools/registry.ts".to_string())
-    );
-    row(&r, "MCPS-1006").clone()
-}
-
-/// (core#2068, codex on #2067) A KEPT that names a not-shown file only to admit it was not
-/// reviewed does not rule it out: it is not counted.
-#[test]
-fn core_2068_a_kept_admitting_a_not_shown_file_unreviewed_is_not_counted() {
-    let got = kept_on_named_files(
-        &[],
-        "test/server.test.ts covers src/server.ts; src/tools/registry.ts remains unreviewed; \
-         fixtures/data.json is data the rule does not bear on",
-    );
-    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
-}
-
-/// (core#2068, codex on #2067) A not-shown file's path inside another changed file's name
-/// (`test/covers src/tools/registry.ts`) does not name it: the KEPT is not counted.
-#[test]
-fn core_2068_a_not_shown_path_inside_another_changed_name_is_not_named() {
-    let got = kept_on_named_files(
-        &[("test/covers src/tools/registry.ts", "fixture")],
-        "test/server.test.ts covers src/server.ts; test/covers src/tools/registry.ts is a \
-         fixture the rule does not bear on; fixtures/data.json is data the rule does not bear on",
-    );
-    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
-}
-
-/// (core#2068) A KEPT that rules each not-shown file out is counted, "not shown" in its words
-/// included.
-#[test]
-fn core_2068_a_kept_ruling_each_not_shown_file_out_is_counted() {
-    let got = kept_on_named_files(
-        &[],
-        "test/server.test.ts covers src/server.ts; src/tools/registry.ts (not shown) lists \
-         names only, which the rule does not bear on; fixtures/data.json is data the rule does \
-         not bear on",
-    );
-    assert_eq!(got.status, RuleStatus::Kept, "{}", got.reason);
-}
-
-/// (core#2068, coord R-B on #2069) A changed file with a short path (`go`) that an UNKNOWN names
-/// is named: it is shown again in the second call, never carried as read. Paths under 3 bytes
-/// did not count, so `go` was carried as read and the rule could come back KEPT.
-#[test]
-fn core_2068_an_unknown_naming_a_short_path_names_it() {
-    let listed = ["go", "src/a.ts", "src/later.rs"];
-    let scope = scope_of(&listed, &[], &[]);
-    let g = grown_scope(
-        &scope,
-        "UNKNOWN — go is undecided; need src/later.rs",
-        &listed,
-        &["go", "src/a.ts"],
-    )
-    .expect("grows");
-    assert_eq!(g.focus, vec!["go", "src/later.rs"]);
-    assert_eq!(g.read, vec!["src/a.ts"], "go is never read");
-}
-/// (core#2068, codex r1 to r3) The review's shapes: an overlapping decoy; an admission past a
-/// `;` or `. ` inside another changed file's name; an admission word inside a file name, which
-/// counts (fail closed); and another changed name that only starts like the text.
-#[test]
-fn core_2068_rules_out_reads_file_names_as_names() {
-    // A decoy whose name holds the file twice, overlapping: the second copy is not a naming.
-    let (f, decoy) = ("src/a; src/a", "xsrc/a; src/a; src/a");
-    assert_eq!(
-        rules_out("xsrc/a; src/a; src/a is data outside scope", f, &[f, decoy]),
-        None
-    );
-    // Punctuation inside another changed file's name does not end the clause.
-    for other in ["src/b; c.ts", "src/b. c.ts"] {
-        let cite = format!("src/a.ts and {other} are unreviewed");
-        assert_eq!(
-            rules_out(&cite, "src/a.ts", &["src/a.ts", other]),
-            Some(false),
-            "{cite}"
-        );
-    }
-    // (codex r3) An admission word counts inside a file name too, the file's own included: a
-    // file named for the phrase could otherwise hide the judge's own admission (fail closed).
-    let f = "src/unreviewed.ts";
-    assert_eq!(
-        rules_out("src/unreviewed.ts is data outside scope", f, &[f]),
-        Some(false)
-    );
-    for f in ["unreviewed", "not reviewed"] {
-        let cite = format!("src/a.ts is safe; {f} is {f}");
-        assert_eq!(rules_out(&cite, f, &["src/a.ts", f]), Some(false), "{cite}");
-    }
-    // (codex r2) Inside another changed file's name, it still counts: a changed name never
-    // erases the judge's own words (fail closed).
-    assert_eq!(
-        rules_out(
-            "src/a.ts sits beside src/not read.ts, both data outside scope",
-            "src/a.ts",
-            &["src/a.ts", "src/not read.ts"]
-        ),
-        Some(false)
-    );
-    for other in ["not reviewed", "not", "unreviewed"] {
-        for cite in ["src/a.ts is not reviewed", "src/a.ts is unreviewed"] {
-            assert_eq!(
-                rules_out(cite, "src/a.ts", &["src/a.ts", other]),
-                Some(false),
-                "{other:?}: {cite}"
-            );
-        }
-    }
-    assert_eq!(
-        rules_out(
-            "src/a.ts is data, can\u{2019}t verify it",
-            "src/a.ts",
-            &["src/a.ts"]
-        ),
-        Some(false)
-    );
-    // Another changed name the text only starts like is not a decoy.
-    assert_eq!(
-        rules_out(
-            "src/a.ts is generated metadata outside scope",
-            "src/a.ts",
-            &["src/a.ts", "src/a.ts is generate"]
-        ),
-        Some(true)
-    );
 }
 
 /// (core#2068, codex r3) A BROKEN claim naming a changed file with a short path (`go`) names it:
@@ -8206,8 +5582,8 @@ fn t23_r3_sections() -> &'static Vec<(String, String)> {
 /// the first call that is not a part, the second step's; on any later one, the third's. A call
 /// that does not show (whole) a file its step names is answered UNKNOWN with that step's words;
 /// one that shows them, but not every file all three steps name, is UNKNOWN naming the rest (what
-/// the judge went on to find it needed); one that shows every one of them is KEPT, ruling out
-/// each file listed as not shown (core#1791). Every prompt is recorded.
+/// the judge went on to find it needed); one that shows every one of them is KEPT. Every prompt is
+/// recorded.
 struct T23R3Judge {
     seen: Mutex<Vec<String>>,
     calls: Mutex<HashMap<String, usize>>,
@@ -8253,11 +5629,7 @@ impl RuleJudge for T23R3Judge {
                 format!("UNKNOWN — Missing {}.", missing(2).join(", "))
             } else {
                 let cited: Vec<&str> = needs(2).into_iter().collect();
-                format!(
-                    "KEPT — {} show the rule kept{}",
-                    cited.join(", "),
-                    ruled_out(prompt)
-                )
+                format!("KEPT — {} show the rule kept", cited.join(", "))
             };
             out.push_str(&format!("RULE {id}: {line}\n"));
         }
@@ -8266,21 +5638,21 @@ impl RuleJudge for T23R3Judge {
 }
 
 /// (core#2058, t23 J6b Test round 3, gateEvaluated seq 842) Run 0f762901's own change, replayed
-/// offline through the check with the run's own words. After the rework the change is 7 parts,
-/// and the files the judge names for each of these rules, at each step, outgrow what at most two
-/// calls on the named files can show: on core-ts 0.18.3 MCPS-1001, MCPS-1003, MCPS-1004,
+/// offline through the check with the run's own words. After the rework the change was 7 parts,
+/// and the files the judge names for each of these rules, at each step, outgrew what at most two
+/// calls on the named files could show: on core-ts 0.18.3 MCPS-1001, MCPS-1003, MCPS-1004,
 /// MCPS-1007 and POL-2101 came back unchecked, the judge "shown the files it named" still naming
 /// changed files it was not shown (`package-lock.json`, `tools.json`, `.env.example`, ...). The
-/// judge for a rule must get the files it names, within the run's tree (#2058's close rule).
+/// judge for a rule must get the files it names, within the run's tree (#2058's close rule): each
+/// call now shows the whole change, the lockfile included.
 #[test]
 fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
     let c = t23_r3_change();
     assert_eq!(c.diff.len(), 360_267, "the run's diff, to the byte");
     assert_eq!(c.paths.len(), 30);
-    assert_eq!(
-        diff_parts(&c.diff, EVIDENCE_CAP).len(),
-        7,
-        "the run's 7 parts"
+    assert!(
+        c.diff.len() > PROMPT_BUDGET,
+        "past what one argv argument held"
     );
     let pack = crate::steering_packs::shipped_pack_rules();
     let rules: Vec<ConformanceRule> = T23_R3_WORDS
@@ -8296,7 +5668,38 @@ fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
         seen: Mutex::new(Vec::new()),
         calls: Mutex::new(HashMap::new()),
     };
-    let r = span_check(&rules, &c, &judge);
+    // POL-2101's record clause is outside this replay (the fixture holds no step record): no record
+    // is due, so its substance on the change decides.
+    let f = job_facts(&bug_steps(), None, None, &c);
+    let seats = vec!["codex".to_string(), "pi".to_string()];
+    let r = check(
+        &CheckInput {
+            seat_attempt: None,
+            rulings: &[],
+            rules: &rules,
+            facts: &f,
+            change: &c,
+            floor: None,
+            prior: None,
+            skips: &[],
+            seats: &seats,
+            no_seat: None,
+            base: "b0",
+            instructions: None,
+            engine_record: None,
+            creator_records: Some(&[]),
+            reviewer_record: None,
+            no_agent_code: false,
+            stage: CheckStage::Review,
+            deliver_tokens: &[],
+            deferred: &[],
+            settled: &[],
+            carried: &[],
+            same_change: &[],
+        },
+        &judge,
+        &NoMachine,
+    );
     let got: Vec<String> = T23_R3_WORDS
         .iter()
         .map(|(id, _)| format!("{id} {:?}: {}", row(&r, id).status, row(&r, id).reason))
@@ -8304,4 +5707,49 @@ fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
     for (id, _) in T23_R3_WORDS {
         assert_eq!(row(&r, id).status, RuleStatus::Kept, "{got:#?}");
     }
+    // One call per batch, each with the whole change: no parts, no call on a subset of files.
+    let seen = judge.seen.lock().unwrap();
+    assert_eq!(seen.len(), r.calls as usize);
+    assert!(
+        seen.iter().all(|p| p.contains(&c.diff)),
+        "every call shows the whole change"
+    );
+    assert_eq!(r.calls, 1, "five rules are one batch, answered in one call");
+}
+
+/// (core#2058) A change in review over [`EVIDENCE_CAP`] is sent to no judge: each rule is unchecked,
+/// the reason naming the change's size and the cap, and the check makes no call (never parts, never
+/// a call on some of its files).
+#[test]
+fn core_2058_a_change_over_the_cap_is_unchecked_naming_its_size_and_the_cap() {
+    let diff = format!("{DIFF}{}", big_file("gen/big.json", 18_000, 30));
+    assert!(diff.len() > EVIDENCE_CAP);
+    let c = change_of(&diff, &["src/add.rs", "gen/big.json"]);
+    let judge = Fake::new(&[("R1", "KEPT — src/add.rs:1 typed")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Unchecked, "{}", got.reason);
+    let size = format!("{} bytes", diff.len());
+    let cap = format!("{EVIDENCE_CAP} bytes");
+    assert!(
+        got.reason.contains(&size) && got.reason.contains(&cap),
+        "{}",
+        got.reason
+    );
+    assert_eq!(r.calls, 0);
+    assert!(judge.prompts.lock().unwrap().is_empty());
+    // At the cap it is sent, whole, in one call.
+    let fits = &diff[..diff[..EVIDENCE_CAP].rfind('\n').unwrap() + 1];
+    let c = change_of(fits, &["src/add.rs", "gen/big.json"]);
+    let judge = Fake::new(&[("R1", "KEPT — src/add.rs:1 typed")]);
+    let r = span_check(&[rule("R1", "add() takes typed numbers")], &c, &judge);
+    assert_eq!(
+        row(&r, "R1").status,
+        RuleStatus::Kept,
+        "{}",
+        row(&r, "R1").reason
+    );
+    let prompts = judge.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].1.contains(fits) && !prompts[0].1.contains(DIFF_CUT_MARK));
 }

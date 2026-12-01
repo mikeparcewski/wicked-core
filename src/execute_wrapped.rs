@@ -8743,22 +8743,32 @@ pub(crate) fn prompt_on_stdin() -> bool {
 const STDIN_PROMPT_SLOT: &str = "\u{1}wicked-prompt-on-stdin\u{1}";
 
 /// (DES-j6-build C0a) The argv of a unit whose prompt rides stdin, from the argv
-/// [`build_argv`] built with [`STDIN_PROMPT_SLOT`] as its prompt. Two seats are converted, each by
+/// [`build_argv`] built with [`STDIN_PROMPT_SLOT`] as its prompt. Three seats are converted, each by
 /// its own verified rule: claude gets no prompt argument (`claude -p` reads its prompt from stdin
 /// when none is given; `-p`/`--print` takes no value), and an option guard left last goes with
 /// it; codex gets `-` (`codex exec` reads its prompt from stdin then), or keeps the `-` its
-/// template already states. Returns the prompt token as it now stands on argv (`Some("-")` or
-/// `None`), for the later steps that keep their flags clear of it. `Err` for any other seat
-/// (each reads stdin its own way: pi trims it, copilot's `-p` needs a value, agy's carrier needs
-/// argv), and for a template that places the prompt more than once or joins it to other text.
+/// template already states. (core#2058) pi is converted like claude: pi 1.1.0 reads a piped stdin
+/// whole and makes it the message when no message argument is given (`dist/main.js`
+/// `readPipedStdin`, `dist/cli/initial-message.js`; `-p` takes no value, `dist/cli/args.js`). It
+/// trims the text's leading and trailing whitespace, which no model prompt depends on. Returns
+/// the prompt token as it now stands on argv (`Some("-")` or `None`), for the later steps that
+/// keep their flags clear of it. `Err` for any other seat (copilot's `-p` needs a value, agy's
+/// carrier needs argv, opencode is not verified), and for a template that places the prompt more
+/// than once or joins it to other text.
+/// Whether [`stdin_prompt_argv`] converts this seat's argv for a prompt on stdin.
+pub(crate) fn takes_prompt_on_stdin(seat: wicked_apps_core::spawn::SeatCli) -> bool {
+    use wicked_apps_core::spawn::SeatCli;
+    matches!(seat, SeatCli::Claude | SeatCli::Codex | SeatCli::Pi)
+}
+
 pub(crate) fn stdin_prompt_argv(
     argv: &mut Vec<String>,
     seat: wicked_apps_core::spawn::SeatCli,
 ) -> Result<Option<String>, String> {
     use wicked_apps_core::spawn::SeatCli;
-    if !matches!(seat, SeatCli::Claude | SeatCli::Codex) {
+    if !takes_prompt_on_stdin(seat) {
         return Err(format!(
-            "only claude and codex seats take their prompt on stdin, not {}",
+            "only claude, codex and pi seats take their prompt on stdin, not {}",
             argv.first().map(String::as_str).unwrap_or("this seat")
         ));
     }

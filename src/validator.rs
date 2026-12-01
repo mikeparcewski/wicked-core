@@ -3585,7 +3585,15 @@ pub(crate) fn run_rule_judge(
     unit.assigned_invocation = Some(seat.headless_invocation.clone());
     // (core#1509) Never the daemon's whole turn ceiling: a hung judge ends `TimedOut` here.
     unit.budget_secs = Some(RULE_JUDGE_BUDGET_SECS);
-    let out = runner.run_unit(&build_validator_input(&run_id, unit));
+    // (core#2058) The prompt holds the whole change, past one argv argument: it rides stdin on a
+    // seat whose CLI reads its prompt there, exactly as the wrapped runner will classify it.
+    let on_stdin = crate::execute_wrapped::takes_prompt_on_stdin(
+        wicked_apps_core::spawn::SeatCli::from_binary(&crate::execute_wrapped::template_binary(
+            &crate::execute_wrapped::launch_invocation(&seat.key, unit.assigned_invocation.clone()),
+        )),
+    );
+    let input = build_validator_input(&run_id, unit);
+    let out = crate::execute_wrapped::with_prompt_on_stdin(on_stdin, || runner.run_unit(&input));
     runner.on_run_complete(&run_id);
     let answered_a_rule = out.output.lines().any(|l| {
         l.trim_start_matches(['-', '*', ' ', '`'])
@@ -9391,6 +9399,54 @@ mod budget_tests {
             .unit
             .description
             .contains("CRITERION: the criterion"));
+    }
+
+    /// (core#2058) The rule judge's prompt holds the whole change, past one argv argument: it rides
+    /// stdin on every seat whose CLI reads its prompt there (claude, codex, pi), and argv on the
+    /// others, as the wrapped runner classifies the seat's binary.
+    #[test]
+    fn a_rule_judge_prompt_rides_stdin_where_the_seat_reads_it() {
+        use crate::workflow::{StepOutput, StepRunner};
+        struct StdinSpy(std::sync::Mutex<Vec<bool>>);
+        impl StepRunner for StdinSpy {
+            fn run_unit(&self, input: &StepInput) -> StepOutput {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(crate::execute_wrapped::prompt_on_stdin());
+                StepOutput {
+                    run_id: input.run_id.clone(),
+                    unit_ix: input.unit_ix,
+                    attempt: input.attempt,
+                    output: "RULE R1: KEPT — src/a.rs:1".into(),
+                    status: StepStatus::Ok,
+                    usage: None,
+                    files: Vec::new(),
+                    tools: Vec::new(),
+                    governed: false,
+                }
+            }
+        }
+        let builtin = wicked_council::registry::builtin();
+        for (key, stdin) in [
+            ("claude", true),
+            ("codex", true),
+            ("pi", true),
+            ("opencode", false),
+            ("agy", false),
+        ] {
+            let seat = builtin
+                .iter()
+                .find(|c| c.key == key)
+                .unwrap_or_else(|| panic!("{key} is built in"));
+            let spy = StdinSpy(Default::default());
+            let _ = run_rule_judge("RULES: ...", seat, &spy, None);
+            assert_eq!(*spy.0.lock().unwrap(), vec![stdin], "{key}");
+            assert!(
+                !crate::execute_wrapped::prompt_on_stdin(),
+                "{key}: the switch is this call's only"
+            );
+        }
     }
 
     // (core#1413) The synthetic session keeps the identity of the run asking for judgment.
