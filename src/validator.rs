@@ -3563,18 +3563,88 @@ pub(crate) fn reprobe_seat(
     }
 }
 
+/// (core#2058) The most a seat process's one prompt argument holds on a host of `os`, where the
+/// host sets a limit the rule judge's whole-change prompt can pass: Linux's per-argument
+/// `MAX_ARG_STRLEN` (32 pages, 131,072 bytes with its NUL), counted in bytes; Windows' 32,767-unit
+/// command line, counted in UTF-16 units. `None` elsewhere: macOS holds 1 MiB of arguments and
+/// environment together, past [`crate::rule_check`]'s longest judge prompt.
+pub(crate) fn argv_prompt_limit(os: &str) -> Option<(usize, &'static str)> {
+    match os {
+        "linux" => Some((128 * 1024 - 1, "bytes")),
+        "windows" => Some((32_767, "UTF-16 units")),
+        _ => None,
+    }
+}
+
+/// (core#2058) Why `seat` is not started for `prompt` on a host of `os`: it takes its prompt as one
+/// argument (its CLI reads no prompt on stdin, [`crate::execute_wrapped::takes_prompt_on_stdin`]),
+/// the seat runs on this host (a seat container carries a long prompt in a file, core#1228), and
+/// the prompt is over the host's per-argument limit, so the spawn would fail. The check then moves
+/// to the next seat, as for any seat that cannot run.
+pub(crate) fn argv_prompt_refusal(
+    seat: &AgenticCli,
+    prompt: &str,
+    os: &str,
+    container: bool,
+) -> Option<String> {
+    let cli = wicked_apps_core::spawn::SeatCli::from_binary(
+        &crate::execute_wrapped::template_binary(&crate::execute_wrapped::launch_invocation(
+            &seat.key,
+            Some(seat.headless_invocation.clone()),
+        )),
+    );
+    if container || crate::execute_wrapped::takes_prompt_on_stdin(cli) {
+        return None;
+    }
+    let (limit, unit) = argv_prompt_limit(os)?;
+    let n = match unit {
+        "bytes" => prompt.len(),
+        _ => prompt.encode_utf16().count(),
+    };
+    (n > limit).then(|| {
+        format!(
+            "seat `{}` takes its prompt as one argument, and this prompt is {n} {unit}, over the \
+             {limit} {unit} one argument holds on this {os} host, so it was not started",
+            seat.key
+        )
+    })
+}
+
 /// (DES-RULE-CHECK-001 S2) ONE rule-check judge call on `seat`: the batch `prompt` in a fresh
 /// one-shot session (never shared with another call), released on every exit, under
 /// [`RULE_JUDGE_BUDGET_SECS`]. A seat that could not run, or whose whole answer is a provider
 /// refusal with no `RULE` line, failed as a seat (the check moves to another); a timeout or a stop
-/// ends the batch.
+/// ends the batch. (core#2058) A seat that takes its prompt as one argument is not started for a
+/// prompt over this host's per-argument limit ([`argv_prompt_refusal`]): it failed as a seat.
 pub(crate) fn run_rule_judge(
     prompt: &str,
     seat: &AgenticCli,
     runner: &dyn StepRunner,
     parent_run_id: Option<&str>,
 ) -> crate::rule_check::JudgeAnswer {
+    run_rule_judge_on(
+        prompt,
+        seat,
+        runner,
+        parent_run_id,
+        std::env::consts::OS,
+        crate::container_floor::container_mode(),
+    )
+}
+
+/// [`run_rule_judge`] on a host of `os`, its seats in containers when `container`.
+pub(crate) fn run_rule_judge_on(
+    prompt: &str,
+    seat: &AgenticCli,
+    runner: &dyn StepRunner,
+    parent_run_id: Option<&str>,
+    os: &str,
+    container: bool,
+) -> crate::rule_check::JudgeAnswer {
     use crate::rule_check::JudgeAnswer;
+    if let Some(why) = argv_prompt_refusal(seat, prompt, os, container) {
+        return JudgeAnswer::SeatFailed(why);
+    }
     // The validator's own identity (session `validator`, a `validator-` one-shot id): the engine
     // runs it as an internal judge call, in the judge's seat container where seats run in one and
     // with the one-shot cleanup, exactly as the default judge's call.
@@ -9399,6 +9469,76 @@ mod budget_tests {
             .unit
             .description
             .contains("CRITERION: the criterion"));
+    }
+
+    /// (core#2058, coord R-B) On a Linux host an argv-only seat (copilot, opencode, agy) is never
+    /// started for a prompt over the 128 KiB one argument holds (the spawn would fail): it fails as
+    /// a seat, naming itself and the limit, and nothing is launched. A stdin seat, a seat container
+    /// (core#1228 carries the prompt in a file) and macOS (1 MiB of arguments) are unaffected;
+    /// Windows counts its 32,767 UTF-16 units.
+    #[test]
+    fn an_argv_only_judge_seat_is_not_started_past_the_hosts_argument_limit() {
+        use crate::workflow::{StepOutput, StepRunner};
+        struct Spy(std::sync::Mutex<Vec<bool>>);
+        impl StepRunner for Spy {
+            fn run_unit(&self, input: &StepInput) -> StepOutput {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(crate::execute_wrapped::prompt_on_stdin());
+                StepOutput {
+                    run_id: input.run_id.clone(),
+                    unit_ix: input.unit_ix,
+                    attempt: input.attempt,
+                    output: "RULE R1: KEPT — src/a.rs:1".into(),
+                    status: StepStatus::Ok,
+                    usage: None,
+                    files: Vec::new(),
+                    tools: Vec::new(),
+                    governed: false,
+                }
+            }
+        }
+        let builtin = wicked_council::registry::builtin();
+        let seat = |key: &str| {
+            builtin
+                .iter()
+                .find(|c| c.key == key)
+                .unwrap_or_else(|| panic!("{key} is built in"))
+        };
+        let big = "x".repeat(200 * 1024);
+        let fits = "x".repeat(128 * 1024 - 1);
+        for key in ["copilot", "opencode", "agy"] {
+            let spy = Spy(Default::default());
+            let got = run_rule_judge_on(&big, seat(key), &spy, None, "linux", false);
+            let crate::rule_check::JudgeAnswer::SeatFailed(why) = got else {
+                panic!("{key}: {got:?}")
+            };
+            assert!(
+                why.contains(&format!("seat `{key}`")) && why.contains("131071 bytes"),
+                "{why}"
+            );
+            assert!(spy.0.lock().unwrap().is_empty(), "{key} was started");
+            assert!(argv_prompt_refusal(seat(key), &fits, "linux", false).is_none());
+            assert!(argv_prompt_refusal(seat(key), &big, "macos", false).is_none());
+            assert!(argv_prompt_refusal(seat(key), &big, "linux", true).is_none());
+            assert!(
+                argv_prompt_refusal(seat(key), &"x".repeat(32_768), "windows", false)
+                    .is_some_and(|w| w.contains("32767 UTF-16 units"))
+            );
+            assert!(
+                argv_prompt_refusal(seat(key), &"é".repeat(20_000), "windows", false).is_none()
+            );
+        }
+        for key in ["claude", "codex", "pi"] {
+            let spy = Spy(Default::default());
+            let got = run_rule_judge_on(&big, seat(key), &spy, None, "linux", false);
+            assert!(
+                matches!(got, crate::rule_check::JudgeAnswer::Answered(_)),
+                "{key}: {got:?}"
+            );
+            assert_eq!(*spy.0.lock().unwrap(), vec![true], "{key} on stdin");
+        }
     }
 
     /// (core#2058) The rule judge's prompt holds the whole change, past one argv argument: it rides

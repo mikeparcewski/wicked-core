@@ -36,9 +36,11 @@
 //!   (core#2058) Every call shows the whole change: one call per batch reads every changed line,
 //!   with no parts and no call on a subset of its files, so a judge never answers unsure because
 //!   a file was not given. The prompt rides the seat's stdin where its CLI reads one there
-//!   ([`crate::execute_wrapped::with_prompt_on_stdin`]), so it is not held to one argv argument. A
-//!   change over [`EVIDENCE_CAP`] bytes is not sent: its rules are unchecked, the reason naming
-//!   its size and the cap.
+//!   ([`crate::execute_wrapped::with_prompt_on_stdin`]), so it is not held to one argv argument; a
+//!   seat that takes its prompt only as an argument is not started for a prompt past its host's
+//!   per-argument limit, and the check moves to the next seat
+//!   ([`crate::validator::argv_prompt_refusal`]). A change over [`EVIDENCE_CAP`] bytes is not
+//!   sent: its rules are unchecked, the reason naming its size and the cap.
 //! * **Machine checks (S3).** A rule carrying `obligations: ["check:test-fails-on-base"]` is checked
 //!   by the engine: no source change is not applicable, a source change with no test is broken (no
 //!   model call, under a step scope; see F11 below), and otherwise the changed tests run on the base

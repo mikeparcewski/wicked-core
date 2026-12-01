@@ -5733,6 +5733,62 @@ fn core_2058_t23_r3_the_judge_gets_every_file_it_names() {
     assert_eq!(r.calls, 1, "five rules are one batch, answered in one call");
 }
 
+/// (core#2058, coord on t23's MCPS-1002) At t23 J6b's Test round 3 (seq 842) the judge broke
+/// MCPS-1002 in "part 6 of 7" (`src/rest.ts`), the reviewer kept it, and the dispute held as
+/// `incomplete_evidence`: the 360 KB change does not fit a ballot whole, and a judge row read in
+/// parts carried no claim files to put to a council. Judged whole in one call, the same BROKEN
+/// records the changed file it names, and the dispute goes to a ballot on that file (9.5 KB),
+/// every other changed file listed as not shown. The judge's and the reviewer's words are the
+/// run's own.
+#[test]
+fn core_2058_t23_mcps_1002_a_judge_break_on_the_whole_change_reaches_a_ballot() {
+    const JUDGE: &str = "mcp-tiny-math/src/rest.ts, callRest hunk: one http.client.request span \
+                         surrounds the entire retry loop, so multiple upstream requests share one \
+                         span instead of receiving one child span per request.";
+    const REVIEWER: &str = "SDK starts before server construction; required spans and instruments \
+                            exist (`src/server.ts:15`; `src/telemetry.ts:25`; \
+                            `src/tools/registry.ts:145`).";
+    let c = t23_r3_change();
+    let r = crate::steering_packs::shipped_pack_rules()
+        .into_iter()
+        .find(|r| r.id == "MCPS-1002")
+        .expect("MCPS-1002 ships");
+    let judge = Fake::new(&[("MCPS-1002", &format!("BROKEN — {JUDGE}"))]);
+    let report = span_check(std::slice::from_ref(&r), &c, &judge);
+    let got = row(&report, "MCPS-1002").clone();
+    assert_eq!(got.status, RuleStatus::Broken, "{}", got.reason);
+    assert_eq!(
+        got.claim_files,
+        Some(vec!["mcp-tiny-math/src/rest.ts".to_string()])
+    );
+    let pos = positions_of(
+        &got,
+        "codex",
+        &Answer {
+            status: RuleStatus::Kept,
+            cite: REVIEWER.into(),
+        },
+    );
+    let whole = Evidence::of_change(&got, &c, None);
+    assert!(
+        dispute_request("run", 1, &r, "", &whole, None, &pos).is_none(),
+        "the whole change does not fit a ballot"
+    );
+    let (scoped, shown) = Evidence::of_named_files(&got, &c, None, &pos).expect("scoped");
+    assert_eq!(shown, vec!["mcp-tiny-math/src/rest.ts".to_string()]);
+    let req = dispute_request("run", 1, &r, "", &scoped, None, &pos).expect("fits a ballot");
+    let rest = t23_r3_sections()
+        .iter()
+        .find(|(p, _)| p == "mcp-tiny-math/src/rest.ts")
+        .map(|(_, t)| t.clone())
+        .unwrap();
+    assert!(req.evidence.contains(&rest), "rest.ts whole");
+    assert!(
+        !req.evidence.contains("\"lockfileVersion\""),
+        "the lockfile is listed, not shown"
+    );
+}
+
 /// (core#2058, agy r1 and r2) Rules whose one prompt would pass [`JUDGE_PROMPT_MAX`] (a full batch
 /// of rules and the person's long instructions beside a change near the cap) are batched apart in
 /// the first round, each on the whole change, so none loses its retry round.
@@ -5811,6 +5867,122 @@ fn core_2058_batches_beside_long_instructions_stay_within_the_prompt_limit() {
         r.waves, 1,
         "both asked in the first round, not the alone round"
     );
+}
+
+/// (core#2058, coord R-B) On a Linux host, a 200 KB change whose first judge seat takes its prompt
+/// only as an argument (copilot) goes to the next seat that reads stdin (codex), and copilot is
+/// never started; with only argv seats left, the rule is unchecked, naming each seat and the limit.
+#[test]
+fn core_2058_on_linux_an_argv_only_judge_passes_a_big_change_to_a_stdin_seat() {
+    struct LinuxSeats {
+        seats: Vec<crate::AgenticCli>,
+        started: Mutex<Vec<String>>,
+    }
+    impl crate::workflow::StepRunner for LinuxSeats {
+        fn run_unit(&self, input: &crate::workflow::StepInput) -> crate::workflow::StepOutput {
+            let key = input.unit.assigned_cli.clone().unwrap_or_default();
+            self.started.lock().unwrap().push(key);
+            let p = &input.unit.description;
+            let nonce = nonce_of(p);
+            let mut out = format!("BEGIN VERDICTS {nonce}\n");
+            for id in asked_ids(p) {
+                out.push_str(&format!("RULE {id}: KEPT — src/add.rs:1 typed\n"));
+            }
+            crate::workflow::StepOutput {
+                run_id: input.run_id.clone(),
+                unit_ix: input.unit_ix,
+                attempt: input.attempt,
+                output: out + &format!("END VERDICTS {nonce}\n"),
+                status: crate::workflow::StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            }
+        }
+    }
+    impl RuleJudge for LinuxSeats {
+        fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+            let c = self
+                .seats
+                .iter()
+                .find(|c| c.key == seat)
+                .expect("on the roster");
+            crate::validator::run_rule_judge_on(prompt, c, self, None, "linux", false)
+        }
+    }
+    let diff = format!("{DIFF}{}", big_file("gen/big.json", 7_000, 30));
+    assert!(diff.len() > 128 * 1024);
+    let c = change_of(&diff, &["src/add.rs", "gen/big.json"]);
+    let rules = [rule("R1", "add() takes typed numbers")];
+    let builtin = wicked_council::registry::builtin();
+    let on = |keys: &[&str]| -> (RuleCheckReport, Vec<String>) {
+        let judge = LinuxSeats {
+            seats: keys
+                .iter()
+                .map(|k| builtin.iter().find(|c| c.key == *k).unwrap().clone())
+                .collect(),
+            started: Mutex::new(Vec::new()),
+        };
+        let seats: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        let f = job_facts(&bug_steps(), None, None, &c);
+        let r = check(
+            &CheckInput {
+                seat_attempt: None,
+                rulings: &[],
+                rules: &rules,
+                facts: &f,
+                change: &c,
+                floor: None,
+                prior: None,
+                skips: &[],
+                seats: &seats,
+                no_seat: None,
+                base: "b0",
+                instructions: None,
+                engine_record: None,
+                creator_records: None,
+                reviewer_record: None,
+                no_agent_code: false,
+                stage: CheckStage::Review,
+                deliver_tokens: &[],
+                deferred: &[],
+                settled: &[],
+                carried: &[],
+                same_change: &[],
+            },
+            &judge,
+            &NoMachine,
+        );
+        let started = judge.started.into_inner().unwrap();
+        (r, started)
+    };
+    let (r, started) = on(&["copilot", "codex"]);
+    assert_eq!(
+        row(&r, "R1").status,
+        RuleStatus::Kept,
+        "{}",
+        row(&r, "R1").reason
+    );
+    assert_eq!(row(&r, "R1").judge.as_deref(), Some("codex"));
+    assert_eq!(
+        started,
+        vec!["codex".to_string()],
+        "copilot is never started"
+    );
+    assert_eq!(r.refused, vec!["copilot".to_string()]);
+    let (r, started) = on(&["copilot", "opencode"]);
+    let got = row(&r, "R1");
+    assert_eq!(got.status, RuleStatus::Unchecked);
+    assert!(started.is_empty(), "{started:?}");
+    for key in ["copilot", "opencode"] {
+        assert!(
+            got.reason.contains(&format!("seat `{key}`")),
+            "{}",
+            got.reason
+        );
+    }
+    assert!(got.reason.contains("131071 bytes"), "{}", got.reason);
 }
 
 /// (core#2058) A change in review over [`EVIDENCE_CAP`] is sent to no judge: each rule is unchecked,
