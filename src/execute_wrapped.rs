@@ -8754,10 +8754,11 @@ pub(crate) fn takes_prompt_on_stdin(seat: wicked_apps_core::spawn::SeatCli) -> b
 /// (core#2058) Whether a model call ([`crate::model_call`], run tool-free by
 /// [`crate::model_call::tool_free`]) may run on this seat. Copilot and opencode take a prompt on
 /// stdin for a judge ([`takes_prompt_on_stdin`]), but their tool-free posture is not verified, so
-/// a model call on them stays refused.
+/// a model call on them is refused. Every other seat, including one whose binary is no known CLI
+/// name (a wrapper), is admitted as before: the refusal is only for the two seats fold C changed.
 pub(crate) fn model_call_seat(seat: wicked_apps_core::spawn::SeatCli) -> bool {
     use wicked_apps_core::spawn::SeatCli;
-    matches!(seat, SeatCli::Claude | SeatCli::Codex | SeatCli::Pi)
+    !matches!(seat, SeatCli::Copilot | SeatCli::Opencode)
 }
 
 /// (DES-j6-build C0a) The argv of a unit whose prompt rides stdin, from the argv

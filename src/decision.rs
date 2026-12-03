@@ -203,8 +203,8 @@ impl SeatBallots {
 
     /// (DES-j6-build C0) Run every ballot as a tool-free model call, its prompt on stdin
     /// ([`SeatBallots::prompt_on_stdin`]): a model call's prompt reaches the seat byte-exact at
-    /// any size, on both floors. (core#2058) Only on a claude, codex or pi seat
-    /// ([`crate::execute_wrapped::model_call_seat`]); any other seat is refused by name.
+    /// any size, on both floors. (core#2058) Never on a copilot or opencode seat
+    /// ([`crate::execute_wrapped::model_call_seat`]): those two are refused by name.
     pub(crate) fn model_calls(mut self) -> Self {
         self.model_calls = true;
         self.prompt_on_stdin()
@@ -285,9 +285,10 @@ impl wicked_council::types::BallotCarrier for SeatBallots {
                 ),
             ));
         }
-        // (core#2058) A model call runs only on a seat whose tool-free posture is verified
-        // ([`crate::execute_wrapped::model_call_seat`]): copilot and opencode take a judge's prompt
-        // on stdin, but a model call on them stays refused, by name, before it is admitted.
+        // (core#2058) A model call does not run on copilot or opencode
+        // ([`crate::execute_wrapped::model_call_seat`]): they take a judge's prompt on stdin, but
+        // their tool-free posture is not verified, so a model call on them is refused, by name,
+        // before it is admitted. Every other seat is admitted as before.
         if self.model_calls {
             let seat = wicked_apps_core::spawn::SeatCli::from_binary(
                 &crate::execute_wrapped::template_binary(
@@ -301,8 +302,8 @@ impl wicked_council::types::BallotCarrier for SeatBallots {
                 return Err(SeatFailure::new(
                     SeatFailureKind::SpawnFailed,
                     format!(
-                        "seat `{}`: a model call runs on a claude, codex or pi seat only; this \
-                         seat's tool-free posture is not verified",
+                        "seat `{}`: a model call does not run on a copilot or opencode seat; \
+                         its tool-free posture is not verified",
                         cli.key
                     ),
                 ));
@@ -2609,6 +2610,29 @@ mod tests {
             .expect("ran");
         }
         assert_eq!(*runner.stdin.lock().unwrap(), vec![true; 5]);
+    }
+
+    /// (core#2058, fold C) The model-call gate refuses copilot and opencode only: a seat whose
+    /// template binary is no known CLI name (a wrapper, or the e2e's `unused {PROMPT}` seat keyed
+    /// `claude`) runs its model call as it does on main.
+    #[test]
+    fn a_model_call_on_a_seat_with_an_unknown_binary_is_admitted() {
+        use wicked_council::types::BallotCarrier;
+        let runner = slow(0);
+        let mut s = seat("claude");
+        s.headless_invocation = "unused {PROMPT}".into();
+        SeatBallots::new(runner.clone(), None)
+            .model_calls()
+            .run_ballot(
+                &s,
+                "t-model-call-other",
+                "prompt",
+                std::time::Duration::from_secs(5),
+                None,
+                1024,
+            )
+            .expect("admitted and ran");
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 1);
     }
 
     /// codex council-r1: the seat carrier hands the prompt on the command line or on stdin, so a
