@@ -35,9 +35,10 @@ pub const SECTION_MAX_CHARS: usize = 1_500;
 /// The most characters the whole block's text may carry.
 pub const BLOCK_MAX_CHARS: usize = 4_000;
 /// The most UTF-8 bytes the block may take RENDERED (framing, author ids and line markers
-/// included, as an evaluator reads it). The seats with the biggest prompts — the rule judge and the
-/// rule council, built to `rule_check::PROMPT_BUDGET` (112 KiB) — have 16 KiB under one 128 KiB
-/// argv argument (Linux `MAX_ARG_STRLEN`); 15 KiB leaves the rest for the blank line after it.
+/// included, as an evaluator reads it). The rule council's ballots, built to
+/// `rule_check::PROMPT_BUDGET` (112 KiB), have 16 KiB under one 128 KiB argv argument (Linux
+/// `MAX_ARG_STRLEN`) on a seat that takes its prompt there; 15 KiB leaves the rest for the blank
+/// line after it. (The rule judge's prompt rides stdin where the seat reads it, core#2058.)
 /// The rendered size grows with UTF-8 width, line count (each line of text takes a mark) and author
 /// ids: 4,000 characters of most prose fit, emoji-dense or line-dense text may not, and a block
 /// over it is refused with this reason, never clipped.

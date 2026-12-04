@@ -1129,7 +1129,7 @@ const SEAT_BUILDERS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "validator.rs",
-        "run_rule_judge",
+        "run_rule_judge_on",
         1,
         "under Stamping (review stage) / actor-wrapped (delivery)",
     ),

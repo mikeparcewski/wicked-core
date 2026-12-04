@@ -8742,23 +8742,50 @@ pub(crate) fn prompt_on_stdin() -> bool {
 /// template or prompt could hold as a whole argument).
 const STDIN_PROMPT_SLOT: &str = "\u{1}wicked-prompt-on-stdin\u{1}";
 
+/// Whether [`stdin_prompt_argv`] converts this seat's argv for a prompt on stdin.
+pub(crate) fn takes_prompt_on_stdin(seat: wicked_apps_core::spawn::SeatCli) -> bool {
+    use wicked_apps_core::spawn::SeatCli;
+    matches!(
+        seat,
+        SeatCli::Claude | SeatCli::Codex | SeatCli::Pi | SeatCli::Copilot | SeatCli::Opencode
+    )
+}
+
+/// (core#2058) Whether a model call ([`crate::model_call`], run tool-free by
+/// [`crate::model_call::tool_free`]) may run on this seat. Copilot and opencode take a prompt on
+/// stdin for a judge ([`takes_prompt_on_stdin`]), but their tool-free posture is not verified, so
+/// a model call on them is refused. Every other seat, including one whose binary is no known CLI
+/// name (a wrapper), is admitted as before: the refusal is only for the two seats fold C changed.
+pub(crate) fn model_call_seat(seat: wicked_apps_core::spawn::SeatCli) -> bool {
+    use wicked_apps_core::spawn::SeatCli;
+    !matches!(seat, SeatCli::Copilot | SeatCli::Opencode)
+}
+
 /// (DES-j6-build C0a) The argv of a unit whose prompt rides stdin, from the argv
-/// [`build_argv`] built with [`STDIN_PROMPT_SLOT`] as its prompt. Two seats are converted, each by
-/// its own verified rule: claude gets no prompt argument (`claude -p` reads its prompt from stdin
+/// [`build_argv`] built with [`STDIN_PROMPT_SLOT`] as its prompt. Five seats are converted, each by
+/// its own rule: claude gets no prompt argument (`claude -p` reads its prompt from stdin
 /// when none is given; `-p`/`--print` takes no value), and an option guard left last goes with
 /// it; codex gets `-` (`codex exec` reads its prompt from stdin then), or keeps the `-` its
-/// template already states. Returns the prompt token as it now stands on argv (`Some("-")` or
-/// `None`), for the later steps that keep their flags clear of it. `Err` for any other seat
-/// (each reads stdin its own way: pi trims it, copilot's `-p` needs a value, agy's carrier needs
-/// argv), and for a template that places the prompt more than once or joins it to other text.
+/// template already states. (core#2058) pi is converted like claude: pi 1.1.0 reads a piped stdin
+/// whole and makes it the message when no message argument is given (`dist/main.js`
+/// `readPipedStdin`, `dist/cli/initial-message.js`; `-p` takes no value, `dist/cli/args.js`). It
+/// trims the text's leading and trailing whitespace, which no model prompt depends on.
+/// opencode is converted like claude: `opencode run` with no message words makes its piped stdin
+/// the message (opencode v2.0.25 `packages/cli/src/run/run.ts`, `mergeInput` and `readStdin`).
+/// copilot gets neither the prompt nor the bare `-p`/`--prompt` that takes it as its value: GitHub
+/// Copilot CLI reads a piped stdin as its prompt with no `-p` (its changelog from 1.0.78; not run
+/// here). A copilot template whose prompt does not follow a bare `-p`/`--prompt` is refused.
+/// Returns the prompt token as it now stands on argv (`Some("-")` or `None`), for the later steps
+/// that keep their flags clear of it. `Err` for any other seat (agy's carrier needs argv), and for
+/// a template that places the prompt more than once or joins it to other text.
 pub(crate) fn stdin_prompt_argv(
     argv: &mut Vec<String>,
     seat: wicked_apps_core::spawn::SeatCli,
 ) -> Result<Option<String>, String> {
     use wicked_apps_core::spawn::SeatCli;
-    if !matches!(seat, SeatCli::Claude | SeatCli::Codex) {
+    if !takes_prompt_on_stdin(seat) {
         return Err(format!(
-            "only claude and codex seats take their prompt on stdin, not {}",
+            "only claude, codex, pi, copilot and opencode seats take their prompt on stdin, not {}",
             argv.first().map(String::as_str).unwrap_or("this seat")
         ));
     }
@@ -8794,6 +8821,18 @@ pub(crate) fn stdin_prompt_argv(
             argv[at] = "-".to_string();
         }
         return Ok(Some("-".to_string()));
+    }
+    if seat == SeatCli::Copilot {
+        // `build_argv` adds no guard after a bare flag, so the value flag sits right before it.
+        if at == 0 || !matches!(argv[at - 1].as_str(), "-p" | "--prompt") {
+            return Err(
+                "the copilot seat's invocation template does not hand {PROMPT} as the value of \
+                 a bare `-p` or `--prompt`; copilot reads a prompt on stdin only with no `-p`"
+                    .into(),
+            );
+        }
+        argv.drain(at - 1..=at);
+        return Ok(None);
     }
     argv.remove(at);
     if at == argv.len() && argv.last().is_some_and(|a| a == "--") {

@@ -813,16 +813,17 @@ fn a_fresh_judge_row_says_whether_its_evidence_was_whole() {
     let r = run(&rules, &judge, None);
     assert_eq!(r.rows[0].origin, Some(RuleOrigin::Judge));
     assert_eq!(r.rows[0].evidence_complete, Some(true));
-    // A diff larger than MAX_PARTS calls can show (core#1474): a BROKEN still counts, but it is
-    // not whole.
+    // (core#2058) A diff larger than one call shows is sent to no judge: unchecked, never a judge
+    // row claiming its evidence.
     let big = change_of(
         &format!("{DIFF}{}", "+// pad\n".repeat(80_000)),
         &["src/add.rs"],
     );
     let judge = Fake::new(&[("R1", "BROKEN — src/add.rs:1 untyped")]);
     let r = run_on(&rules, &big, &judge, &NoMachine, None, &[]);
-    assert_eq!(r.rows[0].status, RuleStatus::Broken);
-    assert_eq!(r.rows[0].evidence_complete, Some(false));
+    assert_eq!(r.rows[0].status, RuleStatus::Unchecked);
+    assert_ne!(r.rows[0].origin, Some(RuleOrigin::Judge));
+    assert_ne!(r.rows[0].evidence_complete, Some(true));
 }
 
 /// Q2: the rework brief names a rule the reviewer called BROKEN and a council kept.
