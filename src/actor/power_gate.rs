@@ -765,6 +765,62 @@ pub(super) fn handoff_step(
         ),
         (false, _) => (status, summary),
     };
+    // (studio#1542) QE that went on because the operator skipped QE acceptance at a gate at or
+    // after this unit did not pass: its row says `skipped`, in the decision's words, as the run's
+    // QE decision does. A launch-time skip (no gate ord) leaves a QE seat's own pass alone, and
+    // so does a QE re-run after the skip (a `running` row for this unit newer than the skip).
+    let skip = session.assurance.qe.as_ref().filter(|q| {
+        q.status == crate::assurance::QE_SKIPPED
+            && q.by_operator()
+            && q.ord.is_some_and(|o| o >= unit.ord)
+    });
+    let skip = skip.filter(|q| {
+        if status != "passed" || step != "qe" {
+            return false;
+        }
+        let skipped_at = crate::domain::session_units(&*store, run_id)
+            .ok()
+            .and_then(|units| {
+                units
+                    .into_iter()
+                    .find(|u| Some(u.ord) == q.ord)?
+                    .operator_rulings
+                    .iter()
+                    .rev()
+                    .find(|r| r.action == crate::workflow::SKIP_QE_ACTION)
+                    .map(|r| r.at)
+            });
+        let ran_at = session
+            .power
+            .as_ref()
+            .and_then(|p| p.handoff.as_ref())
+            .and_then(|h| {
+                h.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.ord == Some(unit.ord) && s.status == "running")
+            })
+            .map(|s| s.at);
+        match (skipped_at, ran_at) {
+            (Some(skipped), Some(ran)) => ran <= skipped,
+            _ => true,
+        }
+    });
+    let (status, summary) = match skip {
+        Some(q) => (
+            "skipped",
+            Some(
+                q.reason
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect(),
+            ),
+        ),
+        None => (status, summary),
+    };
     let Some(power) = session.power.as_mut() else {
         return;
     };
@@ -1700,6 +1756,126 @@ mod held_pause_tests {
         on_dispatch(&mut store, &mut sink, id, &deliver);
         let checks_rows = last(&store).iter().filter(|r| r.step == "checks").count();
         assert_eq!(checks_rows, 1, "{:?}", last(&store));
+    }
+
+    /// (studio#1542, run 94f1587d) After the operator skipped QE acceptance at a gate, the QE
+    /// hand-off row reads `skipped` in the decision's words, never `passed` (the rail said
+    /// "QE · Codex · passed" beside "QE acceptance: skipped by operator"). The row is written by
+    /// both paths that mark it: the unit counting at its own gate, and the run moving past it after
+    /// a skip at the deliver gate. A launch-time skip (no gate ord) leaves the seat's pass alone.
+    #[test]
+    fn a_qe_step_after_an_operator_skip_reads_skipped() {
+        let mut owned = open_store(Some(":memory:")).unwrap();
+        let store: &mut dyn GraphStore = &mut owned;
+        let mut sink = crate::event_log::EventSink::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        sink.push(tx);
+        let id = "pw-1542-skip";
+        let mut qe = crate::domain::WorkUnit::pending(format!("{id}:test"), id, 4, "verify");
+        qe.catalog = Some("test".into());
+        // The decision as `answer_skip_qe` (src/actor.rs) writes it.
+        let skip = |ord: Option<u32>| crate::assurance::QeAcceptance {
+            status: crate::assurance::QE_SKIPPED.into(),
+            basis: crate::assurance::QE_BASIS_OPERATOR.into(),
+            score: None,
+            threshold: 20,
+            reason: "QE acceptance skipped by operator: loopback listen is refused in the \
+                     sandbox (operator, at the gate before unit 4)\nsecond line"
+                .into(),
+            reasons: Vec::new(),
+            ord,
+            tree: None,
+        };
+        let row_after =
+            |store: &mut dyn GraphStore,
+             sink: &mut crate::event_log::EventSink,
+             qe_decision: Option<crate::assurance::QeAcceptance>| {
+                let mut s = held(id, (false, false, false, false));
+                s.power.as_mut().unwrap().pause = None;
+                s.power.as_mut().unwrap().orchestrator.ord = Some(3);
+                s.assurance.qe = qe_decision;
+                put_node(store, s.to_node()).unwrap();
+                handoff_step(store, sink, id, &qe, "passed", None);
+                crate::domain::get_session(&*store, id)
+                    .unwrap()
+                    .unwrap()
+                    .power
+                    .unwrap()
+                    .handoff
+                    .unwrap()
+                    .steps
+                    .last()
+                    .cloned()
+                    .unwrap()
+            };
+        // Skipped at the QE unit's own gate (the unit counts) and at the later deliver gate.
+        for ord in [4, 6] {
+            let row = row_after(&mut *store, &mut sink, Some(skip(Some(ord))));
+            assert_eq!(row.status, "skipped", "gate ord {ord}: {row:?}");
+            assert_eq!(
+                row.summary.as_deref(),
+                Some(
+                    "QE acceptance skipped by operator: loopback listen is refused in the \
+                     sandbox (operator, at the gate before unit 4)"
+                )
+            );
+        }
+        // The emitted event carries the same row.
+        assert!(rx
+            .try_iter()
+            .any(|e| matches!(e, CoreEvent::PowerHandoffStepped { step, .. }
+            if step.step == "qe" && step.status == "skipped")));
+        // No skip, a launch-time skip, or a skip at an earlier gate: the seat's pass stands.
+        for decision in [None, Some(skip(None)), Some(skip(Some(2)))] {
+            let row = row_after(&mut *store, &mut sink, decision.clone());
+            assert_eq!(row.status, "passed", "{decision:?}");
+            assert_eq!(row.summary, None);
+        }
+        // A QE re-run after the skip (a later round: its `running` row is newer than the skip's
+        // ruling) passes on its own; a `running` row from before the skip is the one it counted.
+        let mut ruled = qe.clone();
+        ruled.operator_rulings.push(crate::domain::OperatorRuling {
+            action: crate::workflow::SKIP_QE_ACTION.into(),
+            text: "QE acceptance skipped by operator (operator): sandbox".into(),
+            attempt: 0,
+            at: 1_000,
+        });
+        put_node(store, ruled.to_node()).unwrap();
+        for (ran, want) in [(500, "skipped"), (2_000, "passed")] {
+            let mut s = held(id, (false, false, false, false));
+            let p = s.power.as_mut().unwrap();
+            p.pause = None;
+            p.orchestrator.ord = Some(3);
+            p.handoff = Some(crate::power::Handoff {
+                round: 2,
+                max_rounds: crate::power::MAX_HANDOFF_ROUNDS,
+                steps: vec![crate::power::HandoffStep {
+                    step: "qe".into(),
+                    round: 2,
+                    ord: Some(4),
+                    status: "running".into(),
+                    seat: Some("codex".into()),
+                    summary: None,
+                    at: ran,
+                }],
+            });
+            s.assurance.qe = Some(skip(Some(4)));
+            put_node(store, s.to_node()).unwrap();
+            handoff_step(store, &mut sink, id, &ruled, "passed", None);
+            let steps = crate::domain::get_session(&*store, id)
+                .unwrap()
+                .unwrap()
+                .power
+                .unwrap()
+                .handoff
+                .unwrap()
+                .steps;
+            assert_eq!(
+                steps.last().unwrap().status,
+                want,
+                "ran at {ran}: {steps:?}"
+            );
+        }
     }
 
     /// A stale pause (on a run switched to phased) is cleared and persisted; a held one is not.
