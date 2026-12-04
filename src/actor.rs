@@ -34945,6 +34945,74 @@ mod request_changes_tests {
             .contains("does not require QE acceptance"));
     }
 
+    /// (studio#1542) On a power run, `skip_qe` at the QE unit's gate counts the unit and its
+    /// hand-off row reads `skipped` in the decision's words, never `passed` (run 94f1587d's rail
+    /// said "QE · Codex · passed" beside "QE acceptance: skipped by operator").
+    #[test]
+    fn skip_qe_on_a_power_run_writes_the_qe_hand_off_row_skipped() {
+        let run_id = format!("j4-qe-power-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_judge_unavailable_verify(&mut store, &run_id);
+        require_qe(&mut store, &run_id);
+        let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+        units[3].catalog = Some("test".into());
+        units[3].denial = Some(qe_fail());
+        units[3].denial_reason = Some(qe_fail().reason);
+        units[3].denials_behind = Some(vec![qe_fail()]);
+        put_node(&mut store, units[3].to_node()).unwrap();
+        let qe_ord = units[3].ord;
+        // A power run whose build came before QE, with QE's row `running` as `on_dispatch` writes it.
+        let mut session = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        let mut power = crate::power::PowerState::launched(true, 0);
+        power.orchestrator.ord = Some(units[2].ord);
+        power.handoff = Some(crate::power::Handoff {
+            round: 1,
+            max_rounds: crate::power::MAX_HANDOFF_ROUNDS,
+            steps: vec![crate::power::HandoffStep {
+                step: "qe".into(),
+                round: 1,
+                ord: Some(qe_ord),
+                status: "running".into(),
+                seat: Some("codex".into()),
+                summary: None,
+                at: 1,
+            }],
+        });
+        session.power = Some(power);
+        put_node(&mut store, session.to_node()).unwrap();
+        let (r, evs) = answer(&mut store, &run_id, skip_qe("QE reviewed by hand"));
+        r.unwrap();
+        let row = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap()
+            .power
+            .unwrap()
+            .handoff
+            .unwrap()
+            .steps
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!((row.step.as_str(), row.ord), ("qe", Some(qe_ord)));
+        assert_eq!(row.status, "skipped", "{row:?}");
+        assert!(
+            row.summary.as_deref().is_some_and(
+                |s| s.starts_with("QE acceptance skipped by operator: QE reviewed by hand")
+            ),
+            "{row:?}"
+        );
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PowerHandoffStepped { step, .. }
+            if step.step == "qe" && step.status == "skipped")));
+        assert!(!evs
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PowerHandoffStepped { step, .. }
+            if step.step == "qe" && step.status == "passed")));
+    }
+
     /// (j4-gates) At the gate before the deliver step, `skip_qe` records the skip (labelled on
     /// the run) and approves; at a floor gate a hook refusal behind the floor still refuses it.
     #[test]
