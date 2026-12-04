@@ -767,14 +767,47 @@ pub(super) fn handoff_step(
     };
     // (studio#1542) QE that went on because the operator skipped QE acceptance at a gate at or
     // after this unit did not pass: its row says `skipped`, in the decision's words, as the run's
-    // QE decision does. A launch-time skip (no gate ord) leaves a QE seat's own pass alone.
+    // QE decision does. A launch-time skip (no gate ord) leaves a QE seat's own pass alone, and
+    // so does a QE re-run after the skip (a `running` row for this unit newer than the skip).
     let skip = session.assurance.qe.as_ref().filter(|q| {
         q.status == crate::assurance::QE_SKIPPED
             && q.by_operator()
             && q.ord.is_some_and(|o| o >= unit.ord)
     });
+    let skip = skip.filter(|q| {
+        if status != "passed" || step != "qe" {
+            return false;
+        }
+        let skipped_at = crate::domain::session_units(&*store, run_id)
+            .ok()
+            .and_then(|units| {
+                units
+                    .into_iter()
+                    .find(|u| Some(u.ord) == q.ord)?
+                    .operator_rulings
+                    .iter()
+                    .rev()
+                    .find(|r| r.action == crate::workflow::SKIP_QE_ACTION)
+                    .map(|r| r.at)
+            });
+        let ran_at = session
+            .power
+            .as_ref()
+            .and_then(|p| p.handoff.as_ref())
+            .and_then(|h| {
+                h.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.ord == Some(unit.ord) && s.status == "running")
+            })
+            .map(|s| s.at);
+        match (skipped_at, ran_at) {
+            (Some(skipped), Some(ran)) => ran <= skipped,
+            _ => true,
+        }
+    });
     let (status, summary) = match skip {
-        Some(q) if status == "passed" && step == "qe" => (
+        Some(q) => (
             "skipped",
             Some(
                 q.reason
@@ -786,7 +819,7 @@ pub(super) fn handoff_step(
                     .collect(),
             ),
         ),
-        _ => (status, summary),
+        None => (status, summary),
     };
     let Some(power) = session.power.as_mut() else {
         return;
@@ -1797,6 +1830,51 @@ mod held_pause_tests {
             let row = row_after(&mut *store, &mut sink, decision.clone());
             assert_eq!(row.status, "passed", "{decision:?}");
             assert_eq!(row.summary, None);
+        }
+        // A QE re-run after the skip (a later round: its `running` row is newer than the skip's
+        // ruling) passes on its own; a `running` row from before the skip is the one it counted.
+        let mut ruled = qe.clone();
+        ruled.operator_rulings.push(crate::domain::OperatorRuling {
+            action: crate::workflow::SKIP_QE_ACTION.into(),
+            text: "QE acceptance skipped by operator (operator): sandbox".into(),
+            attempt: 0,
+            at: 1_000,
+        });
+        put_node(store, ruled.to_node()).unwrap();
+        for (ran, want) in [(500, "skipped"), (2_000, "passed")] {
+            let mut s = held(id, (false, false, false, false));
+            let p = s.power.as_mut().unwrap();
+            p.pause = None;
+            p.orchestrator.ord = Some(3);
+            p.handoff = Some(crate::power::Handoff {
+                round: 2,
+                max_rounds: crate::power::MAX_HANDOFF_ROUNDS,
+                steps: vec![crate::power::HandoffStep {
+                    step: "qe".into(),
+                    round: 2,
+                    ord: Some(4),
+                    status: "running".into(),
+                    seat: Some("codex".into()),
+                    summary: None,
+                    at: ran,
+                }],
+            });
+            s.assurance.qe = Some(skip(Some(4)));
+            put_node(store, s.to_node()).unwrap();
+            handoff_step(store, &mut sink, id, &ruled, "passed", None);
+            let steps = crate::domain::get_session(&*store, id)
+                .unwrap()
+                .unwrap()
+                .power
+                .unwrap()
+                .handoff
+                .unwrap()
+                .steps;
+            assert_eq!(
+                steps.last().unwrap().status,
+                want,
+                "ran at {ran}: {steps:?}"
+            );
         }
     }
 
