@@ -404,14 +404,14 @@ fn fetch_origin_at(
     let ado = ado_fetch_for(cwd, env)
         .map_err(|e| format!("could not mint the Azure DevOps credential for the fetch: {e}"))?;
     if ado.is_some() {
-        return fetch_origin_with(cwd, env, ado.as_ref());
+        return fetch_origin_with(cwd, env, ado.as_ref(), FETCH_TIMEOUT);
     }
     // (core#1959) A GitHub origin the plain fetch could not read (a private repo, no git
     // credential helper) is fetched once more with the credential the deliver script pushes with,
     // so the run's base and the lift see the remote's tip. The plain fetch goes first: a setup that
     // reads origin today is never changed. A fetch that ran out of time is not tried again.
     let started = Instant::now();
-    let Err(first) = fetch_origin_with(cwd, env, None) else {
+    let Err(first) = fetch_origin_with(cwd, env, None, FETCH_TIMEOUT) else {
         return Ok(());
     };
     if started.elapsed() >= FETCH_TIMEOUT {
@@ -425,7 +425,7 @@ fn fetch_origin_at(
     };
     match retry {
         Ok(None) => Err(first),
-        Ok(Some(a)) => fetch_origin_with(cwd, env, Some(&a)).map_err(|e| {
+        Ok(Some(a)) => fetch_origin_with(cwd, env, Some(&a), FETCH_TIMEOUT).map_err(|e| {
             let with = match a.cred {
                 FetchCred::Header(_) => "the GitHub credential the deliver step uses",
                 FetchCred::Glab => "glab's sign-in, as the deliver step fetches",
@@ -440,6 +440,7 @@ fn fetch_origin_with(
     cwd: &Path,
     env: &[(&str, &Path)],
     auth: Option<&AuthFetch>,
+    timeout: Duration,
 ) -> Result<(), String> {
     // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
     let mut cmd = Command::new("git");
@@ -465,6 +466,10 @@ fn fetch_origin_with(
                     site.join("/")
                 ));
             }
+            // (core#2084, codex r2) No redirect, set as `-c` entries, which apply last, and also for
+            // this exact URL, which outranks any host-scoped `http.<host>.followRedirects`.
+            cmd.args(["-c", "http.followRedirects=false", "-c"])
+                .arg(format!("http.{}.followRedirects=false", a.url));
             // (codex r2) No submodule fetch and no automatic maintenance: no other git, in another
             // repository's config, runs with the header (or glab's helper) in its environment.
             cmd.args([
@@ -497,7 +502,6 @@ fn fetch_origin_with(
                     format!("Authorization: {header}"),
                 ));
             }
-            entries.push(("http.followRedirects".to_string(), "false".to_string()));
             for (i, (k, v)) in entries.iter().enumerate() {
                 cmd.env(format!("GIT_CONFIG_KEY_{}", base + i), k)
                     .env(format!("GIT_CONFIG_VALUE_{}", base + i), v);
@@ -560,37 +564,54 @@ fn fetch_origin_with(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not spawn `git fetch origin`: {e}"))?;
+    // (core#2084, codex r2) stderr is read on its own thread and the deadline covers the read: a
+    // credential helper's descendant holding stderr after git exits cannot hold the fetch. git is
+    // not reaped until the read ends or the deadline passes, so its process group id stays its own
+    // and ending the group reaches only git and its descendants (`gh_token`'s rule, core#1993).
     let stderr = child.stderr.take();
-    let deadline = Instant::now() + FETCH_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                // git is not reaped yet, so its process group id is still its own.
-                #[cfg(unix)]
-                // SAFETY: killpg on git's own process group (pgid == its pid, set at spawn).
-                unsafe {
-                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`git fetch origin` exceeded {}s and was killed",
-                    FETCH_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("`git fetch origin` could not be waited on: {e}")),
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut out);
         }
+        let _ = tx.send(out);
+    });
+    let deadline = Instant::now() + timeout;
+    let err = rx.recv_timeout(timeout).ok();
+    // Reaped only once its stderr has ended (then it has exited, or is about to).
+    let status = match err {
+        None => None,
+        Some(_) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Ok(None) => break None,
+                Err(e) => return Err(format!("`git fetch origin` could not be waited on: {e}")),
+            }
+        },
+    };
+    let Some(status) = status else {
+        #[cfg(unix)]
+        // SAFETY: killpg on git's own process group (pgid == its pid, set at spawn; git is
+        // unreaped, so the id is still its own).
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "`git fetch origin` exceeded {}s and was killed",
+            timeout.as_secs()
+        ));
     };
     if status.success() {
         return Ok(());
     }
-    let mut err = String::new();
-    if let Some(mut s) = stderr {
-        use std::io::Read;
-        let _ = s.read_to_string(&mut err);
-    }
+    let err = err.unwrap_or_default();
     Err(format!(
         "`git fetch origin` failed ({status}): {}",
         err.trim().lines().last().unwrap_or("").trim()
@@ -2744,30 +2765,36 @@ fn refuse_steered(cwd: &Path, env: &[(&str, &Path)], url: &str) -> Result<(), St
     if mapping.lines().map(str::trim).collect::<Vec<_>>() != [ORIGIN_REFSPEC] {
         steered.push("remote.origin.fetch");
     }
-    // (core#2084, codex r1) A `url.<base>.insteadOf` (any scope) that rewrites the canonical URL
+    // (core#2084, codex r1/r2) A `url.<base>.insteadOf` (any scope) that rewrites the canonical URL
     // would send the credentialed fetch to another repository, whose branches would become
-    // origin's: refused, as crew's deliver script refuses it before its push.
-    let rewrites = git_string(
-        cwd,
-        &[
-            "config",
-            "--includes",
-            "--get-regexp",
-            r"^url\..*\.insteadof$",
-        ],
-        env,
-    )
-    .unwrap_or_default();
-    if rewrites
-        .lines()
-        .filter_map(|l| l.split_once(' ').map(|(_, v)| v.trim()))
-        .any(|v| !v.is_empty() && url.starts_with(v))
+    // origin's: refused, as crew's deliver script refuses it before its push. So is a configured
+    // remote named exactly the canonical URL, which git would fetch in its place. `-z` keeps a
+    // space in a subsection and an empty value (a prefix of every URL to git) intact.
+    let config = |pattern: &str, names: bool| {
+        let mut args = vec!["config", "-z", "--includes"];
+        if names {
+            args.push("--name-only");
+        }
+        args.extend(["--get-regexp", pattern]);
+        git_string(cwd, &args, env).unwrap_or_default()
+    };
+    if config(r"^url\..*\.insteadof$", false)
+        .split('\0')
+        .filter(|r| !r.is_empty())
+        .any(|r| url.starts_with(r.split_once('\n').map_or("", |(_, v)| v)))
     {
         steered.push("url.*.insteadOf");
     }
+    let remote = format!("remote.{url}.");
+    if config(r"^remote\.", true)
+        .split('\0')
+        .any(|k| k.starts_with(&remote))
+    {
+        steered.push("a remote named the fetch URL");
+    }
     if !steered.is_empty() {
         return Err(format!(
-            "the repository's own git config sets {}, so the credential is not sent",
+            "git config sets {}, so the credential is not sent",
             steered.join(", ")
         ));
     }
@@ -3144,7 +3171,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/org/p/_git/repo"),
             cred: FetchCred::Header("Basic MINTED".to_string()),
         };
-        let err = fetch_origin_with(&dir, &[], Some(&ado)).unwrap_err();
+        let err = fetch_origin_with(&dir, &[], Some(&ado), FETCH_TIMEOUT).unwrap_err();
         server.join().unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
@@ -4900,6 +4927,21 @@ mod tests {
                         k.eq_ignore_ascii_case("authorization") && v.trim() == want
                     })
                 });
+                // (core#2084) `/redirect/<name>/<rest>` answers 302 to `<prefix><rest>`, with the
+                // query kept (git rebases onto a redirect only when it keeps `info/refs?service=`).
+                let target = req.split_whitespace().nth(1).unwrap_or("/");
+                if let Some((_, rest)) = target
+                    .strip_prefix("/redirect/")
+                    .and_then(|r| r.split_once('/'))
+                {
+                    let _ = c.write_all(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {prefix}{rest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
                 let file = path
                     .strip_prefix(prefix.as_str())
                     .filter(|p| !p.split('/').any(|c| c == ".."))
@@ -5552,8 +5594,8 @@ mod tests {
         }
         let gitlab = format!("http://127.0.0.1:{port}/");
         assert!(
-            fetch_origin_with(&clone, &env, None).is_err(),
-            "the plain fetch has no credential"
+            fetch_origin_with(&clone, &env, None, FETCH_TIMEOUT).is_err(),
+            "the plain fetch has no credential for the server (the global helper's is wrong)"
         );
         let got = fetch_origin_at(&clone, &env, GITHUB_BASE, &gitlab);
         assert_eq!(got, Ok(()), "the second fetch carries glab's sign-in");
@@ -5561,6 +5603,101 @@ mod tests {
             run_git(&clone, &["rev-parse", "refs/remotes/origin/main"]),
             tip,
             "origin/main is the remote's tip"
+        );
+        // (codex r2) A project that redirects is not followed with glab's sign-in, even where the
+        // global config follows redirects for the host: its branches would become origin's.
+        std::fs::write(
+            &global,
+            format!("[http \"http://127.0.0.1:{port}\"]\n\tfollowRedirects = true\n"),
+        )
+        .unwrap();
+        let moved = base.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        run_git(&moved, &["init", "-q", "-b", "main", "."]);
+        let url = format!("http://oauth2@127.0.0.1:{port}/redirect/shop.git");
+        run_git(&moved, &["remote", "add", "origin", &url]);
+        let got = fetch_origin_at(&moved, &env, GITHUB_BASE, &gitlab);
+        assert!(got.is_err(), "a redirect is not followed: {got:?}");
+        assert!(
+            git_string(
+                &moved,
+                &["rev-parse", "-q", "--verify", "refs/remotes/origin/main"],
+                &[]
+            )
+            .is_err(),
+            "nothing was fetched from the redirect"
+        );
+    }
+
+    /// (core#2084, codex r2) A credential helper that leaves a descendant holding git's stderr and
+    /// exits: git exits too, and the fetch still ends at its deadline, with the descendant ended
+    /// with git's process group.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_child_holding_stderr_cannot_outlast_the_deadline_2084() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::test_sandbox::skip(
+            crate::test_sandbox::Need::Loopback,
+            "a_helper_child_holding_stderr_cannot_outlast_the_deadline_2084",
+        ) {
+            return;
+        }
+        let base = scratch("gl-stderr-2084");
+        let served = base.join("srv").join("shop.git");
+        std::fs::create_dir_all(&served).unwrap();
+        run_git(&served, &["init", "-q", "--bare", "."]);
+        let port = serve_private_repo_1959(&served, "/acme/shop.git/", "oauth2", "unused");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pidfile = base.join("child.pid");
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nsleep 60 >/dev/null </dev/null &\necho $! > '{}'\nexit 1\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let clone = base.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        run_git(&clone, &["init", "-q", "-b", "main", "."]);
+        let env: Vec<(&str, &Path)> = vec![
+            ("GIT_CONFIG_GLOBAL", Path::new("/dev/null")),
+            ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+            ("NO_PROXY", Path::new("127.0.0.1")),
+            ("no_proxy", Path::new("127.0.0.1")),
+            ("PATH", Path::new(&path)),
+        ];
+        let auth = AuthFetch {
+            url: format!("http://127.0.0.1:{port}/acme/shop.git"),
+            cred: FetchCred::Glab,
+        };
+        let started = Instant::now();
+        let err = fetch_origin_with(&clone, &env, Some(&auth), Duration::from_secs(3))
+            .expect_err("the helper gave no credential");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the read ended at the deadline, not with the child ({:?}): {err}",
+            started.elapsed()
+        );
+        assert!(err.contains("exceeded 3s"), "{err}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only probes whether the pid is still alive.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            !alive,
+            "the helper's child was ended with git's process group"
         );
     }
 
@@ -5612,45 +5749,80 @@ mod tests {
     #[test]
     fn a_gitlab_repository_that_steers_its_own_http_gets_no_credential_2084() {
         let base = scratch("gl-steered-2084");
-        let clone = base.join("clone");
-        std::fs::create_dir_all(&clone).unwrap();
-        run_git(&clone, &["init", "-q", "-b", "main", "."]);
-        run_git(
-            &clone,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://oauth2@gitlab.com/acme/shop.git",
-            ],
-        );
         let env: Vec<(&str, &Path)> = vec![
             ("GIT_CONFIG_GLOBAL", Path::new("/dev/null")),
             ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
         ];
-        assert!(gitlab_fetch_for(&clone, &env, GITLAB_BASE)
+        let clone_with = |tag: &str, config: &[(&str, &str)]| {
+            let clone = base.join(tag);
+            std::fs::create_dir_all(&clone).unwrap();
+            run_git(&clone, &["init", "-q", "-b", "main", "."]);
+            run_git(
+                &clone,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://oauth2@gitlab.com/acme/shop.git",
+                ],
+            );
+            for (k, v) in config {
+                run_git(&clone, &["config", k, v]);
+            }
+            gitlab_fetch_for(&clone, &env, GITLAB_BASE)
+        };
+        assert!(clone_with("plain", &[])
             .expect("a plain origin gets glab's sign-in")
             .is_some_and(|a| matches!(a.cred, FetchCred::Glab)));
-        run_git(
-            &clone,
-            &[
-                "config",
-                "url.https://gitlab.com/other/decoy.git.insteadOf",
-                "https://gitlab.com/acme/shop.git",
-            ],
-        );
-        let err = gitlab_fetch_for(&clone, &env, GITLAB_BASE)
-            .err()
-            .expect("a rewritten canonical URL gets none");
-        assert!(err.contains("url.*.insteadOf"), "{err}");
-        run_git(
-            &clone,
-            &["config", "remote.origin.proxy", "http://127.0.0.1:9"],
-        );
-        let err = gitlab_fetch_for(&clone, &env, GITLAB_BASE)
-            .err()
-            .expect("a steered repository gets none");
-        assert!(err.contains("remote.origin.proxy"), "{err}");
+        let cases = vec![
+            (
+                "rewrite",
+                vec![(
+                    "url.https://gitlab.com/other/decoy.git.insteadOf",
+                    "https://gitlab.com/acme/shop.git",
+                )],
+                "url.*.insteadOf",
+            ),
+            // (codex r2) A longer rewrite maps origin onto the canonical URL, and an empty one (a
+            // prefix of every URL to git) sends the canonical URL elsewhere.
+            (
+                "empty-rewrite",
+                vec![
+                    (
+                        "url.https://gitlab.com/acme/shop.git.insteadOf",
+                        "https://oauth2@gitlab.com/acme/shop.git",
+                    ),
+                    ("url.https://gitlab.com/other/decoy.git#.insteadOf", ""),
+                ],
+                "url.*.insteadOf",
+            ),
+            // (agy r2) A rewrite base holding a space.
+            (
+                "spaced-rewrite",
+                vec![("url.file:///srv/my repos/.insteadOf", "https://gitlab.com/")],
+                "url.*.insteadOf",
+            ),
+            // (codex r2) A configured remote named exactly the fetch URL, which git would fetch.
+            (
+                "named-remote",
+                vec![(
+                    "remote.https://gitlab.com/acme/shop.git.url",
+                    "https://gitlab.com/other/decoy.git",
+                )],
+                "a remote named the fetch URL",
+            ),
+            (
+                "proxy",
+                vec![("remote.origin.proxy", "http://127.0.0.1:9")],
+                "remote.origin.proxy",
+            ),
+        ];
+        for (tag, config, named) in cases {
+            let err = clone_with(tag, &config)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: {config:?} gets no credential"));
+            assert!(err.contains(named), "{tag}: {err}");
+        }
     }
 }
 
