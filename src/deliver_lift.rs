@@ -381,40 +381,58 @@ pub(crate) fn fetch_origin(cwd: &Path) -> Result<(), String> {
 const GITHUB_BASE: &str = "https://github.com/";
 
 /// The fetch refspec the credentialed fetch uses (an explicit URL fetches no configured mapping).
-/// The GitHub retry runs only where `remote.origin.fetch` is exactly this (core#1959).
+/// The GitHub and GitLab retries run only where `remote.origin.fetch` is exactly this (core#1959).
 const ORIGIN_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
 
+/// (core#2084) The GitLab origins a failed fetch is retried on with glab's sign-in: gitlab.com,
+/// GitLab's one built-in host in crew. A self-managed host is declared in crew's settings
+/// (`forgeHosts`), which the engine does not read.
+const GITLAB_BASE: &str = "https://gitlab.com/";
+
 fn fetch_origin_env(cwd: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
-    fetch_origin_at(cwd, env, GITHUB_BASE)
+    fetch_origin_at(cwd, env, GITHUB_BASE, GITLAB_BASE)
 }
 
-fn fetch_origin_at(cwd: &Path, env: &[(&str, &Path)], github: &str) -> Result<(), String> {
+fn fetch_origin_at(
+    cwd: &Path,
+    env: &[(&str, &Path)],
+    github: &str,
+    gitlab: &str,
+) -> Result<(), String> {
     // crew#933: an Azure DevOps origin is fetched with the daemon's own credential, as the deliver
     // script does, rather than failing for want of a credential helper and skipping the lift.
     let ado = ado_fetch_for(cwd, env)
         .map_err(|e| format!("could not mint the Azure DevOps credential for the fetch: {e}"))?;
     if ado.is_some() {
-        return fetch_origin_with(cwd, env, ado.as_ref());
+        return fetch_origin_with(cwd, env, ado.as_ref(), FETCH_TIMEOUT);
     }
     // (core#1959) A GitHub origin the plain fetch could not read (a private repo, no git
     // credential helper) is fetched once more with the credential the deliver script pushes with,
     // so the run's base and the lift see the remote's tip. The plain fetch goes first: a setup that
     // reads origin today is never changed. A fetch that ran out of time is not tried again.
     let started = Instant::now();
-    let Err(first) = fetch_origin_with(cwd, env, None) else {
+    let Err(first) = fetch_origin_with(cwd, env, None, FETCH_TIMEOUT) else {
         return Ok(());
     };
     if started.elapsed() >= FETCH_TIMEOUT {
         return Err(first);
     }
-    match github_fetch_for(cwd, env, github) {
+    // (core#2084) An origin that is not on GitHub but is a project on gitlab.com is fetched again
+    // with glab's sign-in, as the deliver script fetches it.
+    let retry = match github_fetch_for(cwd, env, github) {
+        Ok(None) => gitlab_fetch_for(cwd, env, gitlab).map_err(|why| ("glab's sign-in", why)),
+        other => other.map_err(|why| ("a GitHub credential", why)),
+    };
+    match retry {
         Ok(None) => Err(first),
-        Ok(Some(gh)) => fetch_origin_with(cwd, env, Some(&gh)).map_err(|e| {
-            format!("{first}; fetched again with the GitHub credential the deliver step uses: {e}")
+        Ok(Some(a)) => fetch_origin_with(cwd, env, Some(&a), FETCH_TIMEOUT).map_err(|e| {
+            let with = match a.cred {
+                FetchCred::Header(_) => "the GitHub credential the deliver step uses",
+                FetchCred::Glab => "glab's sign-in, as the deliver step fetches",
+            };
+            format!("{first}; fetched again with {with}: {e}")
         }),
-        Err(why) => Err(format!(
-            "{first}; not fetched again with a GitHub credential: {why}"
-        )),
+        Err((with, why)) => Err(format!("{first}; not fetched again with {with}: {why}")),
     }
 }
 
@@ -422,6 +440,7 @@ fn fetch_origin_with(
     cwd: &Path,
     env: &[(&str, &Path)],
     auth: Option<&AuthFetch>,
+    timeout: Duration,
 ) -> Result<(), String> {
     // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
     let mut cmd = Command::new("git");
@@ -436,11 +455,24 @@ fn fetch_origin_with(
     match auth {
         Some(a) => {
             let scheme = a.url.split_once("://").map(|(s, _)| s).unwrap_or("https");
+            cmd.args(["-c", "credential.helper="]);
+            // (core#2084) glab's sign-in is git's ONLY credential, scoped to the URL's own host,
+            // after every inherited helper is reset (crew deliver.ts `glGnetArm`). `-c` entries
+            // apply after any inherited `GIT_CONFIG_KEY_*` ones, so the reset holds over them too.
+            if matches!(a.cred, FetchCred::Glab) {
+                let site: Vec<&str> = a.url.splitn(4, '/').take(3).collect();
+                cmd.arg("-c").arg(format!(
+                    "credential.{}.helper=!glab auth git-credential",
+                    site.join("/")
+                ));
+            }
+            // (core#2084, codex r2) No redirect, set as `-c` entries, which apply last, and also for
+            // this exact URL, which outranks any host-scoped `http.<host>.followRedirects`.
+            cmd.args(["-c", "http.followRedirects=false", "-c"])
+                .arg(format!("http.{}.followRedirects=false", a.url));
             // (codex r2) No submodule fetch and no automatic maintenance: no other git, in another
-            // repository's config, runs with the header in its environment.
+            // repository's config, runs with the header (or glab's helper) in its environment.
             cmd.args([
-                "-c",
-                "credential.helper=",
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
@@ -460,15 +492,16 @@ fn fetch_origin_with(
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0);
-            let entries = [
+            let mut entries = vec![
                 ("http.extraHeader".to_string(), String::new()),
                 (format!("http.{}.extraHeader", a.url), String::new()),
-                (
-                    format!("http.{}.extraHeader", a.url),
-                    format!("Authorization: {}", a.header),
-                ),
-                ("http.followRedirects".to_string(), "false".to_string()),
             ];
+            if let FetchCred::Header(header) = &a.cred {
+                entries.push((
+                    format!("http.{}.extraHeader", a.url),
+                    format!("Authorization: {header}"),
+                ));
+            }
             for (i, (k, v)) in entries.iter().enumerate() {
                 cmd.env(format!("GIT_CONFIG_KEY_{}", base + i), k)
                     .env(format!("GIT_CONFIG_VALUE_{}", base + i), v);
@@ -512,34 +545,73 @@ fn fetch_origin_with(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // (core#2084) A forge token in the environment, which glab reads before its sign-in, is not
+    // passed on (crew's `GLAB_ENV_TOKENS`, unset by the deliver script before anything runs).
+    // (core#2084, codex r1) Nor is glab's HTTP debug trace on: it prints the OAuth refresh exchange
+    // to stderr, which this function reads.
+    if auth.is_some_and(|a| matches!(a.cred, FetchCred::Glab)) {
+        for t in GLAB_ENV_TOKENS.iter().chain(&["GLAB_DEBUG_HTTP"]) {
+            cmd.env_remove(t);
+        }
+    }
+    // (core#2084, codex r1) git leads its own process group, so a fetch killed at the deadline
+    // ends with its transport and credential-helper children (as `gh_token` does, core#1993).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not spawn `git fetch origin`: {e}"))?;
+    // (core#2084, codex r2) stderr is read on its own thread and the deadline covers the read: a
+    // credential helper's descendant holding stderr after git exits cannot hold the fetch. git is
+    // not reaped until the read ends or the deadline passes, so its process group id stays its own
+    // and ending the group reaches only git and its descendants (`gh_token`'s rule, core#1993).
     let stderr = child.stderr.take();
-    let deadline = Instant::now() + FETCH_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`git fetch origin` exceeded {}s and was killed",
-                    FETCH_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("`git fetch origin` could not be waited on: {e}")),
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut out);
         }
+        let _ = tx.send(out);
+    });
+    let deadline = Instant::now() + timeout;
+    let err = rx.recv_timeout(timeout).ok();
+    // Reaped only once its stderr has ended (then it has exited, or is about to).
+    let status = match err {
+        None => None,
+        Some(_) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Ok(None) => break None,
+                Err(e) => return Err(format!("`git fetch origin` could not be waited on: {e}")),
+            }
+        },
+    };
+    let Some(status) = status else {
+        #[cfg(unix)]
+        // SAFETY: killpg on git's own process group (pgid == its pid, set at spawn; git is
+        // unreaped, so the id is still its own).
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "`git fetch origin` exceeded {}s and was killed",
+            timeout.as_secs()
+        ));
     };
     if status.success() {
         return Ok(());
     }
-    let mut err = String::new();
-    if let Some(mut s) = stderr {
-        use std::io::Read;
-        let _ = s.read_to_string(&mut err);
-    }
+    let err = err.unwrap_or_default();
     Err(format!(
         "`git fetch origin` failed ({status}): {}",
         err.trim().lines().last().unwrap_or("").trim()
@@ -2509,12 +2581,30 @@ fn pat_header(pat: &str) -> String {
     )
 }
 
-/// How an origin is fetched with a daemon credential (an Azure DevOps origin, or a GitHub one
-/// whose plain fetch failed, core#1959): the canonical URL and the header.
+/// How an origin is fetched with a daemon credential (an Azure DevOps origin, or a GitHub or
+/// GitLab one whose plain fetch failed, core#1959 and core#2084): the canonical URL and the
+/// credential.
 struct AuthFetch {
     url: String,
-    header: String,
+    cred: FetchCred,
 }
+
+enum FetchCred {
+    /// The `Authorization` header value (Azure DevOps; GitHub's token, core#1959).
+    Header(String),
+    /// (core#2084) glab's sign-in for the URL's host, which git asks glab for: the engine never
+    /// holds the token.
+    Glab,
+}
+
+/// (core#2084) The forge tokens glab reads before its own sign-in (crew deliver-credentials.ts
+/// `GLAB_ENV_TOKENS`).
+const GLAB_ENV_TOKENS: [&str; 4] = [
+    "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+    "OAUTH_TOKEN",
+    "CI_JOB_TOKEN",
+];
 
 /// The most a `gh auth token` read may take (crew's own gh probe allows 4 s).
 const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2524,10 +2614,44 @@ const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// userinfo dropped, the host compared without case, exactly two path segments of
 /// `[A-Za-z0-9._-]` (no `..`). `None` for anything else, so no other host gets the credential.
 fn github_canonical_url(raw: &str, base: &str) -> Option<String> {
+    let (site, segs) = path_on_base(raw, base)?;
+    (segs.len() == 2).then(|| format!("{site}/{}/{}", segs[0], segs[1]))
+}
+
+/// (core#2084) A gitlab.com origin's project URL under `base` (`https://gitlab.com/`; a test's
+/// local server), as crew's `gitlabProjectOn` reads it and its deliver script fetches it
+/// (`GLGIT="https://$GLHOST/$GLPROJ.git"`): the [`github_canonical_url`] rules, except that a
+/// project is two or more segments (`group/subgroup/project`) and `.git` is dropped, then added.
+fn gitlab_canonical_url(raw: &str, base: &str) -> Option<String> {
+    let (site, mut segs) = path_on_base(raw, base)?;
+    let last = segs.pop()?;
+    let name = match last
+        .len()
+        .checked_sub(4)
+        .and_then(|i| last.split_at_checked(i))
+    {
+        Some((name, ext)) if ext.eq_ignore_ascii_case(".git") => name,
+        _ => last,
+    };
+    if segs.is_empty() || name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    Some(format!("{site}/{}/{name}.git", segs.join("/")))
+}
+
+/// `origin`'s URL as `base`'s `scheme://host` and its path segments, when it is on `base`:
+/// userinfo dropped, scheme and host compared without case, a trailing `/` dropped, every segment
+/// `[A-Za-z0-9._-]` and not starting with `.` (no `.` or `..`). `None` for anything else.
+fn path_on_base<'a>(raw: &'a str, base: &str) -> Option<(String, Vec<&'a str>)> {
     let (scheme, rest) = raw.trim().split_once("://")?;
     let (bscheme, bhost) = base.trim_end_matches('/').split_once("://")?;
     let (authority, path) = rest.split_once('/')?;
     let host = authority.rsplit('@').next()?;
+    // (core#2084, codex r1) An explicit default https port is the same host (crew's URL parse).
+    let host = match host.split_once(':') {
+        Some((h, "443")) if scheme.eq_ignore_ascii_case("https") => h,
+        _ => host,
+    };
     if !scheme.eq_ignore_ascii_case(bscheme) || !host.eq_ignore_ascii_case(bhost) {
         return None;
     }
@@ -2538,8 +2662,9 @@ fn github_canonical_url(raw: &str, base: &str) -> Option<String> {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
-    (segs.len() == 2 && segs.iter().all(ok))
-        .then(|| format!("{bscheme}://{bhost}/{}/{}", segs[0], segs[1]))
+    segs.iter()
+        .all(ok)
+        .then(|| (format!("{bscheme}://{bhost}"), segs))
 }
 
 /// A variable as the child would see it: `env`'s override, else the daemon's; blank = unset.
@@ -2565,6 +2690,45 @@ fn github_fetch_for(
     let Some(url) = github_canonical_url(&raw, base) else {
         return Ok(None);
     };
+    refuse_steered(cwd, env, &url)?;
+    let token = match env_of(env, "GH_TOKEN") {
+        Some(t) => t,
+        None => gh_token(env)?,
+    };
+    use base64::Engine as _;
+    let header = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+    );
+    Ok(Some(AuthFetch {
+        url,
+        cred: FetchCred::Header(header),
+    }))
+}
+
+/// (core#2084) A project on gitlab.com (`base`; a test's local server) is fetched again with
+/// glab's sign-in, which crew's deliver step pushes with: git asks glab for it, so the engine
+/// never reads it. `Ok(None)`: `origin` is not one. `Err`: the repository steers its own HTTP.
+fn gitlab_fetch_for(
+    cwd: &Path,
+    env: &[(&str, &Path)],
+    base: &str,
+) -> Result<Option<AuthFetch>, String> {
+    let Ok(raw) = git_string(cwd, &["remote", "get-url", "origin"], env) else {
+        return Ok(None);
+    };
+    let Some(url) = gitlab_canonical_url(&raw, base) else {
+        return Ok(None);
+    };
+    refuse_steered(cwd, env, &url)?;
+    Ok(Some(AuthFetch {
+        url,
+        cred: FetchCred::Glab,
+    }))
+}
+
+/// `Err` naming the keys when git config would steer a credentialed fetch of `url`.
+fn refuse_steered(cwd: &Path, env: &[(&str, &Path)], url: &str) -> Result<(), String> {
     // (codex r1) The repository's own config must not steer where the credential goes: an
     // `http.*` key (a resolve override, a proxy, a CA, TLS verification) or origin's proxy set in
     // the repository (or worktree) config, includes followed, keeps the credential out; so does a
@@ -2601,22 +2765,40 @@ fn github_fetch_for(
     if mapping.lines().map(str::trim).collect::<Vec<_>>() != [ORIGIN_REFSPEC] {
         steered.push("remote.origin.fetch");
     }
+    // (core#2084, codex r1/r2) A `url.<base>.insteadOf` (any scope) that rewrites the canonical URL
+    // would send the credentialed fetch to another repository, whose branches would become
+    // origin's: refused, as crew's deliver script refuses it before its push. So is a configured
+    // remote named exactly the canonical URL, which git would fetch in its place. `-z` keeps a
+    // space in a subsection and an empty value (a prefix of every URL to git) intact.
+    let config = |pattern: &str, names: bool| {
+        let mut args = vec!["config", "-z", "--includes"];
+        if names {
+            args.push("--name-only");
+        }
+        args.extend(["--get-regexp", pattern]);
+        git_string(cwd, &args, env).unwrap_or_default()
+    };
+    if config(r"^url\..*\.insteadof$", false)
+        .split('\0')
+        .filter(|r| !r.is_empty())
+        .any(|r| url.starts_with(r.split_once('\n').map_or("", |(_, v)| v)))
+    {
+        steered.push("url.*.insteadOf");
+    }
+    let remote = format!("remote.{url}.");
+    if config(r"^remote\.", true)
+        .split('\0')
+        .any(|k| k.starts_with(&remote))
+    {
+        steered.push("a remote named the fetch URL");
+    }
     if !steered.is_empty() {
         return Err(format!(
-            "the repository's own git config sets {}, so the credential is not sent",
+            "git config sets {}, so the credential is not sent",
             steered.join(", ")
         ));
     }
-    let token = match env_of(env, "GH_TOKEN") {
-        Some(t) => t,
-        None => gh_token(env)?,
-    };
-    use base64::Engine as _;
-    let header = format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
-    );
-    Ok(Some(AuthFetch { url, header }))
+    Ok(())
 }
 
 /// `gh auth token --hostname github.com [--user $GH_ACCOUNT]`, as the deliver script reads it.
@@ -2746,7 +2928,10 @@ fn ado_fetch_for(cwd: &Path, env: &[(&str, &Path)]) -> Result<Option<AuthFetch>,
         return Ok(None);
     };
     match ado_auth_header("https://login.microsoftonline.com")? {
-        Some(header) => Ok(Some(AuthFetch { url, header })),
+        Some(header) => Ok(Some(AuthFetch {
+            url,
+            cred: FetchCred::Header(header),
+        })),
         None => Ok(None),
     }
 }
@@ -2984,9 +3169,9 @@ mod tests {
         );
         let ado = AuthFetch {
             url: format!("http://127.0.0.1:{port}/org/p/_git/repo"),
-            header: "Basic MINTED".to_string(),
+            cred: FetchCred::Header("Basic MINTED".to_string()),
         };
-        let err = fetch_origin_with(&dir, &[], Some(&ado)).unwrap_err();
+        let err = fetch_origin_with(&dir, &[], Some(&ado), FETCH_TIMEOUT).unwrap_err();
         server.join().unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
@@ -4701,17 +4886,19 @@ mod tests {
     }
 
     /// (core#1959) A local server standing in for github.com: it answers 401 to any request without
-    /// the exact Basic header for `token`, and serves the bare repo `served` (git's dumb HTTP
-    /// protocol, under `/acme/private.git/`) to one with it. Returns the port.
+    /// the exact Basic header for `user`:`token`, and serves the bare repo `served` (git's dumb
+    /// HTTP protocol, under `prefix`, e.g. `/acme/private.git/`) to one with it. Returns the port.
+    /// (core#2084) gitlab.com too, with glab's `oauth2` user.
     #[cfg(unix)]
-    fn serve_private_repo_1959(served: &Path, token: &str) -> u16 {
+    fn serve_private_repo_1959(served: &Path, prefix: &str, user: &str, token: &str) -> u16 {
         use base64::Engine as _;
         use std::io::{Read, Write};
         run_git(served, &["update-server-info"]);
         let want = format!(
             "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
         );
+        let prefix = prefix.to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let root = served.to_path_buf();
@@ -4740,8 +4927,23 @@ mod tests {
                         k.eq_ignore_ascii_case("authorization") && v.trim() == want
                     })
                 });
+                // (core#2084) `/redirect/<name>/<rest>` answers 302 to `<prefix><rest>`, with the
+                // query kept (git rebases onto a redirect only when it keeps `info/refs?service=`).
+                let target = req.split_whitespace().nth(1).unwrap_or("/");
+                if let Some((_, rest)) = target
+                    .strip_prefix("/redirect/")
+                    .and_then(|r| r.split_once('/'))
+                {
+                    let _ = c.write_all(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {prefix}{rest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
                 let file = path
-                    .strip_prefix("/acme/private.git/")
+                    .strip_prefix(prefix.as_str())
                     .filter(|p| !p.split('/').any(|c| c == ".."))
                     .and_then(|p| std::fs::read(root.join(p)).ok());
                 let resp = match (authed, file) {
@@ -4815,14 +5017,19 @@ mod tests {
             ],
         );
         let token = "fake-token-for-the-1959-test"; // ggignore: a made-up test value, not a secret
-        let port = serve_private_repo_1959(&served, token);
+        let port = serve_private_repo_1959(&served, "/acme/private.git/", "x-access-token", token);
         let clone = base.join("clone");
         std::fs::create_dir_all(&clone).unwrap();
         run_git(&clone, &["init", "-q", "-b", "main", "."]);
         let url = format!("http://127.0.0.1:{port}/acme/private.git");
         run_git(&clone, &["remote", "add", "origin", &url]);
         let env = hermetic_env_1959(token);
-        let got = fetch_origin_at(&clone, &env, &format!("http://127.0.0.1:{port}/"));
+        let got = fetch_origin_at(
+            &clone,
+            &env,
+            &format!("http://127.0.0.1:{port}/"),
+            GITLAB_BASE,
+        );
         assert_eq!(
             got,
             Ok(()),
@@ -4873,7 +5080,7 @@ mod tests {
             ],
         );
         let token = "fake-token-for-the-1959-test"; // ggignore: a made-up test value, not a secret
-        let port = serve_private_repo_1959(&served, token);
+        let port = serve_private_repo_1959(&served, "/acme/private.git/", "x-access-token", token);
         let clone = base.join("clone");
         std::fs::create_dir_all(&clone).unwrap();
         run_git(&clone, &["init", "-q", "-b", "main", "."]);
@@ -4889,7 +5096,12 @@ mod tests {
             ],
         );
         let env = hermetic_env_1959(token);
-        let got = fetch_origin_at(&clone, &env, &format!("http://127.0.0.1:{port}/"));
+        let got = fetch_origin_at(
+            &clone,
+            &env,
+            &format!("http://127.0.0.1:{port}/"),
+            GITLAB_BASE,
+        );
         let origin_main = git_string(
             &clone,
             &["rev-parse", "-q", "--verify", "refs/remotes/origin/main"],
@@ -5293,9 +5505,334 @@ mod tests {
         run_git(&clone, &["init", "-q", "-b", "main", "."]);
         let gone = base.join("no-such-origin.git");
         run_git(&clone, &["remote", "add", "origin", gone.to_str().unwrap()]);
-        let err = fetch_origin_at(&clone, &[], GITHUB_BASE).unwrap_err();
+        let err = fetch_origin_at(&clone, &[], GITHUB_BASE, GITLAB_BASE).unwrap_err();
         assert!(err.starts_with("`git fetch origin` failed"), "{err}");
         assert!(!err.contains("GitHub"), "{err}");
+        assert!(!err.contains("glab"), "{err}");
+    }
+
+    /// (core#2084) A private GitLab origin (live: `https://oauth2@gitlab.com/<group>/<project>.git`,
+    /// "could not read Password") on a machine whose git has no helper for it: the plain fetch is
+    /// refused, so the engine fetches again from the project's canonical URL with glab's sign-in as
+    /// git's only credential helper, as crew's deliver script does (deliver.ts `glGnetArm`). A fake
+    /// glab answers git's credential request for the origin's host only; it refuses to run with a
+    /// forge token (crew's `GLAB_ENV_TOKENS`) or glab's HTTP debug trace in its environment. The
+    /// global git config holds a helper with a wrong password, which the fetch must reset (codex
+    /// r1). The engine never reads the token.
+    #[cfg(unix)]
+    #[test]
+    fn a_gitlab_fetch_refused_without_a_helper_uses_glabs_sign_in_2084() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::test_sandbox::skip(
+            crate::test_sandbox::Need::Loopback,
+            "a_gitlab_fetch_refused_without_a_helper_uses_glabs_sign_in_2084",
+        ) {
+            return;
+        }
+        let base = scratch("gl-fetch-2084");
+        let seed = base.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&seed, &["init", "-q", "-b", "main", "."]);
+        identity(&seed);
+        std::fs::write(seed.join("README.md"), "hello\n").unwrap();
+        run_git(&seed, &["add", "-A"]);
+        run_git(&seed, &["commit", "-qm", "base"]);
+        let tip = run_git(&seed, &["rev-parse", "HEAD"]);
+        let served = base.join("srv").join("shop.git");
+        std::fs::create_dir_all(served.parent().unwrap()).unwrap();
+        run_git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                seed.to_str().unwrap(),
+                served.to_str().unwrap(),
+            ],
+        );
+        let token = "fake-glab-token-for-the-2084-test"; // ggignore: a made-up test value, not a secret
+        let port = serve_private_repo_1959(&served, "/acme/platform/shop.git/", "oauth2", token);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            format!(
+                "#!/bin/sh\n[ -z \"$GITLAB_TOKEN$GITLAB_ACCESS_TOKEN$OAUTH_TOKEN$CI_JOB_TOKEN$GLAB_DEBUG_HTTP\" ] || exit 3\n\
+                 [ \"$*\" = \"auth git-credential get\" ] || exit 0\n\
+                 grep -qx 'host=127.0.0.1:{port}' || exit 4\n\
+                 printf 'username=oauth2\\npassword=%s\\n' '{token}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let clone = base.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        run_git(&clone, &["init", "-q", "-b", "main", "."]);
+        let url = format!("http://oauth2@127.0.0.1:{port}/acme/platform/shop.git");
+        run_git(&clone, &["remote", "add", "origin", &url]);
+        let global = base.join("global.gitconfig");
+        std::fs::write(
+            &global,
+            "[credential]\n\thelper = \"!f() { echo username=oauth2; echo password=wrong; }; f\"\n",
+        )
+        .unwrap();
+        let mut env: Vec<(&str, &Path)> = vec![
+            ("GIT_CONFIG_GLOBAL", global.as_path()),
+            ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+            ("NO_PROXY", Path::new("127.0.0.1")),
+            ("no_proxy", Path::new("127.0.0.1")),
+            ("PATH", Path::new(&path)),
+        ];
+        for t in GLAB_ENV_TOKENS.iter().chain(&["GLAB_DEBUG_HTTP"]) {
+            env.push((*t, Path::new("ambient-not-for-glab"))); // ggignore: a made-up test value
+        }
+        let gitlab = format!("http://127.0.0.1:{port}/");
+        assert!(
+            fetch_origin_with(&clone, &env, None, FETCH_TIMEOUT).is_err(),
+            "the plain fetch has no credential for the server (the global helper's is wrong)"
+        );
+        let got = fetch_origin_at(&clone, &env, GITHUB_BASE, &gitlab);
+        assert_eq!(got, Ok(()), "the second fetch carries glab's sign-in");
+        assert_eq!(
+            run_git(&clone, &["rev-parse", "refs/remotes/origin/main"]),
+            tip,
+            "origin/main is the remote's tip"
+        );
+        // (codex r2) A project that redirects is not followed with glab's sign-in, even where the
+        // global config follows redirects for the host: its branches would become origin's.
+        std::fs::write(
+            &global,
+            format!("[http \"http://127.0.0.1:{port}\"]\n\tfollowRedirects = true\n"),
+        )
+        .unwrap();
+        let moved = base.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        run_git(&moved, &["init", "-q", "-b", "main", "."]);
+        let url = format!("http://oauth2@127.0.0.1:{port}/redirect/shop.git");
+        run_git(&moved, &["remote", "add", "origin", &url]);
+        let got = fetch_origin_at(&moved, &env, GITHUB_BASE, &gitlab);
+        assert!(got.is_err(), "a redirect is not followed: {got:?}");
+        assert!(
+            git_string(
+                &moved,
+                &["rev-parse", "-q", "--verify", "refs/remotes/origin/main"],
+                &[]
+            )
+            .is_err(),
+            "nothing was fetched from the redirect"
+        );
+    }
+
+    /// (core#2084, codex r2) A credential helper that leaves a descendant holding git's stderr and
+    /// exits: git exits too, and the fetch still ends at its deadline, with the descendant ended
+    /// with git's process group.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_child_holding_stderr_cannot_outlast_the_deadline_2084() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::test_sandbox::skip(
+            crate::test_sandbox::Need::Loopback,
+            "a_helper_child_holding_stderr_cannot_outlast_the_deadline_2084",
+        ) {
+            return;
+        }
+        let base = scratch("gl-stderr-2084");
+        let served = base.join("srv").join("shop.git");
+        std::fs::create_dir_all(&served).unwrap();
+        run_git(&served, &["init", "-q", "--bare", "."]);
+        let port = serve_private_repo_1959(&served, "/acme/shop.git/", "oauth2", "unused");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pidfile = base.join("child.pid");
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nsleep 60 >/dev/null </dev/null &\necho $! > '{}'\nexit 1\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let clone = base.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        run_git(&clone, &["init", "-q", "-b", "main", "."]);
+        let env: Vec<(&str, &Path)> = vec![
+            ("GIT_CONFIG_GLOBAL", Path::new("/dev/null")),
+            ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+            ("NO_PROXY", Path::new("127.0.0.1")),
+            ("no_proxy", Path::new("127.0.0.1")),
+            ("PATH", Path::new(&path)),
+        ];
+        let auth = AuthFetch {
+            url: format!("http://127.0.0.1:{port}/acme/shop.git"),
+            cred: FetchCred::Glab,
+        };
+        let started = Instant::now();
+        let err = fetch_origin_with(&clone, &env, Some(&auth), Duration::from_secs(3))
+            .expect_err("the helper gave no credential");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the read ended at the deadline, not with the child ({:?}): {err}",
+            started.elapsed()
+        );
+        assert!(err.contains("exceeded 3s"), "{err}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Gone or a zombie, read as the #1993 test reads its child (core#2030): on CI's Linux runner
+        // the killed orphan still answers signal 0 until its new parent reaps it.
+        let outlived = outlived_2030(
+            || gone_now_2030(pid),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if outlived {
+            // SAFETY: the test's own sleep child, read from the pidfile its fake glab wrote.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !outlived,
+            "the helper's child was ended with git's process group"
+        );
+    }
+
+    /// (core#2084) Only a project path (two or more segments) on the GitLab base is fetched with
+    /// glab's sign-in, as crew's `gitlabProjectOn` reads it; `.git` is dropped and put back.
+    #[test]
+    fn gitlab_canonical_url_takes_a_project_on_the_base_only_2084() {
+        let gl = "https://gitlab.com/";
+        let ok = |raw: &str| gitlab_canonical_url(raw, gl);
+        assert_eq!(
+            ok("https://oauth2@gitlab.com/acme/shop.git"),
+            Some("https://gitlab.com/acme/shop.git".into())
+        );
+        assert_eq!(
+            ok("https://GitLab.com/acme/platform/shop/"),
+            Some("https://gitlab.com/acme/platform/shop.git".into())
+        );
+        assert_eq!(
+            ok("https://oauth2@gitlab.com:443/acme/shop.git"),
+            Some("https://gitlab.com/acme/shop.git".into()),
+            "an explicit default port is the same host"
+        );
+        for raw in [
+            "git@gitlab.com:acme/shop.git",
+            "ssh://git@gitlab.com/acme/shop.git",
+            "http://gitlab.com/acme/shop.git",
+            "https://gitlab.com.evil.example/acme/shop.git",
+            "https://evil.example/gitlab.com/acme/shop.git",
+            "https://gitlab.com/acme",
+            "https://gitlab.com/acme.git",
+            "https://gitlab.com/../shop",
+            "https://gitlab.com/acme/./shop",
+            "https://gitlab.com/acme//shop",
+            "https://gitlab.com/acme/sh op",
+            "https://gitlab.com/acme/shop?x=1",
+            "https://gitlab.com:8443/acme/shop.git",
+            "https://github.com/acme/shop.git",
+            "/srv/git/shop.git",
+        ] {
+            assert_eq!(ok(raw), None, "{raw}");
+        }
+    }
+
+    /// (core#2084) A GitLab repository whose own config steers HTTP is not fetched with glab's
+    /// sign-in either (the core#1959 rule), and says so. Nor is one where a `url.*.insteadOf`
+    /// rewrites the canonical URL to another repository (codex r1): its branches would become
+    /// origin's. The origin carries userinfo, as live: `git remote get-url` applies the rewrite to
+    /// the URL as configured, which the userinfo keeps from matching, and canonicalising drops it.
+    #[test]
+    fn a_gitlab_repository_that_steers_its_own_http_gets_no_credential_2084() {
+        let base = scratch("gl-steered-2084");
+        let env: Vec<(&str, &Path)> = vec![
+            ("GIT_CONFIG_GLOBAL", Path::new("/dev/null")),
+            ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+        ];
+        let clone_with = |tag: &str, config: &[(&str, &str)]| {
+            let clone = base.join(tag);
+            std::fs::create_dir_all(&clone).unwrap();
+            run_git(&clone, &["init", "-q", "-b", "main", "."]);
+            run_git(
+                &clone,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://oauth2@gitlab.com/acme/shop.git",
+                ],
+            );
+            for (k, v) in config {
+                run_git(&clone, &["config", k, v]);
+            }
+            gitlab_fetch_for(&clone, &env, GITLAB_BASE)
+        };
+        assert!(clone_with("plain", &[])
+            .expect("a plain origin gets glab's sign-in")
+            .is_some_and(|a| matches!(a.cred, FetchCred::Glab)));
+        let cases = vec![
+            (
+                "rewrite",
+                vec![(
+                    "url.https://gitlab.com/other/decoy.git.insteadOf",
+                    "https://gitlab.com/acme/shop.git",
+                )],
+                "url.*.insteadOf",
+            ),
+            // (codex r2) A longer rewrite maps origin onto the canonical URL, and an empty one (a
+            // prefix of every URL to git) sends the canonical URL elsewhere.
+            (
+                "empty-rewrite",
+                vec![
+                    (
+                        "url.https://gitlab.com/acme/shop.git.insteadOf",
+                        "https://oauth2@gitlab.com/acme/shop.git",
+                    ),
+                    ("url.https://gitlab.com/other/decoy.git#.insteadOf", ""),
+                ],
+                "url.*.insteadOf",
+            ),
+            // (agy r2) A rewrite base holding a space.
+            (
+                "spaced-rewrite",
+                vec![("url.file:///srv/my repos/.insteadOf", "https://gitlab.com/")],
+                "url.*.insteadOf",
+            ),
+            // (codex r2) A configured remote named exactly the fetch URL, which git would fetch.
+            (
+                "named-remote",
+                vec![(
+                    "remote.https://gitlab.com/acme/shop.git.url",
+                    "https://gitlab.com/other/decoy.git",
+                )],
+                "a remote named the fetch URL",
+            ),
+            (
+                "proxy",
+                vec![("remote.origin.proxy", "http://127.0.0.1:9")],
+                "remote.origin.proxy",
+            ),
+        ];
+        for (tag, config, named) in cases {
+            let err = clone_with(tag, &config)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: {config:?} gets no credential"));
+            assert!(err.contains(named), "{tag}: {err}");
+        }
     }
 }
 
