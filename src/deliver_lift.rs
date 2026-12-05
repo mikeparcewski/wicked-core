@@ -5693,10 +5693,20 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signal 0 only probes whether the pid is still alive.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        // Gone or a zombie, read as the #1993 test reads its child (core#2030): on CI's Linux runner
+        // the killed orphan still answers signal 0 until its new parent reaps it.
+        let outlived = outlived_2030(
+            || gone_now_2030(pid),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if outlived {
+            // SAFETY: the test's own sleep child, read from the pidfile its fake glab wrote.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
         assert!(
-            !alive,
+            !outlived,
             "the helper's child was ended with git's process group"
         );
     }
