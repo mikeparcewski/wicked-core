@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "wicked-core-ts"
-version = "0.18.6"
+version = "0.18.7"
 dependencies = [
  "anyhow",
  "napi",
