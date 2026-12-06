@@ -696,6 +696,41 @@ pub(crate) fn image_id(rt: &Runtime, tag: &str) -> Option<String> {
         .and_then(|o| valid_image_id(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
+/// (core#1919) A registry reference `<repository>@sha256:<64 hex>` the runtime lists for `tag`,
+/// preferring one of `tag`'s own repository; `None` when it lists none (a local-only image) or
+/// the runtime does not answer.
+fn repo_digest_reference(rt: &Runtime, tag: &str) -> Option<String> {
+    let mut c = rt.cmd();
+    c.args(["image", "inspect", "--format", "{{json .RepoDigests}}", tag]);
+    let out = output_within(c, rt.bound(PROBE_TIMEOUT)).filter(|o| o.status.success())?;
+    let listed: Vec<String> =
+        serde_json::from_slice::<Option<Vec<String>>>(out.stdout.trim_ascii())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    let valid: Vec<&String> = listed
+        .iter()
+        .filter(|r| {
+            r.split_once('@').is_some_and(|(repo, digest)| {
+                !repo.is_empty()
+                    && digest.starts_with("sha256:")
+                    && valid_image_id(digest).is_some()
+            })
+        })
+        .collect();
+    let own = tag.split('@').next().unwrap_or(tag);
+    let slash = own.rfind('/');
+    let own = match own.rfind(':') {
+        Some(colon) if slash.is_none_or(|slash| colon > slash) => &own[..colon],
+        _ => own,
+    };
+    valid
+        .iter()
+        .find(|r| r.split('@').next() == Some(own))
+        .or(valid.first())
+        .map(|r| r.to_string())
+}
+
 /// An immutable local image id as the runtime spells it: docker's `sha256:<64 hex>` or podman's
 /// bare `<64 hex>` (codex ln-r2). Kept in that spelling for the runtime's own later commands.
 fn valid_image_id(id: &str) -> Option<String> {
@@ -932,6 +967,16 @@ fn build_seat_image_on(
     let mut _base_pin: Option<SeatPin> = None;
     let (tag, dockerfile) = if base.operator {
         let (tag, from) = match image_id(rt, &base.image) {
+            // (core#1919) nerdctl builds on a BuildKit OCI worker, which cannot see the runtime's
+            // local images, so it would look a local id pin up in a registry, where it never
+            // exists. There the operator's base is built FROM its registry digest, which names
+            // exactly this content, else by name as before core#1043 (a local-only base was
+            // never visible to that worker either). A repo's base keeps its unresolvable pin.
+            Some(id) if !base.from_repo && rt.cli.file_name().is_some_and(|n| n == "nerdctl") => {
+                let from =
+                    repo_digest_reference(rt, &base.image).unwrap_or_else(|| base.image.clone());
+                (seat_image_tag(cli, &base.image, Some(&id), &[]), from)
+            }
             Some(id) => {
                 // (core#1043 part 3) A repo's base is pinned where no registry answers.
                 let pin = if base.from_repo {
