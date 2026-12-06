@@ -1814,6 +1814,85 @@ mod tests {
         (head, after, ages.0, ages.1)
     }
 
+    /// wicked-core#2093: a "Revise this PR" run starts at the PR head, and its launch (D8) indexes the
+    /// repo graph there. Parked at its plan gate, it is still scored (the settled diff's re-score
+    /// runs while `AwaitingHuman`), so crew's repo watcher, which re-indexes the checkout (main)
+    /// through the engine after every launch, must find the graph held. A graph moved back to main
+    /// fails every later score of the revise closed at 100, high risk, whatever the change.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_revise_run_keeps_its_graph_at_the_pr_head_2093() {
+        use wicked_apps_core::ToNode;
+        let dir = scratch("parked-revise");
+        let pin = test_support::GraphRootPin::at(&dir);
+        let repo = dir.join("repo");
+        let main = committed_checkout(&repo);
+        checkout_git(&repo, &["switch", "--quiet", "-c", "pr"]);
+        std::fs::write(repo.join("tracked.rs"), "fn original() {}\nfn fixed() {}\n").unwrap();
+        checkout_git(&repo, &["commit", "--quiet", "-am", "the PR"]);
+        let pr_head = checkout_git(&repo, &["rev-parse", "HEAD"]);
+        checkout_git(&repo, &["switch", "--quiet", "-"]);
+        assert_eq!(checkout_git(&repo, &["rev-parse", "HEAD"]), main);
+        let key = mint_repo_graph_key("tiny-math");
+        let db = repo_graph_db_at(&pin.root, &key);
+        // The launch's D8 indexed the graph at the run's base, the PR head.
+        graph_at(&db, &pr_head);
+        // What the indexer writes for the checkout: main.
+        let at_main = dir.join("main.db");
+        graph_at(&at_main, &main);
+        let bin = dir.join("indexer");
+        crate::test_env::install_stub(
+            &bin,
+            &format!("#!/bin/sh\ncp '{}' \"$4\"\n", at_main.display()),
+        );
+        let registered = crate::repo::RepoEntry {
+            id: "tiny-math".to_string(),
+            name: "tiny-math".to_string(),
+            graph_key: key.clone(),
+            root_path: repo.to_string_lossy().into_owned(),
+            default_branch: "main".to_string(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+        };
+        let revise = crate::domain::AgentSession {
+            repo_ref: Some("tiny-math".to_string()),
+            status: crate::domain::SessionStatus::AwaitingHuman,
+            base_commit: Some(pr_head.clone()),
+            ..crate::actor::sessions_detail_fold_tests::session("revise")
+        };
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(&mut daemon, &[registered.to_node(), revise.to_node()]).unwrap();
+        let watched = index_checkout_with(
+            &bin.to_string_lossy(),
+            &repo,
+            &key,
+            Some(&pin.root),
+            Some(crate::test_env::PATIENT),
+            || crate::repo::active_runs_on_repo(&daemon, "tiny-math").map_err(|e| e.to_string()),
+        );
+        assert_eq!(watched, Ok(CheckoutIndex::Held(vec!["revise".to_string()])));
+        assert_eq!(age(&db, &pr_head), crate::review_scale::GraphAge::Current);
+        // The run's next score: its settled diff, read at its base.
+        let scored = crate::plan_gate::diff_score_for_run(
+            &["tracked.rs".to_string()],
+            Some(&key),
+            Some(&pr_head),
+        );
+        assert!(
+            scored.assessment.score < 70
+                && !scored.assessment.reasons[0].starts_with("fail closed"),
+            "{:?}",
+            scored.assessment.reasons
+        );
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_clean_checkout_reindex_preserves_the_run_base() {
