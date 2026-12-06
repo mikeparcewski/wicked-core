@@ -11740,6 +11740,17 @@ mod tests {
                 format!("find {r} -name x $'-exec' git -C {r} branch x \\;"),
             ),
             (true, format!("echo \"$((1 + $(touch {r}/v | wc -c)))\"")),
+            // R-B round (coord): a comment is never scanned as a substitution, and a `#` inside a
+            // bare `${…}` opens no comment.
+            (
+                false,
+                format!("# Example: \"$(touch {r}/v)\"\nprintf '%s\\n' ok"),
+            ),
+            (
+                false,
+                format!("echo ok # see `touch {r}/v` and $(touch {r}/v)"),
+            ),
+            (true, format!("echo ${{X/ #$(touch {r}/v)/}}")),
         ];
         let mut failures: Vec<String> = Vec::new();
         for (refuse, cmd) in &rows {
