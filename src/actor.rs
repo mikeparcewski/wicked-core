@@ -41988,20 +41988,27 @@ mod live_output_stream_tests {
     }
 
     /// core#2101: when the last `Core` handle drops, a line held inside the throttle's window, and
-    /// text with no line break held by the redaction carry, reach the run's durable log, the only
-    /// copy kept, each once and in order. Replayed from the log after the actor has stopped.
+    /// text with no line break held by a redaction carry, reach the run's durable log, the only
+    /// copy kept, each once and in `(ord, attempt)` order. A run whose only text is a carry is
+    /// drained too. The log file is read as written once the actor has stopped, with no flushing
+    /// read: the shutdown itself must have put the text there.
     #[test]
     fn shutdown_keeps_held_output_in_the_durable_log_2101() {
         use wicked_apps_core::open_store;
-        let run_id = "shutdown-run";
+        let (run_id, carry_only) = ("shutdown-run", "carry-only-run");
         let dir = std::env::temp_dir().join(format!("wicked-2101-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("live.db");
         {
             let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
-            let mut session = super::sessions_detail_fold_tests::session(run_id);
-            session.status = SessionStatus::Executing;
-            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+            let nodes: Vec<_> = [run_id, carry_only]
+                .map(|id| {
+                    let mut session = super::sessions_detail_fold_tests::session(id);
+                    session.status = SessionStatus::Executing;
+                    session.to_node()
+                })
+                .into();
+            crate::domain::put_nodes(&mut store, &nodes).unwrap();
         } // Release the seed writer before starting the actor.
         let core = crate::Core::spawn_with_engine(
             db.to_str().unwrap().to_string(),
@@ -42009,38 +42016,42 @@ mod live_output_stream_tests {
             Arc::new(NoopRunner),
         );
         let events = core.subscribe();
-        for chunk in ["first line\n", "held line\n", "last words"] {
-            send_chunk(&core, run_id, 2, 1, chunk);
-        }
+        // Attempt 1's first line streams at once and its second is held in the window; attempt 2
+        // holds only a carry, which must not be logged ahead of attempt 1's held line.
+        send_chunk(&core, run_id, 2, 1, "first line\n");
+        send_chunk(&core, run_id, 2, 1, "held line\n");
+        send_chunk(&core, run_id, 2, 2, "last words");
+        send_chunk(&core, carry_only, 1, 1, "only words");
         drop(core);
         // The actor has stopped once its event channel closes.
         collect_until_shutdown(events);
-        // Replayed as a reader does (`Core::run_events`, the evidence bundles' read), from a
-        // fresh engine on the same store.
-        let reader = crate::Core::spawn_with_engine(
-            db.to_str().unwrap().to_string(),
-            Arc::new(StubDispatcher),
-            Arc::new(NoopRunner),
-        );
-        let logged = reader.run_events(run_id).expect("the run's log reads");
-        drop(reader);
-        let texts: Vec<String> = logged
-            .iter()
-            .filter(|e| e["type"] == "unitOutputDelta")
-            .map(|e| {
-                assert_eq!(
-                    (e["ord"].as_u64(), e["attempt"].as_u64()),
-                    (Some(2), Some(1))
-                );
-                e["text"].as_str().unwrap_or_default().to_string()
-            })
-            .collect();
+        let root = crate::event_log::log_root(db.to_str().unwrap());
+        let logged = |run: &str| -> Vec<(u64, u64, String)> {
+            std::fs::read_to_string(crate::event_log::run_log_path(&root, run))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|e| e["type"] == "unitOutputDelta")
+                .map(|e| {
+                    (
+                        e["ord"].as_u64().unwrap_or_default(),
+                        e["attempt"].as_u64().unwrap_or_default(),
+                        e["text"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let (texts, carried) = (logged(run_id), logged(carry_only));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
-            texts.concat(),
-            "first line\nheld line\nlast words",
-            "{texts:?}"
+            texts,
+            vec![
+                (2, 1, "first line\n".to_string()),
+                (2, 1, "held line\n".to_string()),
+                (2, 2, "last words".to_string()),
+            ]
         );
+        assert_eq!(carried, vec![(1, 1, "only words".to_string())]);
     }
 
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
