@@ -2967,10 +2967,11 @@ mod tests {
         }
     }
 
-    /// wicked-core#1230: the runs a checkout re-index waits for — active on THIS repo only; a run
-    /// parked at a gate (`AwaitingHuman`) and terminal runs do not hold the graph.
+    /// wicked-core#1230: the runs a checkout re-index waits for — on THIS repo only, every run not
+    /// ended; a run parked at a gate (`AwaitingHuman`) holds the graph too (core#2093), terminal runs
+    /// do not.
     #[test]
-    fn active_runs_on_a_repo_are_its_planning_distributing_and_executing_runs() {
+    fn active_runs_on_a_repo_are_its_runs_that_have_not_ended() {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).expect("store");
         let mk = |id: &str, repo: Option<&str>, status: SessionStatus| AgentSession {
             id: id.to_string(),
@@ -3011,6 +3012,7 @@ mod tests {
             vec![
                 "a".to_string(),
                 "b".to_string(),
+                "c".to_string(),
                 "g".to_string(),
                 "h".to_string()
             ]

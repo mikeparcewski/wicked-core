@@ -695,16 +695,18 @@ pub fn index_repo_checkout(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// The runs on `repo_ref` that hold its graph at their base: planning, distributing or executing
-/// (scoring, the floor's affected set), and a `domain-extraction` run that has not ended, parked too
-/// (its pages read the graph with no base check, #1230). A run parked at a gate otherwise
-/// (`AwaitingHuman`) and terminal runs do not hold it.
+/// The runs on `repo_ref` that hold its graph at their base: every run that has not ended. A
+/// planning, distributing or executing run scores against it and reads its floor's affected set
+/// from it. A run parked at a gate (`AwaitingHuman`) is scored there too (the settled diff's
+/// re-score) and resumes into the rest. A `domain-extraction` run's pages read it with no base
+/// check (#1230). A parked run whose base is not the checkout's HEAD (a "Revise this PR" run, at
+/// the PR head) would otherwise have its graph moved back to the checkout by the watcher, and
+/// every later score of it would fail closed at 100 (core#2093). Terminal runs do not hold it.
 pub(crate) fn active_runs_on_repo(
     store: &dyn GraphRead,
     repo_ref: &str,
 ) -> anyhow::Result<Vec<String>> {
     use crate::domain::SessionStatus as S;
-    let domain = crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID;
     // Runs on every registration sharing this graph hold it too, including legacy aliases.
     let repos = list_repos(store)?;
     let key = repos
@@ -720,16 +722,9 @@ pub(crate) fn active_runs_on_repo(
     let mut ids: Vec<String> = crate::domain::all_sessions(store)?
         .into_iter()
         .filter(|s| s.repo_ref.as_deref().is_some_and(|r| aliases.contains(r)))
-        .filter(|s| {
-            // A preset launch records its preset on the plan state; a session's `workflow_id` is
-            // always the synthetic `wf-<run>` (pi r3), so crew's watcher, which reads the run's
-            // launched name, holds a def-launched mapping as well.
-            let mapping = s.team_plan.as_ref().and_then(|t| t.preset.as_deref()) == Some(domain);
-            match s.status {
-                S::Planning | S::Distributing | S::Executing => true,
-                S::AwaitingHuman => mapping,
-                S::Completed | S::Cancelled | S::Failed => false,
-            }
+        .filter(|s| match s.status {
+            S::Planning | S::Distributing | S::Executing | S::AwaitingHuman => true,
+            S::Completed | S::Cancelled | S::Failed => false,
         })
         .map(|s| s.id)
         .collect();

@@ -1382,8 +1382,8 @@ pub enum CheckoutIndex {
     /// The registered checkout, as it is on disk now, is indexed into the repo's graph.
     /// wicked-core#1681: estate's base provenance stands only with a clean, unchanged HEAD proof.
     Indexed,
-    /// Nothing written: these runs on the repo hold the graph at their base: planning, distributing
-    /// or executing (scoring, the floor's affected set), or a domain mapping not ended (its pages).
+    /// Nothing written: these runs on the repo hold the graph at their base: every run not ended,
+    /// parked at a gate too (scoring, the floor's affected set, a domain mapping's pages; core#2093).
     /// Read under the lock, after the launch path persisted its Planning stub, so a launch whose
     /// D8 took the lock first is always seen (codex r1 on wicked-core#1230).
     Held(Vec<String>),
