@@ -979,8 +979,9 @@ pub(crate) fn run(
     // Live-output coalescer: per-(run, ord) pending text + last-flush stamp, turning the raw
     // CliOutputDelta firehose into the throttled UnitOutputDelta stream (≤1 flush / 500ms / unit,
     // or 2KB, each capped at 2KB). Owned HERE — the single-writer thread — so workers only ever
-    // send raw chunks. Flushed by the loop's clock once a held buffer's window passes (core#2061),
-    // and drained on ApplyStepResult and CancelRun (the tail must not be lost on either).
+    // send raw chunks. Flushed by the loop's clock once a held buffer's window passes (core#2061;
+    // a run another path ended has its held text dropped there, never sent after its terminal
+    // event), and drained on ApplyStepResult and CancelRun (the tail must not be lost on either).
     let mut output_throttle = crate::output_throttle::UnitOutputThrottle::new();
     // core#1653: one carry per attempt protects both streams before throttle cuts or elision.
     // A panicked worker leaves its bounded carry until CancelRun; a result drains the whole run.
@@ -1357,13 +1358,15 @@ pub(crate) fn run(
     // TRUNCATE-checkpoints them: passive auto-checkpoints keep deferring while `open_readonly`
     // gate-hook subprocesses ride the WAL. The ONLY safe place to checkpoint is HERE, on the actor
     // thread via the actor's own connections (a second writer connection breaks single-writer). The
-    // loop below uses `recv_timeout(WAL_IDLE_TICK)`: a full tick of
-    // channel silence is the idle signal, and the checkpoint additionally requires
+    // loop below waits at most `WAL_IDLE_TICK` for a command (less while live output is held,
+    // core#2061): a full tick of channel silence since the last command is the idle signal
+    // (`last_command`), and the checkpoint additionally requires
     // `in_flight.is_empty()` (a live worker posts results through this channel — its run is not
     // idle) plus a min interval, so it can never add latency to a step. `busy` results defer
     // harmlessly; the store-side `wal_autocheckpoint` bound is the backstop.
     let wal_min_interval = wal_checkpoint_min_interval();
     let mut last_wal_checkpoint = std::time::Instant::now();
+    let mut last_command = std::time::Instant::now();
     let mut last_dead_seat_sweep = std::time::Instant::now();
     let mut probing = HashSet::new();
     // (core#1390) Per-command timing + the backlog. Commands already sent are moved off the
@@ -1425,7 +1428,24 @@ pub(crate) fn run(
         // while releasing it could split a secret across two deltas, and a step's result or a
         // cancel drains it.
         let now = std::time::Instant::now();
-        for (run_id, ord, attempt, text) in output_throttle.flush_due(now) {
+        let due = output_throttle.flush_due(now);
+        // A run some path other than `CancelRun` ended (campaign cancel, fail-fast, a rejection,
+        // a governance deny) never drained its throttle: its held text is dropped here, as it
+        // was before core#2061, so no output follows the run's terminal event.
+        let ended: HashSet<String> = match (&lifecycle_maps, due.is_empty()) {
+            (Some(maps), false) => {
+                let maps = maps.lock().unwrap_or_else(|p| p.into_inner());
+                due.iter()
+                    .filter(|(run_id, ..)| maps.is_run_cancelled(run_id))
+                    .map(|(run_id, ..)| run_id.clone())
+                    .collect()
+            }
+            _ => HashSet::new(),
+        };
+        for (run_id, ord, attempt, text) in due {
+            if ended.contains(&run_id) {
+                continue;
+            }
             emit(
                 &mut subscribers,
                 CoreEvent::UnitOutputDelta {
@@ -1446,7 +1466,10 @@ pub(crate) fn run(
                 Ok(cmd) => cmd,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(interval) = wal_min_interval {
-                        if in_flight.is_empty() && last_wal_checkpoint.elapsed() >= interval {
+                        if in_flight.is_empty()
+                            && last_command.elapsed() >= WAL_IDLE_TICK
+                            && last_wal_checkpoint.elapsed() >= interval
+                        {
                             checkpoint_wals(&mut store, memory.as_mut(), knowledge.as_mut());
                             last_wal_checkpoint = std::time::Instant::now();
                         }
@@ -1456,6 +1479,7 @@ pub(crate) fn run(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
+        last_command = std::time::Instant::now();
         // Dropped at the end of this iteration, whichever way the arm leaves it.
         let _timed =
             crate::actor_stats::Timed::start(&stats, cmd.name(), backlog.len(), slow_threshold);
@@ -41842,9 +41866,59 @@ mod live_output_stream_tests {
         assert_eq!(throttled, expected);
     }
 
+    /// An actor over a fresh store holding one `Executing` run, so a cancel really ends it.
+    fn actor_with_executing_run(run_id: &str) -> crate::Core {
+        use wicked_apps_core::open_store;
+        let dir = std::env::temp_dir().join(format!("wicked-2061-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        } // Release the seed writer before starting the actor.
+        crate::Core::spawn_with_engine(
+            db.to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        )
+    }
+
+    fn send_chunk(core: &crate::Core, run_id: &str, ord: u32, attempt: u32, chunk: &str) {
+        core.tx
+            .send(Command::CliOutputDelta {
+                run_id: run_id.into(),
+                ord,
+                attempt,
+                chunk: chunk.into(),
+                process_gen: None,
+                launch_seq: 0,
+            })
+            .expect("actor alive");
+    }
+
+    /// Every event until the actor shuts down; a deadline passed first fails the test.
+    fn collect_until_shutdown(events: std::sync::mpsc::Receiver<CoreEvent>) -> Vec<CoreEvent> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut out = Vec::new();
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("actor did not shut down within the deadline");
+            match events.recv_timeout(remaining) {
+                Ok(ev) => out.push(ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return out,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("actor did not shut down within the deadline")
+                }
+            }
+        }
+    }
+
     /// core#2061: one released chunk inside the throttle's window, with no chunk after it and no
     /// step result, used to wait with no bound (the actor's idle tick never flushed). The actor's
-    /// clock now releases it within about one window.
+    /// clock now releases it within about one window, once.
     #[test]
     fn held_output_is_released_by_the_clock_without_a_next_chunk_2061() {
         let dir = std::env::temp_dir().join(format!("wicked-live-2061-{}", uuid::Uuid::new_v4()));
@@ -41856,21 +41930,10 @@ mod live_output_stream_tests {
         );
         let events = core.subscribe();
         // A line ends its redaction carry at once, so each chunk reaches the throttle whole.
-        for chunk in ["first line\n", "held line\n"] {
-            core.tx
-                .send(Command::CliOutputDelta {
-                    run_id: "held-run".into(),
-                    ord: 1,
-                    attempt: 0,
-                    chunk: chunk.into(),
-                    process_gen: None,
-                    launch_seq: 0,
-                })
-                .expect("actor alive");
-        }
-        let start = std::time::Instant::now();
+        send_chunk(&core, "held-run", 1, 0, "first line\n");
+        send_chunk(&core, "held-run", 1, 0, "held line\n");
         // Generous for a loaded runner; without the timed flush it never arrives at all.
-        let deadline = start + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut texts: Vec<String> = Vec::new();
         while !texts.iter().any(|t| t == "held line\n") {
             let remaining = deadline
@@ -41890,6 +41953,14 @@ mod live_output_stream_tests {
                 Err(_) => panic!("held text never released; got {texts:?}"),
             }
         }
+        // Two more windows, then shutdown: the released text is never sent again.
+        std::thread::sleep(crate::output_throttle::FLUSH_INTERVAL * 2);
+        drop(core);
+        for ev in collect_until_shutdown(events) {
+            if let CoreEvent::UnitOutputDelta { text, .. } = ev {
+                texts.push(text);
+            }
+        }
         assert_eq!(
             texts,
             ["first line\n", "held line\n"],
@@ -41897,55 +41968,91 @@ mod live_output_stream_tests {
         );
     }
 
-    /// core#2061: a cancelled run's held output, in the throttle and in the redaction carry,
-    /// reaches the throttled stream (the only copy the durable log keeps) instead of being dropped.
+    /// core#2061: when a run is cancelled, its held output (a line held by the throttle's
+    /// window, and text with no line break held by the redaction carry) reaches the throttled
+    /// stream, the only copy the durable log keeps, under its own labels and before the run's
+    /// terminal event.
     #[test]
     fn a_cancelled_runs_held_tail_reaches_the_throttled_stream_2061() {
-        let dir = std::env::temp_dir().join(format!("wicked-cancel-2061-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let core = crate::Core::spawn_with_engine(
-            dir.join("live.db").to_str().unwrap().to_string(),
-            Arc::new(StubDispatcher),
-            Arc::new(NoopRunner),
-        );
+        let core = actor_with_executing_run("cancel-run");
         let events = core.subscribe();
-        // The second line is held by the throttle's window; the last text has no line break, so
-        // the redaction carry holds it.
         for chunk in ["first line\n", "held line\n", "last words"] {
-            core.tx
-                .send(Command::CliOutputDelta {
-                    run_id: "cancel-run".into(),
-                    ord: 2,
-                    attempt: 1,
-                    chunk: chunk.into(),
-                    process_gen: None,
-                    launch_seq: 0,
-                })
-                .expect("actor alive");
+            send_chunk(&core, "cancel-run", 2, 1, chunk);
         }
-        let (reply, _answer) = std::sync::mpsc::channel();
+        let (reply, answer) = std::sync::mpsc::channel();
         core.tx
             .send(Command::CancelRun {
                 run_id: "cancel-run".into(),
                 reply,
             })
             .expect("actor alive");
+        let status = answer
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the cancel is answered")
+            .expect("the run is cancelled");
+        assert_eq!(status, SessionStatus::Cancelled);
         drop(core);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut joined = String::new();
-        loop {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .expect("actor did not shut down within the deadline");
-            match events.recv_timeout(remaining) {
-                Ok(CoreEvent::UnitOutputDelta { session, text, .. }) if session == "cancel-run" => {
+        let mut terminal = 0;
+        for ev in collect_until_shutdown(events) {
+            match ev {
+                CoreEvent::UnitOutputDelta {
+                    session,
+                    ord,
+                    attempt,
+                    text,
+                } if session == "cancel-run" => {
+                    assert_eq!(terminal, 0, "output after the terminal event: {text:?}");
+                    assert_eq!((ord, attempt), (2, 1));
                     joined.push_str(&text);
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                CoreEvent::RunCancelled { session, .. } if session == "cancel-run" => terminal += 1,
+                _ => {}
             }
         }
+        assert_eq!(terminal, 1, "one terminal event");
         assert_eq!(joined, "first line\nheld line\nlast words");
+    }
+
+    /// core#2061 R-A: output a run's worker sends after the run ended is never released by the
+    /// clock after the terminal event. (Campaign cancel, fail-fast, a rejection and a governance
+    /// deny end a run without `CancelRun`'s drain; this drives the same tombstone through
+    /// `CancelRun` and a late chunk.)
+    #[test]
+    fn the_clock_releases_nothing_for_an_ended_run_2061() {
+        let core = actor_with_executing_run("ended-run");
+        let events = core.subscribe();
+        let (reply, answer) = std::sync::mpsc::channel();
+        core.tx
+            .send(Command::CancelRun {
+                run_id: "ended-run".into(),
+                reply,
+            })
+            .expect("actor alive");
+        assert_eq!(
+            answer
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the cancel is answered")
+                .expect("the run is cancelled"),
+            SessionStatus::Cancelled
+        );
+        // A late worker's two lines: the first streams at once, as it always has; the second is
+        // held inside the window, and only the clock could release it.
+        send_chunk(&core, "ended-run", 1, 0, "late one\n");
+        send_chunk(&core, "ended-run", 1, 0, "late two\n");
+        std::thread::sleep(crate::output_throttle::FLUSH_INTERVAL * 3);
+        drop(core);
+        let texts: Vec<String> = collect_until_shutdown(events)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                CoreEvent::UnitOutputDelta { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t == "late two\n"),
+            "held text of an ended run was released: {texts:?}"
+        );
     }
 
     #[test]

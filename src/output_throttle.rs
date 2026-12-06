@@ -25,7 +25,8 @@
 //! own clock once its window has passed ([`UnitOutputThrottle::flush_due`], core#2061: held text
 //! used to wait for the next chunk, with no bound), and drained when the unit's result folds or its
 //! run is cancelled ([`UnitOutputThrottle::drain_run`]; a cancelled run's tail is emitted, not
-//! dropped) — so pending text never outlives its run and the map cannot grow unboundedly.
+//! dropped; a run ended by any other path has its held text dropped by the actor's clock, never
+//! sent after the run's terminal event) — so pending text never outlives its run.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
