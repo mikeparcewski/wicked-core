@@ -11292,6 +11292,101 @@ mod tests {
         assert_eq!(PAGER_HANDED.with(|n| n.get()), 0);
     }
 
+    /// core#1875: shell-lexer gaps that hid a literal write. A quote inside a comment, a `\'`
+    /// inside `$'…'`, a quoted or escaped program or wrapper word, and a `$(…)` or backtick inside
+    /// double quotes each hid the write after or inside it. Each row sits beside a read of the
+    /// same shape that must stay allowed. Every failing row is listed.
+    #[test]
+    fn lexer_gaps_never_hide_a_write_core1875() {
+        use crate::path_policy::AllowedRoots;
+        let tid = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("lexer-gaps-{}-{tid}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("tiny-math");
+        let wt = repo.join("wicked-worktrees").join("own");
+        for d in [&wt, &repo.join("src")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(repo.join("src").join("math.js"), "x").unwrap();
+        let roots = AllowedRoots {
+            write: vec![wt.clone()],
+            read: vec![repo.clone()],
+        };
+        let check = |cmd: &str| {
+            boundary_denial_with(
+                &roots,
+                &wt,
+                None,
+                None,
+                &serde_json::json!({ "command": cmd }),
+                "Bash",
+            )
+        };
+        let r = shell_read_951_path(&repo);
+        // (want a refusal, command)
+        let rows: Vec<(bool, String)> = vec![
+            // A quote inside a comment.
+            (true, format!("echo ok # '\ngit -C {r} branch x")),
+            (true, format!("echo ok # '\ntouch {r}/v")),
+            (
+                true,
+                format!("# Let's make the branch\ngit -C {r} branch x\n# That's it"),
+            ),
+            (
+                false,
+                format!("# Let's look\ngit -C {r} log -1 --oneline\n# That's all"),
+            ),
+            (false, format!("echo a#b '\ngit -C {r} branch x'")),
+            // A backslash-quote inside an ANSI-C string.
+            (true, format!("echo $'it\\'s'; git -C {r} branch x")),
+            (true, format!("echo $'it\\'s'; touch {r}/v")),
+            (false, format!("echo $'it\\'s'; git -C {r} status")),
+            (false, format!("echo $$'; git -C {r} branch x'")),
+            // Quoted or escaped program and wrapper words.
+            (true, format!("gi't' -C {r} branch x")),
+            (true, format!("'git' -C {r} branch x")),
+            (true, format!("g\\it -C {r} branch x")),
+            (
+                true,
+                format!("find {r} -name x -ex\\ec git -C {r} branch x \\;"),
+            ),
+            (true, format!("echo b | xargs '-I' % git -C {r} branch %")),
+            (false, format!("gi't' -C {r} status")),
+            (false, format!("grep -n '>' {r}/src/math.js")),
+            (
+                false,
+                format!("find {r} -name '*.js' -exec grep -n x {{}} ';'"),
+            ),
+            // A substitution inside double quotes, in a `${…}` or not.
+            (true, format!("echo \"${{X:-$(touch {r}/v)}}\"")),
+            (true, format!("echo \"$(touch {r}/v)\"")),
+            (true, format!("echo \"`touch {r}/v`\"")),
+            (true, format!("echo \"x $(echo \"$(touch {r}/v)\")\"")),
+            (true, format!("echo ${{X:- #\"$(touch {r}/v)\"}}")),
+            (true, format!("echo ${{X:-$(touch {r}/v)}}")),
+            (false, format!("echo \"$(git -C {r} rev-parse HEAD)\"")),
+            (false, "echo \"${X:-$(date)}\"".to_string()),
+            (false, format!("echo '\"$(touch {r}/v)\"'")),
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        for (refuse, cmd) in &rows {
+            let got = check(cmd);
+            if got.is_some() != *refuse {
+                failures.push(format!("want refused={refuse}: {cmd:?}\n    got {got:?}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            failures.is_empty(),
+            "{} of {} rows:\n{}",
+            failures.len(),
+            rows.len(),
+            failures.join("\n")
+        );
+    }
+
     /// core#1857, #1858, #1859, #1868 (the gate_hook git read/write family): a git invocation is a
     /// READ only on an allow-listed form, every word of it settled by the text. Each issue's
     /// examples are rows here, beside a read of the same form that must stay allowed, and the
