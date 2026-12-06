@@ -503,9 +503,11 @@ pub struct LaunchSpec {
     /// and recorded on `runBaseResolved` (`baseRef: "origin/<x>"`, `lifted: false`); a ref that
     /// does not resolve fails the launch loudly (`WorktreeFailed` → `sessionFailed`) naming it —
     /// never a silent fall-back to the default branch, which would push a duplicate PR. The run
-    /// still lives on its own `wicked/<run>` branch; only the base commit changes. `None` (an
-    /// absent wire field) ⇒ today's resolution: the remote default tip when the clone is behind
-    /// it, else the clone's `HEAD`.
+    /// still lives on its own `wicked/<run>` branch; only the base commit changes. When the PR's
+    /// head lacks the default branch's tip, the base is the engine's merge of that tip into the
+    /// head, conflict markers and all, so the run can resolve a conflict with main (core#2098).
+    /// `None` (an absent wire field) ⇒ today's resolution: the remote default tip when the clone
+    /// is behind it, else the clone's `HEAD`.
     pub base_ref: Option<String>,
     /// The registered `WorkflowDef` id to run (`feature`/`bug`/`migration` or a drop-in). When set,
     /// planning is DATA-DRIVEN: units come from the def's phases (stage from the phase's declared

@@ -2348,10 +2348,11 @@ pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyho
     };
     if let Some(name) = explicit {
         // EXPLICIT BASE — the open PR's head branch. `origin/<name>` must resolve after the fetch;
-        // `behind: 0` / `lifted: false` by definition (nothing was compared against the default
-        // branch — the run base IS the named tip). The deliver lift later takes its Skipped arm
-        // for a branch carrying its own history (`deliver_lift.rs`), and the deliver script pushes
-        // the run's commits onto that branch instead of opening a second PR.
+        // `behind: 0` / `lifted: false` by definition (the run base is the named tip, or core#2098
+        // that tip with the default branch merged in — [`merge_default_into_revision`]). The
+        // deliver script pushes the run's commits onto that branch instead of opening a second PR,
+        // and the deliver gate refuses a revision that would leave it conflicting
+        // (`deliver_lift::refuse_unresolved_revision`).
         let base_ref = format!("origin/{name}");
         let (ok, tip, err) = git(
             repo_root,
@@ -2378,13 +2379,26 @@ pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyho
                 }
             );
         }
+        // (core#2098) …with the default branch merged in when the PR's head lacks it.
+        let (commit, merged) = match merge_default_into_revision(repo_root, name, &tip) {
+            Ok(Some((commit, note))) => (commit, Some(note)),
+            Ok(None) => (tip, None),
+            Err(why) => (
+                tip,
+                Some(format!(
+                    "the default branch was not merged in ({why}); the run starts from the pull \
+                     request's head alone"
+                )),
+            ),
+        };
         let note = format!(
-            "explicit base — the launch named {base_ref} (revises a pull request){}",
+            "explicit base — the launch named {base_ref} (revises a pull request){}{}",
+            merged.map(|m| format!("; {m}")).unwrap_or_default(),
             fetch_note.map(|f| format!("; {f}")).unwrap_or_default()
         );
         return Ok(RunBase {
             base_ref: Some(base_ref),
-            commit: tip,
+            commit,
             local_head: head,
             behind: 0,
             fetched,
@@ -2461,6 +2475,124 @@ pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyho
         lifted: true,
         note: join_note("", fetch_note),
     })
+}
+
+/// (core#2098) The trailer on the merge commit a revision run is minted on, followed by the default
+/// ref that was merged (`Wicked-Revision-Merge: origin/main`). The deliver gate keys on it
+/// (`deliver_lift::refuse_unresolved_revision`).
+pub(crate) const REVISION_MERGE_TRAILER: &str = "Wicked-Revision-Merge:";
+
+/// (core#2098) The base of a revision whose pull request's head lacks the remote default branch's
+/// tip: that tip merged into the head. "Revise this PR" is the remedy the run card offers for a PR
+/// that conflicts with main, and no commit on top of the PR's head alone can remove that conflict.
+/// Deliver pushes the run branch onto the PR's head as a fast-forward, so a run minted here brings
+/// main with it. The merge is decided in memory (`git merge-tree`, the deliver lift's helper) and
+/// written as one commit whose parents are the PR's head, then the default tip. Files that
+/// conflict carry git's conflict markers for the run to resolve, and the commit and the returned
+/// note name them. The clone's git identity authors it, as a person's `git merge` there would;
+/// with none configured, `wicked-core`. `Ok(None)`: nothing to merge (the head already carries
+/// the tip, or there is no default ref). `Err`: why the run starts from the PR's head alone.
+fn merge_default_into_revision(
+    repo_root: &str,
+    pr_branch: &str,
+    pr_tip: &str,
+) -> Result<Option<(String, String)>, String> {
+    fn run(repo_root: &str, args: &[&str]) -> Result<(bool, String, String), String> {
+        git(repo_root, args).map_err(|e| e.to_string())
+    }
+    let root = Path::new(repo_root);
+    let Some(default_ref) = crate::deliver_lift::resolve_remote_default(root) else {
+        return Ok(None);
+    };
+    let (ok, main_tip, _) = run(
+        repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{default_ref}^{{commit}}"),
+        ],
+    )?;
+    if !ok || main_tip.is_empty() {
+        return Err(format!("{default_ref} does not resolve"));
+    }
+    if run(
+        repo_root,
+        &["merge-base", "--is-ancestor", &main_tip, pr_tip],
+    )?
+    .0
+    {
+        return Ok(None);
+    }
+    let (tree, conflicts) = match crate::deliver_lift::merge_tree(root, &[], pr_tip, &main_tip)? {
+        Ok(tree) => (tree, Vec::new()),
+        Err(c) => {
+            let paths = c.paths();
+            (c.tree, paths)
+        }
+    };
+    if tree.is_empty() {
+        return Err("`git merge-tree` printed no tree".to_string());
+    }
+    let short = |id: &str| id[..id.len().min(10)].to_string();
+    let mut message = format!(
+        "Merge {default_ref} into {pr_branch}\n\nwicked-core merged {default_ref} ({}) into this \
+         pull request's head ({}) for a run that revises it (core#2098).",
+        short(&main_tip),
+        short(pr_tip)
+    );
+    if !conflicts.is_empty() {
+        message.push_str(
+            " These files conflicted and carry git's conflict markers (the first side is this \
+             pull request's, the second is the default branch's); the run resolves them:\n",
+        );
+        for p in &conflicts {
+            message.push_str(&format!("\n    {}", p.escape_debug()));
+        }
+    }
+    message.push_str(&format!("\n\n{REVISION_MERGE_TRAILER} {default_ref}\n"));
+    let commit_tree = [
+        "commit-tree",
+        "--no-gpg-sign",
+        tree.as_str(),
+        "-p",
+        pr_tip,
+        "-p",
+        main_tip.as_str(),
+        "-m",
+        message.as_str(),
+    ];
+    let (mut ok, mut commit, mut err) = run(repo_root, &commit_tree)?;
+    if !ok {
+        // No identity configured for the clone: the engine's own.
+        let mut with_identity = vec![
+            "-c",
+            "user.name=wicked-core",
+            "-c",
+            "user.email=wicked-core@localhost",
+        ];
+        with_identity.extend(commit_tree);
+        (ok, commit, err) = run(repo_root, &with_identity)?;
+    }
+    if !ok || commit.is_empty() {
+        return Err(format!("`git commit-tree` failed: {err}"));
+    }
+    let note = if conflicts.is_empty() {
+        format!(
+            "{default_ref} ({}) merged into the pull request's head cleanly (merge {})",
+            short(&main_tip),
+            short(&commit)
+        )
+    } else {
+        format!(
+            "{default_ref} ({}) merged into the pull request's head (merge {}); these files \
+             conflict and carry conflict markers for the run to resolve: {}",
+            short(&main_tip),
+            short(&commit),
+            conflicts.join(", ")
+        )
+    };
+    Ok(Some((commit, note)))
 }
 
 /// [`create_worktree`], also reporting HOW the base was chosen — `Some(RunBase)` for a freshly
