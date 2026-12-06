@@ -979,7 +979,8 @@ pub(crate) fn run(
     // Live-output coalescer: per-(run, ord) pending text + last-flush stamp, turning the raw
     // CliOutputDelta firehose into the throttled UnitOutputDelta stream (≤1 flush / 500ms / unit,
     // or 2KB, each capped at 2KB). Owned HERE — the single-writer thread — so workers only ever
-    // send raw chunks. Drained on ApplyStepResult (the tail must not be lost) and CancelRun.
+    // send raw chunks. Flushed by the loop's clock once a held buffer's window passes (core#2061),
+    // and drained on ApplyStepResult and CancelRun (the tail must not be lost on either).
     let mut output_throttle = crate::output_throttle::UnitOutputThrottle::new();
     // core#1653: one carry per attempt protects both streams before throttle cuts or elision.
     // A panicked worker leaves its bounded carry until CancelRun; a result drains the whole run.
@@ -1417,10 +1418,31 @@ pub(crate) fn run(
         // so a sustained producer can never hold the oldest command back.
         backlog.extend(rx.try_iter().take(BACKLOG_DRAIN));
         stats.set_backlog(backlog.len());
+        // (core#2061) Live output held inside its window is released by the clock, not only by the
+        // unit's next chunk: a seat that writes a line and then works quietly is seen within one
+        // window. The wait below ends no later than the next held buffer comes due. The redaction
+        // carry upstream (`RedactStream`) gets no clock on purpose: it holds a partial line only
+        // while releasing it could split a secret across two deltas, and a step's result or a
+        // cancel drains it.
+        let now = std::time::Instant::now();
+        for (run_id, ord, attempt, text) in output_throttle.flush_due(now) {
+            emit(
+                &mut subscribers,
+                CoreEvent::UnitOutputDelta {
+                    session: run_id,
+                    ord,
+                    attempt,
+                    text,
+                },
+            );
+        }
+        let idle_wait = output_throttle.next_due().map_or(WAL_IDLE_TICK, |due| {
+            due.saturating_duration_since(now).min(WAL_IDLE_TICK)
+        });
         let cmd = if let Some(cmd) = backlog.pop_front() {
             cmd
         } else {
-            match rx.recv_timeout(WAL_IDLE_TICK) {
+            match rx.recv_timeout(idle_wait) {
                 Ok(cmd) => cmd,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(interval) = wal_min_interval {
@@ -2999,8 +3021,18 @@ pub(crate) fn run(
             Command::CancelRun { run_id, reply } => {
                 // Teardown: tombstone the run and cancel its epoch (no-op for PTY).
                 shared_run_terminal(&run_id, &lifecycle_maps);
-                // core#1653: preserve the raw stream's tail even when throttled text is discarded.
-                for (ord, _, chunk) in finish_run_carries(&mut live_redact, &run_id) {
+                // core#1653: preserve the raw stream's tail. (core#2061) The throttled stream
+                // keeps it too: a cancelled run's last words reach the durable log, which keeps
+                // only that copy. Same scope and order as `ApplyStepResult`'s final flush, and the
+                // throttle entry still does not outlive the run.
+                for (ord, attempt, chunk) in finish_run_carries(&mut live_redact, &run_id) {
+                    let flushed = output_throttle.push(
+                        &run_id,
+                        ord,
+                        attempt,
+                        &chunk,
+                        std::time::Instant::now(),
+                    );
                     emit(
                         &mut subscribers,
                         CoreEvent::CliOutputDelta {
@@ -3009,10 +3041,29 @@ pub(crate) fn run(
                             chunk,
                         },
                     );
+                    for text in flushed {
+                        emit(
+                            &mut subscribers,
+                            CoreEvent::UnitOutputDelta {
+                                session: run_id.clone(),
+                                ord,
+                                attempt,
+                                text,
+                            },
+                        );
+                    }
                 }
-                // Discard any coalesced live-output tail: the operator is discarding the run, and
-                // the throttle entry must not outlive it.
-                let _ = output_throttle.drain_run(&run_id);
+                for (ord, attempt, text) in output_throttle.drain_run(&run_id) {
+                    emit(
+                        &mut subscribers,
+                        CoreEvent::UnitOutputDelta {
+                            session: run_id.clone(),
+                            ord,
+                            attempt,
+                            text,
+                        },
+                    );
+                }
                 // tombstone + sequence advance now happen inside cancel_run so all callers
                 // (campaign::cancel, campaign::fail_fast, human Reject, governance Deny) inherit
                 // the invalidation uniformly without a separate pre-call here.
