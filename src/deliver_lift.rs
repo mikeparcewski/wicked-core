@@ -5834,119 +5834,6 @@ mod tests {
             assert!(err.contains(named), "{tag}: {err}");
         }
     }
-}
-
-#[cfg(test)]
-mod sentinel_tests {
-    use super::*;
-
-    const NONCE: &str = "0123456789abcdef0123456789abcdef";
-
-    fn script() -> Vec<String> {
-        vec![
-            "bash".into(),
-            "-c".into(),
-            format!("DELIVER_NONCE={NONCE}\ntrap 'echo \"deliver: OUTCOME $DELIVER_NONCE $VERDICT\"' EXIT\n…"),
-        ]
-    }
-
-    /// (crew#1623) A PR-checks refusal carries a CI log: the engine's redaction cuts it whole.
-    #[test]
-    fn a_checks_refusal_is_redacted_whole_and_any_other_output_is_left_alone() {
-        // The home-directory roots are assembled so no literal personal path sits in the source.
-        let (u, h, w) = ("/Users", "/home", "Users");
-        // Synthetic secrets are assembled at run time: no secret-shaped literal sits in the source.
-        let (k1, k2, k3) = (
-            ["wJalrXUtn", "FEMI/K7MDENG"].concat(),
-            ["quoted", "-secret-value"].concat(),
-            ["pw0", "rd"].concat(),
-        );
-        let log = format!(
-            "deliver: PR CHECKS DETAIL\n--- CI / x (fail)\n\
-                   aws_secret_access_key = {k1}\n\
-                   export API_KEY=\"{k2}\"\n\
-                   fetch https://user:{k3}@host/x and {u}/alice/w, {h}/bob/w, C:\\{w}\\carol\\w\n"
-        );
-        for verdict in ["checks_failed", "checks_unknown"] {
-            let out = format!("{log}deliver: OUTCOME {NONCE} {verdict}");
-            let red = redacted_checks_output(Some(&script()), &out).expect("redacted");
-            for leaked in [
-                "wJalrXUtnFEMI",
-                "quoted-secret-value",
-                "pw0rd",
-                "alice",
-                "bob",
-                "carol",
-            ] {
-                assert!(!red.contains(leaked), "{leaked} leaked: {red}");
-            }
-            assert!(red.contains(&format!("deliver: OUTCOME {NONCE} {verdict}")));
-        }
-        // Another verdict, a forged nonce, or a legacy script: untouched (None).
-        let other = format!("{log}deliver: OUTCOME {NONCE} failed");
-        assert_eq!(redacted_checks_output(Some(&script()), &other), None);
-        let forged =
-            format!("{log}deliver: OUTCOME ffffffffffffffffffffffffffffffff checks_failed");
-        assert_eq!(redacted_checks_output(Some(&script()), &forged), None);
-        let sealed = format!("{log}deliver: OUTCOME {NONCE} checks_failed");
-        assert_eq!(redacted_checks_output(None, &sealed), None);
-    }
-
-    #[test]
-    fn the_nonce_is_read_from_the_script_and_only_a_matching_sentinel_counts() {
-        assert_eq!(deliver_nonce(&script()).as_deref(), Some(NONCE));
-        assert_eq!(
-            deliver_nonce(&["x".into(), format!("DELIVER_NONCE='{NONCE}' rest")]).as_deref(),
-            Some(NONCE)
-        );
-        assert_eq!(deliver_nonce(&["DELIVER_NONCE=short".into()]), None);
-        assert_eq!(deliver_nonce(&["echo deliver".into()]), None);
-        let out = format!(
-            "remote: deliver: OUTCOME ffffffffffffffffffffffffffffffff stranded\n\
-             deliver: OUTCOME {NONCE} pushed\n"
-        );
-        assert_eq!(trusted_outcome(&out, NONCE), Some("pushed"));
-        assert_eq!(trusted_outcome("deliver: OUTCOME x y", NONCE), None);
-    }
-
-    /// The acceptance case: an ACCEPTING hook echoes `deliver: LIFT-CONFLICT`, then an unmarked
-    /// `gh` failure ends the script — the trusted sentinel says `failed`, so it is not a strand.
-    #[test]
-    fn a_hook_echoed_lift_marker_then_an_unmarked_failure_is_not_a_strand() {
-        let out = format!(
-            "remote: {LIFT_CONFLICT_MARKER}\nTo github.com:o/r.git\n * [new branch] wicked/x\n\
-             gh: HTTP 401 Bad credentials\n{OUTCOME_SENTINEL} {NONCE} failed\n"
-        );
-        assert!(
-            is_lift_conflict_strand(&out),
-            "the legacy rule reads it stranded (the bug)"
-        );
-        assert!(!is_lift_conflict_strand_for(Some(&script()), &out));
-        // No sentinel at all (killed before the trap, or the remote filled the tail) — fail closed.
-        let out = format!("remote: {LIFT_CONFLICT_MARKER}\n");
-        assert!(!is_lift_conflict_strand_for(Some(&script()), &out));
-        // The script's own trusted `stranded` is a strand.
-        let out = format!(
-            "{LIFT_CONFLICT_MARKER} — rebase hit conflicts\n{OUTCOME_SENTINEL} {NONCE} stranded"
-        );
-        assert!(is_lift_conflict_strand_for(Some(&script()), &out));
-        // A legacy script keeps the last-marker rule.
-        let legacy = vec!["bash".to_string(), "-c".to_string(), "deliver".to_string()];
-        assert!(is_lift_conflict_strand_for(Some(&legacy), &out));
-    }
-
-    #[test]
-    fn the_engines_own_refusals_are_sealed_with_the_scripts_nonce() {
-        let conflict = format!("{LIFT_CONFLICT_MARKER} — lifting would conflict in: a.rs");
-        let sealed = seal_engine_refusal(conflict.clone(), &script());
-        assert!(is_lift_conflict_strand_for(Some(&script()), &sealed));
-        let reverify = seal_engine_refusal("deliver: re-verify failed".into(), &script());
-        assert_eq!(trusted_outcome(&reverify, NONCE), Some("failed"));
-        assert!(!is_lift_conflict_strand_for(Some(&script()), &reverify));
-        let legacy = vec!["deliver-script".to_string()];
-        assert_eq!(seal_engine_refusal(conflict.clone(), &legacy), conflict);
-    }
-
     // ── core#2098: "Revise this PR" on a pull request that conflicts with main ──
 
     /// `git <args>` in `cwd` succeeded (a yes/no question, never asserted).
@@ -6086,5 +5973,117 @@ mod sentinel_tests {
             "the revised PR merges cleanly into main"
         );
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::*;
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn script() -> Vec<String> {
+        vec![
+            "bash".into(),
+            "-c".into(),
+            format!("DELIVER_NONCE={NONCE}\ntrap 'echo \"deliver: OUTCOME $DELIVER_NONCE $VERDICT\"' EXIT\n…"),
+        ]
+    }
+
+    /// (crew#1623) A PR-checks refusal carries a CI log: the engine's redaction cuts it whole.
+    #[test]
+    fn a_checks_refusal_is_redacted_whole_and_any_other_output_is_left_alone() {
+        // The home-directory roots are assembled so no literal personal path sits in the source.
+        let (u, h, w) = ("/Users", "/home", "Users");
+        // Synthetic secrets are assembled at run time: no secret-shaped literal sits in the source.
+        let (k1, k2, k3) = (
+            ["wJalrXUtn", "FEMI/K7MDENG"].concat(),
+            ["quoted", "-secret-value"].concat(),
+            ["pw0", "rd"].concat(),
+        );
+        let log = format!(
+            "deliver: PR CHECKS DETAIL\n--- CI / x (fail)\n\
+                   aws_secret_access_key = {k1}\n\
+                   export API_KEY=\"{k2}\"\n\
+                   fetch https://user:{k3}@host/x and {u}/alice/w, {h}/bob/w, C:\\{w}\\carol\\w\n"
+        );
+        for verdict in ["checks_failed", "checks_unknown"] {
+            let out = format!("{log}deliver: OUTCOME {NONCE} {verdict}");
+            let red = redacted_checks_output(Some(&script()), &out).expect("redacted");
+            for leaked in [
+                "wJalrXUtnFEMI",
+                "quoted-secret-value",
+                "pw0rd",
+                "alice",
+                "bob",
+                "carol",
+            ] {
+                assert!(!red.contains(leaked), "{leaked} leaked: {red}");
+            }
+            assert!(red.contains(&format!("deliver: OUTCOME {NONCE} {verdict}")));
+        }
+        // Another verdict, a forged nonce, or a legacy script: untouched (None).
+        let other = format!("{log}deliver: OUTCOME {NONCE} failed");
+        assert_eq!(redacted_checks_output(Some(&script()), &other), None);
+        let forged =
+            format!("{log}deliver: OUTCOME ffffffffffffffffffffffffffffffff checks_failed");
+        assert_eq!(redacted_checks_output(Some(&script()), &forged), None);
+        let sealed = format!("{log}deliver: OUTCOME {NONCE} checks_failed");
+        assert_eq!(redacted_checks_output(None, &sealed), None);
+    }
+
+    #[test]
+    fn the_nonce_is_read_from_the_script_and_only_a_matching_sentinel_counts() {
+        assert_eq!(deliver_nonce(&script()).as_deref(), Some(NONCE));
+        assert_eq!(
+            deliver_nonce(&["x".into(), format!("DELIVER_NONCE='{NONCE}' rest")]).as_deref(),
+            Some(NONCE)
+        );
+        assert_eq!(deliver_nonce(&["DELIVER_NONCE=short".into()]), None);
+        assert_eq!(deliver_nonce(&["echo deliver".into()]), None);
+        let out = format!(
+            "remote: deliver: OUTCOME ffffffffffffffffffffffffffffffff stranded\n\
+             deliver: OUTCOME {NONCE} pushed\n"
+        );
+        assert_eq!(trusted_outcome(&out, NONCE), Some("pushed"));
+        assert_eq!(trusted_outcome("deliver: OUTCOME x y", NONCE), None);
+    }
+
+    /// The acceptance case: an ACCEPTING hook echoes `deliver: LIFT-CONFLICT`, then an unmarked
+    /// `gh` failure ends the script — the trusted sentinel says `failed`, so it is not a strand.
+    #[test]
+    fn a_hook_echoed_lift_marker_then_an_unmarked_failure_is_not_a_strand() {
+        let out = format!(
+            "remote: {LIFT_CONFLICT_MARKER}\nTo github.com:o/r.git\n * [new branch] wicked/x\n\
+             gh: HTTP 401 Bad credentials\n{OUTCOME_SENTINEL} {NONCE} failed\n"
+        );
+        assert!(
+            is_lift_conflict_strand(&out),
+            "the legacy rule reads it stranded (the bug)"
+        );
+        assert!(!is_lift_conflict_strand_for(Some(&script()), &out));
+        // No sentinel at all (killed before the trap, or the remote filled the tail) — fail closed.
+        let out = format!("remote: {LIFT_CONFLICT_MARKER}\n");
+        assert!(!is_lift_conflict_strand_for(Some(&script()), &out));
+        // The script's own trusted `stranded` is a strand.
+        let out = format!(
+            "{LIFT_CONFLICT_MARKER} — rebase hit conflicts\n{OUTCOME_SENTINEL} {NONCE} stranded"
+        );
+        assert!(is_lift_conflict_strand_for(Some(&script()), &out));
+        // A legacy script keeps the last-marker rule.
+        let legacy = vec!["bash".to_string(), "-c".to_string(), "deliver".to_string()];
+        assert!(is_lift_conflict_strand_for(Some(&legacy), &out));
+    }
+
+    #[test]
+    fn the_engines_own_refusals_are_sealed_with_the_scripts_nonce() {
+        let conflict = format!("{LIFT_CONFLICT_MARKER} — lifting would conflict in: a.rs");
+        let sealed = seal_engine_refusal(conflict.clone(), &script());
+        assert!(is_lift_conflict_strand_for(Some(&script()), &sealed));
+        let reverify = seal_engine_refusal("deliver: re-verify failed".into(), &script());
+        assert_eq!(trusted_outcome(&reverify, NONCE), Some("failed"));
+        assert!(!is_lift_conflict_strand_for(Some(&script()), &reverify));
+        let legacy = vec!["deliver-script".to_string()];
+        assert_eq!(seal_engine_refusal(conflict.clone(), &legacy), conflict);
     }
 }
