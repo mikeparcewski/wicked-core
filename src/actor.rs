@@ -41791,6 +41791,112 @@ mod live_output_stream_tests {
         assert_eq!(throttled, expected);
     }
 
+    /// core#2061: one released chunk inside the throttle's window, with no chunk after it and no
+    /// step result, used to wait with no bound (the actor's idle tick never flushed). The actor's
+    /// clock now releases it within about one window.
+    #[test]
+    fn held_output_is_released_by_the_clock_without_a_next_chunk_2061() {
+        let dir = std::env::temp_dir().join(format!("wicked-live-2061-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = crate::Core::spawn_with_engine(
+            dir.join("live.db").to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        let events = core.subscribe();
+        // A line ends its redaction carry at once, so each chunk reaches the throttle whole.
+        for chunk in ["first line\n", "held line\n"] {
+            core.tx
+                .send(Command::CliOutputDelta {
+                    run_id: "held-run".into(),
+                    ord: 1,
+                    attempt: 0,
+                    chunk: chunk.into(),
+                    process_gen: None,
+                    launch_seq: 0,
+                })
+                .expect("actor alive");
+        }
+        let start = std::time::Instant::now();
+        // Generous for a loaded runner; without the timed flush it never arrives at all.
+        let deadline = start + Duration::from_secs(20);
+        let mut texts: Vec<String> = Vec::new();
+        while !texts.iter().any(|t| t == "held line\n") {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_else(|| panic!("held text never released; got {texts:?}"));
+            match events.recv_timeout(remaining) {
+                Ok(CoreEvent::UnitOutputDelta {
+                    session,
+                    ord,
+                    attempt,
+                    text,
+                }) => {
+                    assert_eq!((session.as_str(), ord, attempt), ("held-run", 1, 0));
+                    texts.push(text);
+                }
+                Ok(_) => {}
+                Err(_) => panic!("held text never released; got {texts:?}"),
+            }
+        }
+        assert_eq!(
+            texts,
+            ["first line\n", "held line\n"],
+            "each once, in order"
+        );
+    }
+
+    /// core#2061: a cancelled run's held output, in the throttle and in the redaction carry,
+    /// reaches the throttled stream (the only copy the durable log keeps) instead of being dropped.
+    #[test]
+    fn a_cancelled_runs_held_tail_reaches_the_throttled_stream_2061() {
+        let dir = std::env::temp_dir().join(format!("wicked-cancel-2061-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = crate::Core::spawn_with_engine(
+            dir.join("live.db").to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        let events = core.subscribe();
+        // The second line is held by the throttle's window; the last text has no line break, so
+        // the redaction carry holds it.
+        for chunk in ["first line\n", "held line\n", "last words"] {
+            core.tx
+                .send(Command::CliOutputDelta {
+                    run_id: "cancel-run".into(),
+                    ord: 2,
+                    attempt: 1,
+                    chunk: chunk.into(),
+                    process_gen: None,
+                    launch_seq: 0,
+                })
+                .expect("actor alive");
+        }
+        let (reply, _answer) = std::sync::mpsc::channel();
+        core.tx
+            .send(Command::CancelRun {
+                run_id: "cancel-run".into(),
+                reply,
+            })
+            .expect("actor alive");
+        drop(core);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut joined = String::new();
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("actor did not shut down within the deadline");
+            match events.recv_timeout(remaining) {
+                Ok(CoreEvent::UnitOutputDelta { session, text, .. }) if session == "cancel-run" => {
+                    joined.push_str(&text);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert_eq!(joined, "first line\nheld line\nlast words");
+    }
+
     #[test]
     fn cli_output_chunks_surface_as_throttled_unit_output_deltas() {
         let dir = std::env::temp_dir().join(format!("wicked-live-output-{}", std::process::id()));
