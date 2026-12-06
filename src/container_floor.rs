@@ -1598,7 +1598,7 @@ pub(crate) fn build_image(
 ) -> Result<String, String> {
     let tag = tag.to_string();
     let context = std::env::temp_dir().join(format!(
-        "wicked-build-context-{}",
+        "wicked-empty-context-{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir(&context).map_err(|e| {
