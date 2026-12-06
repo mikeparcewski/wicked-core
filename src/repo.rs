@@ -2305,7 +2305,11 @@ pub(crate) fn local_run_base(repo_root: &str) -> anyhow::Result<String> {
     Ok(tip)
 }
 
-pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyhow::Result<RunBase> {
+pub(crate) fn resolve_run_base(
+    repo_root: &str,
+    explicit: Option<&str>,
+    run_id: &str,
+) -> anyhow::Result<RunBase> {
     let (ok, head, err) = git(repo_root, &["rev-parse", "HEAD"])?;
     if !ok || head.is_empty() {
         anyhow::bail!("{repo_root}: cannot resolve HEAD: {err}");
@@ -2380,7 +2384,7 @@ pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyho
             );
         }
         // (core#2098) …with the default branch merged in when the PR's head lacks it.
-        let (commit, merged) = match merge_default_into_revision(repo_root, name, &tip) {
+        let (commit, merged) = match merge_default_into_revision(repo_root, name, &tip, run_id) {
             Ok(Some((commit, note))) => (commit, Some(note)),
             Ok(None) => (tip, None),
             Err(why) => (
@@ -2482,6 +2486,11 @@ pub(crate) fn resolve_run_base(repo_root: &str, explicit: Option<&str>) -> anyho
 /// (`deliver_lift::refuse_unresolved_revision`).
 pub(crate) const REVISION_MERGE_TRAILER: &str = "Wicked-Revision-Merge:";
 
+/// (core#2098) The trailer naming the run a revision merge was minted for (`Wicked-Run: <run id>`).
+/// Only that run is held by the deliver gate: a later run that starts from the merge once the
+/// revised PR is in main is an ordinary run.
+pub(crate) const REVISION_RUN_TRAILER: &str = "Wicked-Run:";
+
 /// (core#2098) The base of a revision whose pull request's head lacks the remote default branch's
 /// tip: that tip merged into the head. "Revise this PR" is the remedy the run card offers for a PR
 /// that conflicts with main, and no commit on top of the PR's head alone can remove that conflict.
@@ -2499,6 +2508,7 @@ fn merge_default_into_revision(
     repo_root: &str,
     pr_branch: &str,
     pr_tip: &str,
+    run_id: &str,
 ) -> Result<Option<(String, String)>, String> {
     fn run(repo_root: &str, args: &[&str]) -> Result<(bool, String, String), String> {
         git(repo_root, args).map_err(|e| e.to_string())
@@ -2564,7 +2574,9 @@ fn merge_default_into_revision(
             message.push_str(&format!("\n    {}", p.escape_debug()));
         }
     }
-    message.push_str(&format!("\n\n{REVISION_MERGE_TRAILER} {default_ref}\n"));
+    message.push_str(&format!(
+        "\n\n{REVISION_MERGE_TRAILER} {default_ref}\n{REVISION_RUN_TRAILER} {run_id}\n"
+    ));
     let commit_tree = [
         "commit-tree",
         "--no-gpg-sign",
@@ -2698,7 +2710,7 @@ pub fn create_worktree_based(
     // core#431 (F-3R2-013): the base is the remote default branch's CURRENT tip when the clone
     // is behind it — the worker starts from the code that is actually on `main`, so the deliver
     // lift has nothing to move and cannot conflict on what landed while the run was queued.
-    let base = resolve_run_base(repo_root, base_ref)?;
+    let base = resolve_run_base(repo_root, base_ref, run_id)?;
     eprintln!(
         "wicked-core: run {run_id} worktree based on {} ({}){}{}",
         base.base_ref.as_deref().unwrap_or("HEAD"),

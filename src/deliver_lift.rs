@@ -1833,11 +1833,60 @@ pub(crate) fn lift_context(
 /// no default ref / a history the engine does not lift).
 pub(crate) const VERIFIED_BASE_ENV: &str = "WICKED_DELIVER_VERIFIED_BASE";
 
+/// (core#2098) The `path:line` of every leftover conflict marker `git diff --check` reports in
+/// `tree` against `from`. Git decides what a marker is, so a `conflict-marker-size` attribute
+/// (read from the run's worktree) is honoured at any width. Only lines `tree` adds count: a
+/// marker-like line `from` already holds is not one. `Err` when git fails outright.
+fn leftover_markers(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    from: &str,
+    tree: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
+    let mut cmd = Command::new("git");
+    cmd.hardened()
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--check",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-color",
+            from,
+            tree,
+        ])
+        .current_dir(wt);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not spawn `git diff --check`: {e}"))?;
+    // 0: nothing to report; 2 (or 1): whitespace errors or markers, listed on stdout.
+    if !matches!(out.status.code(), Some(0..=2)) {
+        return Err(format!(
+            "`git diff --check` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_suffix(": leftover conflict marker"))
+        // `path:line`; git also echoes the offending line, which never ends in a line number.
+        .filter(|at| {
+            at.rsplit_once(':')
+                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_string)
+        .collect())
+}
+
 /// (core#2098) The files in `tree` that still carry a conflict marker of the revision merge whose
-/// parents are `pr_head` and `merged_tip`: a line of 7 or more `<` (`conflict-marker-size` sets
-/// the width) labelled with `pr_head`'s id, or of `>` labelled with `merged_tip`'s. The whole tree
-/// is searched, so a conflicted file the run moved is found too; the ids keep a file that holds
-/// marker-like text of its own from matching. `Err` when `git grep` fails outright.
+/// parents are `pr_head` and `merged_tip`: a leftover marker `git diff --check` finds on a line
+/// that `tree` adds against BOTH parents (a line either side already held is that side's own
+/// text). The whole tree is compared, so a conflicted file the run moved is found too.
 fn files_with_revision_markers(
     wt: &Path,
     env: &[(&str, &Path)],
@@ -1845,39 +1894,21 @@ fn files_with_revision_markers(
     pr_head: &str,
     merged_tip: &str,
 ) -> Result<Vec<String>, String> {
-    // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
-    let mut cmd = Command::new("git");
-    cmd.hardened()
-        .args(["grep", "-l", "-z", "-E"])
-        .arg("-e")
-        .arg(format!("^<{{7,}} {pr_head}"))
-        .arg("-e")
-        .arg(format!("^>{{7,}} {merged_tip}"))
-        .arg(tree)
-        .current_dir(wt);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("could not spawn `git grep`: {e}"))?;
-    match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|f| !f.is_empty())
-            .map(|f| f.strip_prefix(&format!("{tree}:")).unwrap_or(f).to_string())
-            .collect()),
-        Some(1) => Ok(Vec::new()),
-        _ => Err(format!(
-            "`git grep` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-    }
+    let against_pr = leftover_markers(wt, env, pr_head, tree)?;
+    let against_main = leftover_markers(wt, env, merged_tip, tree)?;
+    let mut files: Vec<String> = against_pr
+        .intersection(&against_main)
+        .filter_map(|at| at.rsplit_once(':').map(|(path, _)| path.to_string()))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// (core#2098) The deliver gate for a revision run minted on the engine's merge of the default
 /// branch into the pull request's head: a two-parent base commit carrying
-/// [`crate::repo::REVISION_MERGE_TRAILER`] that the default branch does not already contain.
+/// [`crate::repo::REVISION_MERGE_TRAILER`] and [`crate::repo::REVISION_RUN_TRAILER`] naming THIS
+/// run, that the default branch does not already contain.
 /// Deliver pushes the run branch onto the PR head as a fast-forward, so the PR stops conflicting
 /// only if the run finished that merge. Refused, with nothing pushed, when:
 ///
@@ -1888,10 +1919,12 @@ fn files_with_revision_markers(
 /// 4. the default branch moved since the merge and the run's work would conflict with its new
 ///    tip (a strand: the PR would still conflict).
 ///
-/// Every other run passes untouched: no recorded base, a base without the trailer, or a commit
-/// that merely carries its text (a squash or a cherry-pick of a revision merge has one parent).
+/// Every other run passes untouched, whatever its fetch did: no recorded base, a base without the
+/// trailers, a merge minted for another run (a revised PR fast-forwarded into main), or a commit
+/// that merely carries their text (a squash or a cherry-pick of a revision merge).
 fn refuse_unresolved_revision(
     ctx: &LiftContext,
+    run_id: &str,
     now: &crate::worktree_guard::WorktreeSnapshot,
     report: &LiftReport,
 ) -> Result<(), LiftRefusal> {
@@ -1932,6 +1965,15 @@ fn refuse_unresolved_revision(
     else {
         return Ok(());
     };
+    // Only the run the merge was minted for. Once the revised PR is in main, a later run can start
+    // from the very same commit; it is an ordinary run, whatever its fetch did.
+    let minted_for_this_run = message
+        .lines()
+        .filter_map(|l| l.strip_prefix(crate::repo::REVISION_RUN_TRAILER))
+        .any(|r| r.trim() == run_id);
+    if !minted_for_this_run {
+        return Ok(());
+    }
     let parents = git_string(wt, &["rev-list", "--parents", "-n", "1", base], &env)
         .map_err(|e| unreadable("the base's parents", &e))?;
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
@@ -2218,7 +2260,7 @@ pub(crate) fn lift_and_reverify(
     refuse_seat_credentials(ctx, &now, &delivery_secrets(ctx.gateway_dir.as_deref()))?;
     // (core#2098) A revision minted on the engine's merge of the default branch ships only when the
     // pull request it pushes onto will no longer conflict with that branch.
-    refuse_unresolved_revision(ctx, &now, &report)?;
+    refuse_unresolved_revision(ctx, run_id, &now, &report)?;
     let verified_base = match report.outcome {
         LiftOutcome::Unchanged | LiftOutcome::Lifted => report.base_after.clone(),
         _ => None,
@@ -6202,7 +6244,12 @@ mod tests {
         // …and when the run moved the conflicted file, markers and all.
         std::fs::rename(wt.join("src/math.js"), wt.join("src/sum.js")).unwrap();
         let moved = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
-        match refuse_unresolved_revision(&ctx, &moved, &lift_onto_remote_default(&wt, &clone)) {
+        match refuse_unresolved_revision(
+            &ctx,
+            "rev2098",
+            &moved,
+            &lift_onto_remote_default(&wt, &clone),
+        ) {
             Err(e) => assert!(e.contains("conflict markers: src/sum.js"), "{}", e.text),
             Ok(()) => panic!("a moved file that still carries conflict markers was cleared"),
         }
@@ -6219,7 +6266,7 @@ mod tests {
         let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
         let report = lift_onto_remote_default(&wt, &clone);
         assert!(
-            refuse_unresolved_revision(&ctx, &now, &report).is_ok(),
+            refuse_unresolved_revision(&ctx, "rev2098", &now, &report).is_ok(),
             "a resolved revision is cleared"
         );
         run_git(
@@ -6248,7 +6295,7 @@ mod tests {
         });
         let report = lift_onto_remote_default(&wt, &clone);
         assert_eq!(report.outcome, LiftOutcome::Skipped, "{report:?}");
-        if let Err(e) = refuse_unresolved_revision(&ctx, &now, &report) {
+        if let Err(e) = refuse_unresolved_revision(&ctx, "rev2098", &now, &report) {
             panic!("main moved cleanly, yet: {}", e.text);
         }
         // Main moves again and conflicts with the resolution: deliver refuses rather than push a
@@ -6261,7 +6308,7 @@ mod tests {
             .unwrap();
         });
         let report = lift_onto_remote_default(&wt, &clone);
-        match refuse_unresolved_revision(&ctx, &now, &report) {
+        match refuse_unresolved_revision(&ctx, "rev2098", &now, &report) {
             Err(e) => assert!(
                 e.contains(LIFT_CONFLICT_MARKER)
                     && e.contains("moved to")
@@ -6317,12 +6364,12 @@ mod tests {
             base_commit: Some(r.commit.clone()),
             ..ctx_for(&clone, &wt, None)
         };
-        assert!(refuse_unresolved_revision(&ctx, &now, &report).is_ok());
+        assert!(refuse_unresolved_revision(&ctx, "rev2098c", &now, &report).is_ok());
         let plain = LiftContext {
             base_commit: Some(pr_head),
             ..ctx_for(&clone, &wt, None)
         };
-        assert!(refuse_unresolved_revision(&plain, &now, &report).is_ok());
+        assert!(refuse_unresolved_revision(&plain, "rev2098c", &now, &report).is_ok());
         // A one-parent commit that merely carries the trailer's text (a squash of a revised PR on
         // main, a cherry-pick) is not a revision merge.
         let message = format!(
@@ -6344,7 +6391,7 @@ mod tests {
             base_commit: Some(squash),
             ..ctx_for(&clone, &wt, None)
         };
-        assert!(refuse_unresolved_revision(&squashed, &now, &report).is_ok());
+        assert!(refuse_unresolved_revision(&squashed, "rev2098c", &now, &report).is_ok());
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 
