@@ -593,6 +593,32 @@ jobs:
           if grep -q ':id-' images.txt; then echo "a local id pin was made" >&2; exit 1; fi
           grep -q 'node@sha256:' build.log
 
+      - name: The checks floor's runtime probe answers on nerdctl (core#2092)
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/floor-crate"
+          # Made by root, as the engine below runs as root (git refuses a repo another user owns).
+          sudo sh -euc '
+            mkdir -p "$1/src"
+            printf "%s\n" "[package]" "name = \"floor_probe\"" "version = \"0.1.0\"" "edition = \"2021\"" > "$1/Cargo.toml"
+            printf "%s\n" "pub fn two() -> u32 { 2 }" "#[test] fn two_is_two() { assert_eq!(two(), 2); }" > "$1/src/lib.rs"
+            git -C "$1" init -q -b main
+            git -C "$1" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m base
+            git -C "$1" add -A
+            git -C "$1" -c user.name=ci -c user.email=ci@example.invalid commit -q -m crate' sh "$repo"
+          base="$(sudo git -C "$repo" rev-parse HEAD~1)"
+          rc=0
+          sudo env PATH="$PATH" HOME="$RUNNER_TEMP/home" WICKED_HOME="$RUNNER_TEMP/home/.wicked" \
+            WICKED_CONTAINER_RUNTIME=/usr/local/bin/nerdctl WICKED_FLOOR_RUNNER=container \
+            target/debug/wicked-core floor run --repo "$repo" --base "$base" > floor.json 2> floor.err || rc=$?
+          cat floor.err floor.json
+          echo "checks floor on nerdctl: exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          # 2 is a usage or git error: the floor never reached the runtime.
+          [ "$rc" != 2 ]
+          if grep -qE "version.*(failed|did not answer)|the container runtime's server is" floor.err floor.json; then
+            echo "the checks floor's runtime probe failed on nerdctl" >&2; exit 1
+          fi
+
       - name: buildkitd log
         if: failure()
         run: sudo tail -n 80 /tmp/buildkitd.log

@@ -2808,3 +2808,32 @@ fn the_seat_precheck_and_a_packages_own_ignore_1970() {
         let _ = std::fs::remove_dir_all(r);
     }
 }
+
+/// core#2092: nerdctl's `version` has no server os, arch or version (its dockercompat
+/// `ServerVersion` holds components only), so the docker template is an error there and the
+/// container floor never started on nerdctl. The stub answers as nerdctl does.
+#[cfg(unix)]
+#[test]
+fn the_floor_reads_a_nerdctl_servers_platform_2092() {
+    let dir = std::env::temp_dir().join(format!("floor-nerdctl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = dir.join("nerdctl");
+    crate::test_env::install_stub(
+        &cli,
+        "#!/bin/sh\n[ \"$1\" = --namespace ] && shift 2\n\
+         case \"$*\" in\n\
+           *Server.Os*|*Server.Arch*|*Server.Version*) echo 'template: can'\\''t evaluate field \
+         Os in type *dockercompat.ServerVersion' >&2; exit 1 ;;\n\
+           *Client.Os*) echo 'linux/amd64 [{\"Name\":\"containerd\",\"Version\":\"v2.2.1\"}]' ;;\n\
+           *) exit 1 ;;\n\
+         esac\n",
+    );
+    let server = server_version(&Runtime::answering(cli));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        server
+            .as_deref()
+            .is_ok_and(|s| s.starts_with("linux/amd64")),
+        "{server:?}"
+    );
+}
