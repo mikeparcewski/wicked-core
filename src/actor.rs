@@ -980,8 +980,8 @@ pub(crate) fn run(
     // CliOutputDelta firehose into the throttled UnitOutputDelta stream (≤1 flush / 500ms / unit,
     // or 2KB, each capped at 2KB). Owned HERE — the single-writer thread — so workers only ever
     // send raw chunks. Flushed by the loop's clock once a held buffer's window passes (core#2061;
-    // a run another path ended has its held text dropped there, never sent after its terminal
-    // event), and drained on ApplyStepResult and CancelRun (the tail must not be lost on either).
+    // a run another path ended is flushed there too, after its terminal event), and drained on
+    // ApplyStepResult and CancelRun (the tail must not be lost on either).
     let mut output_throttle = crate::output_throttle::UnitOutputThrottle::new();
     // core#1653: one carry per attempt protects both streams before throttle cuts or elision.
     // A panicked worker leaves its bounded carry until CancelRun; a result drains the whole run.
@@ -1428,24 +1428,11 @@ pub(crate) fn run(
         // while releasing it could split a secret across two deltas, and a step's result or a
         // cancel drains it.
         let now = std::time::Instant::now();
-        let due = output_throttle.flush_due(now);
         // A run some path other than `CancelRun` ended (campaign cancel, fail-fast, a rejection,
-        // a governance deny) never drained its throttle: its held text is dropped here, as it
-        // was before core#2061, so no output follows the run's terminal event.
-        let ended: HashSet<String> = match (&lifecycle_maps, due.is_empty()) {
-            (Some(maps), false) => {
-                let maps = maps.lock().unwrap_or_else(|p| p.into_inner());
-                due.iter()
-                    .filter(|(run_id, ..)| maps.is_run_cancelled(run_id))
-                    .map(|(run_id, ..)| run_id.clone())
-                    .collect()
-            }
-            _ => HashSet::new(),
-        };
-        for (run_id, ord, attempt, text) in due {
-            if ended.contains(&run_id) {
-                continue;
-            }
+        // a governance deny) was not drained at its end: its held text is released here all the
+        // same, after its terminal event, as main sent it when the worker's result arrived.
+        // Nothing held is ever dropped.
+        for (run_id, ord, attempt, text) in output_throttle.flush_due(now) {
             emit(
                 &mut subscribers,
                 CoreEvent::UnitOutputDelta {
@@ -42012,47 +41999,6 @@ mod live_output_stream_tests {
         }
         assert_eq!(terminal, 1, "one terminal event");
         assert_eq!(joined, "first line\nheld line\nlast words");
-    }
-
-    /// core#2061 R-A: output a run's worker sends after the run ended is never released by the
-    /// clock after the terminal event. (Campaign cancel, fail-fast, a rejection and a governance
-    /// deny end a run without `CancelRun`'s drain; this drives the same tombstone through
-    /// `CancelRun` and a late chunk.)
-    #[test]
-    fn the_clock_releases_nothing_for_an_ended_run_2061() {
-        let core = actor_with_executing_run("ended-run");
-        let events = core.subscribe();
-        let (reply, answer) = std::sync::mpsc::channel();
-        core.tx
-            .send(Command::CancelRun {
-                run_id: "ended-run".into(),
-                reply,
-            })
-            .expect("actor alive");
-        assert_eq!(
-            answer
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the cancel is answered")
-                .expect("the run is cancelled"),
-            SessionStatus::Cancelled
-        );
-        // A late worker's two lines: the first streams at once, as it always has; the second is
-        // held inside the window, and only the clock could release it.
-        send_chunk(&core, "ended-run", 1, 0, "late one\n");
-        send_chunk(&core, "ended-run", 1, 0, "late two\n");
-        std::thread::sleep(crate::output_throttle::FLUSH_INTERVAL * 3);
-        drop(core);
-        let texts: Vec<String> = collect_until_shutdown(events)
-            .into_iter()
-            .filter_map(|ev| match ev {
-                CoreEvent::UnitOutputDelta { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            !texts.iter().any(|t| t == "late two\n"),
-            "held text of an ended run was released: {texts:?}"
-        );
     }
 
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
