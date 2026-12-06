@@ -1742,7 +1742,7 @@ fn lex_shell_tokens(command: &str, split_operators: bool, heredoc: &[usize]) -> 
 /// quote in a comment would otherwise swallow the next line); each of those three again with
 /// `$'…'` read as an ANSI-C string, whose `\'` does not close it; and each of the six with its
 /// plain words decoded as the shell hands them on (`gi't'` is `git`, `-ex\ec` is `-exec`,
-/// `$'-delete'` is `-delete`). Then the command inside every `$(…)` and backtick substitution
+/// `$'-exec'` is `-exec`). Then the command inside every `$(…)` and backtick substitution
 /// ([`substitution_bodies`]: the lexer keeps `"${X:-$(touch f)}"` inside one word) is read the same
 /// way, each distinct body once. The bodies share one [`MAX_SHELL_SCAN_BYTES`] budget and nest at
 /// most [`MAX_SHELL_SCAN_DEPTH`] deep; past either this scan stops, as the other literal scans do
@@ -1822,7 +1822,7 @@ fn shell_token_readings_at(
 }
 
 /// (core#1875) `word` as the shell hands it on when its quotes and backslashes only spell plain
-/// text: `gi't'` is `git`, `-ex\ec` is `-exec`, `'-I'` is `-I`, `$'-delete'` is `-delete`. `None`
+/// text: `gi't'` is `git`, `-ex\ec` is `-exec`, `'-I'` is `-I`, `$'-exec'` is `-exec`. `None`
 /// when nothing is quoted or escaped, or when the text holds anything a scan reads by its
 /// spelling: an expansion, a glob or brace, whitespace, an operator, a quote or backslash of its
 /// own, `#`, `~` or `!`. An ANSI-C escape other than `\'`, `\"` and `\\` (`\x74`) is not decoded.
@@ -11735,7 +11735,10 @@ mod tests {
             (true, format!("echo \"$\\\n(touch {r}/v)\"")),
             // ANSI-C words decode; arithmetic is no command, a substitution inside it is.
             (true, format!("$'touch' {r}/v")),
-            (true, format!("find {r} $'-delete'")),
+            (
+                true,
+                format!("find {r} -name x $'-exec' git -C {r} branch x \\;"),
+            ),
             (true, format!("echo \"$((1 + $(touch {r}/v | wc -c)))\"")),
         ];
         let mut failures: Vec<String> = Vec::new();
