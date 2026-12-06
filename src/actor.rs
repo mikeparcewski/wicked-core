@@ -42001,6 +42001,57 @@ mod live_output_stream_tests {
         assert_eq!(joined, "first line\nheld line\nlast words");
     }
 
+    /// core#2101: when the last `Core` handle drops, a line held inside the throttle's window, and
+    /// text with no line break held by the redaction carry, reach the run's durable log, the only
+    /// copy kept, each once and in order. Replayed from the log after the actor has stopped.
+    #[test]
+    fn shutdown_keeps_held_output_in_the_durable_log_2101() {
+        use wicked_apps_core::open_store;
+        let run_id = "shutdown-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        } // Release the seed writer before starting the actor.
+        let core = crate::Core::spawn_with_engine(
+            db.to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        let events = core.subscribe();
+        for chunk in ["first line\n", "held line\n", "last words"] {
+            send_chunk(&core, run_id, 2, 1, chunk);
+        }
+        drop(core);
+        // The actor has stopped once its event channel closes.
+        collect_until_shutdown(events);
+        assert!(crate::event_log::flush(), "the log writer drained");
+        let logged =
+            crate::event_log::read_run(&crate::event_log::log_root(db.to_str().unwrap()), run_id)
+                .expect("the run's log reads");
+        let texts: Vec<String> = logged
+            .iter()
+            .filter(|e| e["type"] == "unitOutputDelta")
+            .map(|e| {
+                assert_eq!(
+                    (e["ord"].as_u64(), e["attempt"].as_u64()),
+                    (Some(2), Some(1))
+                );
+                e["text"].as_str().unwrap_or_default().to_string()
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            texts.concat(),
+            "first line\nheld line\nlast words",
+            "{texts:?}"
+        );
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
