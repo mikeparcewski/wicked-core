@@ -819,6 +819,52 @@ fn finish_run_carries(
         .collect()
 }
 
+/// (core#1653, core#2061, core#2101) Emit everything `run_id` holds: each redaction carry finished
+/// and pushed through the throttle (its raw tail as `CliOutputDelta`, any flush as
+/// `UnitOutputDelta`), then the throttle's held text, each labelled with the attempt its chunks
+/// arrived under, in `(ord, attempt)` order. Nothing of the run is left in either buffer. The one
+/// drain for a step's result, a cancel and the engine's shutdown.
+fn drain_run_output(
+    run_id: &str,
+    live_redact: &mut HashMap<(String, u32, u32), crate::tool_activity::RedactStream>,
+    output_throttle: &mut crate::output_throttle::UnitOutputThrottle,
+    subscribers: &mut crate::event_log::EventSink,
+) {
+    for (ord, attempt, chunk) in finish_run_carries(live_redact, run_id) {
+        let flushed = output_throttle.push(run_id, ord, attempt, &chunk, std::time::Instant::now());
+        emit(
+            subscribers,
+            CoreEvent::CliOutputDelta {
+                session: run_id.to_string(),
+                ord,
+                chunk,
+            },
+        );
+        for text in flushed {
+            emit(
+                subscribers,
+                CoreEvent::UnitOutputDelta {
+                    session: run_id.to_string(),
+                    ord,
+                    attempt,
+                    text,
+                },
+            );
+        }
+    }
+    for (ord, attempt, text) in output_throttle.drain_run(run_id) {
+        emit(
+            subscribers,
+            CoreEvent::UnitOutputDelta {
+                session: run_id.to_string(),
+                ord,
+                attempt,
+                text,
+            },
+        );
+    }
+}
+
 /// Run the actor loop until `Command::Shutdown` arrives (sent automatically when the last
 /// [`crate::Core`] handle drops — see `ShutdownGuard`). NOTE: channel-close alone can never stop this
 /// loop, because the actor itself holds `self_tx` (a live sender) so workers can post results back;
@@ -2771,51 +2817,15 @@ pub(crate) fn run(
                 ack,
             } => {
                 let run_id = output.run_id.clone();
-                // core#1653: finish every carry in the same scope and order as the throttle.
-                for (ord, attempt, chunk) in finish_run_carries(&mut live_redact, &run_id) {
-                    let flushed = output_throttle.push(
-                        &run_id,
-                        ord,
-                        attempt,
-                        &chunk,
-                        std::time::Instant::now(),
-                    );
-                    emit(
-                        &mut subscribers,
-                        CoreEvent::CliOutputDelta {
-                            session: run_id.clone(),
-                            ord,
-                            chunk,
-                        },
-                    );
-                    for text in flushed {
-                        emit(
-                            &mut subscribers,
-                            CoreEvent::UnitOutputDelta {
-                                session: run_id.clone(),
-                                ord,
-                                attempt,
-                                text,
-                            },
-                        );
-                    }
-                }
-                // FINAL FLUSH: this worker's stream is over — emit any coalesced tail still
-                // pending in the throttle BEFORE the result folds, so the live stream never ends
-                // mid-window (and the run's throttle state cannot leak). Each tail carries the
-                // attempt its chunks arrived under (the throttle keys by attempt), so a superseded
-                // attempt's tail is never relabeled as the finishing worker's.
-                for (ord, attempt, text) in output_throttle.drain_run(&run_id) {
-                    emit(
-                        &mut subscribers,
-                        CoreEvent::UnitOutputDelta {
-                            session: run_id.clone(),
-                            ord,
-                            attempt,
-                            text,
-                        },
-                    );
-                }
+                // FINAL FLUSH: this worker's stream is over — emit every held carry and coalesced
+                // tail BEFORE the result folds, so the live stream never ends mid-window (and the
+                // run's throttle state cannot leak).
+                drain_run_output(
+                    &run_id,
+                    &mut live_redact,
+                    &mut output_throttle,
+                    &mut subscribers,
+                );
                 // (core#2053) A worker superseded by a reassign is gone once its result arrives (a
                 // worker posts it only after its run returned). Said here, before any hand-off or
                 // guard can drop the result; a result back from the actor's own fold hand-off
@@ -3034,47 +3044,13 @@ pub(crate) fn run(
                 shared_run_terminal(&run_id, &lifecycle_maps);
                 // core#1653: preserve the raw stream's tail. (core#2061) The throttled stream
                 // keeps it too: a cancelled run's last words reach the durable log, which keeps
-                // only that copy. Same scope and order as `ApplyStepResult`'s final flush, and the
-                // throttle entry still does not outlive the run.
-                for (ord, attempt, chunk) in finish_run_carries(&mut live_redact, &run_id) {
-                    let flushed = output_throttle.push(
-                        &run_id,
-                        ord,
-                        attempt,
-                        &chunk,
-                        std::time::Instant::now(),
-                    );
-                    emit(
-                        &mut subscribers,
-                        CoreEvent::CliOutputDelta {
-                            session: run_id.clone(),
-                            ord,
-                            chunk,
-                        },
-                    );
-                    for text in flushed {
-                        emit(
-                            &mut subscribers,
-                            CoreEvent::UnitOutputDelta {
-                                session: run_id.clone(),
-                                ord,
-                                attempt,
-                                text,
-                            },
-                        );
-                    }
-                }
-                for (ord, attempt, text) in output_throttle.drain_run(&run_id) {
-                    emit(
-                        &mut subscribers,
-                        CoreEvent::UnitOutputDelta {
-                            session: run_id.clone(),
-                            ord,
-                            attempt,
-                            text,
-                        },
-                    );
-                }
+                // only that copy, and the throttle entry does not outlive the run.
+                drain_run_output(
+                    &run_id,
+                    &mut live_redact,
+                    &mut output_throttle,
+                    &mut subscribers,
+                );
                 // tombstone + sequence advance now happen inside cancel_run so all callers
                 // (campaign::cancel, campaign::fail_fast, human Reject, governance Deny) inherit
                 // the invalidation uniformly without a separate pre-call here.
@@ -5435,6 +5411,16 @@ pub(crate) fn run(
                 );
             }
             Command::Shutdown => {
+                // (core#2101) Every run's held output reaches the durable log before its run is
+                // tombstoned: the last words of a run in flight are not lost with the engine.
+                for run_id in output_throttle.held_runs(live_redact.keys().map(|(r, ..)| r)) {
+                    drain_run_output(
+                        &run_id,
+                        &mut live_redact,
+                        &mut output_throttle,
+                        &mut subscribers,
+                    );
+                }
                 // (core#1390) From here every read goes to the actor and fails "stopped", exactly
                 // as a read queued behind this command did — it waits for the channel to close.
                 stats.mark_stopped();
@@ -42029,10 +42015,15 @@ mod live_output_stream_tests {
         drop(core);
         // The actor has stopped once its event channel closes.
         collect_until_shutdown(events);
-        assert!(crate::event_log::flush(), "the log writer drained");
-        let logged =
-            crate::event_log::read_run(&crate::event_log::log_root(db.to_str().unwrap()), run_id)
-                .expect("the run's log reads");
+        // Replayed as a reader does (`Core::run_events`, the evidence bundles' read), from a
+        // fresh engine on the same store.
+        let reader = crate::Core::spawn_with_engine(
+            db.to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        let logged = reader.run_events(run_id).expect("the run's log reads");
+        drop(reader);
         let texts: Vec<String> = logged
             .iter()
             .filter(|e| e["type"] == "unitOutputDelta")

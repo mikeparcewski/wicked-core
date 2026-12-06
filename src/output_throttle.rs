@@ -140,6 +140,24 @@ impl UnitOutputThrottle {
             .min()
     }
 
+    /// (core#2101) Every run that holds text here or in `carried` (the runs with a redaction
+    /// carry), sorted, each once: what the engine's shutdown drains.
+    pub(crate) fn held_runs<'a>(
+        &'a self,
+        carried: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .units
+            .keys()
+            .map(|(run, ..)| run)
+            .chain(carried)
+            .cloned()
+            .collect();
+        runs.sort();
+        runs.dedup();
+        runs
+    }
+
     /// Final drain for `run_id`: return every non-empty pending buffer as
     /// `(ord, attempt, text)` — each pending buffer as its [`pieces`], sorted `(ord, attempt)`-ascending, each labeled with the
     /// attempt its chunks arrived under — and drop ALL of the run's throttle state. Called by
