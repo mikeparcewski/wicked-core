@@ -1383,8 +1383,9 @@ pub enum CheckoutIndex {
     /// wicked-core#1681: estate's base provenance stands only with a clean, unchanged HEAD proof.
     Indexed,
     /// Nothing written: these runs on the repo hold the graph at their base: planning, distributing
-    /// or executing, or parked at a gate with a plan that changes code or a domain mapping not ended
-    /// (scoring, the floor's affected set, a mapping's pages; core#2093).
+    /// or executing (scoring, the floor's affected set), a domain mapping parked at a gate (its
+    /// pages), or a run parked at a gate whose plan changes code at a base that is not the checkout's
+    /// HEAD (its later scores; core#2093).
     /// Read under the lock, after the launch path persisted its Planning stub, so a launch whose
     /// D8 took the lock first is always seen (codex r1 on wicked-core#1230).
     Held(Vec<String>),

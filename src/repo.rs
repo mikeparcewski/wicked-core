@@ -697,8 +697,8 @@ pub fn index_repo_checkout(
 
 /// The runs on `repo_ref` that hold its graph at their base. A planning, distributing or executing
 /// run scores against it and reads its floor's affected set from it. A run parked at a gate
-/// (`AwaitingHuman`) holds it when it changes code ([`parked_run_holds_graph`]). Terminal runs do
-/// not hold it.
+/// (`AwaitingHuman`) holds it only when a re-index of the checkout would move the graph off its
+/// base ([`parked_run_holds_graph`]). Terminal runs do not hold it.
 pub(crate) fn active_runs_on_repo(
     store: &dyn GraphRead,
     repo_ref: &str,
@@ -706,10 +706,12 @@ pub(crate) fn active_runs_on_repo(
     use crate::domain::SessionStatus as S;
     // Runs on every registration sharing this graph hold it too, including legacy aliases.
     let repos = list_repos(store)?;
-    let key = repos
-        .iter()
-        .find(|r| r.id == repo_ref)
-        .map(|r| &r.graph_key);
+    let entry = repos.iter().find(|r| r.id == repo_ref);
+    let key = entry.map(|r| &r.graph_key);
+    // What a re-index of the checkout reads. None when it has no readable HEAD.
+    let head = entry
+        .and_then(|r| git(&r.root_path, &["rev-parse", "--verify", "HEAD^{commit}"]).ok())
+        .and_then(|(ok, head, _)| (ok && !head.is_empty()).then_some(head));
     let mut aliases: std::collections::HashSet<String> = repos
         .iter()
         .filter(|r| key.is_some_and(|key| r.graph_key == *key))
@@ -721,7 +723,7 @@ pub(crate) fn active_runs_on_repo(
         .filter(|s| s.repo_ref.as_deref().is_some_and(|r| aliases.contains(r)))
         .filter(|s| match s.status {
             S::Planning | S::Distributing | S::Executing => true,
-            S::AwaitingHuman => parked_run_holds_graph(s),
+            S::AwaitingHuman => parked_run_holds_graph(s, head.as_deref()),
             S::Completed | S::Cancelled | S::Failed => false,
         })
         .map(|s| s.id)
@@ -730,28 +732,33 @@ pub(crate) fn active_runs_on_repo(
     Ok(ids)
 }
 
-/// Whether a run parked at a gate holds its repo graph at its base. A run whose plan (accepted or
-/// held for approval) has a creator step is scored again while parked and after it (the settled
-/// diff's re-score, a PA `PLAN+` intent score, QE acceptance, the floor's affected set). Its base
-/// is not always the checkout's HEAD (a "Revise this PR" run starts at the PR head), so a watcher
-/// re-index there would fail every later score of it closed at 100 (core#2093). A
-/// `domain-extraction` run's pages read the graph with no base check (#1230). A run with no plan
-/// state is held too. A read-only run parked at its answer (an analysis chat) changes nothing that
-/// is scored, so the checkout's edits reach the graph while it waits.
-fn parked_run_holds_graph(s: &crate::domain::AgentSession) -> bool {
+/// Whether a run parked at a gate holds its repo graph at its base. A `domain-extraction` run's
+/// pages read the graph with no base check (#1230), so it holds while it waits. Any other parked run
+/// holds only in the core#2093 case: its plan (accepted or held for approval) has a creator step,
+/// so it is scored again while parked or after it (the settled diff's re-score, a PA `PLAN+` intent
+/// score), AND its recorded base is not the checkout's HEAD (a "Revise this PR" run starts at the PR
+/// head). A watcher re-index there would move the graph to the checkout and fail every later score
+/// of that run closed at 100. A run at the checkout's HEAD, a run with no plan state and a read-only
+/// run (an analysis chat) hold nothing: the checkout's edits reach the graph while they wait. A
+/// checkout with no readable HEAD cannot be shown to be at the run's base, so that run holds.
+fn parked_run_holds_graph(s: &crate::domain::AgentSession, checkout_head: Option<&str>) -> bool {
     let Some(tp) = s.team_plan.as_ref() else {
-        return true;
+        return false;
     };
     if tp.preset.as_deref() == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID) {
         return true;
     }
-    let mut plans = tp
+    let changes_code = tp
         .accepted
         .iter()
         .map(|a| &a.steps)
         .chain(tp.pending.iter().map(|p| &p.steps))
-        .peekable();
-    plans.peek().is_none() || plans.any(|p| p.has_creator())
+        .any(|p| p.has_creator());
+    let off_the_checkout = s
+        .base_commit
+        .as_deref()
+        .is_some_and(|base| !checkout_head.is_some_and(|head| head.eq_ignore_ascii_case(base)));
+    changes_code && off_the_checkout
 }
 
 /// ONE registered repo's requirements graph, read from that repo's OWN estate store — the source of

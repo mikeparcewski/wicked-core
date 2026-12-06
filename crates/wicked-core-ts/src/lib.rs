@@ -3223,7 +3223,7 @@ impl Core {
     /// (crew's repo watcher, wicked-core#1230). The same command onboarding's index step runs. Resolves
     /// to a JSON string `{ "outcome": "indexed" | "no-graph" | "held", "heldBy": string[], "ms": number }`:
     /// `no-graph` = onboarding never built one; `held` = runs on the repo hold the graph (planning,
-    /// distributing, executing, or parked with a plan that changes code or a domain mapping, core#2093; `heldBy`, read under the lock), nothing written. An unknown `repo_ref`, or an indexer
+    /// distributing, executing, a parked domain mapping, or a parked run whose plan changes code at a base that is not the checkout's HEAD, core#2093; `heldBy`, read under the lock), nothing written. An unknown `repo_ref`, or an indexer
     /// that fails or exceeds its bound, REJECTS with the reason. The graph it leaves is no run's base.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn index_repo_graph(&self, repo_ref: String) -> AsyncTask<CoreTask> {
