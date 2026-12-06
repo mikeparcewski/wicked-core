@@ -1934,6 +1934,8 @@ fn substitution_bodies(command: &str, heredoc: &[usize], ansi: bool) -> Vec<Stri
                 in_ansi = c != b'\'';
             }
         } else if c == b'\\' {
+            // A line continuation is removed before words split: it keeps the word start.
+            word_start = at_word_start && b.get(i + 1) == Some(&b'\n');
             i += 1;
         } else if c == b'$' {
             let next = skip_continuations(b, i + 1);
@@ -2026,6 +2028,8 @@ fn substitution_end(b: &[u8], start: usize) -> usize {
                 ansi = c != b'\'';
             }
         } else if c == b'\\' {
+            // A line continuation is removed before words split: it keeps the word start.
+            word_start = at_word_start && b.get(i + 1) == Some(&b'\n');
             i += 1;
         } else if c == b'$' && b.get(i + 1) == Some(&b'(') {
             // A nested substitution, quoted or not, has its own quotes and closes on its own `)`.
