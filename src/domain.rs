@@ -2967,11 +2967,12 @@ mod tests {
         }
     }
 
-    /// wicked-core#1230: the runs a checkout re-index waits for — on THIS repo only, every run not
-    /// ended; a run parked at a gate (`AwaitingHuman`) holds the graph too (core#2093), terminal runs
-    /// do not.
+    /// wicked-core#1230: the runs a checkout re-index waits for — on THIS repo only: planning,
+    /// distributing and executing runs; a run parked at a gate (`AwaitingHuman`) when its plan
+    /// changes code, has no plan state, or is a domain mapping (core#2093); never a read-only run
+    /// parked at its answer, nor a terminal run. Plan states come from the real `decide`.
     #[test]
-    fn active_runs_on_a_repo_are_its_runs_that_have_not_ended() {
+    fn active_runs_on_a_repo_are_the_runs_that_read_its_graph_at_their_base() {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).expect("store");
         let mk = |id: &str, repo: Option<&str>, status: SessionStatus| AgentSession {
             id: id.to_string(),
@@ -2981,6 +2982,15 @@ mod tests {
             ..sample_session()
         };
         let sessions = [
+            // A bug fix parked at its plan gate holds; an analysis parked at its answer does not.
+            AgentSession {
+                team_plan: Some(crate::plan_gate::launched_state("bug")),
+                ..mk("j", Some("r1"), SessionStatus::AwaitingHuman)
+            },
+            AgentSession {
+                team_plan: Some(crate::plan_gate::launched_state("analyze")),
+                ..mk("k", Some("r1"), SessionStatus::AwaitingHuman)
+            },
             mk("a", Some("r1"), SessionStatus::Planning),
             mk("b", Some("r1"), SessionStatus::Executing),
             mk("c", Some("r1"), SessionStatus::AwaitingHuman),
@@ -3014,7 +3024,8 @@ mod tests {
                 "b".to_string(),
                 "c".to_string(),
                 "g".to_string(),
-                "h".to_string()
+                "h".to_string(),
+                "j".to_string()
             ]
         );
         assert!(crate::repo::active_runs_on_repo(&store, "r3")

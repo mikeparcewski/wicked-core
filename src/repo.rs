@@ -695,13 +695,10 @@ pub fn index_repo_checkout(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// The runs on `repo_ref` that hold its graph at their base: every run that has not ended. A
-/// planning, distributing or executing run scores against it and reads its floor's affected set
-/// from it. A run parked at a gate (`AwaitingHuman`) is scored there too (the settled diff's
-/// re-score) and resumes into the rest. A `domain-extraction` run's pages read it with no base
-/// check (#1230). A parked run whose base is not the checkout's HEAD (a "Revise this PR" run, at
-/// the PR head) would otherwise have its graph moved back to the checkout by the watcher, and
-/// every later score of it would fail closed at 100 (core#2093). Terminal runs do not hold it.
+/// The runs on `repo_ref` that hold its graph at their base. A planning, distributing or executing
+/// run scores against it and reads its floor's affected set from it. A run parked at a gate
+/// (`AwaitingHuman`) holds it when it changes code ([`parked_run_holds_graph`]). Terminal runs do
+/// not hold it.
 pub(crate) fn active_runs_on_repo(
     store: &dyn GraphRead,
     repo_ref: &str,
@@ -723,13 +720,38 @@ pub(crate) fn active_runs_on_repo(
         .into_iter()
         .filter(|s| s.repo_ref.as_deref().is_some_and(|r| aliases.contains(r)))
         .filter(|s| match s.status {
-            S::Planning | S::Distributing | S::Executing | S::AwaitingHuman => true,
+            S::Planning | S::Distributing | S::Executing => true,
+            S::AwaitingHuman => parked_run_holds_graph(s),
             S::Completed | S::Cancelled | S::Failed => false,
         })
         .map(|s| s.id)
         .collect();
     ids.sort();
     Ok(ids)
+}
+
+/// Whether a run parked at a gate holds its repo graph at its base. A run whose plan (accepted or
+/// held for approval) has a creator step is scored again while parked and after it (the settled
+/// diff's re-score, a PA `PLAN+` intent score, QE acceptance, the floor's affected set). Its base
+/// is not always the checkout's HEAD (a "Revise this PR" run starts at the PR head), so a watcher
+/// re-index there would fail every later score of it closed at 100 (core#2093). A
+/// `domain-extraction` run's pages read the graph with no base check (#1230). A run with no plan
+/// state is held too. A read-only run parked at its answer (an analysis chat) changes nothing that
+/// is scored, so the checkout's edits reach the graph while it waits.
+fn parked_run_holds_graph(s: &crate::domain::AgentSession) -> bool {
+    let Some(tp) = s.team_plan.as_ref() else {
+        return true;
+    };
+    if tp.preset.as_deref() == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID) {
+        return true;
+    }
+    let mut plans = tp
+        .accepted
+        .iter()
+        .map(|a| &a.steps)
+        .chain(tp.pending.iter().map(|p| &p.steps))
+        .peekable();
+    plans.peek().is_none() || plans.any(|p| p.has_creator())
 }
 
 /// ONE registered repo's requirements graph, read from that repo's OWN estate store — the source of

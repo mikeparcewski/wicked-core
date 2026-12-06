@@ -1382,8 +1382,9 @@ pub enum CheckoutIndex {
     /// The registered checkout, as it is on disk now, is indexed into the repo's graph.
     /// wicked-core#1681: estate's base provenance stands only with a clean, unchanged HEAD proof.
     Indexed,
-    /// Nothing written: these runs on the repo hold the graph at their base: every run not ended,
-    /// parked at a gate too (scoring, the floor's affected set, a domain mapping's pages; core#2093).
+    /// Nothing written: these runs on the repo hold the graph at their base: planning, distributing
+    /// or executing, or parked at a gate with a plan that changes code or a domain mapping not ended
+    /// (scoring, the floor's affected set, a mapping's pages; core#2093).
     /// Read under the lock, after the launch path persisted its Planning stub, so a launch whose
     /// D8 took the lock first is always seen (codex r1 on wicked-core#1230).
     Held(Vec<String>),
@@ -1863,6 +1864,7 @@ mod tests {
             repo_ref: Some("tiny-math".to_string()),
             status: crate::domain::SessionStatus::AwaitingHuman,
             base_commit: Some(pr_head.clone()),
+            team_plan: Some(crate::plan_gate::launched_state("bug")),
             ..crate::actor::sessions_detail_fold_tests::session("revise")
         };
         let mut daemon = open_store(Some(":memory:")).unwrap();
@@ -1885,10 +1887,38 @@ mod tests {
         );
         assert!(
             scored.assessment.score < 70
-                && !scored.assessment.reasons[0].starts_with("fail closed"),
+                && !scored
+                    .assessment
+                    .reasons
+                    .iter()
+                    .any(|r| r.starts_with("fail closed")),
             "{:?}",
             scored.assessment.reasons
         );
+        // Once the revise ends, an analysis parked at its answer holds nothing: the checkout's
+        // edits reach the graph.
+        let ended = crate::domain::AgentSession {
+            status: crate::domain::SessionStatus::Completed,
+            ..revise
+        };
+        let analysis = crate::domain::AgentSession {
+            repo_ref: Some("tiny-math".to_string()),
+            status: crate::domain::SessionStatus::AwaitingHuman,
+            base_commit: Some(main.clone()),
+            team_plan: Some(crate::plan_gate::launched_state("analyze")),
+            ..crate::actor::sessions_detail_fold_tests::session("analysis")
+        };
+        crate::domain::put_nodes(&mut daemon, &[ended.to_node(), analysis.to_node()]).unwrap();
+        let watched = index_checkout_with(
+            &bin.to_string_lossy(),
+            &repo,
+            &key,
+            Some(&pin.root),
+            Some(crate::test_env::PATIENT),
+            || crate::repo::active_runs_on_repo(&daemon, "tiny-math").map_err(|e| e.to_string()),
+        );
+        assert_eq!(watched, Ok(CheckoutIndex::Indexed));
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
         drop(pin);
         let _ = std::fs::remove_dir_all(dir);
     }
