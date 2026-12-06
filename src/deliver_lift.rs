@@ -6070,6 +6070,16 @@ mod tests {
         pr_extra: &[(&str, &str)],
         edit_main: &[(&str, &str)],
     ) -> (PathBuf, String, String) {
+        conflicting_pr_layout_sized(tag, 9, pr_extra, edit_main)
+    }
+
+    /// [`conflicting_pr_layout`] with `*.js` markers `marker_size` characters wide.
+    fn conflicting_pr_layout_sized(
+        tag: &str,
+        marker_size: u32,
+        pr_extra: &[(&str, &str)],
+        edit_main: &[(&str, &str)],
+    ) -> (PathBuf, String, String) {
         let base = scratch(tag);
         let seed = base.join("seed");
         std::fs::create_dir_all(seed.join("src")).unwrap();
@@ -6077,7 +6087,11 @@ mod tests {
         identity(&seed);
         std::fs::write(seed.join("src/math.js"), MATH_BASE).unwrap();
         std::fs::write(seed.join("README.md"), "tiny math\n").unwrap();
-        std::fs::write(seed.join(".gitattributes"), "*.js conflict-marker-size=9\n").unwrap();
+        std::fs::write(
+            seed.join(".gitattributes"),
+            format!("*.js conflict-marker-size={marker_size}\n"),
+        )
+        .unwrap();
         std::fs::write(seed.join("logo.bin"), "\0base").unwrap();
         run_git(&seed, &["add", "-A"]);
         run_git(&seed, &["commit", "-qm", "base"]);
@@ -6360,6 +6374,94 @@ mod tests {
                 && note.contains("logo.bin"),
             "{note}"
         );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// core#2098 R-B (1): git writes conflict markers as wide as `conflict-marker-size` says, and
+    /// 3 is a width it honours. A revision that leaves such narrow markers in is refused like any
+    /// other: the check asks git, not a fixed width.
+    #[test]
+    fn a_revision_that_leaves_narrow_conflict_markers_in_is_refused_2098() {
+        let (clone, _, _) = conflicting_pr_layout_sized(
+            "rev2098n",
+            3,
+            &[],
+            &[(
+                "src/math.js",
+                "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
+            )],
+        );
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            "rev2098n",
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let r = r.expect("a fresh mint reports its base");
+        let math = std::fs::read_to_string(wt.join("src/math.js")).unwrap();
+        assert!(
+            math.contains("<<< ") && math.contains(">>> ") && !math.contains("<<<<"),
+            "git wrote 3-wide markers: {math}"
+        );
+        let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let ctx = LiftContext {
+            base_commit: Some(r.commit.clone()),
+            ..ctx_for(&clone, &wt, Some(now.tree.clone()))
+        };
+        let emit = |_: CoreEvent| {};
+        match lift_and_reverify(&ctx, "rev2098n", 5, 0, &emit) {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER) && e.contains("src/math.js"),
+                "{}",
+                e.text
+            ),
+            Ok(_) => panic!("a revision with 3-wide conflict markers left in was cleared"),
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// core#2098 R-B (2): once a revised PR is fast-forwarded into main, main's tip IS a revision
+    /// merge. An ordinary run started from it is not that revision, and is never refused or sent
+    /// to retry because the deliver's fetch failed.
+    #[test]
+    fn an_ordinary_run_on_a_merged_revision_is_not_held_when_the_fetch_fails_2098() {
+        let (clone, _, _) = conflicting_pr_layout(
+            "rev2098o",
+            &[],
+            &[("README.md", "tiny math, now documented\n")],
+        );
+        let (_, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            "rev2098o",
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let merge = r.expect("a fresh mint reports its base").commit;
+        // The revised PR (only the merge) lands on main by fast-forward.
+        run_git(
+            &clone,
+            &["push", "-q", "origin", &format!("{merge}:refs/heads/main")],
+        );
+        // An ordinary run starts from main's tip, the revision merge.
+        let (owt, ob) =
+            crate::repo::create_worktree_based(clone.to_str().unwrap(), "ord2098", None).unwrap();
+        let ob = ob.expect("a fresh mint reports its base");
+        assert_eq!(ob.commit, merge, "{ob:?}");
+        // The deliver's fetch fails: origin is unreachable.
+        let gone = clone.parent().unwrap().join("gone.git");
+        run_git(
+            &clone,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        let now = crate::worktree_guard::snapshot(&owt, &clone).unwrap();
+        let ctx = LiftContext {
+            base_commit: Some(ob.commit.clone()),
+            ..ctx_for(&clone, &owt, Some(now.tree.clone()))
+        };
+        let emit = |_: CoreEvent| {};
+        if let Err(e) = lift_and_reverify(&ctx, "ord2098", 5, 0, &emit) {
+            panic!("an ordinary run was held by the revision gate: {}", e.text);
+        }
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 }
