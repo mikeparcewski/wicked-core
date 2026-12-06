@@ -1264,6 +1264,22 @@ fn run_fed(
 }
 
 /// Run a runtime command bounded; `Ok(stdout)` on success.
+/// The runtime's server as `<os>/<arch> <version>`, retried (e2e-1105 09:02Z): one slow answer
+/// on a loaded host refused the whole floor.
+fn server_version(rt: &Runtime) -> Result<String, String> {
+    // (core#2092) nerdctl's server reports components only (its dockercompat `ServerVersion`), so
+    // the docker template is an error there. nerdctl reaches containerd through a local socket,
+    // so it runs where containerd runs and its client's platform is the server's; the components
+    // stand for the version.
+    // An engine that does not answer leaves `Server` empty, which the template refuses.
+    let format = if rt.cli.file_name().is_some_and(|n| n == "nerdctl") {
+        "{{.Client.Os}}/{{.Client.Arch}} {{json .Server.Components}}"
+    } else {
+        "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}"
+    };
+    crate::container_floor::retrying(&mut || rt_run(rt, &["version", "--format", format], PROBE))
+}
+
 fn rt_run(rt: &Runtime, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut c = rt.cmd();
     c.args(args);
@@ -1700,19 +1716,7 @@ impl ChecksFloor {
             }
         }
         let rt = crate::container_floor::runtime().map_err(|e| no(e.describe().to_string()))?;
-        // Retried (e2e-1105 09:02Z): one slow answer on a loaded host refused the whole floor.
-        let server = crate::container_floor::retrying(&mut || {
-            rt_run(
-                &rt,
-                &[
-                    "version",
-                    "--format",
-                    "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}",
-                ],
-                PROBE,
-            )
-        })
-        .map_err(no)?;
+        let server = server_version(&rt).map_err(no)?;
         let platform = server.split(' ').next().unwrap_or("").to_string();
         if !platform.starts_with("linux/") {
             return Err(no(format!(

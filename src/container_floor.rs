@@ -529,9 +529,17 @@ pub(crate) fn retrying<T>(op: &mut dyn FnMut() -> Result<T, String>) -> Result<T
 /// down, and so never fails a step with `container_runtime_down`: an honest wait beats a false
 /// outage.
 fn runtime_answers(rt: &Runtime) -> bool {
+    // (core#2092) nerdctl's server reports components, with no `Version` field (its dockercompat
+    // `ServerVersion`): `{{.Server.Version}}` is a template error there, even with its engine up.
+    // An engine that does not answer leaves `Server` empty, which either template refuses.
+    let format = if rt.cli.file_name().is_some_and(|n| n == "nerdctl") {
+        "{{json .Server.Components}}"
+    } else {
+        "{{.Server.Version}}"
+    };
     retrying(&mut || {
         let mut probe = rt.cmd();
-        probe.args(["version", "--format", "{{.Server.Version}}"]);
+        probe.args(["version", "--format", format]);
         match output_within(probe, rt.bound(VERSION_PROBE_TIMEOUT)) {
             Some(o) if o.status.success() => Ok(()),
             _ => Err(String::new()),
@@ -694,6 +702,54 @@ pub(crate) fn image_id(rt: &Runtime, tag: &str) -> Option<String> {
     output_within(c, rt.bound(PROBE_TIMEOUT))
         .filter(|o| o.status.success())
         .and_then(|o| valid_image_id(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
+/// (core#1919) The image id the runtime reports for `tag`, and a registry reference
+/// `<repository>@sha256:<64 hex>` it lists for that same image, both from ONE inspection: an
+/// operator retag between two inspections would pair one image's id with another's digest. A
+/// reference in `tag`'s own repository is preferred. `None` when the runtime does not answer, when
+/// its answer does not parse, or when it lists no such reference (a local-only image).
+fn registry_digest_snapshot(rt: &Runtime, tag: &str) -> Option<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        #[serde(rename = "Id")]
+        id: String,
+        #[serde(rename = "RepoDigests")]
+        digests: Option<Vec<String>>,
+    }
+    // The whole object in one action: nerdctl runs a template on its Go struct (whose field is
+    // `ID`) and, on an error, again on the JSON object into the same output, so any text before a
+    // failing `.Id` would be printed twice (nerdctl pkg/formatter/common.go, FormatSlice).
+    let mut c = rt.cmd();
+    c.args(["image", "inspect", "--format", "{{json .}}", tag]);
+    let out = output_within(c, rt.bound(PROBE_TIMEOUT)).filter(|o| o.status.success())?;
+    let snapshot: Snapshot = serde_json::from_slice(out.stdout.trim_ascii()).ok()?;
+    let id = valid_image_id(&snapshot.id)?;
+    let listed = snapshot.digests.unwrap_or_default();
+    let valid: Vec<&String> = listed
+        .iter()
+        .filter(|r| {
+            r.split_once('@').is_some_and(|(repo, digest)| {
+                !repo.is_empty()
+                    && repo.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/:".contains(&b)
+                    })
+                    && digest.starts_with("sha256:")
+                    && valid_image_id(digest).is_some()
+            })
+        })
+        .collect();
+    let own = tag.split('@').next().unwrap_or(tag);
+    let slash = own.rfind('/');
+    let own = match own.rfind(':') {
+        Some(colon) if slash.is_none_or(|slash| colon > slash) => &own[..colon],
+        _ => own,
+    };
+    let reference = valid
+        .iter()
+        .find(|r| r.split('@').next() == Some(own))
+        .or(valid.first())?;
+    Some((id, reference.to_string()))
 }
 
 /// An immutable local image id as the runtime spells it: docker's `sha256:<64 hex>` or podman's
@@ -927,11 +983,30 @@ fn build_seat_image_on(
     // FROM a pin of exactly that id, held through the build: an operator rebuild of the base's name
     // meanwhile cannot land under this id's tag (codex r1 on core#1043). A base whose id the runtime
     // does not report is built on by name and keyed by name: a fresh build, which no later launch
-    // reuses ([`seat_tag_on`]).
+    // reuses ([`seat_tag_on`]). On nerdctl an operator's base is built FROM its registry digest
+    // instead, keyed by the id inspected with it, else by name and keyed by name (below).
     let mut args = vec![format!("CLI={cli}")];
     let mut _base_pin: Option<SeatPin> = None;
     let (tag, dockerfile) = if base.operator {
+        let nerdctl = rt.cli.file_name().is_some_and(|n| n == "nerdctl");
         let (tag, from) = match image_id(rt, &base.image) {
+            // (core#1919) nerdctl builds on a BuildKit OCI worker, which cannot see the runtime's
+            // local images, so it would look a local id pin up in a registry, where it never
+            // exists. There the operator's base is built FROM the registry digest one inspection
+            // reports with its id, which names exactly the content the seat is keyed by. Without
+            // one it is built by name and keyed by name, as an unreported id is: a local-only base
+            // was never visible to that worker either. A repo's base keeps its unresolvable pin.
+            Some(_) if nerdctl && !base.from_repo => {
+                match registry_digest_snapshot(rt, &base.image) {
+                    Some((id, digest)) => {
+                        (seat_image_tag(cli, &base.image, Some(&id), &[]), digest)
+                    }
+                    None => (
+                        seat_image_tag(cli, &base.image, None, &[]),
+                        base.image.clone(),
+                    ),
+                }
+            }
             Some(id) => {
                 // (core#1043 part 3) A repo's base is pinned where no registry answers.
                 let pin = if base.from_repo {
@@ -1511,6 +1586,10 @@ pub(crate) fn check_seat_image(facts: &ImageFacts, dests: &[PathBuf]) -> Result<
 
 /// Build `df` alone (no build context) as `tag`, streaming the runtime's progress to the engine's
 /// stderr. `Err` carries the runtime's last words.
+///
+/// (core#2092) The Dockerfile goes on stdin as `--file -`, beside an empty directory made for this
+/// build as the context: docker, podman and nerdctl all take that form, and nerdctl refuses `-`
+/// as the context.
 pub(crate) fn build_image(
     rt: &Runtime,
     df: &str,
@@ -1518,12 +1597,23 @@ pub(crate) fn build_image(
     build_args: &[String],
 ) -> Result<String, String> {
     let tag = tag.to_string();
+    let context = std::env::temp_dir().join(format!(
+        "wicked-empty-context-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&context).map_err(|e| {
+        format!(
+            "could not make an empty build context at {}: {e}",
+            context.display()
+        )
+    })?;
+    let _context = RemoveOnDrop(context.clone());
     let mut c = rt.cmd();
     c.args(["build", "--label", &format!("{SEAT_LABEL}=1")]);
     for a in build_args {
         c.args(["--build-arg", a]);
     }
-    c.args(["-t", &tag, "-"]);
+    c.args(["-t", &tag, "--file", "-"]).arg(&context);
     c.stdin(Stdio::piped())
         .stdout(Stdio::null()) // crew E1: stdout is seat-login argv JSON only.
         .stderr(Stdio::piped());
@@ -6040,6 +6130,110 @@ esac
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// core#1919, core#2092: on nerdctl (a BuildKit OCI worker cannot see local images) an
+    /// operator base is built FROM a registry digest that ONE inspection reports with the base's id,
+    /// and keyed by that id. Without such a digest it is built by name and keyed by name, never
+    /// under an id the build may not be FROM. Never FROM a local `:id-` pin, which a registry would
+    /// be asked for. The stub refuses the build as nerdctl does unless the Dockerfile comes as
+    /// `--file -` with an empty context directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_nerdctl_operator_base_is_built_from_its_digest_never_a_local_pin_1919() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        // The id the separate `{{.Id}}` inspection reports, and the one reported with the digests.
+        let (listed_id, snapshot_id) = (
+            format!("sha256:{}", "b".repeat(64)),
+            format!("sha256:{}", "e".repeat(64)),
+        );
+        let by_name = "registry.example/seat-base:rust".to_string();
+        for (answer, want, keyed_by) in [
+            (
+                format!(
+                    "{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"other.example/x@{digest}\",\
+                     \"registry.example/seat-base@{digest}\"]}}"
+                ),
+                format!("registry.example/seat-base@{digest}"),
+                Some(snapshot_id.clone()),
+            ),
+            (
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"other.example/x@{digest}\"]}}"),
+                format!("other.example/x@{digest}"),
+                Some(snapshot_id.clone()),
+            ),
+            (
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"<none>@{digest}\"]}}"),
+                by_name.clone(),
+                None,
+            ),
+            (
+                format!(
+                    "{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"registry.example/seat-base@sha256:cc\"]}}"
+                ),
+                by_name.clone(),
+                None,
+            ),
+            (
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[]}}"),
+                by_name.clone(),
+                None,
+            ),
+            (
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":null}}"),
+                by_name.clone(),
+                None,
+            ),
+            ("not json".to_string(), by_name.clone(), None),
+        ] {
+            let dir = c4_temp();
+            let cli = dir.join("nerdctl");
+            let log = dir.join("calls.log");
+            crate::test_env::install_stub(
+                &cli,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+                     [ \"$1\" = --namespace ] && shift 2\n\
+                     case \"$1 $2\" in\n\
+                     'image inspect') case \"$*\" in\n\
+                       *Volumes*) echo null ;;\n\
+                       *json\\ .*) echo '{answer}' ;;\n\
+                       *) echo {listed_id} ;;\n\
+                     esac; exit 0 ;;\n\
+                     esac\n\
+                     if [ \"$1\" = build ]; then\n\
+                       prev=; file=; ctx=\n\
+                       for a; do [ \"$prev\" = --file ] && file=$a; prev=$a; ctx=$a; done\n\
+                       if [ \"$ctx\" = - ]; then echo 'unsupported build context: \"-\"' >&2; exit 1; fi\n\
+                       [ \"$file\" = - ] && [ -d \"$ctx\" ] && [ -z \"$(ls -A \"$ctx\")\" ] || exit 1\n\
+                       cat > /dev/null\n\
+                     fi\n\
+                     exit 0\n",
+                    log = log.display(),
+                ),
+            );
+            let rt = Runtime::answering(cli);
+            let pkg = seat_package("claude").unwrap();
+            let base = SeatBase {
+                image: by_name.clone(),
+                operator: true,
+                recipe: None,
+                from_repo: false,
+            };
+            let tag = build_seat_image_on(&rt, "claude", pkg, &base, &[]);
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                calls.contains(&format!("--build-arg BASE={want} ")),
+                "{answer}: {calls}"
+            );
+            assert!(!calls.contains(":id-"), "no local pin: {calls}");
+            assert_eq!(
+                tag.ok(),
+                seat_image_tag("claude", &base.image, keyed_by.as_deref(), &[]),
+                "{answer}: keyed by the id inspected with the digest, else by name"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn default_seat_build_has_one_toolchain_stage_and_no_local_image_from() {
         let df = default_seat_dockerfile();
@@ -8137,6 +8331,30 @@ esac
         );
     }
 
+    /// core#2092: nerdctl's `version` reports its server as components, with no `Version` field
+    /// (nerdctl's dockercompat `ServerVersion`), so a `{{.Server.Version}}` probe is a template
+    /// error there and a running nerdctl engine was never found. The stub answers as nerdctl does.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_nerdctl_engine_answers_the_version_probe_2092() {
+        let dir = c4_temp();
+        let cli = dir.join("nerdctl");
+        crate::test_env::install_stub(
+            &cli,
+            "#!/bin/sh\n[ \"$1\" = --namespace ] && shift 2\n\
+             case \"$*\" in\n\
+               *Server.Components*) echo '[{\"Name\":\"containerd\",\"Version\":\"v2.2.1\"}]' ;;\n\
+               *) echo 'template: :1:9: executing \"\" at <.Server.Version>: can'\\''t evaluate \
+             field Version in type *dockercompat.ServerVersion' >&2; exit 1 ;;\n\
+             esac\n",
+        );
+        assert!(
+            runtime_answers(&Runtime::answering(cli)),
+            "a running nerdctl engine answers"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn runtime_commands_select_kubelet_namespace_only_for_nerdctl() {
         for (cli, global_args) in [
@@ -8195,6 +8413,7 @@ esac
             "wicked-floor:x"
         );
         let argv = std::fs::read_to_string(log).unwrap();
+        let context = argv.lines().last().unwrap_or_default();
         assert_eq!(
             argv.lines().collect::<Vec<_>>(),
             vec![
@@ -8207,9 +8426,14 @@ esac
                 "BASE=busybox:1.37-musl",
                 "-t",
                 "wicked-floor:x",
-                "-"
+                "--file",
+                "-",
+                context,
             ]
         );
+        // (core#2092) The context is an empty directory core made for this build and removes.
+        assert!(Path::new(context).is_absolute(), "{argv}");
+        assert!(!Path::new(context).exists(), "{argv}");
         assert_eq!(std::fs::read_to_string(recipe).unwrap(), df);
         std::fs::remove_dir_all(dir).unwrap();
     }
