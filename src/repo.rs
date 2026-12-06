@@ -2487,11 +2487,14 @@ pub(crate) const REVISION_MERGE_TRAILER: &str = "Wicked-Revision-Merge:";
 /// that conflicts with main, and no commit on top of the PR's head alone can remove that conflict.
 /// Deliver pushes the run branch onto the PR's head as a fast-forward, so a run minted here brings
 /// main with it. The merge is decided in memory (`git merge-tree`, the deliver lift's helper) and
-/// written as one commit whose parents are the PR's head, then the default tip. Files that
-/// conflict carry git's conflict markers for the run to resolve, and the commit and the returned
-/// note name them. The clone's git identity authors it, as a person's `git merge` there would;
-/// with none configured, `wicked-core`. `Ok(None)`: nothing to merge (the head already carries
-/// the tip, or there is no default ref). `Err`: why the run starts from the PR's head alone.
+/// written as one commit whose parents are the PR's head, then the default tip. Files with a
+/// content conflict carry git's conflict markers (labelled with the two parents' ids) for the run
+/// to resolve, and the commit and the returned note name them. The clone's configured git
+/// identity authors it, as a person's `git merge` there would; with none configured,
+/// `wicked-core`. `Ok(None)`: nothing to merge (the head already carries the tip). `Err`: why
+/// the run starts from the PR's head alone, said on `runBaseResolved` — no default ref, a merge
+/// git cannot do, or a conflict git cannot mark in the file (binary, rename, delete), which the
+/// run could not see to resolve.
 fn merge_default_into_revision(
     repo_root: &str,
     pr_branch: &str,
@@ -2502,7 +2505,7 @@ fn merge_default_into_revision(
     }
     let root = Path::new(repo_root);
     let Some(default_ref) = crate::deliver_lift::resolve_remote_default(root) else {
-        return Ok(None);
+        return Err("no remote default ref (origin/HEAD, origin/main)".to_string());
     };
     let (ok, main_tip, _) = run(
         repo_root,
@@ -2527,6 +2530,17 @@ fn merge_default_into_revision(
     let (tree, conflicts) = match crate::deliver_lift::merge_tree(root, &[], pr_tip, &main_tip)? {
         Ok(tree) => (tree, Vec::new()),
         Err(c) => {
+            // Only a content conflict leaves markers in the file for the run to resolve. A binary,
+            // rename or delete conflict would be committed as one side's version with nothing
+            // to show the run that main's side was dropped.
+            let unmarked = c.unmarkable_paths();
+            if !unmarked.is_empty() {
+                return Err(format!(
+                    "{default_ref} conflicts with the pull request where git cannot mark the \
+                     conflict in the file (a binary, rename or delete conflict) in: {}",
+                    unmarked.join(", ")
+                ));
+            }
             let paths = c.paths();
             (c.tree, paths)
         }
@@ -2562,7 +2576,10 @@ fn merge_default_into_revision(
         "-m",
         message.as_str(),
     ];
-    let (mut ok, mut commit, mut err) = run(repo_root, &commit_tree)?;
+    // `useConfigOnly`: an identity git would guess from the account and host name is not one.
+    let mut configured = vec!["-c", "user.useConfigOnly=true"];
+    configured.extend(commit_tree);
+    let (mut ok, mut commit, mut err) = run(repo_root, &configured)?;
     if !ok {
         // No identity configured for the clone: the engine's own.
         let mut with_identity = vec![
