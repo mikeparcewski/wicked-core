@@ -1726,7 +1726,7 @@ fn shell_tokens_with_operators(command: &str, split_operators: bool) -> Vec<Stri
 /// command ends; it is read only when `split_operators` is false. A shell's body is not listed:
 /// its line breaks separate its commands (core#1470).
 fn lex_shell_tokens(command: &str, split_operators: bool, heredoc: &[usize]) -> Vec<String> {
-    lex_shell_tokens_reading(command, split_operators, heredoc, true, false)
+    lex_shell_tokens_reading(command, split_operators, heredoc, true, false, false)
 }
 
 /// (core#1857 item 3) The tokens the write scans read, of a `command` whose heredoc bodies may have
@@ -1738,22 +1738,42 @@ fn lex_shell_tokens(command: &str, split_operators: bool, heredoc: &[usize]) -> 
 /// joined by a `;`: a target or a program either reading shows is judged, so neither hides one;
 /// a false refusal is the accepted cost.
 ///
-/// (core#1875) Three more readings join them, each only when it differs: comments dropped (a
-/// quote in a comment would otherwise swallow the next line), and every reading with its plain
-/// words decoded as the shell hands them on (`gi't'` is `git`, `-ex\ec` is `-exec`); then the
-/// commands of every `$(…)` or backtick substitution that stands inside double quotes, which the
-/// lexer keeps inside one word (`"${X:-$(touch f)}"`).
+/// (core#1875) More readings join them, each only when it differs: one with comments dropped (a
+/// quote in a comment would otherwise swallow the next line); each of those three again with
+/// `$'…'` read as an ANSI-C string, whose `\'` does not close it; and each of the six with its
+/// plain words decoded as the shell hands them on (`gi't'` is `git`, `-ex\ec` is `-exec`,
+/// `$'-delete'` is `-delete`). Then the command inside every `$(…)` and backtick substitution
+/// ([`substitution_bodies`]: the lexer keeps `"${X:-$(touch f)}"` inside one word) is read the same
+/// way, each distinct body once. The bodies share one [`MAX_SHELL_SCAN_BYTES`] budget and nest at
+/// most [`MAX_SHELL_SCAN_DEPTH`] deep; past either this scan stops, as the other literal scans do
+/// (the OS or container floor is the hermetic layer).
 fn shell_token_readings(command: &str, original: &str) -> Vec<String> {
-    shell_token_readings_at(command, original, 0)
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = MAX_SHELL_SCAN_BYTES;
+    shell_token_readings_at(command, original, 0, &mut seen, &mut budget)
 }
 
-fn shell_token_readings_at(command: &str, original: &str, depth: usize) -> Vec<String> {
+fn shell_token_readings_at(
+    command: &str,
+    original: &str,
+    depth: usize,
+    seen: &mut std::collections::HashSet<String>,
+    budget: &mut usize,
+) -> Vec<String> {
     let heredoc = heredoc_lines(original);
-    let mut readings = vec![
-        lex_shell_tokens_reading(command, false, &heredoc, true, false),
-        lex_shell_tokens_reading(command, false, &heredoc, false, false),
-        lex_shell_tokens_reading(command, false, &heredoc, false, true),
-    ];
+    let mut readings = Vec::new();
+    for (expansion_contexts, comments) in [(true, false), (false, false), (false, true)] {
+        for ansi in [false, true] {
+            readings.push(lex_shell_tokens_reading(
+                command,
+                false,
+                &heredoc,
+                expansion_contexts,
+                comments,
+                ansi,
+            ));
+        }
+    }
     for i in 0..readings.len() {
         let decoded: Vec<String> = readings[i]
             .iter()
@@ -1772,34 +1792,64 @@ fn shell_token_readings_at(command: &str, original: &str, depth: usize) -> Vec<S
         toks.extend(reading.iter().cloned());
     }
     if depth < MAX_SHELL_SCAN_DEPTH {
-        // Read with and without comments, as the lexer is: inside `${…}` a `#` opens none.
-        let mut bodies = quoted_substitution_bodies(command, false);
-        for body in quoted_substitution_bodies(command, true) {
-            if !bodies.contains(&body) {
-                bodies.push(body);
+        // A quoted heredoc's body is data the shell never expands. A caller that read `command`
+        // from `original` has blanked it already, and blanking twice would blank what follows.
+        let walked = if command == original && command.contains("<<") {
+            strip_quoted_heredoc_bodies(command)
+        } else {
+            command.to_string()
+        };
+        // Comments and `$'…'` are read both ways, as the readings above are: inside `${…}` a `#`
+        // opens no comment, and a `$'` the shell reads as plain text opens a plain quote.
+        for (comments, ansi) in [(false, false), (false, true), (true, false), (true, true)] {
+            for body in substitution_bodies(&walked, &heredoc, comments, ansi) {
+                if body.len() > *budget || !seen.insert(body.clone()) {
+                    continue;
+                }
+                *budget -= body.len();
+                toks.push(";".to_string());
+                toks.extend(shell_token_readings_at(
+                    &body,
+                    &body,
+                    depth + 1,
+                    seen,
+                    budget,
+                ));
             }
-        }
-        for body in bodies {
-            toks.push(";".to_string());
-            toks.extend(shell_token_readings_at(body, body, depth + 1));
         }
     }
     toks
 }
 
 /// (core#1875) `word` as the shell hands it on when its quotes and backslashes only spell plain
-/// text: `gi't'` is `git`, `-ex\ec` is `-exec`, `'-I'` is `-I`. `None` when nothing is quoted
-/// or escaped, or when the text holds anything a scan reads by its spelling: an expansion,
-/// a glob or brace, whitespace, an operator, a quote or backslash of its own, `#`, `~` or `!`.
+/// text: `gi't'` is `git`, `-ex\ec` is `-exec`, `'-I'` is `-I`, `$'-delete'` is `-delete`. `None`
+/// when nothing is quoted or escaped, or when the text holds anything a scan reads by its
+/// spelling: an expansion, a glob or brace, whitespace, an operator, a quote or backslash of its
+/// own, `#`, `~` or `!`. An ANSI-C escape other than `\'`, `\"` and `\\` (`\x74`) is not decoded.
 fn plain_decoded_word(word: &str) -> Option<String> {
     if !word.contains(['\'', '"', '\\']) {
         return None;
     }
     let mut out = String::new();
-    let mut chars = word.chars();
+    let mut chars = word.chars().peekable();
+    // `Some('$')` is inside `$'…'`.
     let mut quote: Option<char> = None;
     while let Some(c) = chars.next() {
         match (quote, c) {
+            (Some('$'), '\'') => quote = None,
+            (Some('$'), '\\') => {
+                let next = chars.next()?;
+                if !"'\"\\".contains(next) {
+                    return None;
+                }
+                out.push(next);
+            }
+            (Some('$'), c) => out.push(c),
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => {
+                // `$'…'` is ANSI-C quoting; `$"…"` is a double-quoted string.
+                let open = chars.next()?;
+                quote = Some(if open == '\'' { '$' } else { '"' });
+            }
             (None, '\'' | '"') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             (Some('\''), c) => out.push(c),
@@ -1824,77 +1874,184 @@ fn plain_decoded_word(word: &str) -> Option<String> {
     plain.then_some(out)
 }
 
-/// (core#1875) The text inside every `$(…)` and backtick substitution that stands inside double
-/// quotes (at any depth of `${…}`), where the lexer keeps it inside one word. Bodies are found
-/// outermost first; a substitution nested in a body is found when the body is read. `comments`
-/// true skips a comment (a `#` that starts a word, to its line break).
-fn quoted_substitution_bodies(command: &str, comments: bool) -> Vec<&str> {
+/// (core#1875) Whether a `'` right after `before` opens an ANSI-C `$'…'` string: the run of `$`
+/// before it, less one that a backslash escapes, is odd (`$$` is a parameter, `\$` a plain `$`).
+fn opens_ansi_c(before: &[u8]) -> bool {
+    let dollars = before.iter().rev().take_while(|c| **c == b'$').count();
+    let escapes = before
+        .iter()
+        .rev()
+        .skip(dollars)
+        .take_while(|c| **c == b'\\')
+        .count();
+    dollars > 0 && (dollars + escapes) % 2 == 1
+}
+
+/// The index after any backslash-newline line continuations at `at`.
+fn skip_continuations(b: &[u8], mut at: usize) -> usize {
+    while b.get(at) == Some(&b'\\') && b.get(at + 1) == Some(&b'\n') {
+        at += 2;
+    }
+    at
+}
+
+/// (core#1875) The commands inside every `$(…)` and backtick substitution the shell runs while the
+/// lexer keeps it inside one word: in double quotes, in an unquoted heredoc's data, and bare.
+/// Bodies are found outermost first; one nested in a body is found when that body is read. A
+/// backtick body comes back with its backslash escapes applied, as the shell reads it. `$((…))` is
+/// arithmetic, not a command (a substitution inside it is still found). `comments` true skips a
+/// comment (a `#` that starts a word, to its line break); `ansi` reads `$'…'` as an ANSI-C string,
+/// else as a plain quote. `heredoc` is [`heredoc_lines`] of the text.
+fn substitution_bodies(
+    command: &str,
+    heredoc: &[usize],
+    comments: bool,
+    ansi: bool,
+) -> Vec<String> {
     let b = command.as_bytes();
+    let breaks: Vec<usize> = command.match_indices('\n').map(|(at, _)| at).collect();
+    // A heredoc body or closing delimiter line: its quotes are literal, its substitutions run.
+    let in_data = |at: usize| {
+        let line = breaks.partition_point(|x| *x < at);
+        line > 0 && heredoc.binary_search(&(line - 1)).is_ok()
+    };
     let mut out = Vec::new();
-    let (mut i, mut single, mut double, mut ansi) = (0usize, false, false, false);
+    let (mut single, mut double, mut in_ansi, mut word_start) = (false, false, false, true);
+    let mut was_data = false;
+    let mut i = 0usize;
     while i < b.len() {
         let c = b[i];
+        let data = !heredoc.is_empty() && in_data(i);
+        if data != was_data {
+            // Heredoc data neither opens nor closes a quote, as the lexer reads it.
+            (single, double, in_ansi, was_data) = (false, false, false, data);
+        }
+        let at_word_start = std::mem::replace(&mut word_start, false);
         if single {
             single = c != b'\'';
+        } else if in_ansi {
+            if c == b'\\' {
+                i += 1;
+            } else {
+                in_ansi = c != b'\'';
+            }
         } else if c == b'\\' {
             i += 1;
-        } else if ansi {
-            ansi = c != b'\'';
-        } else if c == b'\'' && !double {
-            // `$'…'` lets a backslash escape its quote, as the lexer reads it.
-            if i > 0 && b[i - 1] == b'$' {
-                ansi = true;
-            } else {
-                single = true;
+        } else if c == b'$' {
+            let next = skip_continuations(b, i + 1);
+            match b.get(next) {
+                Some(b'(') if b.get(next + 1) != Some(&b'(') => {
+                    let start = next + 1;
+                    let end = substitution_end(b, start);
+                    out.push(command[start..end].to_string());
+                    i = end;
+                }
+                Some(b'\'') if ansi && !double && !data && opens_ansi_c(&b[..=i]) => {
+                    in_ansi = true;
+                    i = next;
+                }
+                _ => {}
             }
-        } else if comments && c == b'#' && !double && (i == 0 || b" \t\n;&|(".contains(&b[i - 1])) {
-            // A comment, to its line break: a quote in it opens nothing.
-            while i + 1 < b.len() && b[i + 1] != b'\n' {
-                i += 1;
-            }
-        } else if c == b'"' {
-            double = !double;
-        } else if double && c == b'$' && b.get(i + 1) == Some(&b'(') {
-            let start = i + 2;
-            let end = substitution_end(b, start);
-            out.push(&command[start..end]);
-            i = end;
-        } else if double && c == b'`' {
+        } else if c == b'`' {
             let start = i + 1;
             let mut end = start;
             while end < b.len() && b[end] != b'`' {
                 end += if b[end] == b'\\' { 2 } else { 1 };
             }
             let end = end.min(b.len());
-            out.push(&command[start..end]);
+            out.push(backtick_body(&command[start..end], double));
             i = end;
+        } else if data {
+            word_start = c == b'\n';
+        } else if c == b'"' {
+            double = !double;
+        } else if double {
+        } else if c == b'\'' {
+            single = true;
+        } else if comments && c == b'#' && at_word_start {
+            // A comment, to its line break: a quote in it opens nothing.
+            while i + 1 < b.len() && b[i + 1] != b'\n' {
+                i += 1;
+            }
+        } else {
+            word_start = b" \t\n;&|()<>".contains(&c);
         }
         i += 1;
     }
     out
 }
 
-/// The byte index of the `)` that closes a `$(` whose body starts at `start` (quotes and escapes
-/// inside it respected), or the end of the text when none does.
+/// A backtick substitution's command as the shell reads it: a backslash before `$`, a backtick or
+/// `\` (and `"`, inside double quotes) is removed, and so is a line continuation.
+fn backtick_body(raw: &str, double: bool) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('\n')) => {
+                chars.next();
+            }
+            ('\\', Some(&n)) if matches!(n, '$' | '`' | '\\') || (double && n == '"') => {
+                out.push(n);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The byte index of the `)` that closes a `$(` whose body starts at `start`, or the end of the
+/// text when none does. Quotes, escapes, `$'…'` strings, comments and nested substitutions (quoted
+/// or not) inside the body are respected. A `case` pattern's lone `)` is not: it ends the body
+/// early.
 fn substitution_end(b: &[u8], start: usize) -> usize {
-    let (mut i, mut depth, mut single, mut double) = (start, 0usize, false, false);
+    // The double-quote state to restore at each open `(`'s `)`.
+    let mut open: Vec<bool> = Vec::new();
+    let (mut single, mut double, mut ansi, mut word_start) = (false, false, false, true);
+    let mut i = start;
     while i < b.len() {
         let c = b[i];
+        let at_word_start = std::mem::replace(&mut word_start, false);
         if single {
             single = c != b'\'';
+        } else if ansi {
+            if c == b'\\' {
+                i += 1;
+            } else {
+                ansi = c != b'\'';
+            }
         } else if c == b'\\' {
             i += 1;
-        } else if c == b'\'' && !double {
-            single = true;
+        } else if c == b'$' && b.get(i + 1) == Some(&b'(') {
+            // A nested substitution, quoted or not, has its own quotes and closes on its own `)`.
+            open.push(double);
+            double = false;
+            word_start = true;
+            i += 1;
         } else if c == b'"' {
             double = !double;
-        } else if !double && c == b'(' {
-            depth += 1;
-        } else if !double && c == b')' {
-            if depth == 0 {
-                return i;
+        } else if double {
+        } else if c == b'\'' {
+            if opens_ansi_c(&b[..i]) {
+                ansi = true;
+            } else {
+                single = true;
             }
-            depth -= 1;
+        } else if c == b'#' && at_word_start {
+            while i + 1 < b.len() && b[i + 1] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'(' {
+            open.push(false);
+            word_start = true;
+        } else if c == b')' {
+            match open.pop() {
+                Some(was_double) => double = was_double,
+                None => return i,
+            }
+        } else {
+            word_start = b" \t\n;&|<>".contains(&c);
         }
         i += 1;
     }
@@ -1905,13 +2062,15 @@ fn substitution_end(b: &[u8], start: usize) -> usize {
 /// separator even in a command holding `${`, `$[`, a backtick or `$'`. `comments` true drops a
 /// comment (a `#` that starts a word, outside a heredoc's data, up to its line break) in the
 /// whitespace reading too, as the shell does (core#1875): a quote inside it then cannot swallow
-/// the next line.
+/// the next line. `ansi` true reads `$'…'` as an ANSI-C string ([`opens_ansi_c`]), where `\'`
+/// does not close it; false reads it as a plain quote, as main does.
 fn lex_shell_tokens_reading(
     command: &str,
     split_operators: bool,
     heredoc: &[usize],
     expansion_contexts: bool,
     comments: bool,
+    ansi: bool,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -1945,7 +2104,8 @@ fn lex_shell_tokens_reading(
     let mut chars = command.char_indices().map(|(at, c)| (c, at)).peekable();
     let mut in_single = false;
     let mut in_double = false;
-    // (core#1875) Inside `$'…'` a backslash escapes the next character, `\'` included.
+    // (core#1875) Inside `$'…'` a backslash escapes the next character, `\'` included. Only an
+    // `ansi` reading tracks it; the others read `$'` as a plain quote, as main does.
     let mut in_ansi = false;
     let flush = |cur: &mut String, out: &mut Vec<String>| {
         if !cur.is_empty() {
@@ -1999,16 +2159,7 @@ fn lex_shell_tokens_reading(
         }
         match ch {
             '\'' => {
-                // `$'` opens an ANSI-C string: an odd run of `$` (`$$` is a parameter) that no
-                // backslash escapes.
-                let dollars = cur.chars().rev().take_while(|c| *c == '$').count();
-                let escapes = cur
-                    .chars()
-                    .rev()
-                    .skip(dollars)
-                    .take_while(|c| *c == '\\')
-                    .count();
-                if dollars % 2 == 1 && escapes % 2 == 0 {
+                if ansi && opens_ansi_c(cur.as_bytes()) {
                     in_ansi = true;
                 } else {
                     in_single = true;
@@ -11549,12 +11700,65 @@ mod tests {
             (false, format!("echo \"$(git -C {r} rev-parse HEAD)\"")),
             (false, "echo \"${X:-$(date)}\"".to_string()),
             (false, format!("echo '\"$(touch {r}/v)\"'")),
+            // R-A round (codex, agy). `$'` parity: `\$$'` opens an ANSI-C string, `$$'` and
+            // `\$'` open a plain quote, in the lexer and the substitution walk alike.
+            (true, format!("echo \\$$'it\\'s'; touch {r}/v")),
+            (true, format!("echo $$'\\'\"$(touch {r}/v)\"")),
+            (true, format!("echo \\$'\\'\"$(touch {r}/v)\"")),
+            // A comment after `)`, and an escaped space that starts no comment.
+            (true, format!("(echo ok)# '\necho \"$(touch {r}/v)\"")),
+            (false, format!("echo a\\ #'\"$(touch {r}/v)\"'")),
+            // Heredoc data: its quotes open nothing; an unquoted body's substitution runs, a
+            // quoted body's does not.
+            (
+                true,
+                format!("cat <<'EOF'\n'\nEOF\necho \"$(touch {r}/v)\""),
+            ),
+            (true, format!("cat <<EOF\n\"\nEOF\necho \"$(touch {r}/v)\"")),
+            (true, format!("cat <<EOF\n'$(touch {r}/v)'\nEOF")),
+            (
+                true,
+                format!("cat <<EOF\nx\nEOF\n# it's\necho \"$(touch {r}/v)\""),
+            ),
+            (false, format!("cat <<'EOF'\n\"$(touch {r}/v)\"\nEOF")),
+            // Where a substitution ends: an ANSI-C string, a comment and a quoted substitution
+            // inside it.
+            (true, format!("echo \"$(echo $'\\')'; touch {r}/v)\"")),
+            (true, format!("echo \"$(# )\ntouch {r}/v)\"")),
+            (
+                true,
+                format!("echo \"$(echo \"$(echo \")\")\"; touch {r}/v)\""),
+            ),
+            // A backtick body is read with its escapes applied; a line continuation joins.
+            (true, format!("echo \"`echo \\`touch {r}/v\\``\"")),
+            (true, format!("echo \"`\\\"touch\\\" {r}/v`\"")),
+            (true, format!("echo \"$\\\n(touch {r}/v)\"")),
+            // ANSI-C words decode; arithmetic is no command, a substitution inside it is.
+            (true, format!("$'touch' {r}/v")),
+            (true, format!("find {r} $'-delete'")),
+            (true, format!("echo \"$((1 + $(touch {r}/v | wc -c)))\"")),
         ];
         let mut failures: Vec<String> = Vec::new();
         for (refuse, cmd) in &rows {
             let got = check(cmd);
             if got.is_some() != *refuse {
                 failures.push(format!("want refused={refuse}: {cmd:?}\n    got {got:?}"));
+            }
+        }
+        // `>` inside `$((…))` compares: run from the read root, it would name a file there.
+        for cmd in ["echo \"$((1 > 0))\"", "echo \"$((8 >> 1))\""] {
+            let got = boundary_denial_with(
+                &roots,
+                &repo,
+                None,
+                None,
+                &serde_json::json!({ "command": cmd }),
+                "Bash",
+            );
+            if got.is_some() {
+                failures.push(format!(
+                    "want refused=false (cwd = read root): {cmd:?}\n    got {got:?}"
+                ));
             }
         }
         let _ = std::fs::remove_dir_all(&base);
