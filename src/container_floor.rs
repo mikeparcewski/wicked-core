@@ -6040,6 +6040,77 @@ esac
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// core#1919: on nerdctl (a BuildKit OCI worker cannot see local images) an operator base is
+    /// built FROM its registry digest, else by name, never FROM a local `:id-` pin a registry
+    /// would be asked for. The seat image stays keyed by the base's id.
+    #[cfg(unix)]
+    #[test]
+    fn a_nerdctl_operator_base_is_built_from_its_digest_never_a_local_pin_1919() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        for (digests, want) in [
+            (
+                format!("[\"other.example/x@{digest}\",\"registry.example/seat-base@{digest}\"]"),
+                format!("registry.example/seat-base@{digest}"),
+            ),
+            (
+                "[]".to_string(),
+                "registry.example/seat-base:rust".to_string(),
+            ),
+            (
+                "null".to_string(),
+                "registry.example/seat-base:rust".to_string(),
+            ),
+        ] {
+            let dir = c4_temp();
+            let cli = dir.join("nerdctl");
+            let log = dir.join("calls.log");
+            crate::test_env::install_stub(
+                &cli,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+                     [ \"$1\" = --namespace ] && shift 2\n\
+                     case \"$1 $2\" in\n\
+                     'image inspect') case \"$*\" in\n\
+                       *Volumes*) echo null ;;\n\
+                       *RepoDigests*) echo '{digests}' ;;\n\
+                       *) echo sha256:{id} ;;\n\
+                     esac; exit 0 ;;\n\
+                     esac\n\
+                     [ \"$1\" = build ] && cat > /dev/null\n\
+                     exit 0\n",
+                    log = log.display(),
+                    id = "b".repeat(64)
+                ),
+            );
+            let rt = Runtime::answering(cli);
+            let pkg = seat_package("claude").unwrap();
+            let base = SeatBase {
+                image: "registry.example/seat-base:rust".into(),
+                operator: true,
+                recipe: None,
+                from_repo: false,
+            };
+            let tag = build_seat_image_on(&rt, "claude", pkg, &base, &[]).unwrap();
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                calls.contains(&format!("--build-arg BASE={want} ")),
+                "{digests}: {calls}"
+            );
+            assert!(!calls.contains(":id-"), "no local pin: {calls}");
+            assert_eq!(
+                Some(tag),
+                seat_image_tag(
+                    "claude",
+                    &base.image,
+                    Some(&format!("sha256:{}", "b".repeat(64))),
+                    &[]
+                ),
+                "keyed by the base's id"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn default_seat_build_has_one_toolchain_stage_and_no_local_image_from() {
         let df = default_seat_dockerfile();
