@@ -529,9 +529,17 @@ pub(crate) fn retrying<T>(op: &mut dyn FnMut() -> Result<T, String>) -> Result<T
 /// down, and so never fails a step with `container_runtime_down`: an honest wait beats a false
 /// outage.
 fn runtime_answers(rt: &Runtime) -> bool {
+    // (core#2092) nerdctl's server reports components, with no `Version` field (its dockercompat
+    // `ServerVersion`): `{{.Server.Version}}` is a template error there, even with its engine up.
+    // An engine that does not answer leaves `Server` empty, which either template refuses.
+    let format = if rt.cli.file_name().is_some_and(|n| n == "nerdctl") {
+        "{{json .Server.Components}}"
+    } else {
+        "{{.Server.Version}}"
+    };
     retrying(&mut || {
         let mut probe = rt.cmd();
-        probe.args(["version", "--format", "{{.Server.Version}}"]);
+        probe.args(["version", "--format", format]);
         match output_within(probe, rt.bound(VERSION_PROBE_TIMEOUT)) {
             Some(o) if o.status.success() => Ok(()),
             _ => Err(String::new()),
@@ -696,23 +704,37 @@ pub(crate) fn image_id(rt: &Runtime, tag: &str) -> Option<String> {
         .and_then(|o| valid_image_id(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
-/// (core#1919) A registry reference `<repository>@sha256:<64 hex>` the runtime lists for `tag`,
-/// preferring one of `tag`'s own repository; `None` when it lists none (a local-only image) or
-/// the runtime does not answer.
-fn repo_digest_reference(rt: &Runtime, tag: &str) -> Option<String> {
+/// (core#1919) The image id the runtime reports for `tag`, and a registry reference
+/// `<repository>@sha256:<64 hex>` it lists for that same image, both from ONE inspection: an
+/// operator retag between two inspections would pair one image's id with another's digest. A
+/// reference in `tag`'s own repository is preferred. `None` when the runtime does not answer, when
+/// its answer does not parse, or when it lists no such reference (a local-only image).
+fn registry_digest_snapshot(rt: &Runtime, tag: &str) -> Option<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        id: String,
+        digests: Option<Vec<String>>,
+    }
     let mut c = rt.cmd();
-    c.args(["image", "inspect", "--format", "{{json .RepoDigests}}", tag]);
+    c.args([
+        "image",
+        "inspect",
+        "--format",
+        r#"{"id":{{json .Id}},"digests":{{json .RepoDigests}}}"#,
+        tag,
+    ]);
     let out = output_within(c, rt.bound(PROBE_TIMEOUT)).filter(|o| o.status.success())?;
-    let listed: Vec<String> =
-        serde_json::from_slice::<Option<Vec<String>>>(out.stdout.trim_ascii())
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+    let snapshot: Snapshot = serde_json::from_slice(out.stdout.trim_ascii()).ok()?;
+    let id = valid_image_id(&snapshot.id)?;
+    let listed = snapshot.digests.unwrap_or_default();
     let valid: Vec<&String> = listed
         .iter()
         .filter(|r| {
             r.split_once('@').is_some_and(|(repo, digest)| {
                 !repo.is_empty()
+                    && repo.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/:".contains(&b)
+                    })
                     && digest.starts_with("sha256:")
                     && valid_image_id(digest).is_some()
             })
@@ -724,11 +746,11 @@ fn repo_digest_reference(rt: &Runtime, tag: &str) -> Option<String> {
         Some(colon) if slash.is_none_or(|slash| colon > slash) => &own[..colon],
         _ => own,
     };
-    valid
+    let reference = valid
         .iter()
         .find(|r| r.split('@').next() == Some(own))
-        .or(valid.first())
-        .map(|r| r.to_string())
+        .or(valid.first())?;
+    Some((id, reference.to_string()))
 }
 
 /// An immutable local image id as the runtime spells it: docker's `sha256:<64 hex>` or podman's
@@ -962,20 +984,29 @@ fn build_seat_image_on(
     // FROM a pin of exactly that id, held through the build: an operator rebuild of the base's name
     // meanwhile cannot land under this id's tag (codex r1 on core#1043). A base whose id the runtime
     // does not report is built on by name and keyed by name: a fresh build, which no later launch
-    // reuses ([`seat_tag_on`]).
+    // reuses ([`seat_tag_on`]). On nerdctl an operator's base is built FROM its registry digest
+    // instead, keyed by the id inspected with it, else by name and keyed by name (below).
     let mut args = vec![format!("CLI={cli}")];
     let mut _base_pin: Option<SeatPin> = None;
     let (tag, dockerfile) = if base.operator {
+        let nerdctl = rt.cli.file_name().is_some_and(|n| n == "nerdctl");
         let (tag, from) = match image_id(rt, &base.image) {
             // (core#1919) nerdctl builds on a BuildKit OCI worker, which cannot see the runtime's
             // local images, so it would look a local id pin up in a registry, where it never
-            // exists. There the operator's base is built FROM its registry digest, which names
-            // exactly this content, else by name as before core#1043 (a local-only base was
-            // never visible to that worker either). A repo's base keeps its unresolvable pin.
-            Some(id) if !base.from_repo && rt.cli.file_name().is_some_and(|n| n == "nerdctl") => {
-                let from =
-                    repo_digest_reference(rt, &base.image).unwrap_or_else(|| base.image.clone());
-                (seat_image_tag(cli, &base.image, Some(&id), &[]), from)
+            // exists. There the operator's base is built FROM the registry digest one inspection
+            // reports with its id, which names exactly the content the seat is keyed by. Without
+            // one it is built by name and keyed by name, as an unreported id is: a local-only base
+            // was never visible to that worker either. A repo's base keeps its unresolvable pin.
+            Some(_) if nerdctl && !base.from_repo => {
+                match registry_digest_snapshot(rt, &base.image) {
+                    Some((id, digest)) => {
+                        (seat_image_tag(cli, &base.image, Some(&id), &[]), digest)
+                    }
+                    None => (
+                        seat_image_tag(cli, &base.image, None, &[]),
+                        base.image.clone(),
+                    ),
+                }
             }
             Some(id) => {
                 // (core#1043 part 3) A repo's base is pinned where no registry answers.
@@ -1556,6 +1587,10 @@ pub(crate) fn check_seat_image(facts: &ImageFacts, dests: &[PathBuf]) -> Result<
 
 /// Build `df` alone (no build context) as `tag`, streaming the runtime's progress to the engine's
 /// stderr. `Err` carries the runtime's last words.
+///
+/// (core#2092) The Dockerfile goes on stdin as `--file -`, beside an empty directory made for this
+/// build as the context: docker, podman and nerdctl all take that form, and nerdctl refuses `-`
+/// as the context.
 pub(crate) fn build_image(
     rt: &Runtime,
     df: &str,
@@ -1563,12 +1598,23 @@ pub(crate) fn build_image(
     build_args: &[String],
 ) -> Result<String, String> {
     let tag = tag.to_string();
+    let context = std::env::temp_dir().join(format!(
+        "wicked-build-context-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&context).map_err(|e| {
+        format!(
+            "could not make an empty build context at {}: {e}",
+            context.display()
+        )
+    })?;
+    let _context = RemoveOnDrop(context.clone());
     let mut c = rt.cmd();
     c.args(["build", "--label", &format!("{SEAT_LABEL}=1")]);
     for a in build_args {
         c.args(["--build-arg", a]);
     }
-    c.args(["-t", &tag, "-"]);
+    c.args(["-t", &tag, "--file", "-"]).arg(&context);
     c.stdin(Stdio::piped())
         .stdout(Stdio::null()) // crew E1: stdout is seat-login argv JSON only.
         .stderr(Stdio::piped());
