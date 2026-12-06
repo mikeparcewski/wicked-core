@@ -529,3 +529,70 @@ jobs:
           line="seat image (claude, ${{ matrix.arch }}): $(( total / 1000000 )) MB in total; the browser and media layer (chromium, fonts-liberation, ffmpeg) adds $layer"
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+  # core#2092, core#1919: seat images built by the engine itself (`wicked-core seat-image build`)
+  # on nerdctl with a BuildKit OCI worker, the advertised k3s path. Every other job builds with
+  # docker. The runner's own containerd holds the images; nerdctl and BuildKit come from the
+  # nerdctl-full release, checked against its SHA256SUMS.
+  nerdctl-seat-build:
+    name: seat image build on nerdctl (ubuntu x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      NERDCTL_VERSION: 2.2.2
+    steps:
+      - name: Checkout wicked-core
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo build --bin wicked-core
+        run: cargo build --bin wicked-core
+
+      - name: Install nerdctl and BuildKit, start buildkitd (OCI worker)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base="https://github.com/containerd/nerdctl/releases/download/v$NERDCTL_VERSION"
+          tgz="nerdctl-full-$NERDCTL_VERSION-linux-amd64.tar.gz"
+          curl -fsSLO "$base/$tgz"
+          curl -fsSLO "$base/SHA256SUMS"
+          grep " $tgz\$" SHA256SUMS | sha256sum -c -
+          mkdir nerdctl-full
+          tar -C nerdctl-full -xzf "$tgz"
+          sudo install -m 0755 nerdctl-full/bin/nerdctl nerdctl-full/bin/buildkitd nerdctl-full/bin/buildctl /usr/local/bin/
+          sudo sh -c 'nohup /usr/local/bin/buildkitd --oci-worker=true --containerd-worker=false \
+            --oci-worker-net=host > /tmp/buildkitd.log 2>&1 &'
+          for _ in $(seq 60); do sudo buildctl debug workers >/dev/null 2>&1 && break; sleep 1; done
+          sudo buildctl debug workers
+          sudo nerdctl --namespace k8s.io version
+
+      - name: The engine builds the default seat image on nerdctl (core#2092)
+        run: |
+          set -euo pipefail
+          sudo env PATH="$PATH" HOME="$RUNNER_TEMP/home" WICKED_HOME="$RUNNER_TEMP/home/.wicked" \
+            WICKED_CONTAINER_RUNTIME=/usr/local/bin/nerdctl \
+            target/debug/wicked-core seat-image build claude
+          sudo nerdctl --namespace k8s.io images --format '{{.Repository}}:{{.Tag}}' | tee images.txt
+          grep -q '^wicked-seat-claude:' images.txt
+
+      - name: The engine builds a seat image on an operator base FROM its registry digest (core#1919)
+        run: |
+          set -euo pipefail
+          base=node:24.22.2-trixie-slim
+          sudo nerdctl --namespace k8s.io pull --quiet "$base"
+          sudo env PATH="$PATH" HOME="$RUNNER_TEMP/home" WICKED_HOME="$RUNNER_TEMP/home/.wicked" \
+            WICKED_CONTAINER_RUNTIME=/usr/local/bin/nerdctl WICKED_SEAT_BASE_IMAGE="$base" \
+            target/debug/wicked-core seat-image build claude 2>&1 | tee build.log
+          sudo nerdctl --namespace k8s.io images --format '{{.Repository}}:{{.Tag}}' | tee images.txt
+          # No local id pin was made for the base, and the build named the base by its digest.
+          if grep -q ':id-' images.txt; then echo "a local id pin was made" >&2; exit 1; fi
+          grep -q 'node@sha256:' build.log
+
+      - name: buildkitd log
+        if: failure()
+        run: sudo tail -n 80 /tmp/buildkitd.log

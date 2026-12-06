@@ -6085,26 +6085,59 @@ esac
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// core#1919: on nerdctl (a BuildKit OCI worker cannot see local images) an operator base is
-    /// built FROM its registry digest, else by name, never FROM a local `:id-` pin a registry
-    /// would be asked for. The seat image stays keyed by the base's id.
+    /// core#1919, core#2092: on nerdctl (a BuildKit OCI worker cannot see local images) an
+    /// operator base is built FROM a registry digest that ONE inspection reports with the base's id,
+    /// and keyed by that id. Without such a digest it is built by name and keyed by name, never
+    /// under an id the build may not be FROM. Never FROM a local `:id-` pin, which a registry would
+    /// be asked for. The stub refuses the build as nerdctl does unless the Dockerfile comes as
+    /// `--file -` with an empty context directory.
     #[cfg(unix)]
     #[test]
     fn a_nerdctl_operator_base_is_built_from_its_digest_never_a_local_pin_1919() {
         let digest = format!("sha256:{}", "c".repeat(64));
-        for (digests, want) in [
+        // The id the separate `{{.Id}}` inspection reports, and the one reported with the digests.
+        let (listed_id, snapshot_id) = (
+            format!("sha256:{}", "b".repeat(64)),
+            format!("sha256:{}", "e".repeat(64)),
+        );
+        let by_name = "registry.example/seat-base:rust".to_string();
+        for (answer, want, keyed_by) in [
             (
-                format!("[\"other.example/x@{digest}\",\"registry.example/seat-base@{digest}\"]"),
+                format!(
+                    "{{\"id\":\"{snapshot_id}\",\"digests\":[\"other.example/x@{digest}\",\
+                     \"registry.example/seat-base@{digest}\"]}}"
+                ),
                 format!("registry.example/seat-base@{digest}"),
+                Some(snapshot_id.clone()),
             ),
             (
-                "[]".to_string(),
-                "registry.example/seat-base:rust".to_string(),
+                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[\"other.example/x@{digest}\"]}}"),
+                format!("other.example/x@{digest}"),
+                Some(snapshot_id.clone()),
             ),
             (
-                "null".to_string(),
-                "registry.example/seat-base:rust".to_string(),
+                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[\"<none>@{digest}\"]}}"),
+                by_name.clone(),
+                None,
             ),
+            (
+                format!(
+                    "{{\"id\":\"{snapshot_id}\",\"digests\":[\"registry.example/seat-base@sha256:cc\"]}}"
+                ),
+                by_name.clone(),
+                None,
+            ),
+            (
+                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[]}}"),
+                by_name.clone(),
+                None,
+            ),
+            (
+                format!("{{\"id\":\"{snapshot_id}\",\"digests\":null}}"),
+                by_name.clone(),
+                None,
+            ),
+            ("not json".to_string(), by_name.clone(), None),
         ] {
             let dir = c4_temp();
             let cli = dir.join("nerdctl");
@@ -6117,40 +6150,40 @@ esac
                      case \"$1 $2\" in\n\
                      'image inspect') case \"$*\" in\n\
                        *Volumes*) echo null ;;\n\
-                       *RepoDigests*) echo '{digests}' ;;\n\
-                       *) echo sha256:{id} ;;\n\
+                       *RepoDigests*) echo '{answer}' ;;\n\
+                       *) echo {listed_id} ;;\n\
                      esac; exit 0 ;;\n\
                      esac\n\
-                     [ \"$1\" = build ] && cat > /dev/null\n\
+                     if [ \"$1\" = build ]; then\n\
+                       prev=; file=; ctx=\n\
+                       for a; do [ \"$prev\" = --file ] && file=$a; prev=$a; ctx=$a; done\n\
+                       if [ \"$ctx\" = - ]; then echo 'unsupported build context: \"-\"' >&2; exit 1; fi\n\
+                       [ \"$file\" = - ] && [ -d \"$ctx\" ] && [ -z \"$(ls -A \"$ctx\")\" ] || exit 1\n\
+                       cat > /dev/null\n\
+                     fi\n\
                      exit 0\n",
                     log = log.display(),
-                    id = "b".repeat(64)
                 ),
             );
             let rt = Runtime::answering(cli);
             let pkg = seat_package("claude").unwrap();
             let base = SeatBase {
-                image: "registry.example/seat-base:rust".into(),
+                image: by_name.clone(),
                 operator: true,
                 recipe: None,
                 from_repo: false,
             };
-            let tag = build_seat_image_on(&rt, "claude", pkg, &base, &[]).unwrap();
+            let tag = build_seat_image_on(&rt, "claude", pkg, &base, &[]);
             let calls = std::fs::read_to_string(&log).unwrap();
             assert!(
                 calls.contains(&format!("--build-arg BASE={want} ")),
-                "{digests}: {calls}"
+                "{answer}: {calls}"
             );
             assert!(!calls.contains(":id-"), "no local pin: {calls}");
             assert_eq!(
-                Some(tag),
-                seat_image_tag(
-                    "claude",
-                    &base.image,
-                    Some(&format!("sha256:{}", "b".repeat(64))),
-                    &[]
-                ),
-                "keyed by the base's id"
+                tag.ok(),
+                seat_image_tag("claude", &base.image, keyed_by.as_deref(), &[]),
+                "{answer}: keyed by the id inspected with the digest, else by name"
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -8311,6 +8344,7 @@ esac
             "wicked-floor:x"
         );
         let argv = std::fs::read_to_string(log).unwrap();
+        let context = argv.lines().last().unwrap_or_default();
         assert_eq!(
             argv.lines().collect::<Vec<_>>(),
             vec![
@@ -8323,9 +8357,14 @@ esac
                 "BASE=busybox:1.37-musl",
                 "-t",
                 "wicked-floor:x",
-                "-"
+                "--file",
+                "-",
+                context,
             ]
         );
+        // (core#2092) The context is an empty directory core made for this build and removes.
+        assert!(Path::new(context).is_absolute(), "{argv}");
+        assert!(!Path::new(context).exists(), "{argv}");
         assert_eq!(std::fs::read_to_string(recipe).unwrap(), df);
         std::fs::remove_dir_all(dir).unwrap();
     }
