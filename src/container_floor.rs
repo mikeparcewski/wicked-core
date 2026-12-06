@@ -712,17 +712,16 @@ pub(crate) fn image_id(rt: &Runtime, tag: &str) -> Option<String> {
 fn registry_digest_snapshot(rt: &Runtime, tag: &str) -> Option<(String, String)> {
     #[derive(serde::Deserialize)]
     struct Snapshot {
+        #[serde(rename = "Id")]
         id: String,
+        #[serde(rename = "RepoDigests")]
         digests: Option<Vec<String>>,
     }
+    // The whole object in one action: nerdctl runs a template on its Go struct (whose field is
+    // `ID`) and, on an error, again on the JSON object into the same output, so any text before a
+    // failing `.Id` would be printed twice (nerdctl pkg/formatter/common.go, FormatSlice).
     let mut c = rt.cmd();
-    c.args([
-        "image",
-        "inspect",
-        "--format",
-        r#"{"id":{{json .Id}},"digests":{{json .RepoDigests}}}"#,
-        tag,
-    ]);
+    c.args(["image", "inspect", "--format", "{{json .}}", tag]);
     let out = output_within(c, rt.bound(PROBE_TIMEOUT)).filter(|o| o.status.success())?;
     let snapshot: Snapshot = serde_json::from_slice(out.stdout.trim_ascii()).ok()?;
     let id = valid_image_id(&snapshot.id)?;
@@ -6150,36 +6149,36 @@ esac
         for (answer, want, keyed_by) in [
             (
                 format!(
-                    "{{\"id\":\"{snapshot_id}\",\"digests\":[\"other.example/x@{digest}\",\
+                    "{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"other.example/x@{digest}\",\
                      \"registry.example/seat-base@{digest}\"]}}"
                 ),
                 format!("registry.example/seat-base@{digest}"),
                 Some(snapshot_id.clone()),
             ),
             (
-                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[\"other.example/x@{digest}\"]}}"),
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"other.example/x@{digest}\"]}}"),
                 format!("other.example/x@{digest}"),
                 Some(snapshot_id.clone()),
             ),
             (
-                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[\"<none>@{digest}\"]}}"),
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"<none>@{digest}\"]}}"),
                 by_name.clone(),
                 None,
             ),
             (
                 format!(
-                    "{{\"id\":\"{snapshot_id}\",\"digests\":[\"registry.example/seat-base@sha256:cc\"]}}"
+                    "{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[\"registry.example/seat-base@sha256:cc\"]}}"
                 ),
                 by_name.clone(),
                 None,
             ),
             (
-                format!("{{\"id\":\"{snapshot_id}\",\"digests\":[]}}"),
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":[]}}"),
                 by_name.clone(),
                 None,
             ),
             (
-                format!("{{\"id\":\"{snapshot_id}\",\"digests\":null}}"),
+                format!("{{\"Id\":\"{snapshot_id}\",\"RepoDigests\":null}}"),
                 by_name.clone(),
                 None,
             ),
@@ -6196,7 +6195,7 @@ esac
                      case \"$1 $2\" in\n\
                      'image inspect') case \"$*\" in\n\
                        *Volumes*) echo null ;;\n\
-                       *RepoDigests*) echo '{answer}' ;;\n\
+                       *json\\ .*) echo '{answer}' ;;\n\
                        *) echo {listed_id} ;;\n\
                      esac; exit 0 ;;\n\
                      esac\n\
