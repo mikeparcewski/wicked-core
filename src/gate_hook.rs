@@ -11755,6 +11755,15 @@ mod tests {
                 format!("echo ok # see `touch {r}/v` and \"$(touch {r}/v)\""),
             ),
             (true, format!("echo ${{X/ #$(touch {r}/v)/}}")),
+            // core#2103: a line continuation keeps the word start: `#` after it opens a comment.
+            (false, format!("echo ok \\\n# \"$(touch {r}/v)\"")),
+            (false, format!("echo ok \\\n# `touch {r}/v`")),
+            (false, format!("echo a \\\n#b \"$(touch {r}/v)\"")),
+            (false, format!("true;\\\n# \"$(touch {r}/v)\"")),
+            // ...only there: `ok\`, newline, `#` is the one word `ok#`; bash runs the substitution.
+            (true, format!("echo ok\\\n# \"$(touch {r}/v)\"")),
+            // The same reset in substitution_end: the comment's `)` closes nothing.
+            (true, format!("echo \"$(echo ok \\\n# )\ntouch {r}/v)\"")),
         ];
         let mut failures: Vec<String> = Vec::new();
         for (refuse, cmd) in &rows {
