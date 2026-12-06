@@ -8286,6 +8286,30 @@ esac
         );
     }
 
+    /// core#2092: nerdctl's `version` reports its server as components, with no `Version` field
+    /// (nerdctl's dockercompat `ServerVersion`), so a `{{.Server.Version}}` probe is a template
+    /// error there and a running nerdctl engine was never found. The stub answers as nerdctl does.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_nerdctl_engine_answers_the_version_probe_2092() {
+        let dir = c4_temp();
+        let cli = dir.join("nerdctl");
+        crate::test_env::install_stub(
+            &cli,
+            "#!/bin/sh\n[ \"$1\" = --namespace ] && shift 2\n\
+             case \"$*\" in\n\
+               *Server.Components*) echo '[{\"Name\":\"containerd\",\"Version\":\"v2.2.1\"}]' ;;\n\
+               *) echo 'template: :1:9: executing \"\" at <.Server.Version>: can'\\''t evaluate \
+             field Version in type *dockercompat.ServerVersion' >&2; exit 1 ;;\n\
+             esac\n",
+        );
+        assert!(
+            runtime_answers(&Runtime::answering(cli)),
+            "a running nerdctl engine answers"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn runtime_commands_select_kubelet_namespace_only_for_nerdctl() {
         for (cli, global_args) in [
