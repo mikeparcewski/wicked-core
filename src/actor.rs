@@ -820,10 +820,10 @@ fn finish_run_carries(
 }
 
 /// (core#1653, core#2061, core#2101) Emit everything `run_id` holds: each redaction carry finished
-/// and pushed through the throttle (its raw tail as `CliOutputDelta`, any flush as
-/// `UnitOutputDelta`), then the throttle's held text, each labelled with the attempt its chunks
-/// arrived under, in `(ord, attempt)` order. Nothing of the run is left in either buffer. The one
-/// drain for a step's result, a cancel and the engine's shutdown.
+/// (its raw tail as `CliOutputDelta`) and added to the throttle's held text without a flush, then
+/// all of that text as `UnitOutputDelta`, each labelled with the attempt its chunks arrived under,
+/// in `(ord, attempt)` order. Nothing of the run is left in either buffer. Used for a step's result,
+/// `CancelRun` and the engine's shutdown; `cancel_run` leaves held text to the clock (core#2061).
 fn drain_run_output(
     run_id: &str,
     live_redact: &mut HashMap<(String, u32, u32), crate::tool_activity::RedactStream>,
@@ -831,7 +831,7 @@ fn drain_run_output(
     subscribers: &mut crate::event_log::EventSink,
 ) {
     for (ord, attempt, chunk) in finish_run_carries(live_redact, run_id) {
-        let flushed = output_throttle.push(run_id, ord, attempt, &chunk, std::time::Instant::now());
+        output_throttle.hold(run_id, ord, attempt, &chunk);
         emit(
             subscribers,
             CoreEvent::CliOutputDelta {
@@ -840,17 +840,6 @@ fn drain_run_output(
                 chunk,
             },
         );
-        for text in flushed {
-            emit(
-                subscribers,
-                CoreEvent::UnitOutputDelta {
-                    session: run_id.to_string(),
-                    ord,
-                    attempt,
-                    text,
-                },
-            );
-        }
     }
     for (ord, attempt, text) in output_throttle.drain_run(run_id) {
         emit(
@@ -5449,6 +5438,13 @@ pub(crate) fn run(
                 let ids: Vec<String> = terminals.keys().cloned().collect();
                 for id in ids {
                     finish_terminal(&mut terminals, &pty_map, &mut subscribers, &id, true);
+                }
+                // (core#2101) The log's writer is a detached thread: wait, bounded, until it has
+                // written what this shutdown emitted, so a process that exits next keeps it.
+                if !crate::event_log::flush() {
+                    tracing::warn!(
+                        "the event log writer did not drain at shutdown; the last events may be lost"
+                    );
                 }
                 break;
             }
