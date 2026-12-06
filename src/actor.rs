@@ -42055,6 +42055,84 @@ mod live_output_stream_tests {
         );
     }
 
+    /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
+    /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
+    /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
+    /// main sent it when the worker's result arrived; the clock must never drop it instead.
+    #[test]
+    fn a_campaign_cancel_never_drops_a_runs_held_line_2061() {
+        use wicked_apps_core::open_store;
+        let run_id = "camp-2061:A:a0";
+        let dir = std::env::temp_dir().join(format!("wicked-2061-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            let def = crate::campaign::CampaignDef {
+                id: "camp-2061".into(),
+                name: String::new(),
+                nodes: vec![crate::campaign::CampaignNode {
+                    node_id: "A".into(),
+                    run_spec: crate::campaign::RunSpec {
+                        problem: "p".into(),
+                        clis: vec![],
+                        entity_mode: crate::scope::EntityMode::Shared,
+                        human_confirm: crate::domain::HumanConfirm::None,
+                        repo_ref: None,
+                        workflow_id: None,
+                        skip_qe_acceptance_reason: None,
+                        force_qe_acceptance: false,
+                    },
+                }],
+                edges: vec![],
+                policy: crate::campaign::FailurePolicy::default(),
+                max_concurrency: 1,
+                denial_gate: Default::default(),
+            };
+            crate::campaign::validate(&def).unwrap();
+            let mut campaign = crate::campaign::Campaign::new(def);
+            assert_eq!(campaign.derive_run_id("A"), run_id);
+            campaign
+                .node_status
+                .insert("A".into(), crate::campaign::NodeStatus::Running);
+            campaign.node_run_id.insert("A".into(), run_id.into());
+            crate::domain::put_nodes(&mut store, &[session.to_node(), campaign.to_node()]).unwrap();
+        } // Release the seed writer before starting the actor.
+        let core = crate::Core::spawn_with_engine(
+            db.to_str().unwrap().to_string(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        let events = core.subscribe();
+        send_chunk(&core, run_id, 1, 0, "first line\n");
+        send_chunk(&core, run_id, 1, 0, "held line\n");
+        assert_eq!(
+            core.cancel_campaign("camp-2061").expect("cancelled"),
+            crate::campaign::CampaignStatus::Cancelled
+        );
+        std::thread::sleep(crate::output_throttle::FLUSH_INTERVAL * 3);
+        drop(core);
+        let mut texts: Vec<String> = Vec::new();
+        let mut cancelled = 0;
+        for ev in collect_until_shutdown(events) {
+            match ev {
+                CoreEvent::UnitOutputDelta { session, text, .. } if session == run_id => {
+                    texts.push(text)
+                }
+                CoreEvent::RunCancelled { session, .. } if session == run_id => cancelled += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(cancelled, 1, "the campaign cancel ended the run");
+        assert_eq!(
+            texts,
+            ["first line\n", "held line\n"],
+            "each once, in order"
+        );
+    }
+
     #[test]
     fn cli_output_chunks_surface_as_throttled_unit_output_deltas() {
         let dir = std::env::temp_dir().join(format!("wicked-live-output-{}", std::process::id()));
