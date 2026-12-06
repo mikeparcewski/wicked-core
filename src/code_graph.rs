@@ -1895,20 +1895,41 @@ mod tests {
             "{:?}",
             scored.assessment.reasons
         );
-        // Once the revise ends, an analysis parked at its answer holds nothing: the checkout's
-        // edits reach the graph.
+        // Once the revise ends, these parked runs hold nothing, so the checkout's edits reach the
+        // graph: an analysis at its answer, an ordinary bug run whose base IS the checkout's HEAD
+        // (a re-index there keeps its base), and a run with no plan state (R-B on #2096).
         let ended = crate::domain::AgentSession {
             status: crate::domain::SessionStatus::Completed,
             ..revise
         };
-        let analysis = crate::domain::AgentSession {
-            repo_ref: Some("tiny-math".to_string()),
-            status: crate::domain::SessionStatus::AwaitingHuman,
-            base_commit: Some(main.clone()),
-            team_plan: Some(crate::plan_gate::launched_state("analyze")),
-            ..crate::actor::sessions_detail_fold_tests::session("analysis")
+        let parked = |id: &str, base: &str, plan: Option<crate::plan_gate::TeamPlanState>| {
+            crate::domain::AgentSession {
+                repo_ref: Some("tiny-math".to_string()),
+                status: crate::domain::SessionStatus::AwaitingHuman,
+                base_commit: Some(base.to_string()),
+                team_plan: plan,
+                ..crate::actor::sessions_detail_fold_tests::session(id)
+            }
+            .to_node()
         };
-        crate::domain::put_nodes(&mut daemon, &[ended.to_node(), analysis.to_node()]).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                ended.to_node(),
+                parked(
+                    "analysis",
+                    &main,
+                    Some(crate::plan_gate::launched_state("analyze")),
+                ),
+                parked(
+                    "ordinary",
+                    &main,
+                    Some(crate::plan_gate::launched_state("bug")),
+                ),
+                parked("planless", &pr_head, None),
+            ],
+        )
+        .unwrap();
         let watched = index_checkout_with(
             &bin.to_string_lossy(),
             &repo,
