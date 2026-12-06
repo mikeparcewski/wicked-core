@@ -1799,10 +1799,10 @@ fn shell_token_readings_at(
         } else {
             command.to_string()
         };
-        // Comments and `$'…'` are read both ways, as the readings above are: inside `${…}` a `#`
-        // opens no comment, and a `$'` the shell reads as plain text opens a plain quote.
-        for (comments, ansi) in [(false, false), (false, true), (true, false), (true, true)] {
-            for body in substitution_bodies(&walked, &heredoc, comments, ansi) {
+        // `$'…'` is read both ways, as the readings above are: a `$'` the shell reads as plain
+        // text opens a plain quote. A comment is never read (bash runs nothing in it).
+        for ansi in [false, true] {
+            for body in substitution_bodies(&walked, &heredoc, ansi) {
                 if body.len() > *budget || !seen.insert(body.clone()) {
                     continue;
                 }
@@ -1899,15 +1899,11 @@ fn skip_continuations(b: &[u8], mut at: usize) -> usize {
 /// lexer keeps it inside one word: in double quotes, in an unquoted heredoc's data, and bare.
 /// Bodies are found outermost first; one nested in a body is found when that body is read. A
 /// backtick body comes back with its backslash escapes applied, as the shell reads it. `$((…))` is
-/// arithmetic, not a command (a substitution inside it is still found). `comments` true skips a
-/// comment (a `#` that starts a word, to its line break); `ansi` reads `$'…'` as an ANSI-C string,
-/// else as a plain quote. `heredoc` is [`heredoc_lines`] of the text.
-fn substitution_bodies(
-    command: &str,
-    heredoc: &[usize],
-    comments: bool,
-    ansi: bool,
-) -> Vec<String> {
+/// arithmetic, not a command (a substitution inside it is still found). A comment (a `#` that
+/// starts a word, to its line break) is skipped, except inside a bare `${…}`, where bash opens
+/// none. `ansi` reads `$'…'` as an ANSI-C string, else as a plain quote. `heredoc` is
+/// [`heredoc_lines`] of the text.
+fn substitution_bodies(command: &str, heredoc: &[usize], ansi: bool) -> Vec<String> {
     let b = command.as_bytes();
     let breaks: Vec<usize> = command.match_indices('\n').map(|(at, _)| at).collect();
     // A heredoc body or closing delimiter line: its quotes are literal, its substitutions run.
@@ -1918,6 +1914,8 @@ fn substitution_bodies(
     let mut out = Vec::new();
     let (mut single, mut double, mut in_ansi, mut word_start) = (false, false, false, true);
     let mut was_data = false;
+    // Open bare `${`s: a `#` inside one opens no comment.
+    let mut braces = 0usize;
     let mut i = 0usize;
     while i < b.len() {
         let c = b[i];
@@ -1950,6 +1948,10 @@ fn substitution_bodies(
                     in_ansi = true;
                     i = next;
                 }
+                Some(b'{') if !double && !data => {
+                    braces += 1;
+                    i = next;
+                }
                 _ => {}
             }
         } else if c == b'`' {
@@ -1968,7 +1970,9 @@ fn substitution_bodies(
         } else if double {
         } else if c == b'\'' {
             single = true;
-        } else if comments && c == b'#' && at_word_start {
+        } else if c == b'}' && braces > 0 {
+            braces -= 1;
+        } else if c == b'#' && at_word_start && braces == 0 {
             // A comment, to its line break: a quote in it opens nothing.
             while i + 1 < b.len() && b[i + 1] != b'\n' {
                 i += 1;
@@ -11748,7 +11752,7 @@ mod tests {
             ),
             (
                 false,
-                format!("echo ok # see `touch {r}/v` and $(touch {r}/v)"),
+                format!("echo ok # see `touch {r}/v` and \"$(touch {r}/v)\""),
             ),
             (true, format!("echo ${{X/ #$(touch {r}/v)/}}")),
         ];
