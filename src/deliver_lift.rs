@@ -5946,4 +5946,145 @@ mod sentinel_tests {
         let legacy = vec!["deliver-script".to_string()];
         assert_eq!(seal_engine_refusal(conflict.clone(), &legacy), conflict);
     }
+
+    // ── core#2098: "Revise this PR" on a pull request that conflicts with main ──
+
+    /// `git <args>` in `cwd` succeeded (a yes/no question, never asserted).
+    fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+        // spawn-audit: test-only — a yes/no git question over the fixture.
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("git runs")
+            .status
+            .success()
+    }
+
+    const MATH_BASE: &str = "/** Adds two numbers. */\nexport const sum = (a, b) => a + b;\n";
+
+    /// The sweep's layout (tiny-math#62): a delivered PR `wicked/prior-run` edits `sum`'s JSDoc,
+    /// then main rewords the same line, so the PR conflicts with main. `edit_main` is main's
+    /// change. Returns `(clone, pr head, main tip)`; `other` is the second clone both landed from.
+    fn conflicting_pr_layout(tag: &str, edit_main: &[(&str, &str)]) -> (PathBuf, String, String) {
+        let base = scratch(tag);
+        let seed = base.join("seed");
+        std::fs::create_dir_all(seed.join("src")).unwrap();
+        run_git(&seed, &["init", "-q", "-b", "main", "."]);
+        identity(&seed);
+        std::fs::write(seed.join("src/math.js"), MATH_BASE).unwrap();
+        std::fs::write(seed.join("README.md"), "tiny math\n").unwrap();
+        run_git(&seed, &["add", "-A"]);
+        run_git(&seed, &["commit", "-qm", "base"]);
+        let origin = base.join("origin.git");
+        let clone_from = |from: &Path, to: &Path, bare: bool| {
+            let mut args = vec!["-c", "core.autocrlf=false", "clone", "-q"];
+            if bare {
+                args.push("--bare");
+            }
+            args.push(from.to_str().unwrap());
+            args.push(to.to_str().unwrap());
+            run_git(&base, &args);
+        };
+        clone_from(seed.as_path(), origin.as_path(), true);
+        run_git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let clone = base.join("clone");
+        clone_from(origin.as_path(), clone.as_path(), false);
+        identity(&clone);
+        let other = base.join("other");
+        clone_from(origin.as_path(), other.as_path(), false);
+        identity(&other);
+        // The delivered PR: one commit that edits the JSDoc line.
+        run_git(&other, &["checkout", "-q", "-b", "wicked/prior-run"]);
+        std::fs::write(
+            other.join("src/math.js"),
+            "/** Adds two numbers.\n * @example sum(1, 2) // 3\n */\nexport const sum = (a, b) => a + b;\n",
+        )
+        .unwrap();
+        run_git(&other, &["commit", "-qam", "docs: add an @example to sum"]);
+        run_git(&other, &["push", "-q", "origin", "wicked/prior-run"]);
+        let pr_head = run_git(&other, &["rev-parse", "HEAD"]);
+        // Main moves after the PR was delivered.
+        run_git(&other, &["checkout", "-q", "main"]);
+        for (path, content) in edit_main {
+            std::fs::write(other.join(path), content).unwrap();
+        }
+        run_git(&other, &["commit", "-qam", "main moved"]);
+        run_git(&other, &["push", "-q", "origin", "main"]);
+        let main_tip = run_git(&other, &["rev-parse", "HEAD"]);
+        (clone, pr_head, main_tip)
+    }
+
+    /// core#2098, the sweep's row 8: a revise of a PR that CONFLICTS with main must start from a
+    /// base that carries main, so what the run resolves can be pushed onto the PR and the PR stops
+    /// conflicting. The run used to start from the PR head alone (no main in its history): the
+    /// creator could not merge main, and no commit on top of the PR head removes the conflict.
+    #[test]
+    fn a_revise_of_a_pr_that_conflicts_with_main_starts_from_main_merged_in_2098() {
+        let (clone, pr_head, main_tip) = conflicting_pr_layout(
+            "rev2098",
+            &[(
+                "src/math.js",
+                "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
+            )],
+        );
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            "rev2098",
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let r = r.expect("a fresh mint reports its base");
+        let head = run_git(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(r.commit, head, "the run is minted on the base it reports");
+        assert_eq!(r.base_ref.as_deref(), Some("origin/wicked/prior-run"));
+        assert!(
+            git_ok(&wt, &["merge-base", "--is-ancestor", &main_tip, "HEAD"]),
+            "origin/main ({main_tip}) is in the revise run's base (core#2098); the base was {head}"
+        );
+        assert!(git_ok(
+            &wt,
+            &["merge-base", "--is-ancestor", &pr_head, "HEAD"]
+        ));
+        let math = std::fs::read_to_string(wt.join("src/math.js")).unwrap();
+        assert!(
+            math.contains("<<<<<<< ")
+                && math.contains(">>>>>>> ")
+                && math.contains("@example")
+                && math.contains("Returns the sum of a and b."),
+            "the conflict is handed to the creator with both sides: {math}"
+        );
+        let note = r.note.clone().unwrap_or_default();
+        assert!(
+            note.contains("origin/main") && note.contains("src/math.js"),
+            "{note}"
+        );
+
+        // The creator resolves the conflict and commits; deliver pushes the run branch onto the
+        // PR's head as a fast-forward (crew's revision mode), and the PR no longer conflicts.
+        std::fs::write(
+            wt.join("src/math.js"),
+            "/** Returns the sum of a and b.\n * @example sum(1, 2) // 3\n */\nexport const sum = (a, b) => a + b;\n",
+        )
+        .unwrap();
+        run_git(&wt, &["commit", "-qam", "resolve the conflict with main"]);
+        run_git(
+            &wt,
+            &["push", "-q", "origin", "HEAD:refs/heads/wicked/prior-run"],
+        );
+        run_git(&clone, &["fetch", "-q", "origin"]);
+        assert!(
+            git_ok(
+                &clone,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "origin/main",
+                    "origin/wicked/prior-run"
+                ]
+            ),
+            "the revised PR merges cleanly into main"
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
 }
