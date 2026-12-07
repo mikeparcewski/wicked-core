@@ -1881,21 +1881,31 @@ fn files_with_revision_markers(
     }
 }
 
-/// (core#2098) The deliver gate for a revision run minted on the engine's merge of the default
-/// branch into the pull request's head: a two-parent base commit carrying
-/// [`crate::repo::REVISION_MERGE_TRAILER`] and [`crate::repo::REVISION_RUN_TRAILER`] naming THIS
-/// run, that the default branch does not already contain.
-/// Deliver pushes the run branch onto the PR head as a fast-forward, so the PR stops conflicting
-/// only if the run finished that merge. Refused, with nothing pushed, when:
+/// (core#2098, core#2100) The deliver gate for a revision run. Deliver pushes the run branch onto
+/// the pull request's head as a fast-forward, so the PR stops conflicting with the default branch
+/// only if the run's work merges into that branch's current tip. Two kinds of run are held:
 ///
-/// 1. the run branch no longer contains the merge (a `LIFT-CONFLICT` strand);
-/// 2. a file in the tree that would ship still carries that merge's conflict markers (a strand);
+/// - a revision minted on the engine's merge of the default branch into the PR head: a two-parent
+///   base carrying [`crate::repo::REVISION_MERGE_TRAILER`] and [`crate::repo::REVISION_RUN_TRAILER`]
+///   naming THIS run;
+/// - (core#2100) any other run launched to revise a PR ([`LiftContext::revision_of`]): its PR head
+///   already held the default branch at launch, or the launch's fetch failed, so no merge was
+///   minted.
+///
+/// Neither is held once the default branch already contains its base (the revised PR merged).
+/// Refused, with nothing pushed, when:
+///
+/// 1. (a merge only) the run branch no longer contains the merge (a `LIFT-CONFLICT` strand);
+/// 2. (a merge only) a file in the tree that would ship still carries that merge's conflict
+///    markers (a strand);
 /// 3. where the default branch is now cannot be established (the lift's fetch failed; approve to
 ///    retry); or
-/// 4. the default branch moved since the merge and the run's work would conflict with its new
-///    tip (a strand: the PR would still conflict).
+/// 4. the run's work would conflict with the default branch's current tip (a strand: the PR would
+///    still conflict).
 ///
-/// Every other run passes untouched, whatever its fetch did: no recorded base, a base without the
+/// `Ok(Some(tip))` names the default tip a revision was cleared against: deliver hands it to the
+/// script as [`VERIFIED_BASE_ENV`], which refuses a tip that moved since. `Ok(None)` for every
+/// other run, which passes untouched whatever its fetch did: no revision, a base without the
 /// trailers, a merge minted for another run (a revised PR fast-forwarded into main), or a commit
 /// that merely carries their text (a squash or a cherry-pick of a revision merge).
 fn refuse_unresolved_revision(
@@ -1903,90 +1913,80 @@ fn refuse_unresolved_revision(
     run_id: &str,
     now: &crate::worktree_guard::WorktreeSnapshot,
     report: &LiftReport,
-) -> Result<(), LiftRefusal> {
-    let Some(base) = ctx.base_commit.as_deref() else {
-        return Ok(());
-    };
+) -> Result<Option<String>, LiftRefusal> {
+    let base = ctx.base_commit.as_deref();
+    let base_text = base.map(short).unwrap_or("not recorded");
     let unreadable = |what: &str, e: &dyn std::fmt::Display| -> LiftRefusal {
         format!(
-            "deliver: could not read {what} for this revision (base {}): {e}. Nothing was pushed \
-             — the deliver gate does not push a revision it cannot show is free of conflicts \
-             with the default branch. Approve to retry the deliver phase.",
-            short(base)
+            "deliver: could not read {what} for this revision (base {base_text}): {e}. Nothing was \
+             pushed — the deliver gate does not push a revision it cannot show is free of \
+             conflicts with the default branch. Approve to retry the deliver phase."
         )
         .into()
     };
+    if base.is_none() && ctx.revision_of.is_none() {
+        return Ok(None);
+    }
     // The worktree was just snapshotted through this same pin, so it resolves.
     let git_dir = pinned_git_dir(&ctx.worktree, &ctx.repo_root)
         .map_err(|e| unreadable("the git directory", &e))?;
     let env: [(&str, &Path); 2] = [("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &ctx.worktree)];
     let wt = ctx.worktree.as_path();
-    // The base is the commit the run was minted on, so it reads. If it ever does not, which run it
-    // was cannot be told, and every other run must still deliver: said, not refused.
-    let message = match git_string(wt, &["log", "-1", "--format=%B", base], &env) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!(
-                "wicked-core: deliver: could not read the message of base {} ({e}); the \
-                 revision gate (core#2098) does not apply",
-                short(base)
-            );
-            return Ok(());
-        }
+    // The engine's merge this run was minted on: `(default ref, PR head, merged tip)`.
+    let merge = match base {
+        Some(base) => minted_revision_merge(wt, &env, base, run_id)
+            .map_err(|e| unreadable("the base's parents", &e))?,
+        None => None,
     };
-    let Some(default_ref) = message
-        .lines()
-        .find_map(|l| l.strip_prefix(crate::repo::REVISION_MERGE_TRAILER))
-        .map(|r| r.trim().to_string())
-    else {
-        return Ok(());
-    };
-    // Only the run the merge was minted for. Once the revised PR is in main, a later run can start
-    // from the very same commit; it is an ordinary run, whatever its fetch did.
-    let minted_for_this_run = message
-        .lines()
-        .filter_map(|l| l.strip_prefix(crate::repo::REVISION_RUN_TRAILER))
-        .any(|r| r.trim() == run_id);
-    if !minted_for_this_run {
-        return Ok(());
-    }
-    let parents = git_string(wt, &["rev-list", "--parents", "-n", "1", base], &env)
-        .map_err(|e| unreadable("the base's parents", &e))?;
-    let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
-    let [pr_head, merged_tip] = parents[..] else {
-        return Ok(());
+    let default_ref = match (&merge, &ctx.revision_of) {
+        (Some((r, _, _)), _) => r.clone(),
+        (None, Some(_)) => report
+            .base_ref
+            .clone()
+            .unwrap_or_else(|| "the default branch".to_string()),
+        (None, None) => return Ok(None),
     };
     let tip = report.base_after.as_deref();
-    if tip.is_some_and(|t| is_ancestor(wt, &env, base, t)) {
-        // The default branch already holds it: the revised PR merged, and this run builds on it.
-        return Ok(());
+    if let (Some(base), Some(t)) = (base, tip) {
+        if is_ancestor(wt, &env, base, t) {
+            // The default branch already holds it: the revised PR merged, and this run builds on it.
+            return Ok(None);
+        }
     }
     let strand = |why: String| -> LiftRefusal {
-        format!(
-            "{LIFT_CONFLICT_MARKER} — this revision started from the engine's merge of \
-             {default_ref} into the pull request (base {}), and {why}. Nothing was pushed.",
-            short(base)
-        )
-        .into()
+        let started = match &merge {
+            Some(_) => format!(
+                "this revision started from the engine's merge of {default_ref} into the pull \
+                 request (base {base_text})"
+            ),
+            None => format!(
+                "this revision of the pull request ({}) started from its head (base {base_text}), \
+                 with no merge of {default_ref}",
+                ctx.revision_of.as_deref().unwrap_or("its branch")
+            ),
+        };
+        format!("{LIFT_CONFLICT_MARKER} — {started}, and {why}. Nothing was pushed.").into()
     };
-    // 1. The run branch must still carry the merge, or the PR keeps its conflict.
-    if !is_ancestor(wt, &env, base, &now.head) {
-        return Err(strand(format!(
-            "the run branch no longer contains that merge (HEAD {}), so the pull request would \
-             still conflict with {default_ref}. Revise the pull request again",
-            short(&now.head)
-        )));
-    }
-    // 2. No file that would ship may still carry the merge's conflict markers.
-    let marked = files_with_revision_markers(wt, &env, &now.tree, pr_head, merged_tip)
-        .map_err(|why| unreadable("the tree's conflict markers", &why))?;
-    if !marked.is_empty() {
-        return Err(strand(format!(
-            "these files still carry that merge's conflict markers: {}. The pull request would \
-             ship them. Resolve them on the branch (keep what both sides meant), then deliver it \
-             again from the run's delivery card, or revise the pull request again",
-            marked.join(", ")
-        )));
+    if let (Some(base), Some((_, pr_head, merged_tip))) = (base, &merge) {
+        // 1. The run branch must still carry the merge, or the PR keeps its conflict.
+        if !is_ancestor(wt, &env, base, &now.head) {
+            return Err(strand(format!(
+                "the run branch no longer contains that merge (HEAD {}), so the pull request \
+                 would still conflict with {default_ref}. Revise the pull request again",
+                short(&now.head)
+            )));
+        }
+        // 2. No file that would ship may still carry the merge's conflict markers.
+        let marked = files_with_revision_markers(wt, &env, &now.tree, pr_head, merged_tip)
+            .map_err(|why| unreadable("the tree's conflict markers", &why))?;
+        if !marked.is_empty() {
+            return Err(strand(format!(
+                "these files still carry that merge's conflict markers: {}. The pull request \
+                 would ship them. Resolve them on the branch (keep what both sides meant), then \
+                 deliver it again from the run's delivery card, or revise the pull request again",
+                marked.join(", ")
+            )));
+        }
     }
     // 3. Where is the default branch now?
     let Some(tip) = tip else {
@@ -1999,9 +1999,9 @@ fn refuse_unresolved_revision(
         ));
     };
     if is_ancestor(wt, &env, tip, &now.head) {
-        return Ok(());
+        return Ok(Some(tip.to_string()));
     }
-    // 4. It moved since the merge: would the run's work still merge into it?
+    // 4. The run's work does not hold the tip: would it still merge into it?
     let tip_ref = report.base_ref.as_deref().unwrap_or(default_ref.as_str());
     let identity = Path::new("wicked-core");
     let probe_env: [(&str, &Path); 6] = [
@@ -2027,16 +2027,68 @@ fn refuse_unresolved_revision(
     )
     .map_err(|e| unreadable("the run's work as a commit", &e))?;
     match merge_tree(wt, &env, tip, &probe) {
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(_)) => Ok(Some(tip.to_string())),
         Ok(Err(c)) => Err(strand(format!(
-            "{tip_ref} has moved to {} since, and the run's work would conflict with it in: {}. \
-             The pull request would still conflict with {tip_ref}. Revise the pull request again \
-             to bring the new {tip_ref} in",
+            "{tip_ref} is at {}, and the run's work would conflict with it in: {}. The pull \
+             request would still conflict with {tip_ref}. Revise the pull request again to bring \
+             {tip_ref} in",
             short(tip),
             c.paths().join(", ")
         ))),
-        Err(why) => Err(unreadable("the merge with the moved default branch", &why)),
+        Err(why) => Err(unreadable("the merge with the default branch", &why)),
     }
+}
+
+/// (core#2098) The engine's revision merge `base` is, when it was minted for `run_id`: a commit
+/// with exactly two parents whose message carries [`crate::repo::REVISION_MERGE_TRAILER`] and a
+/// [`crate::repo::REVISION_RUN_TRAILER`] naming this run. `(default ref, PR head, merged tip)`.
+/// `Ok(None)` for any other base. The base is the commit the run was minted on, so its message
+/// reads; if it ever does not, which run it was cannot be told and every other run must still
+/// deliver: said, not refused.
+fn minted_revision_merge(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    base: &str,
+    run_id: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let message = match git_string(wt, &["log", "-1", "--format=%B", base], env) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "wicked-core: deliver: could not read the message of base {} ({e}); the \
+                 revision gate (core#2098) does not apply",
+                short(base)
+            );
+            return Ok(None);
+        }
+    };
+    let Some(default_ref) = message
+        .lines()
+        .find_map(|l| l.strip_prefix(crate::repo::REVISION_MERGE_TRAILER))
+        .map(|r| r.trim().to_string())
+    else {
+        return Ok(None);
+    };
+    // Only the run the merge was minted for. Once the revised PR is in main, a later run can start
+    // from the very same commit; it is an ordinary run, whatever its fetch did.
+    let minted_for_this_run = message
+        .lines()
+        .filter_map(|l| l.strip_prefix(crate::repo::REVISION_RUN_TRAILER))
+        .any(|r| r.trim() == run_id);
+    if !minted_for_this_run {
+        return Ok(None);
+    }
+    let parents = git_string(wt, &["rev-list", "--parents", "-n", "1", base], env)
+        .map_err(|e| e.to_string())?;
+    let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
+    let [pr_head, merged_tip] = parents[..] else {
+        return Ok(None);
+    };
+    Ok(Some((
+        default_ref,
+        pr_head.to_string(),
+        merged_tip.to_string(),
+    )))
 }
 
 /// Is the worktree's `HEAD` attached to THIS run's branch? Accepts the engine's spelling
@@ -2073,7 +2125,8 @@ pub(crate) struct LiftClearance {
     /// the unit's evidence. `None` when the current tree IS the recorded verified tree.
     pub checks: Option<crate::repo_checks::RepoChecksReport>,
     /// The remote-tip commit the run's work now sits on and was verified against (`unchanged`
-    /// or `lifted`); `None` when the lift was skipped.
+    /// or `lifted`), or (core#2100) the tip a revision was checked to merge into; `None` when the
+    /// lift was skipped for any other run.
     pub verified_base: Option<String>,
     /// The tree id that is now VERIFIED — the one the command may ship. Persisted on the
     /// session by the fold so the next deliver attempt can tell whether it changed (F-433-001).
@@ -2234,13 +2287,17 @@ pub(crate) fn lift_and_reverify(
     // (core#1024 follow-up) Whatever the checks say, a tree that carries a credential the platform
     // put into a seat never ships: everything the push would add is searched for it first.
     refuse_seat_credentials(ctx, &now, &delivery_secrets(ctx.gateway_dir.as_deref()))?;
-    // (core#2098) A revision minted on the engine's merge of the default branch ships only when the
-    // pull request it pushes onto will no longer conflict with that branch.
-    refuse_unresolved_revision(ctx, run_id, &now, &report)?;
+    // (core#2098, core#2100) A revision ships only when the pull request it pushes onto will no
+    // longer conflict with the default branch.
+    let revision_tip = refuse_unresolved_revision(ctx, run_id, &now, &report)?;
     let verified_base = match report.outcome {
         LiftOutcome::Unchanged | LiftOutcome::Lifted => report.base_after.clone(),
         _ => None,
     };
+    // (core#2100) The script's pin: the tip the work sits on, else the tip a revision was cleared
+    // against (a revision that does not hold the tip yet merges into it). The re-verify below keeps
+    // measuring against `verified_base`.
+    let pin = verified_base.clone().or(revision_tip);
     if ctx.verified_tree.as_deref() == Some(now.tree.as_str()) {
         eprintln!(
             "wicked-core: deliver for unit {ord}: the worktree tree {} is the tree the run \
@@ -2254,7 +2311,7 @@ pub(crate) fn lift_and_reverify(
         );
         return Ok(LiftClearance {
             checks: None,
-            verified_base,
+            verified_base: pin,
             verified_tree: Some(now.tree),
             reused: Some(reused),
         });
@@ -2368,7 +2425,7 @@ pub(crate) fn lift_and_reverify(
                     eprintln!("wicked-core: deliver for unit {ord}: {reused}");
                     return Ok(LiftClearance {
                         checks: None,
-                        verified_base,
+                        verified_base: pin.clone(),
                         verified_tree: None,
                         reused: Some(reused),
                     });
@@ -2501,7 +2558,7 @@ pub(crate) fn lift_and_reverify(
     }
     Ok(LiftClearance {
         checks: Some(checks),
-        verified_base,
+        verified_base: pin,
         verified_tree: Some(after.tree),
         reused: None,
     })
@@ -6738,8 +6795,10 @@ mod tests {
         };
         let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
         let report = lift_onto_remote_default(&wt, &clone);
-        if let Err(e) = refuse_unresolved_revision(&ordinary, "rev2100a", &now, &report) {
-            panic!("an ordinary run was held by the revision gate: {}", e.text);
+        match refuse_unresolved_revision(&ordinary, "rev2100a", &now, &report) {
+            Ok(None) => {}
+            Ok(Some(t)) => panic!("an ordinary run was checked as a revision against {t}"),
+            Err(e) => panic!("an ordinary run was held by the revision gate: {}", e.text),
         }
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
