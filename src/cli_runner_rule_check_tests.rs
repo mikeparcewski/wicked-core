@@ -1604,7 +1604,47 @@ fn mixed_rule_check_2105(
     MixedRuleJudges2105,
     Vec<String>,
 ) {
+    mixed_rule_check_scope_2105(
+        tag,
+        known_sharing,
+        malformed_record_once,
+        independent_count,
+        provider_changed,
+        false,
+    )
+}
+
+fn mixed_rule_check_scope_2105(
+    tag: &str,
+    known_sharing: bool,
+    malformed_record_once: bool,
+    independent_count: usize,
+    provider_changed: bool,
+    only_stack_rule: bool,
+) -> (
+    crate::rule_check::RuleCheckReport,
+    MixedRuleJudges2105,
+    Vec<String>,
+) {
     let (repo, base, db) = q2_fixture(tag);
+    if only_stack_rule {
+        // Use the management writer to withdraw other seeded rules. This supported rule set
+        // has one change batch and one record batch, so no extra batch learns the two unseen
+        // providers before POL-2101's retry. The surviving rule retains its shipped shape.
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let rules =
+            wicked_governance::list_rules(&store, &wicked_governance::RuleQuery::default(), false)
+                .unwrap();
+        assert_eq!(rules.len(), 13);
+        for rule in rules.iter().filter(|r| r.id != "POL-2101") {
+            assert!(wicked_governance::retire_rule(&mut store, &rule.id).unwrap());
+        }
+        let active =
+            wicked_governance::list_rules(&store, &wicked_governance::RuleQuery::default(), false)
+                .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "POL-2101");
+    }
     let instance = uuid::Uuid::new_v4().simple().to_string();
     // Unique keys prevent process-wide LAST_SEEN receipts leaking between concurrent tests.
     // Binary identities remain the actual roles, so the real creator/exclusion filter runs.
@@ -1733,6 +1773,69 @@ fn newly_observed_shared_providers_do_not_exhaust_the_independent_roster_2105() 
     assert!(
         calls.len() <= 5,
         "provider fallback must be bounded: {calls:?}"
+    );
+}
+
+#[test]
+fn two_unseen_shared_seats_do_not_exhaust_the_stack_rule_attempts_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack", false, false, 1, false, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "the known independent seat can settle the rule without a waiver: {record:?}; calls: {calls:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    assert!(calls.iter().all(|(key, _)| key == &keys[1]), "{calls:?}");
+    assert_eq!(calls.len(), 2, "one change and one record call");
+}
+
+#[test]
+fn a_stack_rule_reask_uses_the_known_seat_before_two_unseen_seats_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack-reask", false, true, 1, false, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "an ordinary malformed answer must leave an independent retry: {record:?}; calls: {calls:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    let record_calls: Vec<_> = calls
+        .iter()
+        .filter(|(_, prompt)| prompt.contains("THE STEP RECORDS follow."))
+        .collect();
+    assert_eq!(record_calls.len(), 2, "exactly one ordinary retry");
+    assert!(calls.iter().all(|(key, _)| key == &keys[1]), "{calls:?}");
+    assert_eq!(calls.len(), 3, "the existing attempt ceiling is sufficient");
+}
+
+#[test]
+fn unseen_independent_seats_can_settle_the_stack_rule_without_known_seats_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack-only", false, false, 0, true, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{record:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    assert!(
+        calls.iter().all(|(key, _)| keys[3..].contains(key)),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.len(),
+        2,
+        "actual launch receipts can establish independence"
     );
 }
 
