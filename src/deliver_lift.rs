@@ -6653,6 +6653,82 @@ mod tests {
             panic!("a resolved revision documenting conflict markers was refused: {e}");
         }
     }
+
+    /// core#2107 (R1): a run that deletes both labelled marker lines but keeps the merge's
+    /// separator ships both sides' text under one line of `=`. Refused, naming the file.
+    #[test]
+    fn a_revision_that_keeps_the_merges_separator_is_refused_2107() {
+        let out = revision_gate_after("rev2107a", "*.js conflict-marker-size=9\n", |wt| {
+            let math = std::fs::read_to_string(wt.join("src/math.js")).unwrap();
+            assert!(math.contains("\n=========\n"), "{math}");
+            let stripped: String = math
+                .lines()
+                .filter(|l| !l.starts_with("<<<<<<<<<") && !l.starts_with(">>>>>>>>>"))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(wt.join("src/math.js"), stripped).unwrap();
+        });
+        match out {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER)
+                    && e.contains("conflict separator")
+                    && e.contains("src/math.js"),
+                "{e}"
+            ),
+            Ok(()) => panic!("a revision that kept the merge's separator was cleared"),
+        }
+    }
+
+    /// core#2107: a setext heading the run writes inside a conflicted Markdown file, once the
+    /// conflict there is resolved, is the run's own line, not the merge's separator. Cleared. (A
+    /// setext heading in a file that never conflicted is row T5 above.)
+    #[test]
+    fn a_setext_heading_inside_a_resolved_conflicted_markdown_file_is_cleared_2107() {
+        let (clone, _, _) = conflicting_pr_layout_attrs(
+            "rev2107b",
+            "*.js conflict-marker-size=9\n",
+            &[("README.md", "tiny math, by the PR\n")],
+            &[
+                (
+                    "src/math.js",
+                    "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
+                ),
+                ("README.md", "tiny math, by main\n"),
+            ],
+        );
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            "rev2107b",
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let r = r.expect("a fresh mint reports its base");
+        let readme = std::fs::read_to_string(wt.join("README.md")).unwrap();
+        assert!(
+            readme.contains("\n=======\n"),
+            "README.md conflicted: {readme}"
+        );
+        resolve_math(&wt);
+        std::fs::write(
+            wt.join("README.md"),
+            "Summary\n=======\n\ntiny math, by the PR and by main\n",
+        )
+        .unwrap();
+        run_git(&wt, &["commit", "-qam", "resolve both conflicts"]);
+        let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let ctx = LiftContext {
+            base_commit: Some(r.commit.clone()),
+            ..ctx_for(&clone, &wt, Some(now.tree.clone()))
+        };
+        let report = lift_onto_remote_default(&wt, &clone);
+        if let Err(e) = refuse_unresolved_revision(&ctx, "rev2107b", &now, &report) {
+            panic!(
+                "a resolved revision with a setext heading was refused: {}",
+                e.text
+            );
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
 }
 
 #[cfg(test)]
