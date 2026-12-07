@@ -8188,3 +8188,65 @@ fn k8s_core_2121_an_unlistable_tip_refuses_a_left_out_link() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// core#2121, standing R-A row (d), retry after success: the unit's next attempt copies the
+/// written-back notes in again (its new baseline holds the verdict and the basetemp's file, never
+/// the link, which the host does not have), and the link is still in the replica. The second
+/// write-back leaves the link out again, with the same warning, and changes nothing else.
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_a_write_back_after_a_successful_one_leaves_the_link_out_again() {
+    let dir = tmp("2121-again");
+    let host = dir.join("notes");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("brief.md"), "the brief").unwrap();
+    let sync_root = dir.join("replica");
+    let rep = replica_dir(&sync_root, &host);
+    copy_in_plain(&host, &rep);
+    std::fs::write(rep.join("verdict.md"), "PASS").unwrap();
+    std::fs::create_dir_all(rep.join("tmp/pytest-of-u/pytest-0")).unwrap();
+    std::fs::write(rep.join("tmp/pytest-of-u/pytest-0/case.log"), "ok").unwrap();
+    std::os::unix::fs::symlink(
+        "/tmp/pytest-of-u/pytest-0",
+        rep.join("tmp/pytest-of-u/pytest-current"),
+    )
+    .unwrap();
+    let kube = local_codec_kube(&dir, &sync_root, None);
+    let back = |baseline: &[&str]| {
+        let seat = seat::write_back_seat_for_test(
+            &kube,
+            &dir.join("tree"),
+            vec![back_root(&host, Mode::Plain)],
+            None,
+            [(host.clone(), baseline_of(&host, baseline))].into(),
+            [(host.clone(), None)].into(),
+        );
+        seat::write_back(&seat, &|| false)
+    };
+    let first = back(&["brief.md"]).expect("the first write-back keeps the result");
+    let second = back(&[
+        "brief.md",
+        "verdict.md",
+        "tmp/pytest-of-u/pytest-0/case.log",
+    ])
+    .expect("the write-back after a successful one keeps the result");
+    for warnings in [&first, &second] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("tmp/pytest-of-u/pytest-current")),
+            "{warnings:?}"
+        );
+    }
+    assert_eq!(std::fs::read(host.join("verdict.md")).unwrap(), b"PASS");
+    assert_eq!(
+        std::fs::read(host.join("tmp/pytest-of-u/pytest-0/case.log")).unwrap(),
+        b"ok"
+    );
+    assert_eq!(std::fs::read(host.join("brief.md")).unwrap(), b"the brief");
+    assert!(
+        std::fs::symlink_metadata(host.join("tmp/pytest-of-u/pytest-current")).is_err(),
+        "the left-out link was created on the host"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
