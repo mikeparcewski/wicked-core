@@ -1164,35 +1164,6 @@ fn k8s_exec_targets_only_the_pod_bound_to_this_claim() {
     );
 }
 
-/// core#2109 review: a kubelet that refuses the seat pod's sysctl fails the pod
-/// (`status.reason: SysctlForbidden`); the refusal names that reason, so the arm falls back
-/// without the loopback window and says why, and it is a policy refusal, never retried.
-#[test]
-fn k8s_a_failed_seat_pod_names_the_kubelets_reason_2109() {
-    let mut p = pod("seat-1-abc", "u1", "Failed", false);
-    p["status"]["reason"] = json!("SysctlForbidden");
-    p["status"]["message"] =
-        json!("Pod forbidden sysctl: \"net.ipv4.ip_local_port_range\" not allowlisted");
-    match seat::pod_state(&p, "seat-1-abc", "u1") {
-        PodState::Failed(FloorUnarmed::PolicyRefused, why) => assert!(
-            why.contains("SysctlForbidden") && why.contains("net.ipv4.ip_local_port_range"),
-            "{why}"
-        ),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        seat::pod_state(
-            &pod("seat-1-abc", "u1", "Failed", false),
-            "seat-1-abc",
-            "u1"
-        ),
-        PodState::Failed(
-            FloorUnarmed::PolicyRefused,
-            "the seat pod ended before its unit ran".into()
-        )
-    );
-}
-
 // ── B17: the read-only view in the pod ───────────────────────────────────────────────────────
 
 fn seat_pod(view: Option<PathBuf>, scope: Option<String>) -> SeatPod {
@@ -1224,7 +1195,6 @@ fn seat_pod(view: Option<PathBuf>, scope: Option<String>) -> SeatPod {
         gateway_ip: None,
         shutdown_time: "2026-01-01T00:00:00Z".into(),
         deadline_secs: 60,
-        loopback: false,
         scope,
         view,
         deps: Vec::new(),
@@ -3400,102 +3370,136 @@ fn k8s_a_writer_write_holds_a_kernel_lock_from_before_its_body_to_after_its_rena
     );
 }
 
+/// Every answer the deny check wants from the node, all `closed` (test helper): `node<i>` for each
+/// address and the bridge, on [`seat::node_ports`].
+fn node_answers(nodes: usize, bridge: bool, loopback: bool) -> String {
+    let mut targets: Vec<String> = (0..nodes).map(|i| format!("node{i}")).collect();
+    if bridge {
+        targets.push("bridge".into());
+    }
+    let mut out = String::new();
+    for t in &targets {
+        for p in seat::node_ports(loopback) {
+            out.push_str(&format!("{t}:{p}=closed\n"));
+        }
+    }
+    if !bridge {
+        out.push_str("bridge=none\n");
+    }
+    out
+}
+
 #[test]
 fn k8s_the_deny_check_proves_the_seats_own_node_closed_on_every_gateway_port() {
-    let s = seat::deny_script(true, Some("192.168.5.15"), false);
+    let s = seat::deny_script(true, &["192.168.5.15".to_string()], false);
+    let ports = seat::node_ports(false);
     for p in render::seat_gateway_ports() {
-        assert!(s.contains(&format!("nc_ 192.168.5.15 {p} node{p}")), "{s}");
+        assert!(ports.contains(p), "{p}");
     }
+    assert!(ports.contains(&10250), "the kubelet port listens");
+    assert!(s.contains("nc_ 192.168.5.15 $p node0:$p &"), "{s}");
+    let list = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        s.contains("nc_ 192.168.5.15 10250 node10250"),
-        "the kubelet port listens"
+        s.contains(&format!("for p in {list}; do nc_ 192.168.5.15 ")),
+        "{s}"
     );
-    let mut out = String::from("api=closed\nnet=closed\ngw=open\nnode10250=closed\n");
-    for p in render::seat_gateway_ports() {
-        out.push_str(&format!("node{p}=closed\n"));
-    }
-    assert!(seat::deny_holds(&out, true, true, false));
+    let out = format!(
+        "api=closed\nnet=closed\ngw=open\n{}",
+        node_answers(1, true, false)
+    );
+    assert!(seat::deny_holds(&out, true, 1, false));
     let open = out.replacen("=closed\n", "=open\n", 3);
     assert!(
-        !seat::deny_holds(&open, true, true, false),
+        !seat::deny_holds(&open, true, 1, false),
         "a node port answered"
     );
     assert!(seat::deny_holds(
         "api=closed net=closed gw=open",
         true,
-        false,
+        0,
         false
     ));
+    assert!(!seat::deny_script(true, &[], false).contains("node0"));
 }
 
-/// core#2109 (coord condition b): a loopback seat's Landlock lets it connect to its window on any
-/// address, and NetworkPolicy does not portably cover the node, so the deny check proves the
-/// seat's own node closed on every window port too: a node-local listener there refuses the arm.
+/// core#2109 ruling A (R4): a seat's Landlock grants name ports, never addresses, so the deny check
+/// proves the node closed on every address it has (each `status.hostIPs` entry) and on the CNI
+/// bridge's address (the pod's default-route gateway), on the kubelet port, every gateway port and
+/// (with the loopback window) every window port. An `open`, an `error` or a missing answer on any
+/// of them refuses the arm.
 #[test]
-fn k8s_the_deny_check_proves_the_node_closed_on_the_loopback_window_2109() {
-    let s = seat::deny_script(true, Some("192.168.5.15"), true);
-    // The window is probed by a bounded loop, 64 at a time (core#2109 review), not 1024 forks.
-    assert!(s.contains("p=61000; while [ $p -le 62023 ]") && s.contains("% 64"));
-    assert!(s.contains("nc_ 192.168.5.15 $p node$p &"));
-    assert!(!seat::deny_script(true, Some("192.168.5.15"), false).contains("while"));
-    let mut out = String::from("api=closed\nnet=closed\ngw=open\n");
-    for p in seat::node_ports(true) {
-        out.push_str(&format!("node{p}=closed\n"));
-    }
-    assert!(seat::deny_holds(&out, true, true, true));
-    // Every port of the window, checked as its own word, not as a substring of another.
-    for p in 61000u16..=62023 {
-        let open = out.replace(&format!("node{p}=closed\n"), &format!("node{p}=open\n"));
-        assert!(!seat::deny_holds(&open, true, true, true), "{p} answered");
-        let missing = out.replace(&format!("node{p}=closed\n"), "");
-        assert!(
-            !seat::deny_holds(&missing, true, true, true),
-            "{p} not probed"
-        );
-        let error = out.replace(&format!("node{p}=closed\n"), &format!("node{p}=error\n"));
-        assert!(!seat::deny_holds(&error, true, true, true), "{p} errored");
-    }
-    // Without the window the node probe is as it was.
-    let open = out.replace("node61900=closed", "node61900=open");
-    assert!(seat::deny_holds(&open, true, true, false));
-    assert!(!seat::node_ports(false).contains(&61000));
-    assert!(seat::node_ports(true).contains(&61000) && seat::node_ports(true).contains(&62023));
-    assert!(!seat::node_ports(true).contains(&60999) && !seat::node_ports(true).contains(&62024));
-}
-
-/// core#2109 review: the deny check waits long enough for the window on a node that drops every
-/// probe (each round of parallel probes then takes its full timeout), names only what failed,
-/// and says the window was the node's when that is all that failed.
-#[test]
-fn k8s_the_deny_check_budgets_and_names_the_loopback_window_2109() {
-    let script = seat::deny_script(true, Some("192.0.2.1"), true);
-    let rounds = 1 + 1024usize.div_ceil(64);
-    assert_eq!(
-        seat::deny_worst(true),
-        Duration::from_secs(2 * rounds as u64)
+fn k8s_the_deny_check_proves_every_node_address_and_the_bridge_closed_2109() {
+    let ips = ["192.168.5.15".to_string(), "fd00::15".to_string()];
+    let s = seat::deny_script(true, &ips, true);
+    assert!(s.contains("nc_ 192.168.5.15 $p node0:$p &"), "{s}");
+    assert!(s.contains("nc_ fd00::15 $p node1:$p &"), "{s}");
+    assert!(s.contains("ip -4 route show default") && s.contains("nc_ \"$g\" $p bridge:$p &"));
+    let out = format!(
+        "api=closed net=closed gw=open\n{}",
+        node_answers(2, true, true)
     );
-    assert!(script.contains("nc -w 2 "));
-    assert_eq!(seat::deny_worst(false), Duration::from_secs(2));
-    let mut out = String::from("api=closed net=closed gw=open");
-    for p in seat::node_ports(true) {
-        out.push_str(&format!(" node{p}=closed"));
+    assert!(seat::deny_holds(&out, true, 2, true));
+    for t in ["node0", "node1", "bridge"] {
+        for p in seat::node_ports(true) {
+            let was = format!("{t}:{p}=closed\n");
+            for bad in ["open", "error"] {
+                let changed = out.replace(&was, &format!("{t}:{p}={bad}\n"));
+                assert!(!seat::deny_holds(&changed, true, 2, true), "{t}:{p} {bad}");
+            }
+            let missing = out.replace(&was, "");
+            assert!(
+                !seat::deny_holds(&missing, true, 2, true),
+                "{t}:{p} missing"
+            );
+        }
     }
-    assert!(seat::deny_failures(&out, true, true, true).is_empty());
-    let open = out.replace("node61001=closed", "node61001=open");
-    let f = seat::deny_failures(&open, true, true, true);
-    assert_eq!(f, vec!["node61001=open".to_string()]);
-    assert!(seat::deny_refusal(&f).starts_with(seat::LOOPBACK_NODE_OPEN));
+    // No IPv4 default route: the script says so, and there is no bridge to prove.
+    let none = format!(
+        "api=closed net=closed gw=open\n{}",
+        node_answers(2, false, true)
+    );
+    assert!(seat::deny_holds(&none, true, 2, true));
+    // The bridge's answers are wanted whenever it did not say `none`.
+    let silent = none.replace("bridge=none\n", "");
+    let f = seat::deny_failures(&silent, true, 2, true);
+    assert!(f.contains(&"bridge:10250=missing".to_string()), "{f:?}");
+    // Without the window the node probe covers the kubelet and gateway ports only.
+    assert!(!seat::node_ports(false).contains(&61000));
+    let open = out.replace("node0:61001=closed", "node0:61001=open");
+    assert!(seat::deny_holds(&open, true, 2, false));
+}
+
+/// core#2109 review: the deny check names only what failed, and says the window was the node's
+/// when that is all that failed (then the seat arms without the window).
+#[test]
+fn k8s_the_deny_check_names_the_loopback_window_2109() {
+    let out = format!(
+        "api=closed net=closed gw=open\n{}",
+        node_answers(1, true, true)
+    );
+    assert!(seat::deny_failures(&out, true, 1, true).is_empty());
+    for t in ["node0", "bridge"] {
+        let open = out.replace(&format!("{t}:61001=closed"), &format!("{t}:61001=open"));
+        let f = seat::deny_failures(&open, true, 1, true);
+        assert_eq!(f, vec![format!("{t}:61001=open")]);
+        assert!(seat::deny_refusal(&f).starts_with(seat::LOOPBACK_NODE_OPEN));
+    }
     // Anything else failing too: not the window's alone.
+    let open = out.replace("node0:61001=closed", "node0:61001=open");
     let mixed = open.replace("gw=open", "gw=closed");
-    let f = seat::deny_failures(&mixed, true, true, true);
+    let f = seat::deny_failures(&mixed, true, 1, true);
     assert_eq!(
         f,
-        vec!["gw=closed".to_string(), "node61001=open".to_string()]
+        vec!["gw=closed".to_string(), "node0:61001=open".to_string()]
     );
     assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
     // A window probe that errored or never ran is not the node answering.
-    for bad in ["node61001=error", ""] {
-        let f = seat::deny_failures(&out.replace("node61001=closed", bad), true, true, true);
+    for bad in ["node0:61001=error", ""] {
+        let f = seat::deny_failures(&out.replace("node0:61001=closed", bad), true, 1, true);
         assert!(
             !seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN),
             "{f:?}"
@@ -3503,68 +3507,82 @@ fn k8s_the_deny_check_budgets_and_names_the_loopback_window_2109() {
     }
     // A kubelet-port answer is not the window's.
     let f = seat::deny_failures(
-        &out.replace("node10250=closed", "node10250=open"),
+        &out.replace("node0:10250=closed", "node0:10250=open"),
         true,
-        true,
+        1,
         true,
     );
     assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
     // Nothing printed: every expected answer is named missing, and the text stays short.
-    let f = seat::deny_failures("", true, true, true);
-    assert_eq!(f.len(), 3 + seat::node_ports(true).len());
+    let f = seat::deny_failures("", true, 1, true);
+    assert_eq!(f.len(), 3 + 2 * seat::node_ports(true).len());
     let text = seat::deny_refusal(&f);
     assert!(text.contains("api=missing") && text.ends_with(&format!("and {} more", f.len() - 12)));
     assert!(text.len() < 400, "{text}");
 }
 
-/// core#2109 review: the script itself, run by a shell with a stand-in `nc`, probes every window
-/// port once and reports a probe that failed on the seat's side as `error`, never `closed`.
+/// core#2109 review: the script itself, run by a shell with a stand-in busybox, probes every port
+/// once at every node address and at the bridge it reads from the route table, and reports a probe
+/// that failed on the seat's side as `error`, never `closed`.
 #[cfg(unix)]
 #[test]
-fn k8s_the_deny_script_probes_each_window_port_once_and_reports_local_errors_2109() {
+fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tmp("deny-script");
-    let nc = dir.join("bb");
-    std::fs::write(
-        &nc,
-        // busybox 1.37's own answers: a refused or timed-out connect exits 1 silently; a bind
-        // with the seat's ports run out says so; a killed probe exits 137.
-        "#!/bin/sh\necho noise\ncase \"$5\" in 61010) exit 0;; 61020) echo 'nc: bind: Address in use' >&2; exit 1;; \
-         61030) exit 137;; *) exit 1;; esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&nc, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let script = seat::deny_script(true, Some("192.0.2.1"), true)
-        .replace("/floor/busybox", nc.to_str().unwrap());
-    let out = std::process::Command::new("sh")
-        .hardened()
-        .args(["-c", &script])
-        .env("KUBERNETES_SERVICE_HOST", "192.0.2.2")
-        .env("KUBERNETES_SERVICE_PORT", "443")
-        .output()
+    let bb = dir.join("bb");
+    let script_for = |route: &str| {
+        std::fs::write(
+            &bb,
+            // busybox 1.37's own answers: a refused or timed-out connect exits 1 silently; a bind
+            // with the seat's ports run out says so; a killed probe exits 137. `ip` prints the
+            // route table given; `awk` is the host's.
+            format!(
+                "#!/bin/sh\ncase \"$1\" in ip) printf '%s\\n' '{route}'; exit 0;; awk) shift; exec awk \"$@\";; esac\n\
+                 echo noise\ncase \"$4 $5\" in '192.0.2.1 61010') exit 0;; '192.0.2.1 61020') \
+                 echo 'nc: bind: Address in use' >&2; exit 1;; '10.42.0.1 61030') exit 137;; *) exit 1;; esac\n"
+            ),
+        )
         .unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).into_owned();
-    for p in seat::node_ports(true) {
-        let n = out
-            .lines()
-            .filter(|l| l.starts_with(&format!("node{p}=")))
-            .count();
-        assert_eq!(n, 1, "{p}: {out}");
+        std::fs::set_permissions(&bb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = seat::deny_script(true, &["192.0.2.1".into(), "192.0.2.9".into()], true)
+            .replace("/floor/busybox", bb.to_str().unwrap());
+        let out = std::process::Command::new("sh")
+            .hardened()
+            .args(["-c", &script])
+            .env("KUBERNETES_SERVICE_HOST", "192.0.2.2")
+            .env("KUBERNETES_SERVICE_PORT", "443")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = script_for("default via 10.42.0.1 dev eth0");
+    for t in ["node0", "node1", "bridge"] {
+        for p in seat::node_ports(true) {
+            let n = out
+                .lines()
+                .filter(|l| l.starts_with(&format!("{t}:{p}=")))
+                .count();
+            assert_eq!(n, 1, "{t}:{p}: {out}");
+        }
     }
-    assert!(out.lines().any(|l| l == "node61010=open"), "{out}");
-    assert!(out.lines().any(|l| l == "node61020=error"), "{out}");
-    assert!(out.lines().any(|l| l == "node61030=error"), "{out}");
+    assert!(out.lines().any(|l| l == "node0:61010=open"), "{out}");
+    assert!(out.lines().any(|l| l == "node1:61010=closed"), "{out}");
+    assert!(out.lines().any(|l| l == "node0:61020=error"), "{out}");
+    assert!(out.lines().any(|l| l == "bridge:61030=error"), "{out}");
     assert!(
         !out.contains("noise"),
         "the server's own bytes are dropped: {out}"
     );
-    assert!(out.lines().any(|l| l == "node61021=closed"), "{out}");
-    assert!(!seat::deny_holds(&out, false, true, true));
+    assert!(!seat::deny_holds(&out, false, 2, true));
     let fixed = out
-        .replace("node61010=open", "node61010=closed")
-        .replace("node61020=error", "node61020=closed")
-        .replace("node61030=error", "node61030=closed");
-    assert!(seat::deny_holds(&fixed, false, true, true), "{fixed}");
+        .replace("node0:61010=open", "node0:61010=closed")
+        .replace("node0:61020=error", "node0:61020=closed")
+        .replace("bridge:61030=error", "bridge:61030=closed");
+    assert!(seat::deny_holds(&fixed, false, 2, true), "{fixed}");
+    // A default route with no gateway address (`dev` only) is no bridge to probe.
+    let out = script_for("default dev eth0 scope link");
+    assert!(out.lines().any(|l| l == "bridge=none"), "{out}");
+    assert!(!out.contains("bridge:"), "{out}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3818,16 +3836,37 @@ fn k8s_a_codec_refusal_never_resets_the_shared_sync_pod() {
     assert!(!seat::resets_sync(Some(0)));
 }
 
-/// r6 #9: no node address, no arm (the node probe is never skipped).
+/// r6 #9: no node address, no arm (the node probe is never skipped). core#2109 ruling A: every
+/// `status.hostIPs` entry is probed, and one that is not an address refuses the arm.
 #[test]
 fn k8s_a_seat_without_a_readable_node_address_is_refused() {
-    assert!(seat::node_address(None).is_err());
-    assert!(seat::node_address(Some(&json!({"status": {}}))).is_err());
-    assert!(seat::node_address(Some(&json!({"status": {"hostIP": "1.2.3.4; x"}}))).is_err());
+    assert!(seat::node_addresses(None).is_err());
+    assert!(seat::node_addresses(Some(&json!({"status": {}}))).is_err());
+    assert!(seat::node_addresses(Some(&json!({"status": {"hostIP": "1.2.3.4; x"}}))).is_err());
     assert_eq!(
-        seat::node_address(Some(&json!({"status": {"hostIP": "192.168.5.15"}}))).unwrap(),
-        "192.168.5.15"
+        seat::node_addresses(Some(&json!({"status": {"hostIP": "192.168.5.15"}}))).unwrap(),
+        vec!["192.168.5.15".to_string()]
     );
+    assert_eq!(
+        seat::node_addresses(Some(&json!({"status": {
+            "hostIP": "192.168.5.15",
+            "hostIPs": [{"ip": "192.168.5.15"}, {"ip": "fd00::15"}],
+        }})))
+        .unwrap(),
+        vec!["192.168.5.15".to_string(), "fd00::15".to_string()]
+    );
+    for bad in [
+        json!([{"ip": "fd00::15"}, {"ip": "x y"}]),
+        json!([{"addr": "1.2.3.4"}]),
+    ] {
+        assert!(
+            seat::node_addresses(Some(
+                &json!({"status": {"hostIP": "192.168.5.15", "hostIPs": bad}})
+            ))
+            .is_err(),
+            "{bad}"
+        );
+    }
 }
 
 /// r6 #16: a one-shot scope is a digest of the exact session id, so two ids one label would
@@ -6780,10 +6819,10 @@ elif args[0] == 'exec':
     if args[-1] == '/wicked-unit/rc': print('0')
     elif 'nc_()' in args[-1]:
         import re
-        nodes = re.findall(r'node(\d+)', args[-1])
-        w = re.search(r'p=(\d+); while \[ \$p -le (\d+) \]', args[-1])
-        if w: nodes += [str(p) for p in range(int(w.group(1)), int(w.group(2)) + 1)]
-        print('api=closed net=closed gw=open ' + ' '.join('node%s=closed'%p for p in nodes))
+        names = []
+        for ports, label in re.findall(r'for p in ([\d ]+); do nc_ \S+ \$p (\w+):\$p', args[-1]):
+            names += ['%s:%s' % (label, p) for p in ports.split()]
+        print('api=closed net=closed gw=open ' + ' '.join('%s=closed' % n for n in names))
     elif 'wicked-warm-quiet' in args[-1]:
         if (base/'fail-reset').exists(): sys.exit(1)
         print('wicked-warm-quiet')
@@ -7088,6 +7127,13 @@ fn warm_judge_never_reuses_a_pod_across_the_loopback_window_2109() {
     let mut pods = Vec::new();
     for loopback in [false, false, true, true, false] {
         let s = arm(loopback);
+        // core#2109 ruling A (R2, a pin): the seat pod carries no sysctl, window or not; the
+        // window lies above the kernel's ephemeral range instead.
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        let ctx = &state[s.pod.as_str()]["spec"]["securityContext"];
+        assert!(ctx.is_object() && ctx.get("sysctls").is_none(), "{ctx}");
         pods.push(s.pod.clone());
         seat::settle(&s, Ending::Exited(0)).unwrap();
     }

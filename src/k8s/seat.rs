@@ -2628,8 +2628,8 @@ pub(crate) struct ArmSpec<'a> {
     pub(crate) deps: &'a [(String, String)],
     /// (core#1463) The settled optional read roots (canonical): left out when over the caps.
     pub(crate) optional: &'a [PathBuf],
-    /// (core#2109) The pod carries the loopback sysctl and its deny check proves the node closed
-    /// on the loopback window too (the launcher's Landlock grants it).
+    /// (core#2109) The launcher's Landlock grants the loopback window, so the deny check proves
+    /// the node closed on it too.
     pub(crate) loopback: bool,
 }
 
@@ -2727,23 +2727,10 @@ pub(crate) fn pod_state(pod: &Value, sandbox: &str, unit: &str) -> PodState {
     }
     match pod.pointer("/status/phase").and_then(Value::as_str) {
         Some("Failed") | Some("Succeeded") => {
-            // The kubelet's reason (`SysctlForbidden` for a sysctl it does not allow, core#2109),
-            // so the refusal names it.
-            let why = ["reason", "message"]
-                .iter()
-                .filter_map(|k| pod.pointer(&format!("/status/{k}")).and_then(Value::as_str))
-                .filter(|v| !v.is_empty())
-                .map(|v| v.chars().take(300).collect::<String>())
-                .collect::<Vec<_>>()
-                .join(": ");
             return PodState::Failed(
                 FloorUnarmed::PolicyRefused,
-                if why.is_empty() {
-                    "the seat pod ended before its unit ran".into()
-                } else {
-                    format!("the seat pod ended before its unit ran ({why})")
-                },
-            );
+                "the seat pod ended before its unit ran".into(),
+            )
         }
         _ => {}
     }
@@ -3056,55 +3043,42 @@ pub(crate) fn sandbox_refusal(sbx: &Value) -> Option<(FloorUnarmed, String)> {
 /// The deny check before a seat's first exec (B5, F1): from the seat, the API server and the
 /// internet are refused, and (online) the gateway's CONNECT port answers. Retried briefly: a
 /// fresh pod's policy is programmed asynchronously.
-/// The deny check's in-pod script (pure): the API server, the internet and (with `host_ip`) the
-/// pod's node on every port [`node_ports`] names must be closed; the gateway open when `online`.
-pub(crate) fn deny_script(online: bool, host_ip: Option<&str>, loopback: bool) -> String {
+/// The deny check's in-pod script (pure): the API server, the internet and the pod's node must be
+/// closed, the gateway open when `online`. The node is probed on every port [`node_ports`] names,
+/// at every address in `host_ips` (`node<i>:<port>`) and at the pod's default-route gateway, the
+/// CNI bridge's address on the node (`bridge:<port>`; `bridge=none` when the pod has no IPv4
+/// default route). No addresses: no node probe.
+pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> String {
+    let ports = node_ports(loopback)
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut node = String::new();
-    if let Some(ip) = host_ip {
-        for p in node_ports(false) {
-            node.push_str(&format!("nc_ {ip} {p} node{p} & "));
-        }
-        if loopback {
-            // core#2109 review: the window is 1024 ports, so it is probed DENY_BATCH at a time
-            // rather than forking every probe at once.
-            let (lo, hi) = (
-                crate::container_floor::LOOPBACK_PORTS.start(),
-                crate::container_floor::LOOPBACK_PORTS.end(),
-            );
-            node.push_str(&format!(
-                "wait; p={lo}; while [ $p -le {hi} ]; do nc_ {ip} $p node$p & \
-                 if [ $(( (p - {lo} + 1) % {DENY_BATCH} )) -eq 0 ]; then wait; fi; p=$((p + 1)); done; "
-            ));
-        }
+    for (i, ip) in host_ips.iter().enumerate() {
+        node.push_str(&format!(
+            "for p in {ports}; do nc_ {ip} $p node{i}:$p & done; "
+        ));
+    }
+    if !host_ips.is_empty() {
+        // (core#2109 ruling A) The node answers on every address it has, its bridge's included,
+        // and the seat's Landlock grants name ports, never addresses.
+        node.push_str(&format!(
+            "g=$(/floor/busybox ip -4 route show default 2>/dev/null | /floor/busybox awk '$2 == \"via\" {{ print $3; exit }}'); \
+             if [ -n \"$g\" ]; then for p in {ports}; do nc_ \"$g\" $p bridge:$p & done; else echo bridge=none; fi; "
+        ));
     }
     // busybox nc fails a refused or timed-out connect with exit 1 and nothing on stderr; anything
     // it says (`bind: Address in use` when the seat's own ports run out, a bad address) or any
     // other exit is a failure on the seat's side, `error`, which never counts as closed (core#2109
     // review, seen on the floor's busybox 1.37). A probe that never ran prints nothing: missing.
     format!(
-        "nc_() {{ o=$(/floor/busybox nc -w {DENY_PROBE_SECS} \"$1\" \"$2\" </dev/null 2>&1 >/dev/null); r=$?; \
+        "nc_() {{ o=$(/floor/busybox nc -w 2 \"$1\" \"$2\" </dev/null 2>&1 >/dev/null); r=$?; \
          if [ $r -eq 0 ]; then echo \"$3=open\"; elif [ $r -eq 1 ] && [ -z \"$o\" ]; then echo \"$3=closed\"; \
          else echo \"$3=error\"; fi; }}; \
          nc_ \"$KUBERNETES_SERVICE_HOST\" \"$KUBERNETES_SERVICE_PORT\" api & nc_ 1.1.1.1 443 net & {}{node}wait",
         if online { "nc_ agw 3000 gw & " } else { "" }
     )
-}
-
-/// Each deny probe's connect timeout (`nc -w`), and how many run at once on the loopback window.
-const DENY_PROBE_SECS: u64 = 2;
-const DENY_BATCH: usize = 64;
-
-/// The deny script's worst case (pure): every probe times out (a node that drops), so each round
-/// of parallel probes takes [`DENY_PROBE_SECS`]: the first round, then the window's batches.
-pub(crate) fn deny_worst(loopback: bool) -> Duration {
-    let batches = if loopback {
-        crate::container_floor::LOOPBACK_PORTS
-            .len()
-            .div_ceil(DENY_BATCH)
-    } else {
-        0
-    };
-    Duration::from_secs(DENY_PROBE_SECS * (1 + batches as u64))
 }
 
 /// The node ports the deny check proves closed (pure). The kubelet port listens on every node
@@ -3123,9 +3097,10 @@ pub(crate) fn node_ports(loopback: bool) -> Vec<u16> {
 pub(crate) const LOOPBACK_NODE_OPEN: &str = "the seat's own node answers on its loopback window";
 
 /// What the deny check's output fails on (pure), each as `name=answer` (`missing` when the
-/// probe printed nothing); empty when it holds. `node`: the node probe ran, on
-/// [`node_ports`]`(loopback)`. Read word by word, never as a substring.
-pub(crate) fn deny_failures(out: &str, online: bool, node: bool, loopback: bool) -> Vec<String> {
+/// probe printed nothing); empty when it holds. `nodes`: how many node addresses the script
+/// probed (each on [`node_ports`]`(loopback)`, as is the bridge unless it said `bridge=none`).
+/// Read word by word, never as a substring.
+pub(crate) fn deny_failures(out: &str, online: bool, nodes: usize, loopback: bool) -> Vec<String> {
     let answers: std::collections::HashMap<&str, &str> = out
         .split_whitespace()
         .filter_map(|w| w.split_once('='))
@@ -3134,11 +3109,15 @@ pub(crate) fn deny_failures(out: &str, online: bool, node: bool, loopback: bool)
     if online {
         want.push(("gw".into(), "open"));
     }
-    if node {
+    let mut targets: Vec<String> = (0..nodes).map(|i| format!("node{i}")).collect();
+    if nodes > 0 && answers.get("bridge") != Some(&"none") {
+        targets.push("bridge".into());
+    }
+    for t in &targets {
         want.extend(
             node_ports(loopback)
                 .iter()
-                .map(|p| (format!("node{p}"), "closed")),
+                .map(|p| (format!("{t}:{p}"), "closed")),
         );
     }
     want.into_iter()
@@ -3151,19 +3130,18 @@ pub(crate) fn deny_failures(out: &str, online: bool, node: bool, loopback: bool)
 
 /// Whether the deny check's output holds (pure): [`deny_failures`] is empty.
 #[cfg(test)]
-pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
-    deny_failures(out, online, node, loopback).is_empty()
+pub(crate) fn deny_holds(out: &str, online: bool, nodes: usize, loopback: bool) -> bool {
+    deny_failures(out, online, nodes, loopback).is_empty()
 }
 
-/// The deny check's refusal text (pure): the first failures, with a count past them (the window
-/// alone is 1024 answers), led by [`LOOPBACK_NODE_OPEN`] when every failure is the node answering
-/// on a window port.
+/// The deny check's refusal text (pure): the first failures, with a count past them, led by
+/// [`LOOPBACK_NODE_OPEN`] when every failure is the node answering on a window port.
 pub(crate) fn deny_refusal(failures: &[String]) -> String {
     let window_open = !failures.is_empty()
         && failures.iter().all(|f| {
-            f.strip_prefix("node")
-                .and_then(|f| f.strip_suffix("=open"))
-                .and_then(|p| p.parse::<u16>().ok())
+            f.strip_suffix("=open")
+                .and_then(|f| f.rsplit_once(':'))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
                 .is_some_and(|p| crate::container_floor::LOOPBACK_PORTS.contains(&p))
         });
     let mut shown = failures
@@ -3192,14 +3170,11 @@ fn deny_check(
     // The pod's own node on every port the seat's Landlock grants (review r5: NetworkPolicy
     // does not portably cover traffic to the local node), so a node-local listener on such a
     // port is refused here, at arm time, on the cluster as it is.
-    let host_ip = node_address(kube.get_json(Some(ns), "pod", pod).ok().flatten().as_ref())?;
-    let script = deny_script(online, Some(&host_ip), loopback);
-    // Long enough for the window on a node that drops (core#2109 review): every try may take the
-    // script's worst case, and the policy still gets its 20 s to be programmed.
-    let worst = deny_worst(loopback);
+    let host_ips = node_addresses(kube.get_json(Some(ns), "pod", pod).ok().flatten().as_ref())?;
+    let script = deny_script(online, &host_ips, loopback);
     let start = Instant::now();
     let mut last = String::new();
-    while start.elapsed() < Duration::from_secs(20) + worst {
+    while start.elapsed() < Duration::from_secs(20) {
         let r = kube.call(
             Some(ns),
             &[
@@ -3214,10 +3189,10 @@ fn deny_check(
                 &script,
             ],
             None,
-            worst + Duration::from_secs(13),
+            Duration::from_secs(15),
         );
         let out = String::from_utf8_lossy(&r.stdout).to_string();
-        let failures = deny_failures(&out, online, true, loopback);
+        let failures = deny_failures(&out, online, host_ips.len(), loopback);
         if r.ok() && failures.is_empty() {
             return Ok(());
         }
@@ -3237,26 +3212,45 @@ fn deny_check(
     ))
 }
 
-/// The node address a seat pod's deny check probes (pure). Without one the node probe cannot
-/// run: the arm is refused, never the probe skipped (review r6 #9).
-pub(crate) fn node_address(pod: Option<&Value>) -> Result<String, (FloorUnarmed, String)> {
-    pod.and_then(|p| p.pointer("/status/hostIP"))
-        .and_then(Value::as_str)
-        .filter(|ip| {
-            !ip.is_empty()
-                && ip
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
-        })
-        .map(str::to_string)
-        .ok_or_else(|| {
-            (
-                FloorUnarmed::PolicyRefused,
-                "the seat pod's node address could not be read, so its isolation from the node \
-                 could not be checked"
-                    .into(),
-            )
-        })
+/// The node addresses a seat pod's deny check probes (pure): every `status.hostIPs` entry, and
+/// `status.hostIP` (core#2109 ruling A: a node answers on each of its addresses). Without one,
+/// or with one that is not an address, the node probe cannot run: the arm is refused, never the
+/// probe skipped (review r6 #9).
+pub(crate) fn node_addresses(pod: Option<&Value>) -> Result<Vec<String>, (FloorUnarmed, String)> {
+    let refused = || {
+        (
+            FloorUnarmed::PolicyRefused,
+            "the seat pod's node address could not be read, so its isolation from the node \
+             could not be checked"
+                .to_string(),
+        )
+    };
+    let status = pod.and_then(|p| p.get("status"));
+    let listed = status
+        .and_then(|s| s.get("hostIPs"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|e| e.get("ip").and_then(Value::as_str));
+    let primary = status.and_then(|s| s.get("hostIP")).map(Value::as_str);
+    let mut out: Vec<String> = Vec::new();
+    for ip in listed.chain(primary) {
+        let ip = ip
+            .filter(|ip| {
+                !ip.is_empty()
+                    && ip
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
+            })
+            .ok_or_else(refused)?;
+        if !out.iter().any(|o| o == ip) {
+            out.push(ip.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(refused());
+    }
+    Ok(out)
 }
 
 /// Arm one seat pod: the run's namespace and sync pod, the copy-in, the Sandbox, the bound-pod
@@ -3471,7 +3465,6 @@ fn arm_physical(
         gateway_ip: s.gateway_ip.map(str::to_string),
         shutdown_time: super::rfc3339_after(Duration::from_secs(secs)),
         deadline_secs: secs,
-        loopback: s.loopback,
         scope: scope.clone(),
         view: s.view.then(|| s.tree.to_path_buf()),
         deps: s

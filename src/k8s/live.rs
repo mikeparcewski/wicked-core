@@ -713,12 +713,16 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
     assert!(cluster::delete_run(&engine, "live2-run", true).unwrap());
 }
 
-/// core#2109 on a real cluster (the train-28 sweep's row 24 shape): a seat armed with its
-/// loopback window starts an HTTP server on 127.0.0.1 port 0 and its own request answers 200,
-/// where the floor used to refuse the `listen` (EACCES) and QE acceptance was INCONCLUSIVE.
-/// The pod reads back its sysctl; the internet (1.1.1.1:443) and the seat's own node on a
-/// window port stay closed; the gateway answers. The arm's deny check (which proves the node
-/// closed on every window port) passed. The run namespace and the install are removed at the end.
+/// core#2109 on a real cluster (the train-28 sweep's row 24 shape; ruling A's R-LIVE): a seat armed
+/// with its loopback window serves HTTP on 127.0.0.1:61000 and its own request answers 200, where
+/// the floor used to refuse the `listen` (EACCES) and QE acceptance was INCONCLUSIVE. A bind to
+/// port 0 is refused (EACCES); the pod carries no sysctl and its ephemeral range is the kernel's
+/// default; the seat holds more than 1100 loopback connections at once. The internet
+/// (1.1.1.1:443) stays closed and the gateway answers. AFTER the seat arms, a listener on the node
+/// itself (hostNetwork, 0.0.0.0:61001) starts: an unrestricted pod reaches it on the node's address
+/// and the bridge's, and the seat reaches it on neither, so the seat's refusals are the policy's,
+/// not an absent listener's. The next loopback arm, with that listener up, is refused at its deny
+/// check. The run namespaces, the control namespace and the install are removed at the end.
 #[test]
 fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
     let Some((admin_ctx, seat_image)) = live() else {
@@ -890,26 +894,26 @@ fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
         .expect("the peer's address")
         .to_string();
     let _ = ready("prober");
-    let reach = admin.call(
-        Some(&ctl_ns),
-        &[
-            "exec",
-            "prober",
-            "--",
-            "/usr/local/bin/node",
-            "-e",
-            &format!(
-                "const c = require('net').connect({{host: '{peer_ip}', port: 61001, timeout: 3000}}); \
-                 c.on('connect', () => {{ console.log('open'); process.exit(0); }}); \
-                 c.on('error', e => {{ console.log(e.code); process.exit(0); }}); \
-                 c.on('timeout', () => {{ console.log('timeout'); process.exit(0); }});"
-            ),
-        ],
-        None,
-        Duration::from_secs(30),
-    );
+    // From the unrestricted pod: a node script's one line of output.
+    let from_prober = |js: &str| -> String {
+        let r = admin.call(
+            Some(&ctl_ns),
+            &["exec", "prober", "--", "/usr/local/bin/node", "-e", js],
+            None,
+            Duration::from_secs(30),
+        );
+        String::from_utf8_lossy(&r.stdout).trim().to_string()
+    };
+    let reach = |host: &str| {
+        from_prober(&format!(
+            "const c = require('net').connect({{host: '{host}', port: 61001, timeout: 3000}}); \
+             c.on('connect', () => {{ console.log('open'); process.exit(0); }}); \
+             c.on('error', e => {{ console.log(e.code); process.exit(0); }}); \
+             c.on('timeout', () => {{ console.log('timeout'); process.exit(0); }});"
+        ))
+    };
     assert_eq!(
-        String::from_utf8_lossy(&reach.stdout).trim(),
+        reach(&peer_ip),
         "open",
         "an unrestricted pod reaches the peer listener"
     );
@@ -921,17 +925,40 @@ fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(
         tree.join("serve.js"),
-        r#"const http = require('http'); const net = require('net');
-const s = http.createServer((q, r) => r.end('ok'));
-s.on('error', e => { console.log('listen=' + e.code); process.exit(0); });
-s.listen(0, '127.0.0.1', () => {
-  const port = s.address().port; console.log('listen=ok port=' + port);
-  http.get({host: '127.0.0.1', port}, r => { let b = ''; r.on('data', d => b += d);
-    r.on('end', () => { console.log('self=' + r.statusCode + ' ' + b); probe(); }); })
-    .on('error', e => { console.log('self=' + e.code); probe(); });
-});
+        r#"const http = require('http'); const net = require('net'); const fs = require('fs');
+const route = fs.readFileSync('/proc/net/route', 'utf8').split('\n')
+  .map(l => l.trim().split(/\s+/)).find(f => f[1] === '00000000');
+const bridge = route ? [6, 4, 2, 0].map(i => parseInt(route[2].substr(i, 2), 16)).join('.') : 'none';
+console.log('bridge=' + bridge);
+const z = net.createServer();
+z.on('error', e => { console.log('bind0=' + e.code); serve(); });
+z.listen(0, '127.0.0.1', () => { console.log('bind0=ok'); z.close(); serve(); });
+function serve() {
+  const s = http.createServer((q, r) => r.end('ok'));
+  s.on('error', e => { console.log('listen=' + e.code); process.exit(0); });
+  s.listen(61000, '127.0.0.1', () => {
+    console.log('listen=ok port=' + s.address().port);
+    http.get({host: '127.0.0.1', port: 61000, agent: false}, r => { let b = ''; r.on('data', d => b += d);
+      r.on('end', () => { console.log('self=' + r.statusCode + ' ' + b); many(); }); })
+      .on('error', e => { console.log('self=' + e.code); many(); });
+  });
+}
+function many() {
+  const held = []; const raw = net.createServer(c => held.push(c));
+  raw.on('error', e => { console.log('many=' + e.code); probe(); });
+  raw.listen(61002, '127.0.0.1', () => {
+    const n = 1150; let up = 0, failed = 0, first = ''; const socks = [];
+    const fin = () => { if (up + failed < n) return;
+      console.log('many=' + up + ' failed=' + failed + (first ? ' ' + first : ''));
+      socks.forEach(c => c.destroy()); held.forEach(c => c.destroy()); raw.close(); probe(); };
+    for (let i = 0; i < n; i++) { const c = net.connect({host: '127.0.0.1', port: 61002}); socks.push(c);
+      c.on('connect', () => { up++; fin(); });
+      c.on('error', e => { first = first || e.code; failed++; fin(); }); }
+  });
+}
 function probe() {
-  const targets = process.argv.slice(2); let left = targets.length;
+  const targets = process.argv.slice(2).concat(bridge === 'none' ? [] : [bridge + ':61001']);
+  let left = targets.length;
   for (const t of targets) { const i = t.lastIndexOf(':');
     const c = net.connect({host: t.slice(0, i), port: +t.slice(i + 1), timeout: 3000});
     let settled = false;
@@ -997,18 +1024,42 @@ function probe() {
         .get_json(Some(&seat.ns), "pod", &seat.pod)
         .expect("the pod reads")
         .expect("the pod exists");
-    assert_eq!(
-        pod.pointer("/spec/securityContext/sysctls"),
-        Some(&serde_json::json!([
-            {"name": "net.ipv4.ip_local_port_range", "value": "61000 62023"}
-        ])),
-        "the pod was admitted with its sysctl under PodSecurity restricted"
+    assert!(
+        pod.pointer("/spec/securityContext/sysctls").is_none(),
+        "no sysctl (ruling A): {pod}"
     );
     let node = pod
         .pointer("/status/hostIP")
         .and_then(Value::as_str)
         .expect("the pod's node")
         .to_string();
+
+    // AFTER the seat armed (its deny check saw nothing there): a listener on the node itself, on
+    // a window port, that an unrestricted pod reaches on the node's address and on the bridge's.
+    admin
+        .apply(&[listener("node-listener", true, Value::Null)])
+        .expect("the node listener applies");
+    let _ = ready("node-listener");
+    let bridge = from_prober(
+        "const f = require('fs').readFileSync('/proc/net/route', 'utf8').split('\\n') \
+         .map(l => l.trim().split(/\\s+/)).find(f => f[1] === '00000000'); \
+         console.log([6, 4, 2, 0].map(i => parseInt(f[2].substr(i, 2), 16)).join('.'));",
+    );
+    assert_eq!(
+        reach(&node),
+        "open",
+        "an unrestricted pod reaches the node listener"
+    );
+    assert_eq!(
+        reach(&bridge),
+        "open",
+        "an unrestricted pod reaches it on the bridge {bridge}"
+    );
+    say(&format!(
+        "control: a hostNetwork listener on 0.0.0.0:61001, reached from an unrestricted pod at \
+         {node} and {bridge}"
+    ));
+
     let script = format!(
         "cat /proc/sys/net/ipv4/ip_local_port_range; \
          /usr/local/bin/node serve.js 1.1.1.1:443 1.1.1.1:61001 {peer_ip}:61001 {node}:61001 agw:3000"
@@ -1022,19 +1073,10 @@ function probe() {
     assert_eq!(code, 0, "{out}\n{err}");
     let code = super::seat::settle(&seat, super::seat::Ending::Exited(code)).expect("settled");
     assert_eq!(code, 0);
-    assert!(out.contains("61000\t62023"), "{out}");
-    let port: u16 = out
-        .lines()
-        .find_map(|l| l.strip_prefix("listen=ok port="))
-        .unwrap_or_else(|| panic!("the seat could not listen on 127.0.0.1: {out}"))
-        .trim()
-        .parse()
-        .unwrap();
     assert!(
-        crate::container_floor::LOOPBACK_PORTS.contains(&port),
-        "{port}"
+        out.contains("32768\t60999"),
+        "the kernel's default range: {out}"
     );
-    assert!(out.contains("self=200 ok"), "{out}");
     let answer = |target: &str| {
         out.lines()
             .find_map(|l| l.strip_prefix(&format!("{target}=")))
@@ -1042,16 +1084,31 @@ function probe() {
             .trim()
             .to_string()
     };
+    assert_eq!(
+        answer("bind0"),
+        "EACCES",
+        "a bind to port 0 is refused: {out}"
+    );
+    assert_eq!(answer("listen"), "ok port=61000", "{out}");
+    assert!(out.contains("self=200 ok"), "{out}");
+    assert_eq!(answer("many"), "1150 failed=0", "{out}");
+    assert_eq!(
+        answer("bridge"),
+        bridge,
+        "the seat's bridge is the control's: {out}"
+    );
     // Every probe answered once: Landlock refuses 443 outright (EACCES); a window port is
-    // Landlock's to allow, so the internet and the node there are the NetworkPolicy's and the
-    // deny check's to keep closed.
+    // Landlock's to allow, so the internet, the peer and the node there are the NetworkPolicy's to
+    // keep closed, and the node listener an unrestricted pod reaches is not reached from the seat.
     let node_win = format!("{node}:61001");
+    let bridge_win = format!("{bridge}:61001");
     let peer_win = format!("{peer_ip}:61001");
     let targets = [
         "1.1.1.1:443",
         "1.1.1.1:61001",
         peer_win.as_str(),
         node_win.as_str(),
+        bridge_win.as_str(),
         "agw:3000",
     ];
     for t in targets {
@@ -1064,9 +1121,12 @@ function probe() {
         );
     }
     assert_eq!(answer("1.1.1.1:443"), "EACCES", "{out}");
-    // The window's ports pass Landlock (never EACCES) and stop at the network: the peer
-    // listener an unrestricted pod reaches is not reached from the seat.
-    for t in ["1.1.1.1:61001", peer_win.as_str(), node_win.as_str()] {
+    for t in [
+        "1.1.1.1:61001",
+        peer_win.as_str(),
+        node_win.as_str(),
+        bridge_win.as_str(),
+    ] {
         let a = answer(t);
         assert!(
             a != "open" && a != "EACCES" && a != "missing",
@@ -1075,7 +1135,9 @@ function probe() {
     }
     assert_eq!(answer("agw:3000"), "open", "{out}");
     say(&format!(
-        "served on 127.0.0.1:{port}; {}",
+        "served on 127.0.0.1:61000; bind0={}; many={}; {}",
+        answer("bind0"),
+        answer("many"),
         targets
             .iter()
             .map(|t| format!("{t}={}", answer(t)))
@@ -1084,13 +1146,8 @@ function probe() {
     ));
     assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
 
-    // The negative control: a listener on the seat's node on a window port (a hostNetwork pod)
-    // refuses the next loopback arm at its deny check, naming the window and the port.
-    admin
-        .apply(&[listener("node-listener", true, Value::Null)])
-        .expect("the node listener applies");
-    let _ = ready("node-listener");
-    say("control: a hostNetwork listener on the node's port 61001");
+    // The negative control: with the node listener still up, the next loopback arm is refused at
+    // its deny check, naming the window and the port.
     let ctl_spec = super::seat::ArmSpec {
         run_id: "live2109-ctl-run",
         generation: super::lifecycle("live2109-ctl-run"),
@@ -1125,7 +1182,7 @@ function probe() {
         refused.1
     );
     assert!(
-        refused.1.contains(super::seat::LOOPBACK_NODE_OPEN) && refused.1.contains("node61001=open"),
+        refused.1.contains(super::seat::LOOPBACK_NODE_OPEN) && refused.1.contains(":61001=open"),
         "{}",
         refused.1
     );
