@@ -7750,6 +7750,18 @@ fn apply_step_result(
     if unit.status == crate::domain::UnitStatus::Done {
         return Ok(StepApplied::Stale);
     }
+    // (core#2124) The deliver phase moved the run's branch onto main's newer tip: that tip is the
+    // run's base from here on, so `WICKED_RUN_BASE` for the Tool units after deliver and the run's
+    // diff (`base_commit..run_branch`) hold the run's own change, not main's commits. Recorded
+    // before any path below returns, whatever the deliver unit's outcome.
+    if let Some(b) = evidence
+        .delivered_base
+        .as_ref()
+        .filter(|b| session.base_commit.as_ref() != Some(*b))
+    {
+        session.base_commit = Some(b.clone());
+        put_node(store, session.to_node())?;
+    }
     // The operator retry's armed floor re-run (`RepoChecksReport::recheck`) is CONSUMED by the
     // attempt that just returned, on every path out of here — a worker failure, the substance and
     // deliverable floors (which return before the gate fold), the fold itself — so no later
@@ -15611,6 +15623,13 @@ fn dispatch_unit_with(
                     (refused.output, refused.status)
                 }
             };
+            // (core#2124) Where the deliver phase left the run's branch: the engine's lift or the
+            // script's rebase may have moved it onto main's newer tip. Read here, off the actor,
+            // after the command ran (or was refused: a lift can move the branch before a failed
+            // re-verify).
+            let lift_delivered_base = lift_ctx
+                .as_ref()
+                .and_then(crate::deliver_lift::delivered_base);
             // (crew#1623) A PR-checks deliver refusal carries a CI job's log: redacted HERE, where the
             // tool's output is captured, before the live delta below and the result both carry it.
             // (The fold redacts again at its top: the same function, idempotent, for any other
@@ -15676,6 +15695,7 @@ fn dispatch_unit_with(
                     worktree_guard: None,
                     repo_checks: lift_checks,
                     verified_tree: lift_verified_tree,
+                    delivered_base: lift_delivered_base,
                     tree_changed: None,
                     judge_skipped: None,
                     judge_auth_refusals: Vec::new(),
@@ -45950,6 +45970,72 @@ mod turn_timeout_vs_cancel_tests {
             CoreEvent::UnitOutputCaptured { step_status, .. } => Some(step_status.clone()),
             _ => None,
         })
+    }
+
+    /// core#2124: the deliver unit's result names the tip its phase moved the run onto, and the
+    /// fold records it as the run's base (what `WICKED_RUN_BASE` and the run diff read), whatever
+    /// the unit's outcome. A stale result moves nothing, and a result that names no tip leaves the
+    /// base as minted.
+    #[test]
+    fn the_tip_deliver_moved_the_run_onto_becomes_the_run_base_2124() {
+        let (minted, tip) = ("a".repeat(40), "b".repeat(40));
+        let fold_base = |attempt: u32, status: StepStatus, delivered: Option<&str>| {
+            let run_id = format!("base-2124-{}-{attempt}-{status:?}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_run(&mut store, &run_id, 1);
+            let mut session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            session.base_commit = Some(minted.clone());
+            put_node(&mut store, session.to_node()).unwrap();
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            let mut subs = crate::event_log::EventSink::default();
+            let out = StepOutput {
+                run_id: run_id.clone(),
+                unit_ix: 0,
+                attempt,
+                output: "deliver: done".into(),
+                status,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            };
+            let _ = apply_step_result(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                out,
+                None,
+                crate::workflow::UnitEvidence {
+                    delivered_base: delivered.map(str::to_string),
+                    ..Default::default()
+                },
+                "",
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            );
+            crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap()
+                .base_commit
+        };
+        assert_eq!(fold_base(1, StepStatus::Ok, Some(&tip)), Some(tip.clone()));
+        assert_eq!(
+            fold_base(1, StepStatus::Failed, Some(&tip)),
+            Some(tip.clone()),
+            "a failed deliver whose lift moved the branch moves the base too"
+        );
+        assert_eq!(fold_base(1, StepStatus::Ok, None), Some(minted.clone()));
+        assert_eq!(
+            fold_base(0, StepStatus::Ok, Some(&tip)),
+            Some(minted.clone()),
+            "a stale result moves nothing"
+        );
     }
 
     /// (core#791) An attempt that leaves by the cancel backstop never folds, so it wrote no

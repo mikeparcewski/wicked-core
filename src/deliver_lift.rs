@@ -1828,6 +1828,23 @@ pub(crate) fn lift_context(
     })
 }
 
+/// (core#2124) The commit the deliver phase moved the run's branch onto: the engine's lift resets
+/// it onto the remote default tip, and the deliver script rebases it there (crew's `deliver.ts`).
+/// That is the merge-base of the worktree's `HEAD` and the remote default ref, returned when the
+/// run's recorded base is a strict ancestor of it, so the run's base can follow and `base..HEAD`
+/// stays the run's own change. `None` when nothing moved, when the base is not on the default
+/// branch's line (a revision's engine merge or its pull request head: deliver pushes onto the pull
+/// request, never rebases onto the default branch), or when git cannot say.
+pub(crate) fn delivered_base(ctx: &LiftContext) -> Option<String> {
+    let old = ctx.base_commit.as_deref()?;
+    let git_dir = pinned_git_dir(&ctx.worktree, &ctx.repo_root).ok()?;
+    let env: [(&str, &Path); 2] = [("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &ctx.worktree)];
+    let wt = ctx.worktree.as_path();
+    let default = resolve_remote_default_env(wt, &env)?;
+    let new = merge_base(wt, &env, "HEAD", &default)?;
+    (new != old && is_ancestor(wt, &env, old, &new)).then_some(new)
+}
+
 /// The env var the deliver command receives with the remote-tip commit the engine verified
 /// against (`WICKED_DELIVER_VERIFIED_BASE`, core#431; Copilot on #433). The engine's lift and
 /// re-verify happen BEFORE the deliver script's own `fetch` + `rebase` + `push`; if the remote
@@ -4654,6 +4671,78 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(run_git(&wt, &["rev-parse", "HEAD"]), head, "nothing moved");
+    }
+
+    /// core#2124 (the giphy shape of the garden#1680 adjudication): a run changes only its own
+    /// files while another pull request lands a bump to giphy's config on main. Deliver moves the
+    /// run onto main's new tip, by the script's own rebase (a run that committed) or by the
+    /// engine's lift (uncommitted work). The run's base is then that tip: `base..HEAD` names only
+    /// the run's files, where the minted base also names giphy's config. Nothing moved, or a base
+    /// off main's line (a revision), gives no new base.
+    #[test]
+    fn deliver_records_the_tip_it_moved_the_run_onto_as_the_run_base_2124() {
+        let giphy = [("servers/giphy/config.json", "{\"version\": 1}\n")];
+        let bump = |o: &Path| {
+            std::fs::write(o.join("servers/giphy/config.json"), "{\"version\": 2}\n").unwrap();
+        };
+        let names = |wt: &Path, range: &str| run_git(wt, &["diff", "--name-only", range]);
+        // (A) The deliver script's rebase (`deliver.ts`): the run committed its work.
+        let (clone, wt) = stale_base_layout_seeded("base2124a", &giphy);
+        identity(&wt);
+        let minted = run_git(&wt, &["rev-parse", "HEAD"]);
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the run's own change"]);
+        let ctx = LiftContext {
+            base_commit: Some(minted.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(delivered_base(&ctx), None, "nothing moved yet");
+        land_on_origin("base2124a", &clone, bump);
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        run_git(&wt, &["rebase", "-q", "origin/main"]);
+        let tip = run_git(&wt, &["rev-parse", "origin/main"]);
+        assert!(
+            names(&wt, &format!("{minted}..HEAD")).contains("servers/giphy/config.json"),
+            "premise: from the minted base the run's diff holds main's giphy bump"
+        );
+        assert_eq!(
+            delivered_base(&ctx),
+            Some(tip.clone()),
+            "the script's rebase"
+        );
+        let own = names(&wt, &format!("{tip}..HEAD"));
+        assert_eq!(own, "src/a.ts\nsrc/fix.ts", "only the run's own files");
+        // Already recorded: nothing to move again.
+        let recorded = LiftContext {
+            base_commit: Some(tip),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(delivered_base(&recorded), None);
+        // A base off main's line (a revision's merge or PR head) is never replaced.
+        run_git(&wt, &["checkout", "-q", "-b", "side", &minted]);
+        std::fs::write(wt.join("side.txt"), "side\n").unwrap();
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "a pull request's head"]);
+        let pr_head = run_git(&wt, &["rev-parse", "HEAD"]);
+        let revision = LiftContext {
+            base_commit: Some(pr_head),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(delivered_base(&revision), None);
+
+        // (B) The engine's lift: the run's work is uncommitted on the minted base.
+        let (clone, wt) = stale_base_layout_seeded("base2124b", &giphy);
+        let minted = run_git(&wt, &["rev-parse", "HEAD"]);
+        land_on_origin("base2124b", &clone, bump);
+        let r = lift_onto_remote_default(&wt, &clone);
+        assert_eq!(r.outcome, LiftOutcome::Lifted, "{r:?}");
+        let tip = run_git(&wt, &["rev-parse", "origin/main"]);
+        let ctx = LiftContext {
+            base_commit: Some(minted),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(delivered_base(&ctx), Some(tip), "the engine's lift");
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 
     /// Copilot on #433: `origin/HEAD` pointing at a tracking ref that no longer exists (the remote
