@@ -1907,15 +1907,35 @@ pub(crate) fn run_branch_head(ctx: &LiftContext, run_id: &str) -> Option<String>
 /// of `new` (fast-forward, merge commit), or its content is there (rebase-merge, a squash of the
 /// pull request as it stood at `c`, multi-commit squash included). `true` when git cannot say, so
 /// the base stays.
-fn holds_run_work(
-    _wt: &Path,
-    _env: &[(&str, &Path)],
-    _old: &str,
-    _pre_head: &str,
-    _new: &str,
-) -> bool {
-    // RED (core#2131): the check is not made yet.
-    false
+fn holds_run_work(wt: &Path, env: &[(&str, &Path)], old: &str, pre_head: &str, new: &str) -> bool {
+    let tree = |c: &str| {
+        git_string(
+            wt,
+            &["rev-parse", "--verify", "-q", &format!("{c}^{{tree}}")],
+            env,
+        )
+    };
+    let (Ok(commits), Ok(old_tree), Ok(new_tree)) = (
+        git_string(
+            wt,
+            &["rev-list", "--reverse", &format!("{old}..{pre_head}")],
+            env,
+        ),
+        tree(old),
+        tree(new),
+    ) else {
+        return true;
+    };
+    commits.lines().any(|c| match tree(c) {
+        // A commit that leaves the run's tree at the old base's holds no work to lose.
+        Ok(t) if t == old_tree => false,
+        Ok(_) => match merge_tree(wt, env, new, c) {
+            Ok(Ok(merged)) => merged == new_tree,
+            Ok(Err(_conflict)) => false,
+            Err(_) => true,
+        },
+        Err(_) => true,
+    })
 }
 
 /// The env var the deliver command receives with the remote-tip commit the engine verified
