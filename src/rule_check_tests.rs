@@ -6139,3 +6139,67 @@ fn provider_refusals_do_not_extend_the_malformed_answer_budget_2105() {
 fn provider_refusals_do_not_extend_the_timeout_budget_2105() {
     provider_refusal_preserves_the_ordinary_budget_2105(true);
 }
+
+struct MovingThreeTierHistory2105 {
+    reads: Mutex<HashMap<String, usize>>,
+    calls: Mutex<Vec<String>>,
+    answers: Fake,
+}
+
+impl RuleJudge for MovingThreeTierHistory2105 {
+    fn provider_history(&self, seat: &str) -> JudgeProviderHistory {
+        let mut reads = self.reads.lock().unwrap();
+        let count = reads.entry(seat.into()).or_default();
+        *count += 1;
+        let first = match seat {
+            "known-independent" => JudgeProviderHistory::KnownIndependent,
+            "unseen" => JudgeProviderHistory::Unseen,
+            "known-shared" => JudgeProviderHistory::KnownShared,
+            _ => panic!("unexpected seat: {seat}"),
+        };
+        if *count == 1 {
+            first
+        } else {
+            match first {
+                JudgeProviderHistory::KnownIndependent => JudgeProviderHistory::KnownShared,
+                JudgeProviderHistory::Unseen => JudgeProviderHistory::KnownIndependent,
+                JudgeProviderHistory::KnownShared => JudgeProviderHistory::Unseen,
+            }
+        }
+    }
+
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.calls.lock().unwrap().push(seat.into());
+        if seat == "known-independent" {
+            JudgeAnswer::SeatFailed("the observed independent seat is no longer signed in".into())
+        } else {
+            self.answers.ask(seat, prompt)
+        }
+    }
+}
+
+#[test]
+fn a_lost_known_independent_judge_uses_the_cached_unseen_tier_next_2105() {
+    let judge = MovingThreeTierHistory2105 {
+        reads: Mutex::new(HashMap::new()),
+        calls: Mutex::new(Vec::new()),
+        answers: Fake::new(&[("A", "KEPT — src/add.rs")]),
+    };
+    let report = run_seated(
+        &[rule("A", "keep")],
+        &change(),
+        &judge,
+        &["known-shared", "unseen", "known-independent"],
+        None,
+    );
+    assert_eq!(report.rows[0].status, RuleStatus::Kept);
+    assert_eq!(report.rows[0].judge.as_deref(), Some("unseen"));
+    assert_eq!(report.calls, 2);
+    assert_eq!(
+        *judge.calls.lock().unwrap(),
+        ["known-independent", "unseen"]
+    );
+    let reads = judge.reads.lock().unwrap();
+    assert_eq!(reads.len(), 3);
+    assert!(reads.values().all(|count| *count == 1), "{reads:?}");
+}

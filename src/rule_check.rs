@@ -1244,6 +1244,18 @@ pub enum JudgeAnswer {
     Stopped(String),
 }
 
+/// Pre-launch provider history, ordered from the best-supported independent candidate to a
+/// known shared provider. This is a preference only; the launch's actual receipts decide whether
+/// its approving answer counts. A previously shared provider may have changed. Without known
+/// creator providers, real seats remain Unseen. A consented stand-in is KnownIndependent by
+/// exemption from provider sharing, rather than an observation of a different provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JudgeProviderHistory {
+    KnownIndependent,
+    Unseen,
+    KnownShared,
+}
+
 /// One judge call on one seat. The production impl runs the seat's headless CLI
 /// ([`crate::validator::run_rule_judge`]); tests inject a fake.
 pub trait RuleJudge: Sync {
@@ -1251,10 +1263,24 @@ pub trait RuleJudge: Sync {
 
     /// Historical provider evidence used before a launch. Prefer another live roster seat
     /// when this returns a reason; a historical observation is not a permanent seat ban.
-    /// The default and consented stand-ins return `None`; delegating wrappers forward this
-    /// method alongside `ask` and `approval_failure` to retain the provider preference.
+    /// Kept as the compatibility default for `provider_history`; implementations that distinguish
+    /// unseen from known independent providers override that method. Consented stand-ins are
+    /// exempt from provider sharing. Delegating wrappers forward `ask`, `provider_history`,
+    /// `known_approval_failure`, `approval_failure` and `stand_in`. Forwarding only the old
+    /// known-failure hook preserves its two-way preference but loses the known-independent tier.
     fn known_approval_failure(&self, _seat: &str) -> Option<String> {
         None
+    }
+
+    /// Capture one historical classification per seat before sorting. The default preserves
+    /// the known-sharing preference for existing implementations without inventing observations.
+    /// A wrapper that omits this method silently treats a wrapped known-independent seat as Unseen.
+    fn provider_history(&self, seat: &str) -> JudgeProviderHistory {
+        if self.known_approval_failure(seat).is_some() {
+            JudgeProviderHistory::KnownShared
+        } else {
+            JudgeProviderHistory::Unseen
+        }
     }
 
     /// (core#1288) A launch may disqualify approving answers while its BROKEN findings stand.
@@ -4493,6 +4519,19 @@ struct Round {
     left: BTreeMap<usize, Retry>,
 }
 
+fn append_pool_reason(reasons: &mut BTreeMap<usize, String>, i: usize, reason: String) {
+    match reasons.get_mut(&i) {
+        Some(previous) if *previous != reason => {
+            previous.push_str("; another candidate: ");
+            previous.push_str(&reason);
+        }
+        Some(_) => {}
+        None => {
+            reasons.insert(i, reason);
+        }
+    }
+}
+
 /// What the workers of one check share: the calls made, the seats that failed as seats (never
 /// asked again by this check), and whether the run was stopped (no further call).
 #[derive(Default)]
@@ -4551,9 +4590,13 @@ impl Pool {
 }
 
 /// Run `batches` on at most `parallel` workers. Batch `k` rotates from `offset + k`, then prefers
-/// seats not known to share the work's provider. Rotation and a retry's `avoid`-seat-last order
-/// hold within each preference group. The next live seat is tried only when a seat fails to run
-/// (never to shop for an answer); a retry's prompt says why it is asked again.
+/// seats with known independent providers, then unseen providers, then known shared providers.
+/// A parsed approval refused by actual provider receipts continues its affected rows in this
+/// queue without spending an ordinary answer attempt; each refused seat is marked dead.
+/// Rotation and a retry's `avoid`-seat-last order
+/// hold within each preference group. Another live seat is tried when a seat cannot run or its
+/// approval is disqualified, never to replace an accepted answer. An ordinary retry's prompt
+/// says why it is asked again.
 fn run_pool(
     pending: &[Pending<'_>],
     batches: Vec<Batch>,
@@ -4589,7 +4632,7 @@ fn run_pool(
                 let unanswered = |w: String| {
                     let mut m = why.lock().unwrap();
                     for i in &batch {
-                        m.insert(*i, w.clone());
+                        append_pool_reason(&mut m, *i, w.clone());
                     }
                 };
                 if pool.stopped() {
@@ -4670,7 +4713,7 @@ fn run_pool(
                 // The initial roster's provider ordering is otherwise undone by rotation.
                 // Cache each seat's classification once: another worker may update provider
                 // history during sorting. Preserve rotation/prior-seat order within each group.
-                order.sort_by_cached_key(|seat| judge.known_approval_failure(seat).is_some());
+                order.sort_by_cached_key(|seat| judge.provider_history(seat));
                 let mut failures: Vec<String> = Vec::new();
                 let mut got: Option<(String, String)> = None;
                 // (core#1949) The judge's stand-in comes after the rotation, and only once every
@@ -4796,13 +4839,16 @@ fn run_pool(
                         let mut w = why.lock().unwrap();
                         let mut l = left.lock().unwrap();
                         let approval_failure = judge.approval_failure(&seat);
+                        let mut refused = Vec::new();
                         for (j, id) in ids.iter().enumerate() {
+                            let mut provider_refused = false;
                             let miss = match parsed.answers.get(*id) {
                                 Some(ans)
                                     if ans.status != RuleStatus::Broken
                                         && approval_failure.is_some() =>
                                 {
                                     pool.dead.lock().unwrap().insert(seat.clone());
+                                    provider_refused = true;
                                     Miss::Unsure(approval_failure.clone().unwrap())
                                 }
                                 // (codex r2) At delivery a KEPT quotes the published text.
@@ -4891,7 +4937,11 @@ fn run_pool(
                                 }
                                 None => parsed.misses.get(*id).cloned().unwrap_or(Miss::NoLine),
                             };
-                            w.insert(batch[j], miss.reason(&seat));
+                            append_pool_reason(&mut w, batch[j], miss.reason(&seat));
+                            if provider_refused {
+                                refused.push(batch[j]);
+                                continue;
+                            }
                             l.insert(
                                 batch[j],
                                 Retry {
@@ -4903,6 +4953,18 @@ fn run_pool(
                                     holds: miss.holds(),
                                 },
                             );
+                        }
+                        if !refused.is_empty() && !pool.stopped() {
+                            // A receipt-disqualified approval spends no ordinary answer attempt.
+                            // Continue only those rows, together, at the same batch rotation.
+                            // BROKEN answers/holding misses are already settled above. Malformed
+                            // answers and timeouts still use the ordinary asked-alone retry.
+                            // Every refused seat is dead, so the existing roster bounds this loop
+                            // and admits a consented stand-in only after all real seats are lost.
+                            drop(a);
+                            drop(w);
+                            drop(l);
+                            queue.lock().unwrap().push_back((bix, (refused, retry)));
                         }
                     }
                     None if failures.is_empty() => {
