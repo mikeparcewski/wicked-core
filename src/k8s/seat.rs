@@ -3150,6 +3150,7 @@ pub(crate) fn deny_failures(out: &str, online: bool, node: bool, loopback: bool)
 }
 
 /// Whether the deny check's output holds (pure): [`deny_failures`] is empty.
+#[cfg(test)]
 pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
     deny_failures(out, online, node, loopback).is_empty()
 }
