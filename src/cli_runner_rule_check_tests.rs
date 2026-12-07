@@ -4351,6 +4351,22 @@ fn observed_rule_check_2128(
     ObservedJudges2128,
     Vec<String>,
 ) {
+    let (report, runner, keys, _, _) = observed_rule_check_with_input_2128(tag, work, roles);
+    (report, runner, keys)
+}
+
+/// [`observed_rule_check_2128`], also handing back the unit's input and the pool.
+fn observed_rule_check_with_input_2128(
+    tag: &str,
+    work: bool,
+    roles: &[(&str, Seen2128)],
+) -> (
+    crate::rule_check::RuleCheckReport,
+    ObservedJudges2128,
+    Vec<String>,
+    StepInput,
+    Vec<crate::AgenticCli>,
+) {
     let (repo, base, db) = fixture(tag);
     let instance = uuid::Uuid::new_v4().simple().to_string();
     let mut pool = vec![{
@@ -4391,18 +4407,27 @@ fn observed_rule_check_2128(
             .zip(roles.iter().map(|(_, s)| *s))
             .collect(),
     };
-    let report = run_rule_check(
-        &input,
-        &[keys[0].clone()],
+    let report = check_2128(&input, &pool, &runner);
+    (report, runner, keys, input, pool)
+}
+
+/// The rule check of [`observed_rule_check_2128`]'s fixture, as `run_rule_check` runs it.
+fn check_2128(
+    input: &StepInput,
+    pool: &[crate::AgenticCli],
+    runner: &ObservedJudges2128,
+) -> crate::rule_check::RuleCheckReport {
+    run_rule_check(
+        input,
+        &[pool[0].key.clone()],
         Some(&["claude".into()]),
-        &pool,
-        &pool,
+        pool,
+        pool,
         None,
-        &runner,
+        runner,
         &|_| {},
     )
-    .expect("the real stored rule yields a report");
-    (report, runner, keys)
+    .expect("the real stored rule yields a report")
 }
 
 /// (core#2128) The base-vs-head replay row. On main, the first judge's KEPT counted although its
@@ -4476,6 +4501,37 @@ fn a_fully_observed_independent_judge_still_approves_2128() {
     assert_eq!(kept.judge.as_deref(), Some(keys[1].as_str()));
     assert_eq!(*runner.asked.lock().unwrap(), keys[1..].to_vec());
     assert!(report.refused.is_empty(), "{report:?}");
+}
+
+/// (core#2128, standing R-A row (d), retry after success) The check runs again on the same unit
+/// after it succeeded, its last report as the cache (a re-check, or the unit's next attempt): R1
+/// stays KEPT by the observed seat, from the cache, and no seat is asked again, so neither
+/// unobserved seat's approval gets in.
+#[test]
+fn a_check_run_again_after_it_succeeded_keeps_the_observed_judges_row_2128() {
+    let (first, runner, keys, mut input, pool) = observed_rule_check_with_input_2128(
+        "again-after-success",
+        true,
+        &[
+            ("pi", Seen2128::NoLease),
+            ("opencode", Seen2128::NoReceipt),
+            ("copilot", Seen2128::Own),
+        ],
+    );
+    assert_eq!(row(&first, "R1").judge.as_deref(), Some(keys[3].as_str()));
+    let asked = runner.asked.lock().unwrap().len();
+    input.unit.rule_check = Some(first.clone());
+    let again = check_2128(&input, &pool, &runner);
+    let kept = row(&again, "R1");
+    assert_eq!(kept.status, crate::rule_check::RuleStatus::Kept, "{kept:?}");
+    assert_eq!(kept.judge.as_deref(), Some(keys[3].as_str()));
+    assert_eq!(kept.how, crate::rule_check::RuleHow::Cache, "{kept:?}");
+    assert_eq!(
+        runner.asked.lock().unwrap().len(),
+        asked,
+        "no seat asked again"
+    );
+    assert!(again.hold().is_none(), "{again:?}");
 }
 
 /// (core#2128, known limit) When the work's own providers were not observed, there is nothing a
