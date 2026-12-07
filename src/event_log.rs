@@ -296,7 +296,7 @@ static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<LogMsg>> = std::sync:
 /// How many per-run file handles the writer keeps open before dropping the cache. Bounded because a
 /// daemon outlives thousands of runs; dropped wholesale rather than LRU-evicted because reopening is
 /// cheap and the access pattern (a handful of concurrent runs) makes a precise policy pointless.
-const HANDLE_CACHE_CAP: usize = 64;
+pub(crate) const HANDLE_CACHE_CAP: usize = 64;
 
 /// The writer thread's sender, starting it on first use.
 ///

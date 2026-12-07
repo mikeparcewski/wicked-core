@@ -42200,6 +42200,51 @@ mod live_output_stream_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// core#2101 R-B: a record lost earlier stays lost after a later write succeeds. That write puts
+    /// a gap record in the file and clears the writer's pending loss, but the lost output is still
+    /// not on disk, so `shutdown` answers false for any loss since the core opened.
+    #[test]
+    fn shutdown_answers_false_after_a_loss_that_a_later_write_marked_2101() {
+        let run_id = "lost-then-written-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-gap-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        let root = crate::event_log::log_root(&db);
+        std::fs::write(&root, b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        // A unit's first chunk streams at once; the 256-byte tail stays in the redacting carry.
+        let tail = "z".repeat(256);
+        send_chunk(&core, run_id, 1, 0, &format!("lost line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        // The writer remembers a failed open until its handle cache turns over: fill it.
+        let filler = dir.join("filler.events");
+        for i in 0..crate::event_log::HANDLE_CACHE_CAP {
+            crate::event_log::append(
+                &filler,
+                &CoreEvent::UnitDone {
+                    session: format!("filler-{i}"),
+                    ord: 0,
+                },
+            );
+        }
+        send_chunk(&core, run_id, 2, 0, &format!("written line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        let log = std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id)).unwrap();
+        assert!(
+            log.contains(crate::event_log::GAP_TYPE) && !log.contains("lost line"),
+            "the later write marks the loss with a gap: {log}"
+        );
+        assert!(
+            !core.shutdown(crate::test_env::PATIENT),
+            "a line the writer lost is not on disk, whatever was written after it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
