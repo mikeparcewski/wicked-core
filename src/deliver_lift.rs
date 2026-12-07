@@ -5474,9 +5474,16 @@ mod tests {
                     None,
                     "{shape}: pinned"
                 );
+                // The base stays at the first deliver's tip, so a pull request main gained after
+                // the merge is counted too, as before core#2126.
+                let kept = if shape == "squash-then-other" {
+                    format!("README.md\n{ALL}")
+                } else {
+                    ALL.to_string()
+                };
                 assert_eq!(
                     names(&wt, &format!("{t1}..HEAD")),
-                    ALL,
+                    kept,
                     "{shape}: from the base that stays, the diff keeps the merged work"
                 );
                 // With no tracking ref of the push, the run branch alone still tells, unless the
