@@ -813,6 +813,241 @@ fn deliver_reverify_runs_the_baseline_diff_floor_against_the_run_base_2e() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// A seat that, on the first agent unit, commits the run's own change AND lands another pull
+/// request's bump to `servers/giphy/config.json` on `origin` (the garden#1680 giphy shape: main
+/// moves while the run is open). Judge sessions get a PASS.
+#[cfg(unix)]
+struct CommitAndLandSeat {
+    origin: PathBuf,
+    done: Arc<Mutex<bool>>,
+}
+#[cfg(unix)]
+impl StepRunner for CommitAndLandSeat {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let mut output = format!("did unit {}", input.unit.ord);
+        if input.unit.session_id == "validator" {
+            output = "PASS\nthe work meets the criterion\nPASS".to_string();
+        } else if let Some(wd) = &input.workdir {
+            let mut done = self.done.lock().unwrap();
+            if !*done {
+                std::fs::create_dir_all(wd.join("src")).unwrap();
+                std::fs::write(wd.join("src/fix.txt"), "the fix\n").unwrap();
+                git(wd, &["add", "-A"]);
+                git(wd, &["commit", "-qm", "fix: the run's work"]);
+                land_giphy_bump(&self.origin);
+                *done = true;
+            }
+        }
+        StepOutput {
+            run_id: input.run_id.clone(),
+            unit_ix: input.unit_ix,
+            attempt: input.attempt,
+            output,
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: false,
+        }
+    }
+}
+
+/// Another pull request lands on `origin`'s default branch: giphy's config is bumped.
+#[cfg(unix)]
+fn land_giphy_bump(origin: &Path) {
+    let other = origin.with_extension("other");
+    let _ = std::fs::remove_dir_all(&other);
+    let out = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(origin)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(&other, &["config", "user.email", "t@example.invalid"]);
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        other.join("servers/giphy/config.json"),
+        "{\"version\": 2}\n",
+    )
+    .unwrap();
+    git(&other, &["commit", "-qam", "bump giphy"]);
+    // A fixture push to the bare remote it made (the same hermetic shape as `deliver_lift`'s
+    // `run_git`: a fenced seat's push kill rides `GIT_CONFIG_*`).
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&other)
+        .args(["push", "-q", "origin", "HEAD"])
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// core#2124, through the real entry point (a launched run whose deliver TOOL unit rebases onto
+/// `origin`'s moved default branch, as crew's `deliver.ts` does): the run's base follows deliver.
+/// After the run, the session's `base_commit` is `origin`'s new tip, and `base..run_branch` names
+/// only the run's own file. Before core#2124 the base stayed at the mint commit and the diff also
+/// named giphy's config (main's commit), which is what install-plan read.
+#[cfg(unix)]
+#[test]
+fn a_delivered_runs_base_is_the_tip_deliver_rebased_it_onto_2124() {
+    let repo = make_git_repo("deliver-2124");
+    std::fs::create_dir_all(repo.join("servers/giphy")).unwrap();
+    std::fs::write(repo.join("servers/giphy/config.json"), "{\"version\": 1}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "giphy"]);
+    let origin = repo.with_extension("origin.git");
+    let _ = std::fs::remove_dir_all(&origin);
+    let out = Command::new("git")
+        .args(["clone", "-q", "--bare"])
+        .arg(&repo)
+        .arg(&origin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["fetch", "-q", "origin"]);
+    git(&repo, &["remote", "set-head", "origin", "-a"]);
+    let dir = std::env::temp_dir().join(format!(
+        "wicked-core-w6floor-db-deliver-2124-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let core = Core::spawn_with_engine(
+        db,
+        Arc::new(StubDispatcher),
+        Arc::new(CommitAndLandSeat {
+            origin: origin.clone(),
+            done: Arc::new(Mutex::new(false)),
+        }),
+    );
+    let entry = core
+        .register_repo(RepoSpec {
+            name: "deliver-2124".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 1,
+        })
+        .expect("register");
+    core.register_workflow(
+        serde_json::json!({
+            "id": "deliver-2124",
+            "phases": [
+                {"id": "fix", "executes_code": true, "role": "creator",
+                 "validator_pin": "e2e7af1db9e48454"},
+                {"id": "verify", "depends_on": ["fix"],
+                 "executor": {"type": "tool", "cmd": ["true"]}},
+                // The deliver script's own fetch and rebase (crew `deliver.ts`), nothing pushed.
+                {"id": "deliver", "depends_on": ["verify"],
+                 "executor": {"type": "tool", "cmd": ["sh", "-c",
+                    "git fetch -q origin && git rebase -q origin/HEAD"]}}
+            ]
+        })
+        .to_string(),
+    )
+    .expect("register the def");
+    let events = core.subscribe();
+    let run_id = "r-deliver-2124";
+    core.launch_run(LaunchSpec {
+        scope: None,
+        base_ref: None,
+        project_id: None,
+        problem: "Fix the bug.".into(),
+        clis: vec![cli("a"), cli("b")],
+        entity_mode: wicked_core::EntityMode::Shared,
+        session_id: run_id.into(),
+        human_confirm: HumanConfirm::None,
+        auto_deliver: true,
+        repo_ref: Some(entry.id.clone()),
+        workflow: Some("deliver-2124".into()),
+        extra_write_roots: Vec::new(),
+        extra_read_roots: Vec::new(),
+        optional_read_roots: Vec::new(),
+        project_graph: None,
+        plan: None,
+        deliver_step: None,
+        exclude_seats: Vec::new(),
+        evidence_root: None,
+        primary: None,
+        reduced_assurance: false,
+        stand_in: Default::default(),
+        power: false,
+        voice: None,
+        deliverables: Vec::new(),
+        qe_acceptance: Default::default(),
+    })
+    .expect("launch");
+    let status = wait_terminal(&core, run_id);
+    let evs = drain(&events);
+    if evs.iter().any(|ev| {
+        matches!(
+            ev,
+            CoreEvent::RepoChecksEvaluated {
+                sandbox_error: Some(_),
+                ..
+            }
+        )
+    }) {
+        eprintln!(
+            "governed_floor_and_fence: no OS-sandbox tool on this host — the deliver floor cannot \
+             run; skipped"
+        );
+        drop(core);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+        return;
+    }
+    assert_eq!(status, Some(SessionStatus::Completed), "{evs:?}");
+    let session = core
+        .sessions_detail()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.session.id == run_id)
+        .map(|v| v.session)
+        .expect("the run");
+    let rev = |r: &str| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", r])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let tip = rev("origin/HEAD");
+    let branch = session.run_branch.clone().expect("the run branch");
+    let base = session.base_commit.clone().expect("the run's base");
+    assert_eq!(
+        base, tip,
+        "the base is the tip deliver rebased the run onto"
+    );
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["diff", "--name-only", &format!("{base}..{branch}")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "src/fix.txt",
+        "the run's diff holds only its own change, not main's giphy bump"
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&origin);
+    let _ = std::fs::remove_dir_all(origin.with_extension("other"));
+}
+
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
 /// engine calls — or defines — it again. Text scan of `src/`, like `spawn_audit`.
 #[test]
