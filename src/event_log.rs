@@ -387,8 +387,20 @@ fn lost_records() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Lost>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// (core#2101) Records ever lost per log path. Only ever grows: the gap a later write puts in the
+/// file marks a loss, it does not undo it.
+static LOST_EVER: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn lost_ever() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+    LOST_EVER
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Count one lost record for `path`.
 fn note_lost(path: &Path, seq: u64, ts: u64) {
+    *lost_ever().entry(path.to_path_buf()).or_insert(0) += 1;
     let mut lost = lost_records();
     let entry = lost
         .entry(path.to_path_buf())
@@ -473,10 +485,14 @@ pub(crate) fn flush_within(within: std::time::Duration) -> bool {
     writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, within)
 }
 
-/// (core#2101) Whether the writer lost a record under `root` (a log it could not open or write)
-/// that no gap in the file marks yet: after a [`flush`], that output is not on disk.
-pub(crate) fn losses_pending_under(root: &Path) -> bool {
-    lost_records().keys().any(|path| path.starts_with(root))
+/// (core#2101) How many records the writer has lost under `root` in this process (a log it could
+/// not open or write), including those a later gap in the file marks: that output is not on disk.
+pub(crate) fn losses_under(root: &Path) -> u64 {
+    lost_ever()
+        .iter()
+        .filter(|(path, _)| path.starts_with(root))
+        .map(|(_, n)| n)
+        .sum()
 }
 
 /// How long a read waits for the writer to drain.

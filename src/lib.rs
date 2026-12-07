@@ -812,6 +812,9 @@ pub struct Core {
     /// read: routing it through the command channel would queue an evidence read behind whatever the
     /// single writer is doing.
     log_root: Option<std::path::PathBuf>,
+    /// (core#2101) Records the log's writer had lost under [`Core::log_root`] when this core
+    /// opened: [`Core::shutdown`] answers false once any more are lost.
+    log_losses_at_open: u64,
     /// What arming the launch bridge came to at spawn (DES-TEAMING-002 T0) — see
     /// [`Core::bus_bridge_state`].
     bus_bridge_state: crate::bus::BusBridgeState,
@@ -877,6 +880,12 @@ impl Drop for ActorExitMark {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(!std::thread::panicking());
         self.0.changed.notify_all();
     }
+}
+
+/// (core#2101) Records the log's writer has lost so far under the log root of the store at
+/// `log_path` (0 for a store with no log). Read before the actor starts, so its losses count.
+fn log_losses(log_path: &str) -> u64 {
+    actor::event_log_root(log_path).map_or(0, |root| crate::event_log::losses_under(&root))
 }
 
 /// (core#1305) The mark the actor thread holds until `actor::run` has returned, and the state it
@@ -1042,6 +1051,7 @@ impl Core {
         // Captured before `path` moves into the actor thread: the handle needs the same store path to
         // resolve the event-log root, and both sides must agree (see `actor::sidecar_base`).
         let log_path = path.clone();
+        let log_losses_at_open = log_losses(&log_path);
         let team_cfg = crate::team::publish::TeamConfig::for_store(&log_path);
         // Each actor gets its own lifecycle maps (epoch tracking + tombstone).
         let lifecycle_arc = std::sync::Arc::new(std::sync::Mutex::new(
@@ -1090,6 +1100,7 @@ impl Core {
             team_publishes,
             pty,
             log_root: actor::event_log_root(&log_path),
+            log_losses_at_open,
             bus_bridge_state,
             qe_host,
             team: team_cfg,
@@ -1127,6 +1138,7 @@ impl Core {
         // Captured before `path` moves into the actor thread: the handle needs the same store path to
         // resolve the event-log root, and both sides must agree (see `actor::sidecar_base`).
         let log_path = path.clone();
+        let log_losses_at_open = log_losses(&log_path);
         let team_cfg = crate::team::publish::TeamConfig::for_store(&log_path);
         // DES-TEAMING-002 T6: this process's boot — an attempt claimed before it is dead (§4.7).
         let boot_ms = crate::interaction::now_millis();
@@ -1209,6 +1221,7 @@ impl Core {
             team_publishes,
             pty,
             log_root: actor::event_log_root(&log_path),
+            log_losses_at_open,
             bus_bridge_state,
             qe_host,
             team: team_cfg,
@@ -1236,6 +1249,7 @@ impl Core {
         let pty_actor = pty.clone();
         // Captured before `path` moves into the actor thread (see `spawn_with_pty_sessions`).
         let log_path = path.clone();
+        let log_losses_at_open = log_losses(&log_path);
         let team_cfg =
             team.unwrap_or_else(|| crate::team::publish::TeamConfig::for_store(&log_path));
         let spawn_lifecycle_arc = std::sync::Arc::new(std::sync::Mutex::new(
@@ -1284,6 +1298,7 @@ impl Core {
             team_publishes,
             pty,
             log_root: actor::event_log_root(&log_path),
+            log_losses_at_open,
             bus_bridge_state,
             qe_host,
             team: team_cfg,
@@ -1357,8 +1372,8 @@ impl Core {
     /// daemon exits with `process.exit`, where no handle is dropped): call it before exiting, never
     /// from the actor's own thread (it would wait out `within`). The team supervisor, if any, is
     /// asked to stop. True only when the actor returned (not a panic), the barrier was reached in
-    /// time and the writer lost nothing under this core's log; false means the last output may not
-    /// be on disk. Once the actor has returned, its commands fail as stopped; reads served off the
+    /// time and the writer lost no record under this core's log since the core opened (a loss stays
+    /// a loss after a later write marks it with a gap); false means some output may not be on disk. Once the actor has returned, its commands fail as stopped; reads served off the
     /// actor (`actor_stats`, `run_events`) still answer.
     pub fn shutdown(&self, within: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + within;
@@ -1370,10 +1385,11 @@ impl Core {
             && crate::event_log::flush_within(
                 deadline.saturating_duration_since(std::time::Instant::now()),
             )
-            && !self
+            && self
                 .log_root
                 .as_deref()
-                .is_some_and(crate::event_log::losses_pending_under)
+                .map_or(0, crate::event_log::losses_under)
+                == self.log_losses_at_open
     }
 
     /// Liveness probe — emits a `Heartbeat` to subscribers and waits for the actor to ack.
