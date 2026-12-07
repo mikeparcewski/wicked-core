@@ -1367,12 +1367,12 @@ fn assert_not_ancestor(repo: &Path, ancestor: &str, descendant: &str) {
 }
 
 /// The deliver script's stand-in for the core#2131 rows: fetch and rebase onto `origin`'s default
-/// branch, then deliver once the follow-up (`src/b.txt`) is there, else refuse as a push that
-/// failed (the run parks at the deliver gate).
+/// branch, then deliver once the follow-up (`src/b.txt`) is there, else refuse as a pull request
+/// that could not be opened (the run parks at the deliver gate).
 #[cfg(unix)]
 const FOLLOW_UP_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEAD && \
     if [ -e src/b.txt ]; then echo 'deliver: delivered the follow-up'; \
-    else echo 'deliver: the push was refused'; exit 1; fi";
+    else echo 'deliver: the pull request could not be opened'; exit 1; fi";
 
 /// core#2131: a follow-up delivered after the run's pull request merged. The first attempt moves
 /// the run onto main's tip, which becomes its base, and fails. The pull request merges (`merge`),
@@ -1382,14 +1382,18 @@ const FOLLOW_UP_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEA
 /// Tool unit's `WICKED_RUN_BASE..HEAD` were `src/b.txt` alone. The base stays, so both keep the
 /// merged commit, whichever way the pull request merged.
 #[cfg(unix)]
-fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(&Run2124, &str)) {
+fn a_follow_up_after_the_merge_keeps_the_merged_work(
+    name: &str,
+    merge: impl Fn(&Run2124, &str),
+    fetched_after_the_merge: bool,
+) {
     let Some(run) = Run2124::launch(name, FOLLOW_UP_DELIVER) else {
         return;
     };
     assert_eq!(
         run.status,
         Some(SessionStatus::AwaitingHuman),
-        "the push refusal parks"
+        "the refusal parks"
     );
     let tip = run.rev("origin/HEAD");
     let (base, branch) = run.base_and_branch();
@@ -1397,7 +1401,14 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(
         base, tip,
         "the first attempt moved the run: its base followed"
     );
+    // The first attempt's push (`git push -u origin <branch>`) landed before the step that
+    // failed: the clone's tracking ref of the run branch is the delivered tip.
+    push_to_origin(&run.repo, &format!("{branch}:refs/heads/{branch}"));
     merge(&run, &branch);
+    if fetched_after_the_merge {
+        // Another deliver in the same clone fetched main after the merge, before the retry.
+        git(&run.repo, &["fetch", "-q", "origin"]);
+    }
     let wt = run.worktree(&branch);
     std::fs::write(wt.join("src/b.txt"), "the follow-up\n").unwrap();
     git(&wt, &["add", "-A"]);
@@ -1441,25 +1452,40 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_fast_forward_merge_keeps_the_merged_work_2131() {
-    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-ff", fast_forward_merge);
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-ff", fast_forward_merge, false);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_merge_commit_merge_keeps_the_merged_work_2131() {
-    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-mc", merge_commit_merge);
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-mc", merge_commit_merge, false);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_squash_merge_keeps_the_merged_work_2131() {
-    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-sq", squash_merge);
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-sq", squash_merge, false);
+}
+
+/// core#2131, coord 13:37Z: the clone fetched main after a fast-forward or merge-commit merge,
+/// before the retry read it, so main's commits include the run's own. The run's pushed line
+/// tells them apart.
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_fast_forward_merge_fetched_before_the_retry_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-fff", fast_forward_merge, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_merge_commit_merge_fetched_before_the_retry_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-fmc", merge_commit_merge, true);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_rebase_merge_keeps_the_merged_work_2131() {
-    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-rb", rebase_merge);
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-rb", rebase_merge, false);
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
