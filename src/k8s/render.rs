@@ -598,6 +598,9 @@ pub(crate) fn seat_pod_spec(s: &SeatPod) -> Result<Value, String> {
     if let Some(ip) = &s.gateway_ip {
         spec["hostAliases"] = json!([{"ip": ip, "hostnames": ["agw"]}]);
     }
+    // RED (core#2109 ruling A): #2119's sysctl, back.
+    spec["securityContext"]["sysctls"] =
+        json!([{"name": "net.ipv4.ip_local_port_range", "value": "61000 62023"}]);
     Ok(spec)
 }
 

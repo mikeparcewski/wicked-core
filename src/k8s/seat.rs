@@ -3055,12 +3055,13 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
         .collect::<Vec<_>>()
         .join(" ");
     let mut node = String::new();
-    for (i, ip) in host_ips.iter().enumerate() {
+    // RED (core#2109 ruling A): #2119 probed one node address and no bridge.
+    for (i, ip) in host_ips.iter().take(1).enumerate() {
         node.push_str(&format!(
             "for p in {ports}; do nc_ {ip} $p node{i}:$p & done; "
         ));
     }
-    if !host_ips.is_empty() {
+    if host_ips.is_empty() {
         // (core#2109 ruling A) The node answers on every address it has, its bridge's included,
         // and the seat's Landlock grants name ports, never addresses.
         node.push_str(&format!(
@@ -3109,10 +3110,7 @@ pub(crate) fn deny_failures(out: &str, online: bool, nodes: usize, loopback: boo
     if online {
         want.push(("gw".into(), "open"));
     }
-    let mut targets: Vec<String> = (0..nodes).map(|i| format!("node{i}")).collect();
-    if nodes > 0 && answers.get("bridge") != Some(&"none") {
-        targets.push("bridge".into());
-    }
+    let targets: Vec<String> = (0..nodes.min(1)).map(|i| format!("node{i}")).collect();
     for t in &targets {
         want.extend(
             node_ports(loopback)

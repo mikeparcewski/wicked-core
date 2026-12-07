@@ -2045,15 +2045,8 @@ pub(crate) const LOOPBACK_PORTS_ENV: &str = "WICKED_LOOPBACK_PORTS";
 /// (core#2109) What a unit whose seat armed with the loopback window is handed (pure): the env
 /// var naming the window and the note that says how to use it.
 pub(crate) fn loopback_grant() -> ((String, String), String) {
-    let (lo, hi) = (LOOPBACK_PORTS.start(), LOOPBACK_PORTS.end());
-    (
-        (LOOPBACK_PORTS_ENV.to_string(), format!("{lo}-{hi}")),
-        format!(
-            "[engine — seat network] A local server may listen on 127.0.0.1 on ports {lo}-{hi} \
-             (${LOOPBACK_PORTS_ENV}): start one on one of these ports; port 0 is refused \
-             (EACCES), as is every other port."
-        ),
-    )
+    // RED (core#2109 ruling A): #2119 told the unit nothing.
+    ((String::new(), String::new()), String::new())
 }
 
 /// The Landlock policy from the same mounts as the runtime: writable trees are executable too
@@ -2101,6 +2094,8 @@ pub(crate) fn landrun_prefix(
         out.extend(["--connect-tcp".into(), port.to_string()]);
     }
     if loopback {
+        // RED (core#2109 ruling A): #2119's bind to port 0, back.
+        out.extend(["--bind-tcp".into(), "0".into()]);
         for port in LOOPBACK_PORTS {
             out.extend(["--bind-tcp".into(), port.to_string()]);
             out.extend(["--connect-tcp".into(), port.to_string()]);
