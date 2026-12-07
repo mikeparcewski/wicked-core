@@ -4799,6 +4799,12 @@ mod tests {
             None,
             "no tip from before the command"
         );
+        // Nor can git list the run's commits from it (a tip that names no commit).
+        assert_eq!(
+            delivered_base(&ctx, run, SCRIPT, Some("0".repeat(40).as_str())),
+            None,
+            "git cannot list the run's work"
+        );
         let own = names(&wt, &format!("{tip}..HEAD"));
         assert_eq!(own, "src/a.ts\nsrc/fix.ts", "only the run's own files");
         // Already recorded: nothing to move again.

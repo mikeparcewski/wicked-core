@@ -960,7 +960,11 @@ impl Run2124 {
                     {"id": "verify", "depends_on": ["fix"],
                      "executor": {"type": "tool", "cmd": ["true"]}},
                     {"id": "deliver", "depends_on": ["verify"],
-                     "executor": {"type": "tool", "cmd": ["sh", "-c", deliver]}}
+                     "executor": {"type": "tool", "cmd": ["sh", "-c", deliver]}},
+                    // A reader of the run's base after deliver: install-plan's
+                    // `WICKED_RUN_BASE..HEAD` (core#2131 row e).
+                    {"id": "install", "depends_on": ["deliver"],
+                     "executor": {"type": "tool", "cmd": ["sh", "-c", RUN_BASE_READER]}}
                 ]
             })
             .to_string(),
@@ -1181,6 +1185,11 @@ fn a_delivered_runs_base_is_the_tip_deliver_rebased_it_onto_2124() {
     );
 }
 
+/// The Tool unit after deliver: what `WICKED_RUN_BASE..HEAD` names, on one line.
+#[cfg(unix)]
+const RUN_BASE_READER: &str =
+    "echo \"run-base-diff: $(git diff --name-only \"$WICKED_RUN_BASE\"..HEAD | tr '\\n' ' ')\"";
+
 /// The deliver script's stand-in for the retry rows: fetch and rebase onto `origin`'s default
 /// branch, then refuse, as `deliver.ts` does, with "nothing to deliver" once the branch holds
 /// nothing `origin` lacks, else as a push that failed. Both park the run at the deliver gate.
@@ -1365,15 +1374,24 @@ fn assert_not_ancestor(repo: &Path, ancestor: &str, descendant: &str) {
     );
 }
 
+/// The deliver script's stand-in for the core#2131 rows: fetch and rebase onto `origin`'s default
+/// branch, then deliver once the follow-up (`src/b.txt`) is there, else refuse as a push that
+/// failed (the run parks at the deliver gate).
+#[cfg(unix)]
+const FOLLOW_UP_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEAD && \
+    if [ -e src/b.txt ]; then echo 'deliver: delivered the follow-up'; \
+    else echo 'deliver: the push was refused'; exit 1; fi";
+
 /// core#2131: a follow-up delivered after the run's pull request merged. The first attempt moves
 /// the run onto main's tip, which becomes its base, and fails. The pull request merges (`merge`),
 /// a send-back to the creator commits `src/b.txt` on the run branch, and the operator retries: the
-/// deliver script rebases onto main's tip, which holds the run's merged commit. That tip must not
-/// become the base: before core#2131 it did, and the run diff was `src/b.txt` alone. The base
-/// stays, so the diff keeps the merged commit, whichever way the pull request merged.
+/// deliver script rebases onto main's tip, which holds the run's merged commit, and delivers.
+/// That tip must not become the base: before core#2131 it did, and the run diff and the next
+/// Tool unit's `WICKED_RUN_BASE..HEAD` were `src/b.txt` alone. The base stays, so both keep the
+/// merged commit, whichever way the pull request merged.
 #[cfg(unix)]
 fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(&Run2124, &str)) {
-    let Some(run) = Run2124::launch(name, REFUSING_DELIVER) else {
+    let Some(run) = Run2124::launch(name, FOLLOW_UP_DELIVER) else {
         return;
     };
     assert_eq!(
@@ -1398,8 +1416,12 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(
         .skip(evs.chars().count().saturating_sub(6000))
         .collect();
     assert!(
-        evs.contains("the push was refused"),
-        "the retry ran the deliver script and it had the follow-up to push: {tail}"
+        evs.contains("delivered the follow-up"),
+        "the retry ran the deliver script and it delivered the follow-up: {tail}"
+    );
+    assert!(
+        evs.contains("run-base-diff: src/b.txt src/fix.txt "),
+        "the Tool unit after deliver reads the merged commit in `WICKED_RUN_BASE..HEAD`: {tail}"
     );
     assert_eq!(
         run.diff(),
