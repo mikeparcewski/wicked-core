@@ -6791,6 +6791,8 @@ if args[0] == 'apply':
             status={'phase':'Running', 'hostIP':'10.0.0.2',
                     'conditions':[{'type':'Ready','status':'True'}],
                     'containerStatuses':[{'name':'seat','ready':True}]})
+        if (base/'hostips').exists():
+            state[name]['status']['hostIPs'] = json.loads((base/'hostips').read_text())
     save()
 elif args[0] == 'get':
     if '-l' in args:
@@ -6822,7 +6824,9 @@ elif args[0] == 'exec':
         names = []
         for ports, label in re.findall(r'for p in ([\d ]+); do nc_ \S+ \$p (\w+):\$p', args[-1]):
             names += ['%s:%s' % (label, p) for p in ports.split()]
-        print('api=closed net=closed gw=open ' + ' '.join('%s=closed' % n for n in names))
+        opened = (base/'open').read_text().split() if (base/'open').exists() else []
+        print('api=closed net=closed gw=open ' + ' '.join(
+            '%s=%s' % (n, 'open' if n in opened else 'closed') for n in names))
     elif 'wicked-warm-quiet' in args[-1]:
         if (base/'fail-reset').exists(): sys.exit(1)
         print('wicked-warm-quiet')
@@ -7142,6 +7146,55 @@ fn warm_judge_never_reuses_a_pod_across_the_loopback_window_2109() {
     assert_eq!(pods[2], pods[3]);
     assert_ne!(pods[3], pods[4], "the window dropped: a new pod");
     seat::reap_warm_parent(&key.parent);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// core#2109 ruling A through the real arm (`arm_warm` -> the deny check, against the API stub):
+/// a node with two addresses, the second named only in `status.hostIPs`. A listener the node
+/// answers on at that second address, or at the CNI bridge's, refuses the arm (the window's own
+/// refusal when it is a window port), where probing `status.hostIP` alone armed the seat. An
+/// address that is not one refuses the arm rather than skip the probe (fail closed).
+#[cfg(unix)]
+#[test]
+fn a_seat_arm_proves_every_node_address_and_the_bridge_closed_2109() {
+    let _env = crate::test_env::ENV_LOCK
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let (dir, kube, _key, _runtime) = warm_fixture();
+    let tree = dir.join("tree");
+    let arm = || {
+        try_warm_arm(&kube, None, &tree, "image", &[], &[], true, &[], true).map(|(s, _)| {
+            seat::reap(&s.id);
+        })
+    };
+    std::fs::write(
+        dir.join("hostips"),
+        r#"[{"ip": "10.0.0.2"}, {"ip": "fd00::2"}]"#,
+    )
+    .unwrap();
+    assert!(arm().is_ok(), "every address and the bridge closed: armed");
+    // (Each refusal waits out the deny check's 20 s retry window: two cases, one per new target.)
+    for (open, window) in [("bridge:61001", true), ("node1:10250", false)] {
+        std::fs::write(dir.join("open"), open).unwrap();
+        let (why, text) = arm().expect_err(open);
+        assert_eq!(why, FloorUnarmed::PolicyRefused, "{open}: {text}");
+        assert!(text.contains(&format!("{open}=open")), "{open}: {text}");
+        assert_eq!(
+            text.contains(seat::LOOPBACK_NODE_OPEN),
+            window,
+            "{open}: {text}"
+        );
+    }
+    std::fs::remove_file(dir.join("open")).unwrap();
+    // Fail closed: a `status.hostIPs` entry that is not an address is never skipped.
+    std::fs::write(
+        dir.join("hostips"),
+        r#"[{"ip": "10.0.0.2"}, {"ip": "fd00::2; x"}]"#,
+    )
+    .unwrap();
+    let (why, text) = arm().expect_err("an unreadable node address");
+    assert_eq!(why, FloorUnarmed::PolicyRefused, "{text}");
+    assert!(text.contains("node address could not be read"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
