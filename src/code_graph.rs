@@ -2326,7 +2326,8 @@ mod tests {
         .unwrap();
         checkout_git(&origin, &["commit", "--quiet", "-am", "landed upstream"]);
         let tip = checkout_git(&origin, &["rev-parse", "HEAD"]);
-        let base = crate::repo::resolve_run_base(&clone.to_string_lossy(), None).unwrap();
+        let run = "ordinary-2093b";
+        let base = crate::repo::resolve_run_base(&clone.to_string_lossy(), None, run).unwrap();
         assert!(
             base.lifted && base.commit == tip && base.local_head == first,
             "{base:?}"
@@ -2336,7 +2337,6 @@ mod tests {
         graph_at(&db, &first);
         let index_tip = indexer_writing(&dir, "tip", &tip);
         let index_clone = indexer_writing(&dir, "clone", &first);
-        let run = "ordinary-2093b";
         assert_eq!(
             d8(&index_tip, &clone, &key, &pin.root, &base.commit, run),
             Ok(BaseIndex::Indexed)
