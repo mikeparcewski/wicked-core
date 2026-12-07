@@ -1934,6 +1934,8 @@ fn substitution_bodies(command: &str, heredoc: &[usize], ansi: bool) -> Vec<Stri
                 in_ansi = c != b'\'';
             }
         } else if c == b'\\' {
+            // A line continuation is removed before words split: it keeps the word start.
+            word_start = at_word_start && b.get(i + 1) == Some(&b'\n');
             i += 1;
         } else if c == b'$' {
             let next = skip_continuations(b, i + 1);
@@ -2006,13 +2008,16 @@ fn backtick_body(raw: &str, double: bool) -> String {
 }
 
 /// The byte index of the `)` that closes a `$(` whose body starts at `start`, or the end of the
-/// text when none does. Quotes, escapes, `$'…'` strings, comments and nested substitutions (quoted
-/// or not) inside the body are respected. A `case` pattern's lone `)` is not: it ends the body
-/// early.
+/// text when none does. Quotes, escapes, `$'…'` strings, comments (none inside a bare `${…}`),
+/// line continuations and nested substitutions (quoted or not) inside the body are respected, as
+/// [`substitution_bodies`] reads them. A `case` pattern's lone `)` is not: it ends the body early.
 fn substitution_end(b: &[u8], start: usize) -> usize {
-    // The double-quote state to restore at each open `(`'s `)`.
-    let mut open: Vec<bool> = Vec::new();
+    // At each open `(`: the double-quote state and open `${` count to restore at its `)`, and
+    // whether it groups commands (its `)` ends a word, so a `#` after it opens a comment).
+    let mut open: Vec<(bool, usize, bool)> = Vec::new();
     let (mut single, mut double, mut ansi, mut word_start) = (false, false, false, true);
+    // Open bare `${`s: a `#` inside one opens no comment.
+    let mut braces = 0usize;
     let mut i = start;
     while i < b.len() {
         let c = b[i];
@@ -2026,13 +2031,18 @@ fn substitution_end(b: &[u8], start: usize) -> usize {
                 ansi = c != b'\'';
             }
         } else if c == b'\\' {
+            // A line continuation is removed before words split: it keeps the word start.
+            word_start = at_word_start && b.get(i + 1) == Some(&b'\n');
             i += 1;
-        } else if c == b'$' && b.get(i + 1) == Some(&b'(') {
+        } else if c == b'$' && b.get(skip_continuations(b, i + 1)) == Some(&b'(') {
             // A nested substitution, quoted or not, has its own quotes and closes on its own `)`.
-            open.push(double);
-            double = false;
+            open.push((double, braces, false));
+            (double, braces) = (false, 0);
             word_start = true;
-            i += 1;
+            i = skip_continuations(b, i + 1);
+        } else if c == b'$' && !double && b.get(skip_continuations(b, i + 1)) == Some(&b'{') {
+            braces += 1;
+            i = skip_continuations(b, i + 1);
         } else if c == b'"' {
             double = !double;
         } else if double {
@@ -2042,16 +2052,20 @@ fn substitution_end(b: &[u8], start: usize) -> usize {
             } else {
                 single = true;
             }
-        } else if c == b'#' && at_word_start {
+        } else if c == b'}' && braces > 0 {
+            braces -= 1;
+        } else if c == b'#' && at_word_start && braces == 0 {
             while i + 1 < b.len() && b[i + 1] != b'\n' {
                 i += 1;
             }
         } else if c == b'(' {
-            open.push(false);
+            open.push((false, braces, true));
             word_start = true;
         } else if c == b')' {
             match open.pop() {
-                Some(was_double) => double = was_double,
+                Some((was_double, was_braces, grouping)) => {
+                    (double, braces, word_start) = (was_double, was_braces, grouping);
+                }
                 None => return i,
             }
         } else {
@@ -11755,6 +11769,49 @@ mod tests {
                 format!("echo ok # see `touch {r}/v` and \"$(touch {r}/v)\""),
             ),
             (true, format!("echo ${{X/ #$(touch {r}/v)/}}")),
+            // core#2103: a line continuation keeps the word start: `#` after it opens a comment.
+            (false, format!("echo ok \\\n# \"$(touch {r}/v)\"")),
+            (false, format!("echo ok \\\n# `touch {r}/v`")),
+            (false, format!("echo a \\\n#b \"$(touch {r}/v)\"")),
+            (false, format!("true;\\\n# \"$(touch {r}/v)\"")),
+            // ...only there: `ok\`, newline, `#` is the one word `ok#`; bash runs the substitution.
+            (true, format!("echo ok\\\n# \"$(touch {r}/v)\"")),
+            // The same reset in substitution_end: the comment's `)` closes nothing.
+            (true, format!("echo \"$(echo ok \\\n# )\ntouch {r}/v)\"")),
+            // Any other escaped character ends the word start; two continuations keep it.
+            (true, format!("echo \\a# \"$(touch {r}/v)\"")),
+            (true, format!("echo \\ # \"$(touch {r}/v)\"")),
+            (true, format!("echo \\\\\\\n# \"$(touch {r}/v)\"")),
+            (false, format!("echo ok \\\n\\\n# \"$(touch {r}/v)\"")),
+            // #2104 R-A: inside a bare `${…}` in a substitution a `#` opens no comment, so the
+            // substitution closes at its own `)`, and a quote after it is read where bash reads it.
+            (
+                true,
+                format!("echo \"$(echo ${{X:- \\\n#foo}})\"; echo \"'$(touch {r}/v)\""),
+            ),
+            (
+                false,
+                format!("echo \"$(echo ${{X:- \\\n#foo}})\"'$(touch {r}/v)'"),
+            ),
+            (
+                true,
+                format!("echo \"$(echo ${{X:- #foo}})\"; echo \"'$(touch {r}/v)\""),
+            ),
+            (
+                false,
+                format!("echo \"$(echo ${{X:- #foo}})\"'$(touch {r}/v)'"),
+            ),
+            // A grouping `)` ends a word, so a `#` after it opens a comment.
+            (
+                true,
+                format!("echo \"$( (echo ok)\\\n# )\ntouch {r}/v\n)\""),
+            ),
+            (true, format!("echo \"$( (echo ok)# )\ntouch {r}/v\n)\"")),
+            // A continuation between `$` and `(` still opens a nested substitution.
+            (
+                true,
+                format!("echo \"$(echo \"$\\\n(echo \")\")\"; touch {r}/v)\""),
+            ),
         ];
         let mut failures: Vec<String> = Vec::new();
         for (refuse, cmd) in &rows {
