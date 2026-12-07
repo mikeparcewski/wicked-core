@@ -8161,3 +8161,30 @@ fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
     assert_eq!(taken(vec![link(&deep)], &[]).0, std::slice::from_ref(&deep));
     assert_eq!(taken(vec![link(&deep)], &["d/d"]).0.len(), 0);
 }
+
+/// core#2121, the fail-closed row of the committed-link check: when the fetched tip cannot be
+/// listed, a left-out link refuses the write-back rather than letting the commits land unchecked.
+/// With nothing left out, no listing is needed.
+#[test]
+fn k8s_core_2121_an_unlistable_tip_refuses_a_left_out_link() {
+    let dir = std::env::temp_dir().join(format!(
+        "k8s-2121-unlistable-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(sync::git(&dir)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    let refused = sync::refuse_tracked_left_out_links(&dir, &["t/l".to_string()], missing)
+        .expect_err("an unlistable tip must refuse");
+    assert!(refused.contains("git ls-tree"), "{refused}");
+    assert_eq!(
+        sync::refuse_tracked_left_out_links(&dir, &[], missing),
+        Ok(())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
