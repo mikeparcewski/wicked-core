@@ -1063,6 +1063,29 @@ struct SeatRuleJudge<'a> {
     stand_in: Option<&'a crate::AgenticCli>,
 }
 
+// Provider evidence only: creator/binary/launch exclusions are enforced before this preference.
+// Use one observed snapshot for both the advertised roster and each actual batch selection.
+fn rule_provider_history(
+    seat: &str,
+    creator_providers: &[crate::observed_provider::Provider],
+) -> crate::rule_check::JudgeProviderHistory {
+    use crate::rule_check::JudgeProviderHistory;
+    if creator_providers.is_empty() {
+        return JudgeProviderHistory::Unseen;
+    }
+    let Some(providers) = crate::observed_provider::last_seen(seat).filter(|ps| !ps.is_empty())
+    else {
+        return JudgeProviderHistory::Unseen;
+    };
+    if crate::observed_provider::shares_identity(seat, Some(&providers), &[], creator_providers)
+        .is_some()
+    {
+        JudgeProviderHistory::KnownShared
+    } else {
+        JudgeProviderHistory::KnownIndependent
+    }
+}
+
 impl SeatRuleJudge<'_> {
     fn is_stand_in(&self, seat: &str) -> bool {
         self.stand_in.is_some_and(|c| c.key == seat)
@@ -1070,6 +1093,21 @@ impl SeatRuleJudge<'_> {
 }
 
 impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
+    fn provider_history(&self, seat: &str) -> crate::rule_check::JudgeProviderHistory {
+        use crate::rule_check::JudgeProviderHistory;
+        if self.is_stand_in(seat) {
+            return JudgeProviderHistory::KnownIndependent;
+        }
+        rule_provider_history(seat, self.creator_providers)
+    }
+
+    fn known_approval_failure(&self, seat: &str) -> Option<String> {
+        if self.is_stand_in(seat) {
+            return None;
+        }
+        crate::observed_provider::shares_identity(seat, None, &[], self.creator_providers)
+    }
+
     fn ask(&self, seat: &str, prompt: &str) -> crate::rule_check::JudgeAnswer {
         // (N2, coord round 2 on #1948) The stand-in's own record before the pool's: a record keyed
         // like it (only an operator's `clis.toml` can name one) never answers as it.
@@ -1166,15 +1204,7 @@ pub(crate) fn rule_judge_seats(
                 })
                 .map(|c| c.key.clone())
                 .collect();
-            keys.sort_by_key(|seat| {
-                crate::observed_provider::shares_identity(
-                    seat,
-                    None,
-                    creators,
-                    creator_providers,
-                )
-                .is_some()
-            });
+            keys.sort_by_cached_key(|seat| rule_provider_history(seat, creator_providers));
             let why = keys.is_empty().then(|| {
                 if creators.is_empty() {
                     "no signed-in judge seat on the run's roster".to_string()

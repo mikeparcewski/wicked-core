@@ -3861,6 +3861,14 @@ pub struct SupervisorHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl SupervisorHandle {
+    /// (core#2101) Ask the cursor thread to stop, without waiting: what an engine shutdown that
+    /// drops no handle does ([`crate::Core::shutdown`]). Idempotent; the drop still joins it.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Drop for SupervisorHandle {
     /// Stop the cursor thread and wait for it (in-flight final passes finish on their own
     /// threads, publishing through the same wrapper).

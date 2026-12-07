@@ -54,8 +54,9 @@ thread_local! {
     };
 }
 
-/// The providers each seat's latest observed launch called, process-wide: the judge rotation
-/// tries first the seats not known to share the work's provider.
+/// The providers each seat's latest observed launch called, process-wide. Judge searches prefer
+/// seats not known to share the work's provider. Rule checks additionally prefer observed
+/// independent providers over unseen ones when the creator's provider observations are known.
 static LAST_SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<Provider>>>> =
     std::sync::Mutex::new(None);
 
