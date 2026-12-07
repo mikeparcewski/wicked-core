@@ -43795,6 +43795,54 @@ mod terminal_worktree_reap_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// core#2093 R-A: a run's failure gave up its base pin; a resume brings it back to live, so it
+    /// pins its base again, and a later re-index that moves the graph off that base snapshots it.
+    #[test]
+    fn a_resumed_run_pins_its_base_again_2093() {
+        let dir = std::env::temp_dir().join(format!("resume-pin-{}", uuid::Uuid::new_v4()));
+        let pin = crate::code_graph::test_support::GraphRootPin::at(&dir);
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let (root, _wt) = failed_run_awaiting_resume(&mut store, "repin", "r-repin");
+        let mut s = crate::domain::get_session(&store, "r-repin")
+            .unwrap()
+            .unwrap();
+        s.base_commit = Some("e".repeat(40));
+        put_node(&mut store, s.to_node()).unwrap();
+        let repo = crate::repo::get_repo(&store, s.repo_ref.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let db = Path::new(&repo.code_graph_db);
+        assert!(crate::code_graph::base_pin_holders(db).is_empty());
+
+        let mut subs = crate::event_log::EventSink::default();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut in_flight = HashSet::new();
+        let status = resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            "r-repin",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(status, SessionStatus::Executing);
+        assert_eq!(
+            crate::code_graph::base_pin_holders(db),
+            vec!["r-repin".to_string()],
+            "the resumed run's base is not pinned, so a re-index would move its graph unsnapshotted"
+        );
+        crate::code_graph::release_graph_lease("r-repin");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The other half of the same rule, and the reason the check belongs HERE rather than downstream:
     /// a shell that still holds files is a directory of unknown provenance, and `create_worktree`
     /// refuses to call it an isolated checkout. The resume must surface that refusal at the cause —
@@ -50455,5 +50503,27 @@ mod base_snapshot_boot_tests {
         crate::code_graph::release_graph_lease(&format!("{tag}-parked"));
         drop(pin);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2093 R-A: a run that ended while its launch still waited (a cancel) gives up the pin
+    /// its D8 set when its claims are restored, so its snapshot is swept.
+    #[test]
+    fn claiming_an_ended_runs_graph_releases_its_pin_2093() {
+        let store = open_store(Some(":memory:")).unwrap();
+        let db = std::env::temp_dir()
+            .join(format!("claim-ended-{}", uuid::Uuid::new_v4()))
+            .join("estate.db");
+        let id = format!("claim-ended-{}", uuid::Uuid::new_v4());
+        crate::code_graph::pin_run_base(&db, &id, &"a".repeat(40));
+        let ended = AgentSession {
+            status: SessionStatus::Cancelled,
+            base_commit: Some("a".repeat(40)),
+            ..super::sessions_detail_fold_tests::session(&id)
+        };
+        claim_run_graph(&store, &ended);
+        assert!(
+            crate::code_graph::base_pin_holders(&db).is_empty(),
+            "an ended run kept its base pin"
+        );
     }
 }

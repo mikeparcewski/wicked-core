@@ -1183,6 +1183,17 @@ pub(crate) fn pin_run_base(db: &Path, run_id: &str, base: &str) {
         .insert(run_id.to_string(), base.to_string());
 }
 
+/// The runs pinned on `db` (tests).
+#[cfg(test)]
+pub(crate) fn base_pin_holders(db: &Path) -> Vec<String> {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(db)
+        .map(|runs| runs.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn pinned_bases(db: &Path) -> HashSet<String> {
     BASE_PINS
         .lock()
@@ -1217,11 +1228,22 @@ pub(crate) struct SnapshotDisk {
     pub(crate) min_free: u64,
 }
 
-#[cfg(test)]
+/// A test's stand-in for the disk a snapshot sees: the cap, the free-space minimum, a reading of
+/// the graph's directory, and the copy's step cap.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotDiskForTest {
+    pub(crate) max_bytes: u64,
+    pub(crate) min_free: u64,
+    pub(crate) free: fn(&Path) -> Option<u64>,
+    pub(crate) max_steps: u32,
+}
+
+#[cfg(all(test, unix))]
 thread_local! {
     /// The disk a snapshot on this thread sees. Unset, a test build reads no host disk: a nearly
     /// full CI runner must never decide a fixture.
-    pub(crate) static SNAPSHOT_DISK_FOR_TEST: std::cell::Cell<Option<SnapshotDisk>> =
+    pub(crate) static SNAPSHOT_DISK_FOR_TEST: std::cell::Cell<Option<SnapshotDiskForTest>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1229,10 +1251,16 @@ thread_local! {
 /// copy must leave (`WICKED_FLOOR_MIN_FREE_GB`, default 15 GiB): a snapshot never takes the host
 /// below the line where every floor refuses to start.
 fn snapshot_disk(dir: &Path) -> SnapshotDisk {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     {
-        if let Some(disk) = SNAPSHOT_DISK_FOR_TEST.with(std::cell::Cell::get) {
-            return disk;
+        if let Some(t) = SNAPSHOT_DISK_FOR_TEST.with(std::cell::Cell::get) {
+            // The copy has no step budget here (red stub, core#2093 R-A).
+            let _ = t.max_steps;
+            return SnapshotDisk {
+                max_bytes: t.max_bytes,
+                free: (t.free)(dir),
+                min_free: t.min_free,
+            };
         }
     }
     SnapshotDisk {
@@ -1990,7 +2018,6 @@ mod tests {
     }
 
     /// A repo graph at `db` recording `commit` as the indexed commit.
-    #[cfg(unix)]
     fn graph_at(db: &Path, commit: &str) {
         use wicked_apps_core::GraphWrite;
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -2388,53 +2415,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// core#2093: a snapshot over the size cap, or one that would take the volume under the floor's
-    /// free-space minimum, is skipped; the run's later score fails closed and says why.
+    /// A parked revise run at the PR head with its D8 done, and the watcher's re-index under `disk`.
+    /// Returns the fixture, the run id and what the watcher answered.
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    fn revise_watched_under(
+        tag: &str,
+        disk: Option<SnapshotDiskForTest>,
+        before_watch: impl FnOnce(&Path),
+    ) -> (
+        (
+            PathBuf,
+            test_support::GraphRootPin,
+            PathBuf,
+            String,
+            String,
+            String,
+            PathBuf,
+        ),
+        String,
+        Result<CheckoutIndex, String>,
+    ) {
+        use wicked_apps_core::ToNode;
+        let fixture = pr_fixture(tag);
+        let (dir, pin, repo, main, pr_head, key, db) = &fixture;
+        let index_pr = indexer_writing(dir, "pr", pr_head);
+        let index_main = indexer_writing(dir, "main", main);
+        let run = format!("{tag}-2093");
+        assert_eq!(
+            d8(&index_pr, repo, key, &pin.root, pr_head, &run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered(tag, key, repo).to_node(),
+                parked(&run, tag, pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        before_watch(db.parent().unwrap());
+        SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(disk));
+        let watched = watcher_index(&index_main, repo, key, &pin.root, &daemon, tag);
+        SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(None));
+        (fixture, run, watched)
+    }
+
+    /// The free bytes of a 64 MiB test volume holding the snapshot files in `dir`.
+    #[cfg(unix)]
+    fn free_beside_snapshots(dir: &Path) -> Option<u64> {
+        let used: u64 = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(SNAPSHOT_INFIX))
+            .map(|e| e.metadata().map_or(0, |m| m.len()))
+            .sum();
+        Some((64u64 << 20).saturating_sub(used))
+    }
+
+    /// core#2093: a snapshot over the size cap, one that would take the volume under the floor's
+    /// free-space minimum (also with a minimum of 0 on a volume smaller than the graph), and a copy
+    /// past its budget are not taken; the run's later score fails closed and says why.
     #[cfg(unix)]
     #[test]
     fn a_snapshot_skipped_for_disk_fails_the_score_closed_with_why_2093() {
-        use wicked_apps_core::ToNode;
+        let steps = StepBudget::BOOT.max_steps;
         let cases = [
             (
                 "snap-cap",
-                SnapshotDisk {
+                SnapshotDiskForTest {
                     max_bytes: 0,
-                    free: None,
                     min_free: 0,
+                    free: |_| None,
+                    max_steps: steps,
                 },
-                "cap on one snapshot",
+                "skipped for disk: the graph is",
             ),
             (
                 "snap-floor",
-                SnapshotDisk {
+                SnapshotDiskForTest {
                     max_bytes: u64::MAX,
-                    free: Some(1 << 30),
                     min_free: 15 << 30,
+                    free: |_| Some(1 << 30),
+                    max_steps: steps,
                 },
                 "WICKED_FLOOR_MIN_FREE_GB",
             ),
+            (
+                "snap-full",
+                SnapshotDiskForTest {
+                    max_bytes: u64::MAX,
+                    min_free: 0,
+                    free: |_| Some(0),
+                    max_steps: steps,
+                },
+                "skipped for disk: copying",
+            ),
+            (
+                "snap-budget",
+                SnapshotDiskForTest {
+                    max_bytes: u64::MAX,
+                    min_free: 0,
+                    free: |_| None,
+                    max_steps: 0,
+                },
+                "the copy failed: backup exceeded its step budget",
+            ),
         ];
         for (tag, disk, says) in cases {
-            let (dir, pin, repo, main, pr_head, key, db) = pr_fixture(tag);
-            let index_pr = indexer_writing(&dir, "pr", &pr_head);
-            let index_main = indexer_writing(&dir, "main", &main);
-            let run = format!("{tag}-2093");
-            assert_eq!(
-                d8(&index_pr, &repo, &key, &pin.root, &pr_head, &run),
-                Ok(BaseIndex::Indexed)
-            );
-            let mut daemon = open_store(Some(":memory:")).unwrap();
-            crate::domain::put_nodes(
-                &mut daemon,
-                &[
-                    registered(tag, &key, &repo).to_node(),
-                    parked(&run, tag, &pr_head).to_node(),
-                ],
-            )
-            .unwrap();
-            SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(Some(disk)));
-            let watched = watcher_index(&index_main, &repo, &key, &pin.root, &daemon, tag);
-            SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(None));
+            let ((dir, pin, _, _, pr_head, key, db), run, watched) =
+                revise_watched_under(tag, Some(disk), |_| {});
             assert_eq!(watched, Ok(CheckoutIndex::Indexed));
             assert!(
                 !base_snapshot_path(&db, &pr_head).unwrap().exists(),
@@ -2444,7 +2535,7 @@ mod tests {
             assert!(
                 fails_closed(&scored)
                     && scored.reasons.iter().any(|r| {
-                        r.contains("its snapshot at the run base was not taken: skipped for disk")
+                        r.contains("its snapshot at the run base was not taken: ")
                             && r.contains(says)
                     }),
                 "{tag}: {:?}",
@@ -2454,6 +2545,96 @@ mod tests {
             drop(pin);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// core#2093 R-A: an ended run's snapshot is swept BEFORE the free space is read, so its space
+    /// counts toward the copy a live run needs.
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_runs_snapshot_is_swept_before_the_free_space_is_read_2093() {
+        let dead = "f".repeat(40);
+        let disk = SnapshotDiskForTest {
+            max_bytes: u64::MAX,
+            min_free: 60 << 20,
+            free: free_beside_snapshots,
+            max_steps: StepBudget::BOOT.max_steps,
+        };
+        let ((dir, pin, _, _, pr_head, key, db), run, watched) =
+            revise_watched_under("snap-reclaim", Some(disk), |key_dir| {
+                // 8 MiB of an ended run's copy: with it, 64 - 8 < 60 MiB minimum.
+                std::fs::write(
+                    key_dir.join(format!("{CODE_GRAPH_DB_FILE}{SNAPSHOT_INFIX}{dead}.db")),
+                    vec![0u8; 8 << 20],
+                )
+                .unwrap();
+            });
+        assert_eq!(watched, Ok(CheckoutIndex::Indexed));
+        assert!(!base_snapshot_path(&db, &dead).unwrap().exists());
+        assert!(
+            base_snapshot_path(&db, &pr_head).unwrap().is_file(),
+            "the live run's copy was skipped though the ended run's space was free to take"
+        );
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(&run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 R-A: an ordinary run at the checkout's HEAD needs no copy while the checkout stays
+    /// clean (the re-index proves the graph still at its base), and gets one once the checkout has
+    /// edits (that re-index marks the graph not-a-base); its score stays real either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_at_a_clean_checkouts_head_takes_a_copy_only_once_the_checkout_is_dirty_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, _, key, db) = pr_fixture("snap-head");
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "at-head-2093";
+        assert_eq!(
+            d8(&index_main, &repo, &key, &pin.root, &main, run),
+            Ok(BaseIndex::Current)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-head", &key, &repo).to_node(),
+                parked(run, "snap-head", &main).to_node(),
+            ],
+        )
+        .unwrap();
+        let watch = || watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-head");
+        let snapshot = base_snapshot_path(&db, &main).unwrap();
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(
+            !snapshot.exists(),
+            "a clean checkout at the base took a copy"
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        std::fs::write(repo.join("tracked.rs"), "fn edited() {}\n").unwrap();
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(
+            snapshot.is_file(),
+            "a dirty checkout's re-index took no copy"
+        );
+        assert!(matches!(
+            age(&db, &main),
+            crate::review_scale::GraphAge::Dirty { .. }
+        ));
+        let scored = settled_score(&key, &main);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// core#2093: while run A is parked at its base, a later launch's D8 at another base moves the
@@ -2485,9 +2666,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// core#2093 GC: a sweep keeps the snapshot of a pinned base only; an ended run's snapshot and a
-    /// half-written copy go, and the graph itself is never touched.
-    #[cfg(unix)]
+    /// core#2093 GC: a sweep keeps the snapshot of a pinned base only, while any run pins it; an
+    /// ended run's snapshot, a stray copy and its remembered miss go, and the graph itself is never
+    /// touched. A reader at a base finds the snapshot even with the graph gone.
     #[test]
     fn a_sweep_keeps_only_the_snapshots_of_live_bases_2093() {
         let dir = scratch("snap-gc");
@@ -2499,16 +2680,30 @@ mod tests {
         let kept = snapshot_graph_at(&db, &live).expect("the writer copies the graph");
         let half = PathBuf::from(format!("{}.tmp-1", kept.display()));
         std::fs::write(&half, b"half-written").unwrap();
+        SNAPSHOT_MISSES
+            .lock()
+            .unwrap()
+            .insert((db.clone(), ended.clone()), "skipped".into());
         pin_run_base(&db, "live-2093gc", &live);
+        pin_run_base(&db, "twin-2093gc", &live);
         gc_base_snapshots(&db);
         assert!(db.is_file() && kept.is_file());
         assert!(
             !stale.exists() && !half.exists(),
-            "an unpinned snapshot or a temp was kept"
+            "an unpinned snapshot or a stray copy was kept"
         );
+        assert!(!SNAPSHOT_MISSES
+            .lock()
+            .unwrap()
+            .contains_key(&(db.clone(), ended.clone())));
         release_graph_lease("live-2093gc");
         gc_base_snapshots(&db);
-        assert!(db.is_file() && !kept.exists());
+        assert!(kept.is_file(), "a run still based there lost its snapshot");
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(graph_at_base(&db, &live), Ok(kept.clone()));
+        release_graph_lease("twin-2093gc");
+        gc_base_snapshots(&db);
+        assert!(!kept.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
