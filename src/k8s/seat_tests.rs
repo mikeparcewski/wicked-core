@@ -8006,3 +8006,41 @@ fn k8s_core_2121_a_baseline_link_changed_to_escape_still_refuses_the_whole_write
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// core#2121: only a lone added link is taken out of the stream. Another spelling of it, a path
+/// under or above it, or a path the checks refuse anyway stays in, for the checks to refuse.
+#[test]
+fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
+    let taken = |entries: Vec<Entry>, base: &[&str]| {
+        let mut r = root(entries);
+        let base: std::collections::HashMap<String, [u8; 32]> =
+            base.iter().map(|p| (p.to_string(), [0; 32])).collect();
+        (
+            sync::take_added_escaping_links(&mut r, &base),
+            r.entries.len(),
+        )
+    };
+    let link = |p: &str| entry(Kind::Link, p, b"/etc");
+    let file = |p: &str| entry(Kind::File, p, b"x");
+    assert_eq!(
+        taken(vec![file("a.txt"), link("t/l")], &[]),
+        (vec!["t/l".to_string()], 1)
+    );
+    // An inside link, or one the host gave the seat, is not taken.
+    assert_eq!(
+        taken(vec![entry(Kind::Link, "l", b"a.txt")], &[]).0.len(),
+        0
+    );
+    assert_eq!(taken(vec![link("l")], &["l"]).0.len(), 0);
+    // Another spelling in the stream or the baseline.
+    assert_eq!(taken(vec![file("L"), link("l")], &[]).0.len(), 0);
+    assert_eq!(taken(vec![link("l")], &["L"]).0.len(), 0);
+    // Something under it, or above it, in the stream or the baseline.
+    assert_eq!(taken(vec![link("d"), file("d/x")], &[]).0.len(), 0);
+    assert_eq!(taken(vec![link("d")], &["d/x"]).0.len(), 0);
+    assert_eq!(taken(vec![file("d"), link("d/l")], &[]).0.len(), 0);
+    assert_eq!(taken(vec![link("d/l")], &["d"]).0.len(), 0);
+    // A path the checks refuse.
+    assert_eq!(taken(vec![link(".git/l")], &[]).0.len(), 0);
+    assert_eq!(taken(vec![link("../l")], &[]).0.len(), 0);
+}

@@ -909,6 +909,56 @@ pub(crate) fn check_entries_against(
     Ok(out)
 }
 
+/// (core#2121) Takes out of `root` the links the seat ADDED that leave it (pytest's absolute
+/// `pytest-current`, a tool's link to a home cache) and returns their paths: never written, and
+/// never a deletion, since nothing the host gave the seat is at, under or above them. Only a link
+/// with a plain path ([`components`], no git name) that is not in `baseline` (any spelling), and
+/// that no other entry or baseline path lies at, under or above, is taken. Everything else stays
+/// for [`check_entries_against`], so a baseline link changed to escape still refuses the root.
+pub(crate) fn take_added_escaping_links(
+    root: &mut Root,
+    baseline: &std::collections::HashMap<String, [u8; 32]>,
+) -> Vec<String> {
+    let escaping = |e: &Entry| {
+        e.kind == Kind::Link
+            && !baseline.contains_key(&e.path)
+            && !link_stays_inside(&e.path, &e.data)
+            && components(&e.path).is_ok_and(|c| !c.iter().any(|c| is_git_name(c)))
+    };
+    if !root.entries.iter().any(escaping) {
+        return Vec::new();
+    }
+    // Every path of the stream and the baseline, folded, with how many times it appears, and
+    // every directory above one of them.
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut parents: HashSet<String> = HashSet::new();
+    for p in root.entries.iter().map(|e| &e.path).chain(baseline.keys()) {
+        let f = fold(p);
+        let parts: Vec<&str> = f.split('/').collect();
+        for i in 1..parts.len() {
+            parents.insert(parts[..i].join("/"));
+        }
+        *count.entry(f).or_default() += 1;
+    }
+    let alone = |p: &str| {
+        let f = fold(p);
+        let parts: Vec<&str> = f.split('/').collect();
+        count.get(&f) == Some(&1)
+            && !parents.contains(&f)
+            && (1..parts.len()).all(|i| !count.contains_key(&parts[..i].join("/")))
+    };
+    let mut left = Vec::new();
+    root.entries.retain(|e| {
+        if escaping(e) && alone(&e.path) {
+            left.push(e.path.clone());
+            false
+        } else {
+            true
+        }
+    });
+    left
+}
+
 /// The host files of a root that the write-back deletes: those `listed` on the host and absent
 /// from the replica's `entries`, except what the seat could never see (`skip`).
 #[cfg(test)]
