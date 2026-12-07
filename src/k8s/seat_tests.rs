@@ -3599,6 +3599,7 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
         // the row wrote (or fails); `awk` is the host's.
         format!(
             "#!/bin/sh\ncase \"$1\" in ip) [ -e {d}/ipfail ] && exit 2; \
+             [ \"$3 $4 $5 $6 $7\" = 'route show table all default' ] || exit 3; \
              if [ \"$2\" = -6 ]; then cat {d}/route6; else cat {d}/route4; fi; exit 0;; \
              awk) shift; exec awk \"$@\";; esac\n\
              echo noise\ncase \"$4 $5\" in '192.0.2.1 61010') exit 0;; '192.0.2.1 61011') \
@@ -3668,12 +3669,12 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
         .replace("bridge.0:61012=error", "bridge.0:61012=closed")
         .replace("bridge6.0:61013=open", "bridge6.0:61013=closed");
     assert!(seat::deny_holds(&fixed, false, 2, true), "{fixed}");
-    // Several default routes (two metrics, another routing table): each next hop is probed, a
+    // Several default routes (the second only in another routing table): each next hop is probed, a
     // repeat once. The lines are busybox 1.37 `ip route show table all default` output, read from a
     // floor container.
     let out = run(
-        "default via 10.42.0.1 dev eth0  metric 100 \ndefault via 10.42.0.7 dev eth0  metric 200 \n\
-         default via 10.42.0.1 dev eth0 table 100 \n",
+        "default via 10.42.0.1 dev eth0  metric 100 \ndefault via 10.42.0.7 dev eth0 table 100 \n\
+         default via 10.42.0.1 dev eth0 table 101 \n",
         "default via fe80::1 dev eth0  metric 1024 \n",
         false,
         true,
@@ -3709,28 +3710,51 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
     // A next hop that is not an address (a leading `-` would be an nc option), or a link-local hop
     // with no interface, is an error and probes nothing: never skipped, never `none`.
     // busybox prints an ECMP default as a bare `default` (its next hops undecoded), so that line is
-    // an error too, as is a `via` with nothing after it.
-    for (route4, route6) in [
-        ("default via -e dev eth0\n", ""),
-        ("default via 10.42.0.1;id dev eth0\n", ""),
-        ("default via inet6 fe80::1 dev eth0\n", ""),
-        ("default via\n", ""),
-        ("default table 200 \ndefault via 10.42.0.1 dev eth0 \n", ""),
-        ("default via 10.42.0.1 dev eth0\n", "default via fe80::1\n"),
+    // an error too, as is a `via` with nothing after it. The family that errs probes nothing.
+    for (route4, route6, bad) in [
+        ("default via -e dev eth0\n", "", "bridge"),
+        ("default via 10.42.0.1;id dev eth0\n", "", "bridge"),
+        ("default via 1234 dev eth0\n", "", "bridge"),
+        ("default via inet6 fe80::1 dev eth0\n", "", "bridge"),
+        ("default via\n", "", "bridge"),
+        (
+            "default table 200 \ndefault via 10.42.0.1 dev eth0 \n",
+            "",
+            "bridge",
+        ),
+        (
+            "default via 10.42.0.1 dev eth0\n",
+            "default via fe80::1\n",
+            "bridge6",
+        ),
+        (
+            "default via 10.42.0.1 dev eth0\n",
+            "default via fe80::1 dev eth0;id\n",
+            "bridge6",
+        ),
     ] {
         let out = run(route4, route6, false, true);
-        let errs = ["bridge=error", "bridge6=error"]
-            .iter()
-            .filter(|l| has(&out, l))
-            .count();
-        assert_eq!(errs, 1, "{route4:?} {route6:?}: {out}");
-        let f = seat::deny_failures(&out, false, 2, true);
         assert!(
-            f.iter()
-                .any(|f| f == "bridge=error" || f == "bridge6=error"),
-            "{f:?}"
+            has(&out, &format!("{bad}=error")),
+            "{route4:?} {route6:?}: {out}"
         );
+        assert!(
+            !out.contains(&format!("{bad}.")),
+            "{route4:?} {route6:?}: {out}"
+        );
+        let other = if bad == "bridge" { "bridge6" } else { "bridge" };
+        assert!(!has(&out, &format!("{other}=error")), "{out}");
+        let f = seat::deny_failures(&out, false, 2, true);
+        assert!(f.contains(&format!("{bad}=error")), "{f:?}");
     }
+    // One link-local address on two interfaces is two hops.
+    let out = run(
+        "",
+        "default via fe80::1 dev eth0 \ndefault via fe80::1 dev eth1 table 100 \n",
+        false,
+        true,
+    );
+    assert!(has(&out, "bridge6=2") && has(&out, "bridge=none"), "{out}");
     // A route table that cannot be read is an error, never `none`, and refuses the arm.
     let out = run("", "", true, true);
     assert!(
