@@ -1049,6 +1049,12 @@ pub(crate) fn rule_check_applies(input: &StepInput, output: &StepOutput) -> bool
             .is_some_and(|g| !g.db_path.trim().is_empty())
 }
 
+/// (core#2128) Why an approval from a judge whose launch was not fully observed does not count
+/// when the work's providers are observed.
+const UNOBSERVED_JUDGE_LAUNCH: &str =
+    "launch not observed in full: no provider was seen for this call \
+     (or for one of its launches), so its independence from the work's providers is not shown";
+
 /// The production judge of the rule check: one headless call on a roster seat, or on the run's
 /// judge stand-in ([`rule_judge_stand_in`]).
 struct SeatRuleJudge<'a> {
@@ -1063,6 +1069,29 @@ struct SeatRuleJudge<'a> {
     stand_in: Option<&'a crate::AgenticCli>,
 }
 
+// Provider evidence only: creator/binary/launch exclusions are enforced before this preference.
+// Use one observed snapshot for both the advertised roster and each actual batch selection.
+fn rule_provider_history(
+    seat: &str,
+    creator_providers: &[crate::observed_provider::Provider],
+) -> crate::rule_check::JudgeProviderHistory {
+    use crate::rule_check::JudgeProviderHistory;
+    if creator_providers.is_empty() {
+        return JudgeProviderHistory::Unseen;
+    }
+    let Some(providers) = crate::observed_provider::last_seen(seat).filter(|ps| !ps.is_empty())
+    else {
+        return JudgeProviderHistory::Unseen;
+    };
+    if crate::observed_provider::shares_identity(seat, Some(&providers), &[], creator_providers)
+        .is_some()
+    {
+        JudgeProviderHistory::KnownShared
+    } else {
+        JudgeProviderHistory::KnownIndependent
+    }
+}
+
 impl SeatRuleJudge<'_> {
     fn is_stand_in(&self, seat: &str) -> bool {
         self.stand_in.is_some_and(|c| c.key == seat)
@@ -1070,6 +1099,14 @@ impl SeatRuleJudge<'_> {
 }
 
 impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
+    fn provider_history(&self, seat: &str) -> crate::rule_check::JudgeProviderHistory {
+        use crate::rule_check::JudgeProviderHistory;
+        if self.is_stand_in(seat) {
+            return JudgeProviderHistory::KnownIndependent;
+        }
+        rule_provider_history(seat, self.creator_providers)
+    }
+
     fn known_approval_failure(&self, seat: &str) -> Option<String> {
         if self.is_stand_in(seat) {
             return None;
@@ -1078,6 +1115,8 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
     }
 
     fn ask(&self, seat: &str, prompt: &str) -> crate::rule_check::JudgeAnswer {
+        // (core#2128) `approval_failure` reads this call's launches only.
+        crate::observed_provider::begin_call();
         // (N2, coord round 2 on #1948) The stand-in's own record before the pool's: a record keyed
         // like it (only an operator's `clis.toml` can name one) never answers as it.
         if let Some(c) = self.stand_in.filter(|c| c.key == seat) {
@@ -1096,14 +1135,20 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
         if self.is_stand_in(seat) {
             return None;
         }
-        let observed = crate::observed_provider::observed_this_thread(seat);
-        crate::observed_provider::shares_identity(
+        let observed = crate::observed_provider::observed_this_call(seat);
+        if let Some(why) = crate::observed_provider::shares_identity(
             seat,
-            Some(&observed),
+            Some(&observed.providers),
             &[],
             self.creator_providers,
-        )
-        .map(|why| format!("observed calling the work's provider: {why}"))
+        ) {
+            return Some(format!("observed calling the work's provider: {why}"));
+        }
+        // (core#2128) No shared provider seen is not independence: a launch with no receipt, or
+        // one the gateway did not observe (no lease), may have called anything. Only when the
+        // work's own providers are observed is there anything to be independent of.
+        (!self.creator_providers.is_empty() && observed.known().is_none())
+            .then(|| UNOBSERVED_JUDGE_LAUNCH.to_string())
     }
 
     fn stand_in(&self) -> Option<&str> {
@@ -1173,15 +1218,7 @@ pub(crate) fn rule_judge_seats(
                 })
                 .map(|c| c.key.clone())
                 .collect();
-            keys.sort_by_key(|seat| {
-                crate::observed_provider::shares_identity(
-                    seat,
-                    None,
-                    creators,
-                    creator_providers,
-                )
-                .is_some()
-            });
+            keys.sort_by_cached_key(|seat| rule_provider_history(seat, creator_providers));
             let why = keys.is_empty().then(|| {
                 if creators.is_empty() {
                     "no signed-in judge seat on the run's roster".to_string()

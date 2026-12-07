@@ -1192,12 +1192,30 @@ pub(crate) fn run(
         }
         Err(e) => eprintln!("wicked-core: could not pin repo graph keys (core#1419): {e:#}"),
     }
-    if let Ok(sessions) = crate::domain::all_sessions(&store) {
-        for session in &sessions {
-            lease_mapping_graph(&store, session);
+    // core#2093: true once every live run's base is pinned; the snapshot sweep below needs that.
+    let mut pins_restored = false;
+    match crate::domain::all_sessions(&store) {
+        Ok(sessions) => {
+            pins_restored = true;
+            for session in &sessions {
+                if let Err(e) = claim_run_graph(&store, session) {
+                    pins_restored = false;
+                    eprintln!("wicked-core: boot could not restore a run's graph claims: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("wicked-core: boot could not read the runs to restore graph claims: {e:#}")
         }
     }
     let boot_repos = crate::repo::list_repos(&store);
+    // core#2093: a snapshot no live run needs goes. Skipped when a live run's base could not be
+    // pinned: a sweep then could remove the snapshot that run reads.
+    if let (true, Ok(repos)) = (pins_restored, &boot_repos) {
+        for repo in repos.iter().filter(|r| !r.code_graph_db.is_empty()) {
+            crate::code_graph::gc_base_snapshots(std::path::Path::new(&repo.code_graph_db));
+        }
+    }
     // One-time repo-graph migration (core#406, `code_graph.rs` ADR): a registered repo whose graph
     // sits under the pre-#406 estate home (`~/.wicked-estate/repo-graphs/<key>`) and nowhere under
     // this daemon's root is copied — page-consistent, through SQLite's backup API — and logged once
@@ -2465,8 +2483,14 @@ pub(crate) fn run(
                     base_commit.as_deref(),
                     true,
                 );
-                if let Ok(Some(session)) = crate::domain::get_session(&store, &run_id) {
-                    lease_mapping_graph(&store, &session);
+                match crate::domain::get_session(&store, &run_id) {
+                    Ok(Some(session)) => {
+                        if let Err(e) = claim_run_graph(&store, &session) {
+                            tracing::warn!(run_id = %run_id, "graph claims not restored: {e}");
+                        }
+                    }
+                    Ok(None) => crate::code_graph::release_graph_lease(&run_id),
+                    Err(_) => {}
                 }
                 let (team_workflow, team_registry) = match team {
                     Ok(Some((_, id, reg))) => (Ok(Some(id)), Some(reg)),
@@ -6945,6 +6969,10 @@ pub(crate) fn resume_run_inner(
         let mut s = session;
         s.status = SessionStatus::Executing;
         put_node(store, s.to_node())?;
+        // core#2093: its failure gave up its base pin; back to live, it pins it again.
+        if let Err(e) = claim_run_graph(&*store, &s) {
+            tracing::warn!(run_id = %s.id, "graph claims not restored on resume: {e}");
+        }
         // No UnitExecuting here: `dispatch_unit` (reached via `advance_or_pause` below) is the
         // single emit point, and a second emission would duplicate the event (Copilot).
         s
@@ -11974,28 +12002,39 @@ fn reap_terminal_worktree(store: &dyn GraphStore, session: &crate::domain::Agent
     });
 }
 
-/// Restore a mapping's lease from its durable preset and base, including a reused worktree.
-fn lease_mapping_graph(store: &dyn GraphRead, session: &AgentSession) {
+/// Restore a run's claims on its repo graph from its durable state (at boot, once its worktree is
+/// ready, and when a resume brings a failed run back): its base pin when it has a base (core#2093,
+/// so a re-index that moves the graph off that base snapshots it first), and a mapping's lease from
+/// its preset and base, including a reused worktree. A run already ended gives both up (a cancel
+/// can land while its launch still waits for the index lock). `Err` when its repo could not be
+/// read, so the caller knows the pins are incomplete.
+fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) -> Result<(), String> {
     if matches!(
         session.status,
         SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
-    ) || session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
-        != Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
-    {
-        return;
+    ) {
+        crate::code_graph::release_graph_lease(&session.id);
+        return Ok(());
     }
-    if let Some(repo) = session
-        .repo_ref
-        .as_deref()
-        .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
+    let Some(repo_id) = session.repo_ref.as_deref() else {
+        return Ok(());
+    };
+    let Some(repo) = crate::repo::get_repo(store, repo_id)
+        .map_err(|e| format!("repo `{repo_id}` of run {}: {e:#}", session.id))?
         .filter(|r| !r.code_graph_db.is_empty())
-    {
-        crate::code_graph::lease_graph(
-            std::path::Path::new(&repo.code_graph_db),
-            &session.id,
-            session.base_commit.as_deref(),
-        );
+    else {
+        return Ok(());
+    };
+    let db = std::path::Path::new(&repo.code_graph_db);
+    if let Some(base) = session.base_commit.as_deref() {
+        crate::code_graph::pin_run_base(db, &session.id, base);
     }
+    if session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
+        == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
+    {
+        crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
+    }
+    Ok(())
 }
 
 /// The run's registered repository, when it has one that still resolves.
@@ -42112,6 +42151,201 @@ mod live_output_stream_tests {
         assert_eq!(carried, vec![(1, 1, "only words".to_string())]);
     }
 
+    /// core#2101: a host that ends with `process::exit` (crew's daemon) drops no `Core` handle, so
+    /// only an explicit `Core::shutdown` runs the Shutdown arm. A child process holds a line and a
+    /// carry, stops its engine, and exits at once; this process then reads the run's log file as
+    /// written.
+    #[test]
+    fn shutdown_before_process_exit_keeps_held_output_2101() {
+        use wicked_apps_core::open_store;
+        const CHILD: &str = "WICKED_TEST_2101_EXIT_CHILD";
+        let run_id = "exit-run";
+        if let Ok(db) = std::env::var(CHILD) {
+            let core =
+                crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+            for chunk in ["first line\n", "held line\n", "last words"] {
+                send_chunk(&core, run_id, 2, 1, chunk);
+            }
+            let stopped = core.shutdown(Duration::from_secs(20));
+            std::process::exit(if stopped { 0 } else { 3 });
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        } // Release the seed writer before the child starts its actor.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .hardened()
+            .args([
+                "--exact",
+                "actor::live_output_stream_tests::shutdown_before_process_exit_keeps_held_output_2101",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &db)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("the child test process runs");
+        let root = crate::event_log::log_root(db.to_str().unwrap());
+        let logged: Vec<String> =
+            std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|e| e["type"] == "unitOutputDelta")
+                .map(|e| e["text"].as_str().unwrap_or_default().to_string())
+                .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child's shutdown finished in time"
+        );
+        assert_eq!(
+            logged.concat(),
+            "first line\nheld line\nlast words",
+            "{logged:?}"
+        );
+    }
+
+    /// A store at `<dir>/live.db` with one `Executing` run, its seed writer released.
+    fn seeded_store_2101(dir: &std::path::Path, run_id: &str) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = dir.join("live.db");
+        let mut store = wicked_apps_core::open_store(Some(db.to_str().unwrap())).unwrap();
+        let mut session = super::sessions_detail_fold_tests::session(run_id);
+        session.status = SessionStatus::Executing;
+        crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        db.to_string_lossy().into_owned()
+    }
+
+    /// core#2101 R-A: while the actor is busy, `shutdown` answers false at its own bound, and
+    /// concurrent callers each keep theirs; once the actor returns it answers true, again on a repeat.
+    #[test]
+    fn shutdown_keeps_each_callers_bound_and_answers_true_once_stopped_2101() {
+        let dir = std::env::temp_dir().join(format!("wicked-2101-busy-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "busy-run");
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        core.hold_actor(entered_tx, release_rx);
+        entered
+            .recv_timeout(crate::test_env::PATIENT)
+            .expect("the actor parks");
+        // Four callers of 1 s at once: each answers near its own bound, never after the others'.
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let core = core.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    (core.shutdown(Duration::from_secs(1)), started.elapsed())
+                })
+            })
+            .collect();
+        for caller in callers {
+            let (stopped, took) = caller.join().unwrap();
+            assert!(!stopped, "a busy actor has not returned");
+            assert!(
+                took < Duration::from_millis(2500),
+                "{took:?} past a 1 s bound"
+            );
+        }
+        drop(release);
+        assert!(core.shutdown(crate::test_env::PATIENT));
+        assert!(
+            core.shutdown(Duration::from_millis(300)),
+            "a repeat call answers true"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: an actor that panics is not a finished shutdown.
+    #[test]
+    fn shutdown_answers_false_when_the_actor_panics_2101() {
+        struct PanicsAtShutdown;
+        impl StepRunner for PanicsAtShutdown {
+            fn run_unit(&self, i: &StepInput) -> crate::workflow::StepOutput {
+                NoopRunner.run_unit(i)
+            }
+            fn on_shutdown(&self) {
+                panic!("core#2101 test: the actor panics in its Shutdown arm");
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-panic-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "panic-run");
+        let core = crate::Core::spawn_with_engine(
+            db,
+            Arc::new(StubDispatcher),
+            Arc::new(PanicsAtShutdown),
+        );
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: output the log's writer could not write (its directory is a file) is not on
+    /// disk, so `shutdown` answers false.
+    #[test]
+    fn shutdown_answers_false_when_the_log_cannot_be_written_2101() {
+        let run_id = "unwritable-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-unw-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        std::fs::write(crate::event_log::log_root(&db), b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        send_chunk(&core, run_id, 1, 1, "lost line\n");
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-B: a record lost earlier stays lost after a later write succeeds. That write puts
+    /// a gap record in the file and clears the writer's pending loss, but the lost output is still
+    /// not on disk, so `shutdown` answers false for any loss since the core opened.
+    #[test]
+    fn shutdown_answers_false_after_a_loss_that_a_later_write_marked_2101() {
+        let run_id = "lost-then-written-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-gap-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        let root = crate::event_log::log_root(&db);
+        std::fs::write(&root, b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        // A unit's first chunk streams at once; the 256-byte tail stays in the redacting carry.
+        let tail = "z".repeat(256);
+        send_chunk(&core, run_id, 1, 0, &format!("lost line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        // The writer remembers a failed open until its handle cache turns over: fill it.
+        let filler = dir.join("filler.events");
+        for i in 0..crate::event_log::HANDLE_CACHE_CAP {
+            crate::event_log::append(
+                &filler,
+                &CoreEvent::UnitDone {
+                    session: format!("filler-{i}"),
+                    ord: 0,
+                },
+            );
+        }
+        send_chunk(&core, run_id, 2, 0, &format!("written line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        let log = std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id)).unwrap();
+        assert!(
+            log.contains(crate::event_log::GAP_TYPE) && !log.contains("lost line"),
+            "the later write marks the loss with a gap: {log}"
+        );
+        assert!(
+            !core.shutdown(crate::test_env::PATIENT),
+            "a line the writer lost is not on disk, whatever was written after it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
@@ -43847,6 +44081,54 @@ mod terminal_worktree_reap_tests {
              landed; the shell the resume was handed did not carry it"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// core#2093 R-A: a run's failure gave up its base pin; a resume brings it back to live, so it
+    /// pins its base again, and a later re-index that moves the graph off that base snapshots it.
+    #[test]
+    fn a_resumed_run_pins_its_base_again_2093() {
+        let dir = std::env::temp_dir().join(format!("resume-pin-{}", uuid::Uuid::new_v4()));
+        let pin = crate::code_graph::test_support::GraphRootPin::at(&dir);
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let (root, _wt) = failed_run_awaiting_resume(&mut store, "repin", "r-repin");
+        let mut s = crate::domain::get_session(&store, "r-repin")
+            .unwrap()
+            .unwrap();
+        s.base_commit = Some("e".repeat(40));
+        put_node(&mut store, s.to_node()).unwrap();
+        let repo = crate::repo::get_repo(&store, s.repo_ref.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let db = Path::new(&repo.code_graph_db);
+        assert!(crate::code_graph::base_pin_holders(db).is_empty());
+
+        let mut subs = crate::event_log::EventSink::default();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut in_flight = HashSet::new();
+        let status = resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            "r-repin",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(status, SessionStatus::Executing);
+        assert_eq!(
+            crate::code_graph::base_pin_holders(db),
+            vec!["r-repin".to_string()],
+            "the resumed run's base is not pinned, so a re-index would move its graph unsnapshotted"
+        );
+        crate::code_graph::release_graph_lease("r-repin");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The other half of the same rule, and the reason the check belongs HERE rather than downstream:
@@ -50495,6 +50777,156 @@ mod floor_launch_tests {
                 .unwrap()
                 .reason(),
             None
+        );
+    }
+}
+
+/// core#2093: a run's base snapshot outlives a daemon restart while the run lives, and no longer.
+#[cfg(test)]
+mod base_snapshot_boot_tests {
+    use super::*;
+    use crate::repo::RepoEntry;
+    use wicked_apps_core::{open_store, GraphWrite, ToNode};
+    use wicked_council::types::{AgenticCli, Dispatcher, Vote};
+    use wicked_council::CouncilTask;
+
+    struct StubDispatcher;
+    impl Dispatcher for StubDispatcher {
+        fn dispatch(&self, _cli: &AgenticCli, _task: &CouncilTask) -> Option<Vote> {
+            None // never convened: this test launches no run
+        }
+    }
+
+    struct NoopRunner;
+    impl StepRunner for NoopRunner {
+        fn run_unit(&self, i: &StepInput) -> crate::workflow::StepOutput {
+            crate::workflow::StepOutput {
+                run_id: i.run_id.clone(),
+                unit_ix: i.unit_ix,
+                attempt: i.attempt,
+                output: "unused".into(),
+                status: crate::workflow::StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            }
+        }
+    }
+
+    /// The graph at `db` recording `commit`, then the engine's own snapshot of it there.
+    fn snapshot_at(db: &std::path::Path, commit: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut g = open_store(Some(&db.to_string_lossy())).unwrap();
+        g.set_repo_info(&wicked_estate_core::RepoInfo {
+            commit: Some(commit.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(g);
+        crate::code_graph::snapshot_graph_at(db, commit).expect("the snapshot writer")
+    }
+
+    /// At boot the engine pins every live run's base from the store, then sweeps the snapshots no
+    /// live run needs: a parked run's survives the restart; an ended run's, and a copy a dead
+    /// daemon left half-written, go.
+    #[test]
+    fn boot_keeps_a_parked_runs_snapshot_and_sweeps_the_rest_2093() {
+        let tag = format!("boot-snap-{}", uuid::Uuid::new_v4());
+        let dir = std::env::temp_dir().join(&tag);
+        let pin = crate::code_graph::test_support::GraphRootPin::at(&dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let key = crate::code_graph::mint_repo_graph_key(&tag);
+        let graph = crate::code_graph::repo_graph_db_at(&pin.root, &key);
+        let (parked_base, ended_base) = ("c".repeat(40), "d".repeat(40));
+        let swept = snapshot_at(&graph, &ended_base);
+        let kept = snapshot_at(&graph, &parked_base);
+        // A dead daemon's copy, at the writer's temp name with another pid.
+        let half = std::path::PathBuf::from(format!("{}.migrating-1", kept.display()));
+        std::fs::write(&half, b"half-written").unwrap();
+
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let entry = RepoEntry {
+                id: tag.clone(),
+                name: tag.clone(),
+                graph_key: key.clone(),
+                root_path: root.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                registered_at: 0,
+                code_graph_db: String::new(),
+                findings: Vec::new(),
+                seat_layers: Vec::new(),
+                seat_layers_off: Vec::new(),
+                seat_base_image: None,
+                seat_memory: None,
+            };
+            let run = |id: &str, status: SessionStatus, base: &str| AgentSession {
+                repo_ref: Some(tag.clone()),
+                status,
+                base_commit: Some(base.to_string()),
+                ..super::sessions_detail_fold_tests::session(id)
+            };
+            crate::domain::put_nodes(
+                &mut store,
+                &[
+                    entry.to_node(),
+                    run(
+                        &format!("{tag}-parked"),
+                        SessionStatus::AwaitingHuman,
+                        &parked_base,
+                    )
+                    .to_node(),
+                    run(
+                        &format!("{tag}-ended"),
+                        SessionStatus::Completed,
+                        &ended_base,
+                    )
+                    .to_node(),
+                ],
+            )
+            .unwrap();
+        }
+        let core = crate::Core::spawn_with_engine(
+            db.to_string_lossy().into_owned(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        // A round trip through the actor: its boot has run.
+        core.ping();
+        assert!(
+            graph.is_file() && kept.is_file(),
+            "the parked run's snapshot was swept"
+        );
+        assert!(!swept.exists(), "the ended run's snapshot was kept");
+        assert!(!half.exists(), "a half-written copy was kept");
+        drop(core);
+        crate::code_graph::release_graph_lease(&format!("{tag}-parked"));
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2093 R-A: a run that ended while its launch still waited (a cancel) gives up the pin
+    /// its D8 set when its claims are restored, so its snapshot is swept.
+    #[test]
+    fn claiming_an_ended_runs_graph_releases_its_pin_2093() {
+        let store = open_store(Some(":memory:")).unwrap();
+        let db = std::env::temp_dir()
+            .join(format!("claim-ended-{}", uuid::Uuid::new_v4()))
+            .join("estate.db");
+        let id = format!("claim-ended-{}", uuid::Uuid::new_v4());
+        crate::code_graph::pin_run_base(&db, &id, &"a".repeat(40));
+        let ended = AgentSession {
+            status: SessionStatus::Cancelled,
+            base_commit: Some("a".repeat(40)),
+            ..super::sessions_detail_fold_tests::session(&id)
+        };
+        assert_eq!(claim_run_graph(&store, &ended), Ok(()));
+        assert!(
+            crate::code_graph::base_pin_holders(&db).is_empty(),
+            "an ended run kept its base pin"
         );
     }
 }

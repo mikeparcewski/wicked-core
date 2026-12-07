@@ -807,8 +807,12 @@ pub(crate) fn plan_for_tree(
     let workspace = metadata();
     let store = match t.graph {
         None => Err("the run has no code graph".to_string()),
-        Some(db) => wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
-            .map_err(|e| format!("`{}` could not be opened: {e}", db.display()))
+        // core#2093: a graph moved off the base since is read from its snapshot at the base.
+        Some(db) => crate::code_graph::graph_at_base(db, t.base)
+            .and_then(|db| {
+                wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
+                    .map_err(|e| format!("`{}` could not be opened: {e}", db.display()))
+            })
             .and_then(
                 |st| match crate::review_scale::graph_age(&st, t.base).reason() {
                     None => Ok(st),
