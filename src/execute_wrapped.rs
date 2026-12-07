@@ -9044,7 +9044,7 @@ pub(crate) fn run_bounded_fed(
         crate::interaction::now_millis().max(0) as u64,
     ));
     let last_line_w = std::sync::Arc::clone(&last_line);
-    let (code, killed_by, out, usage, files, tools, err) = std::thread::scope(|scope| {
+    let (code, killed_by, mut out, usage, files, tools, err) = std::thread::scope(|scope| {
         // Stdout: read line-by-line, route through `adapter`, stream each readable delta through `emit`,
         // accumulate the readable text (bounded) + the structured signals (usage/files).
         let out_h = scope.spawn(move || {
@@ -9180,9 +9180,13 @@ pub(crate) fn run_bounded_fed(
         match crate::k8s::seat::settle_unless(seat, ending, &is_cancelled) {
             Ok((c, left_out)) => {
                 // (core#1498) What the write-back left out is a step warning, never a failure.
+                // (core#2121) Streamed, and kept in the step's output: judges and the attempt
+                // record read the returned output, never the stream.
                 for w in &left_out {
                     eprintln!("wicked-core: {w}");
-                    emit(&format!("\n[wicked-core] {w}\n"));
+                    let note = format!("\n[wicked-core] {w}\n");
+                    emit(&note);
+                    out.push_str(&note);
                 }
                 if killed_by.is_none() {
                     code = c;
