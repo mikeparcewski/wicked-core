@@ -1907,6 +1907,9 @@ pub(crate) struct PreDeliver {
     pub(crate) head: String,
     /// The remote default ref's commit as the clone last fetched it; `None` when none resolves.
     pub(crate) default_tip: Option<String>,
+    /// The run branch's remote-tracking ref (`origin/<run branch>`): where the run's last
+    /// `git push -u origin <branch>` (crew's `deliver.ts`) left it; `None` before any push.
+    pub(crate) pushed_tip: Option<String>,
 }
 
 /// (core#2131) [`PreDeliver`], read off the run's worktree: `None` when `HEAD` is not attached to
@@ -1924,7 +1927,26 @@ pub(crate) fn pre_deliver(ctx: &LiftContext, run_id: &str) -> Option<PreDeliver>
         )
         .ok()
     });
-    Some(PreDeliver { head, default_tip })
+    let pushed_tip = git_string(wt, &["symbolic-ref", "-q", "--short", "HEAD"], &env)
+        .ok()
+        .and_then(|branch| {
+            git_string(
+                wt,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("refs/remotes/origin/{branch}^{{commit}}"),
+                ],
+                &env,
+            )
+            .ok()
+        });
+    Some(PreDeliver {
+        head,
+        default_tip,
+        pushed_tip,
+    })
 }
 
 /// (core#2131) `new` already holds work the run committed before this deliver: some file a run
@@ -1935,7 +1957,9 @@ pub(crate) fn pre_deliver(ctx: &LiftContext, run_id: &str) -> Option<PreDeliver>
 /// of main) are not the run's. A file counts once it matches at any of those commits, so a
 /// fast-forward, merge-commit, squash or rebase merge of the pull request as it stood at any of
 /// them is found, multi-commit squash included, and so is a run commit amended after the merge.
-/// `true` when git cannot say, so the base stays.
+/// When the clone fetched main after a fast-forward or merge-commit merge, the fork point is
+/// itself a commit the run pushed past its base, which is that merge. `true` when git cannot say,
+/// so the base stays.
 fn holds_run_work(
     wt: &Path,
     env: &[(&str, &Path)],
@@ -1964,6 +1988,14 @@ fn holds_run_work(
         },
         None => old.to_string(),
     };
+    // Main already holds a commit the run pushed past its base: the clone fetched main after a
+    // fast-forward or merge-commit merge of the run's pull request, so the fork point sits inside
+    // the run's delivered line, not below it.
+    if let Some(pushed) = pre.pushed_tip.as_deref() {
+        if fork != old && is_ancestor(wt, env, old, &fork) && is_ancestor(wt, env, &fork, pushed) {
+            return true;
+        }
+    }
     // Only a file main changed since the fork point can already hold the run's version.
     let Some(main_changed) = names(&fork, new) else {
         return true;
@@ -5351,6 +5383,16 @@ mod tests {
                     Some(tip.clone()),
                     "{shape}: main gained only other pull requests' commits"
                 );
+                // The first deliver's push does not change that.
+                let pushed = PreDeliver {
+                    pushed_tip: Some(delivered.clone()),
+                    ..pre.clone()
+                };
+                assert_eq!(
+                    delivered_base(&ctx, &run, SCRIPT, Some(&pushed)),
+                    Some(tip.clone()),
+                    "{shape}: pushed, main gained only other pull requests' commits"
+                );
                 assert_eq!(names(&wt, &format!("{tip}..HEAD")), ALL, "{shape}");
             } else {
                 assert_eq!(
@@ -5363,6 +5405,7 @@ mod tests {
                 let nothing = PreDeliver {
                     head: t1.clone(),
                     default_tip: Some(t1.clone()),
+                    pushed_tip: None,
                 };
                 assert_eq!(
                     delivered_base(&ctx, &run, SCRIPT, Some(&nothing)),
@@ -5384,19 +5427,32 @@ mod tests {
                     ALL,
                     "{shape}: from the base that stays, the diff keeps the merged work"
                 );
-                // Known limit (core#2131): the clone fetched main after the merge, before the
-                // deliver read it. Main's commits then include the run's own, so a fast-forward
-                // or merge-commit merge is not told apart from main's work; a squash or rebase
-                // merge still is.
+                // The clone fetched main after the merge, before the deliver read it (another
+                // run's deliver in the same clone): main's commits then include the run's own.
+                // The first deliver's push left the run branch's tracking ref at the delivered
+                // tip, and the fork point inside that line is the merge.
                 let late = PreDeliver {
                     head: pre.head.clone(),
                     default_tip: Some(main.clone()),
+                    pushed_tip: Some(delivered.clone()),
                 };
-                let moved = delivered_base(&ctx, &run, SCRIPT, Some(&late));
+                assert_eq!(
+                    delivered_base(&ctx, &run, SCRIPT, Some(&late)),
+                    None,
+                    "{shape}: fetched after the merge"
+                );
+                // Known limit (core#2131): with no tracking ref of the push (pruned, or a push
+                // by URL), a fast-forward or merge-commit merge fetched before the read is not
+                // told apart from main's work; a squash or rebase merge still is.
+                let unpushed = PreDeliver {
+                    pushed_tip: None,
+                    ..late
+                };
+                let moved = delivered_base(&ctx, &run, SCRIPT, Some(&unpushed));
                 if shape == "ff" || shape == "merge-commit" {
-                    assert_eq!(moved, Some(tip.clone()), "{shape}: fetched after the merge");
+                    assert_eq!(moved, Some(tip.clone()), "{shape}: no tracking ref");
                 } else {
-                    assert_eq!(moved, None, "{shape}: fetched after the merge");
+                    assert_eq!(moved, None, "{shape}: no tracking ref");
                 }
             }
             let _ = std::fs::remove_dir_all(clone.parent().unwrap());
