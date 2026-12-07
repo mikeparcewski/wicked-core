@@ -223,7 +223,6 @@ fn k8s_live_the_cluster_round_trip_holds_every_pod_layer_row() {
         gateway_ip: Some(gw.service_ip.clone()),
         shutdown_time: rfc3339_after(Duration::from_secs(15 * 60)),
         deadline_secs: 15 * 60,
-        loopback: false,
         scope: None,
         view: None,
         deps: Vec::new(),
@@ -721,8 +720,9 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
 /// (1.1.1.1:443) stays closed and the gateway answers. AFTER the seat arms, a listener on the node
 /// itself (hostNetwork, 0.0.0.0:61001) starts: an unrestricted pod reaches it on the node's address
 /// and the bridge's, and the seat reaches it on neither, so the seat's refusals are the policy's,
-/// not an absent listener's. The next loopback arm, with that listener up, is refused at its deny
-/// check. The run namespaces, the control namespace and the install are removed at the end.
+/// not an absent listener's. The next loopback arm, with that listener up, arms: its deny check
+/// reads the listener closed under the same policy. The run namespaces, the control namespace and
+/// the install are removed at the end.
 #[test]
 fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
     let Some((admin_ctx, seat_image)) = live() else {
@@ -927,7 +927,8 @@ fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
         tree.join("serve.js"),
         r#"const http = require('http'); const net = require('net'); const fs = require('fs');
 const route = fs.readFileSync('/proc/net/route', 'utf8').split('\n')
-  .map(l => l.trim().split(/\s+/)).find(f => f[1] === '00000000');
+  .map(l => l.trim().split(/\s+/))
+  .find(f => f[1] === '00000000' && f[7] === '00000000' && f[2] !== '00000000');
 const bridge = route ? [6, 4, 2, 0].map(i => parseInt(route[2].substr(i, 2), 16)).join('.') : 'none';
 console.log('bridge=' + bridge);
 const z = net.createServer();
@@ -945,15 +946,18 @@ function serve() {
 }
 function many() {
   const held = []; const raw = net.createServer(c => held.push(c));
-  raw.on('error', e => { console.log('many=' + e.code); probe(); });
-  raw.listen(61002, '127.0.0.1', () => {
+  let finished = false;
+  raw.on('error', e => { if (finished) return; finished = true; console.log('many=' + e.code); probe(); });
+  // A backlog above the burst, so no SYN is dropped while the loop below queues every connect.
+  raw.listen({host: '127.0.0.1', port: 61002, backlog: 2048}, () => {
     const n = 1150; let up = 0, failed = 0, first = ''; const socks = [];
-    const fin = () => { if (up + failed < n) return;
+    const fin = () => { if (finished || up + failed < n) return; finished = true;
       console.log('many=' + up + ' failed=' + failed + (first ? ' ' + first : ''));
       socks.forEach(c => c.destroy()); held.forEach(c => c.destroy()); raw.close(); probe(); };
     for (let i = 0; i < n; i++) { const c = net.connect({host: '127.0.0.1', port: 61002}); socks.push(c);
-      c.on('connect', () => { up++; fin(); });
-      c.on('error', e => { first = first || e.code; failed++; fin(); }); }
+      let settled = false;
+      c.on('connect', () => { if (settled) return; settled = true; up++; fin(); });
+      c.on('error', e => { if (settled) return; settled = true; first = first || e.code; failed++; fin(); }); }
   });
 }
 function probe() {
@@ -1042,8 +1046,23 @@ function probe() {
     let _ = ready("node-listener");
     let bridge = from_prober(
         "const f = require('fs').readFileSync('/proc/net/route', 'utf8').split('\\n') \
-         .map(l => l.trim().split(/\\s+/)).find(f => f[1] === '00000000'); \
+         .map(l => l.trim().split(/\\s+/)) \
+         .find(f => f[1] === '00000000' && f[7] === '00000000' && f[2] !== '00000000'); \
          console.log([6, 4, 2, 0].map(i => parseInt(f[2].substr(i, 2), 16)).join('.'));",
+    );
+    // The kernel's own ephemeral range, as a pod with no sysctl has it.
+    let range = from_prober(
+        "console.log(require('fs').readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8') \
+         .trim().split(/\\s+/).join(' '))",
+    );
+    let top: u16 = range
+        .split(' ')
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("the control's range: {range}"));
+    assert!(
+        top < *crate::container_floor::LOOPBACK_PORTS.start(),
+        "the window sits above the ephemeral range {range}"
     );
     assert_eq!(
         reach(&node),
@@ -1073,9 +1092,12 @@ function probe() {
     assert_eq!(code, 0, "{out}\n{err}");
     let code = super::seat::settle(&seat, super::seat::Ending::Exited(code)).expect("settled");
     assert_eq!(code, 0);
-    assert!(
-        out.contains("32768\t60999"),
-        "the kernel's default range: {out}"
+    assert_eq!(
+        out.lines()
+            .next()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")),
+        Some(range.clone()),
+        "the seat's ephemeral range is the kernel's, as the control pod has it: {out}"
     );
     let answer = |target: &str| {
         out.lines()
@@ -1146,8 +1168,10 @@ function probe() {
     ));
     assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
 
-    // The negative control: with the node listener still up, the next loopback arm is refused at
-    // its deny check, naming the window and the port.
+    // With the node listener still up, the next loopback arm's deny check (run in the seat pod,
+    // outside Landlock, under the same policy) reads it closed on the node and the bridge, as the
+    // seat did: the policy, not an absent listener, so the window arms. (A node that answers is
+    // refused at arm: the unit rows on the deny check and `arm_loopback`.)
     let ctl_spec = super::seat::ArmSpec {
         run_id: "live2109-ctl-run",
         generation: super::lifecycle("live2109-ctl-run"),
@@ -1167,25 +1191,10 @@ function probe() {
         &[],
         true,
     ));
-    let refused = match super::seat::arm(&engine, &ctl_spec, landrun) {
-        Ok(_) => panic!("a loopback seat armed with its node listening on a window port"),
-        Err(e) => e,
-    };
-    say(&format!(
-        "control arm refused: {:?} {}",
-        refused.0, refused.1
-    ));
-    assert_eq!(
-        refused.0,
-        crate::worker_sandbox::FloorUnarmed::PolicyRefused,
-        "{}",
-        refused.1
-    );
-    assert!(
-        refused.1.contains(super::seat::LOOPBACK_NODE_OPEN) && refused.1.contains(":61001=open"),
-        "{}",
-        refused.1
-    );
+    let (ctl_seat, _) = super::seat::arm(&engine, &ctl_spec, landrun)
+        .expect("the window arms: the policy keeps the live node listener closed");
+    say("control arm with the node listener up: armed (the deny check read it closed)");
+    super::seat::reap(&ctl_seat.id);
     let _ = cluster::delete_run(&engine, "live2109-ctl-run", true);
 }
 
@@ -1302,7 +1311,6 @@ mod parity {
                 gateway_ip: gateway.map(str::to_string),
                 shutdown_time: rfc3339_after(Duration::from_secs(20 * 60)),
                 deadline_secs: 20 * 60,
-                loopback: false,
                 scope: None,
                 view: None,
                 deps: Vec::new(),
