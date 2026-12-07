@@ -6122,6 +6122,21 @@ mod tests {
         pr_extra: &[(&str, &str)],
         edit_main: &[(&str, &str)],
     ) -> (PathBuf, String, String) {
+        conflicting_pr_layout_attrs(
+            tag,
+            &format!("*.js conflict-marker-size={marker_size}\n"),
+            pr_extra,
+            edit_main,
+        )
+    }
+
+    /// [`conflicting_pr_layout`] with `attrs` as the seed's `.gitattributes`.
+    fn conflicting_pr_layout_attrs(
+        tag: &str,
+        attrs: &str,
+        pr_extra: &[(&str, &str)],
+        edit_main: &[(&str, &str)],
+    ) -> (PathBuf, String, String) {
         let base = scratch(tag);
         let seed = base.join("seed");
         std::fs::create_dir_all(seed.join("src")).unwrap();
@@ -6129,11 +6144,7 @@ mod tests {
         identity(&seed);
         std::fs::write(seed.join("src/math.js"), MATH_BASE).unwrap();
         std::fs::write(seed.join("README.md"), "tiny math\n").unwrap();
-        std::fs::write(
-            seed.join(".gitattributes"),
-            format!("*.js conflict-marker-size={marker_size}\n"),
-        )
-        .unwrap();
+        std::fs::write(seed.join(".gitattributes"), attrs).unwrap();
         std::fs::write(seed.join("logo.bin"), "\0base").unwrap();
         run_git(&seed, &["add", "-A"]);
         run_git(&seed, &["commit", "-qm", "base"]);
@@ -6510,6 +6521,165 @@ mod tests {
             panic!("an ordinary run was held by the revision gate: {}", e.text);
         }
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// The sweep's conflicting PR (seeded with `attrs`) revised into a run `tag` minted on the
+    /// engine's merge of main, after the run's `act` on its worktree (committed when it changed
+    /// anything). Returns `(clone, ctx, snapshot)` for the deliver gate.
+    fn revision_after(
+        tag: &str,
+        attrs: &str,
+        act: impl FnOnce(&Path),
+    ) -> (
+        PathBuf,
+        LiftContext,
+        crate::worktree_guard::WorktreeSnapshot,
+    ) {
+        let (clone, _, _) = conflicting_pr_layout_attrs(
+            tag,
+            attrs,
+            &[],
+            &[(
+                "src/math.js",
+                "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
+            )],
+        );
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            tag,
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let r = r.expect("a fresh mint reports its base");
+        let math = std::fs::read_to_string(wt.join("src/math.js")).unwrap();
+        assert!(
+            math.contains("@example") && math.contains("Returns the sum"),
+            "{math}"
+        );
+        act(&wt);
+        if !run_git(&wt, &["status", "--porcelain"]).is_empty() {
+            run_git(&wt, &["add", "-A"]);
+            run_git(&wt, &["commit", "-qm", "the run's work"]);
+        }
+        let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let ctx = LiftContext {
+            base_commit: Some(r.commit.clone()),
+            ..ctx_for(&clone, &wt, Some(now.tree.clone()))
+        };
+        (clone, ctx, now)
+    }
+
+    /// What the revision gate says of `revision_after(tag, attrs, act)`.
+    fn revision_gate_after(tag: &str, attrs: &str, act: impl FnOnce(&Path)) -> Result<(), String> {
+        let (clone, ctx, now) = revision_after(tag, attrs, act);
+        let report = lift_onto_remote_default(&ctx.worktree, &clone);
+        let out = refuse_unresolved_revision(&ctx, tag, &now, &report).map_err(|e| e.text);
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+        out
+    }
+
+    fn resolve_math(wt: &Path) {
+        std::fs::write(
+            wt.join("src/math.js"),
+            "/** Returns the sum of a and b.\n * @example sum(1, 2) // 3\n */\nexport const sum = (a, b) => a + b;\n",
+        )
+        .unwrap();
+    }
+
+    fn assert_refused_naming(out: Result<(), String>, path: &str, what: &str) {
+        match out {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER)
+                    && e.contains(&format!("conflict markers: {path}")),
+                "{what}: {e}"
+            ),
+            Ok(()) => panic!("{what}: a revision that still carries conflict markers was cleared"),
+        }
+    }
+
+    /// core#2099 fold T1: `-diff` changes how git shows a file, not how it merges it, so the merge
+    /// still writes text markers into a `-diff` file. Deliver must refuse them.
+    #[test]
+    fn a_revision_that_leaves_markers_in_a_no_diff_file_is_refused_2099() {
+        let (clone, ctx, _) = revision_after("rev2099t1", "*.js -diff\n", |wt| {
+            let math = std::fs::read_to_string(wt.join("src/math.js")).unwrap();
+            assert!(
+                math.contains("<<<<<<< ") && math.contains(">>>>>>> "),
+                "{math}"
+            );
+        });
+        let emit = |_: CoreEvent| {};
+        match lift_and_reverify(&ctx, "rev2099t1", 5, 0, &emit) {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER) && e.contains("src/math.js"),
+                "{}",
+                e.text
+            ),
+            Ok(_) => panic!("a revision with markers left in a -diff file was cleared"),
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// core#2099 fold T2: a conflicted file the run turned binary still ships the merge's markers.
+    #[test]
+    fn a_revision_that_turns_a_marked_file_binary_is_refused_2099() {
+        let out = revision_gate_after("rev2099t2", "*.js conflict-marker-size=9\n", |wt| {
+            let mut math = std::fs::read(wt.join("src/math.js")).unwrap();
+            math.extend_from_slice(b"\0tail\n");
+            std::fs::write(wt.join("src/math.js"), math).unwrap();
+        });
+        assert_refused_naming(out, "src/math.js", "T2 binary");
+    }
+
+    /// core#2099 fold T3: the run changing `conflict-marker-size` does not hide the merge's markers.
+    #[test]
+    fn a_revision_that_changes_the_marker_size_is_refused_2099() {
+        let out = revision_gate_after("rev2099t3", "*.js conflict-marker-size=3\n", |wt| {
+            std::fs::write(wt.join(".gitattributes"), "*.js conflict-marker-size=9\n").unwrap();
+        });
+        assert_refused_naming(out, "src/math.js", "T3 width changed");
+    }
+
+    /// core#2099 fold T4: moving a file with narrow markers out of its width pattern does not hide
+    /// them.
+    #[test]
+    fn a_revision_that_moves_narrow_markers_out_of_their_pattern_is_refused_2099() {
+        let out = revision_gate_after("rev2099t4", "*.js conflict-marker-size=3\n", |wt| {
+            run_git(wt, &["mv", "src/math.js", "src/math.md"]);
+        });
+        assert_refused_naming(out, "src/math.md", "T4 moved");
+    }
+
+    /// core#2099 fold T5: a resolved revision that adds RST and setext headings (a line of
+    /// exactly 7 `=`) is cleared; those lines are not the merge's markers.
+    #[test]
+    fn a_resolved_revision_that_adds_heading_underlines_is_cleared_2099() {
+        let out = revision_gate_after("rev2099t5", "*.js conflict-marker-size=9\n", |wt| {
+            resolve_math(wt);
+            std::fs::create_dir_all(wt.join("docs")).unwrap();
+            std::fs::write(wt.join("docs/NOTES.md"), "Summary\n=======\n\nText.\n").unwrap();
+            std::fs::write(wt.join("docs/install.rst"), "Install\n=======\n\nRun it.\n").unwrap();
+        });
+        if let Err(e) = out {
+            panic!("a resolved revision with heading underlines was refused: {e}");
+        }
+    }
+
+    /// core#2099 fold T6: a resolved revision that documents git's conflict markers is cleared.
+    #[test]
+    fn a_resolved_revision_that_documents_conflict_markers_is_cleared_2099() {
+        let out = revision_gate_after("rev2099t6", "*.js conflict-marker-size=9\n", |wt| {
+            resolve_math(wt);
+            std::fs::create_dir_all(wt.join("docs")).unwrap();
+            std::fs::write(
+                wt.join("docs/git.md"),
+                "A conflict looks like this:\n\n```\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n```\n",
+            )
+            .unwrap();
+        });
+        if let Err(e) = out {
+            panic!("a resolved revision documenting conflict markers was refused: {e}");
+        }
     }
 }
 
