@@ -5371,7 +5371,9 @@ mod tests {
         let names = |wt: &Path, range: &str| run_git(wt, &["diff", "--name-only", range]);
         const SCRIPT: Option<Option<&str>> = Some(None);
         const ALL: &str = "src/a.ts\nsrc/b.ts\nsrc/fix.ts";
+        // `identical-file` first: R-B r1 (a)'s red row is the first that can fail.
         for shape in [
+            "identical-file",
             "ff",
             "merge-commit",
             "squash",
@@ -5383,7 +5385,6 @@ mod tests {
             "squash-then-other",
             "squash-then-rebase",
             "unmerged",
-            "identical-file",
             "merged-main-in",
             "rebased-onto-main",
         ] {
