@@ -1249,6 +1249,14 @@ pub enum JudgeAnswer {
 pub trait RuleJudge: Sync {
     fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer;
 
+    /// Historical provider evidence used before a launch. Prefer another live roster seat
+    /// when this returns a reason; a historical observation is not a permanent seat ban.
+    /// The default and consented stand-ins return `None`; delegating wrappers forward this
+    /// method alongside `ask` and `approval_failure` to retain the provider preference.
+    fn known_approval_failure(&self, _seat: &str) -> Option<String> {
+        None
+    }
+
     /// (core#1288) A launch may disqualify approving answers while its BROKEN findings stand.
     fn approval_failure(&self, _seat: &str) -> Option<String> {
         None
@@ -4250,8 +4258,9 @@ fn judge_rows(
             ),
         );
     }
-    // (F20, F22) Each rule left unanswered is asked alone, on a seat other than the one whose answer
-    // did not count (or that ran out of time) when another is live. A miss that carried a BROKEN
+    // (F20, F22) Each rule left unanswered is asked alone. Provider preference comes first;
+    // within each preference group, the seat whose answer did not count (or timed out) is last.
+    // A miss that carried a BROKEN
     // is not asked again: no other seat may answer it away (deny-dominates). (core#1958) Nor is a
     // process rule at review: its row never blocks (Q6), so a second seat launch for it alone only
     // delays the gate. It stays unchecked and says why. (The subject comes from the same
@@ -4463,8 +4472,8 @@ pub fn judge_reading(r: &RuleVerdict) -> Option<RuleVerdict> {
 
 type Answered = BTreeMap<usize, (Answer, String, bool, Option<Vec<String>>)>;
 
-/// (F20, F22) A rule's first ask that did not settle it: the seat (asked last on the retry), what
-/// the retry is told, and whether the miss holds for a person (never re-asked).
+/// (F20, F22) A rule's first ask that did not settle it: the seat (last within its provider
+/// preference group on retry), what the retry is told, and whether the miss holds for a person.
 #[derive(Debug, Clone)]
 struct Retry {
     avoid: String,
@@ -4541,9 +4550,10 @@ impl Pool {
     }
 }
 
-/// Run `batches` on at most `parallel` workers. Batch `k` starts on the seat `offset + k` rotates to
-/// and moves to the next live seat only when a seat fails to run (never to shop for an answer). A
-/// batch with a [`Retry`] tries its `avoid` seat last, and its prompt says why it is asked again.
+/// Run `batches` on at most `parallel` workers. Batch `k` rotates from `offset + k`, then prefers
+/// seats not known to share the work's provider. Rotation and a retry's `avoid`-seat-last order
+/// hold within each preference group. The next live seat is tried only when a seat fails to run
+/// (never to shop for an answer); a retry's prompt says why it is asked again.
 fn run_pool(
     pending: &[Pending<'_>],
     batches: Vec<Batch>,
@@ -4645,8 +4655,8 @@ fn run_pool(
                     continue;
                 }
                 let n = input.seats.len();
-                // The rotation, with a retry's seat moved last: only `input.seats` are asked in
-                // it (the judge's stand-in comes after it, below, never in it).
+                // Rotate only `input.seats`, with a retry's seat last before provider grouping.
+                // The judge's fallback stand-in comes after this rotation, below, never in it.
                 let mut order: Vec<&String> = (0..n)
                     .map(|k| &input.seats[(offset + bix + k) % n])
                     .collect();
@@ -4657,6 +4667,10 @@ fn run_pool(
                     let seat = order.remove(at);
                     order.push(seat);
                 }
+                // The initial roster's provider ordering is otherwise undone by rotation.
+                // Cache each seat's classification once: another worker may update provider
+                // history during sorting. Preserve rotation/prior-seat order within each group.
+                order.sort_by_cached_key(|seat| judge.known_approval_failure(seat).is_some());
                 let mut failures: Vec<String> = Vec::new();
                 let mut got: Option<(String, String)> = None;
                 // (core#1949) The judge's stand-in comes after the rotation, and only once every

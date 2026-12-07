@@ -1070,6 +1070,13 @@ impl SeatRuleJudge<'_> {
 }
 
 impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
+    fn known_approval_failure(&self, seat: &str) -> Option<String> {
+        if self.is_stand_in(seat) {
+            return None;
+        }
+        crate::observed_provider::shares_identity(seat, None, &[], self.creator_providers)
+    }
+
     fn ask(&self, seat: &str, prompt: &str) -> crate::rule_check::JudgeAnswer {
         // (N2, coord round 2 on #1948) The stand-in's own record before the pool's: a record keyed
         // like it (only an operator's `clis.toml` can name one) never answers as it.
