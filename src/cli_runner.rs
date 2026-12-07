@@ -7617,6 +7617,8 @@ fn run_unit_and_judge_in<'scope, 'env>(
         worktree_guard,
         repo_checks,
         verified_tree,
+        // An agent unit delivers nothing: its branch never moves under it.
+        delivered_base: None,
         tree_changed,
         judge_skipped,
         judge_auth_refusals,

@@ -384,6 +384,12 @@ pub struct UnitEvidence {
     /// the unit is approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_tree: Option<String>,
+    /// (core#2124) The commit the deliver phase moved the run's branch onto
+    /// ([`crate::deliver_lift::delivered_base`]), read on the deliver unit's thread after its
+    /// command ran. The fold records it as `AgentSession::base_commit`, so `WICKED_RUN_BASE` and
+    /// the run's diff count only the run's own change. `None` = the branch did not move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_base: Option<String>,
     /// (F-7R2-005, wave 6) Whether this AGENT unit changed the worktree tree it was handed —
     /// judged on the worker thread against the baseline snapshot taken at dispatch (every bound
     /// agent unit now carries one). `Some(true)` arms the DEFAULT repo-checks floor and the judge;
