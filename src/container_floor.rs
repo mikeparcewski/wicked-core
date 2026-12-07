@@ -2046,6 +2046,7 @@ pub(crate) const LOOPBACK_PORTS_ENV: &str = "WICKED_LOOPBACK_PORTS";
 /// var naming the window and the note that says how to use it.
 pub(crate) fn loopback_grant() -> ((String, String), String) {
     // RED (core#2109 ruling A): #2119 told the unit nothing.
+    let _ = LOOPBACK_PORTS_ENV;
     ((String::new(), String::new()), String::new())
 }
 
