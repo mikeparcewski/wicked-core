@@ -7695,3 +7695,314 @@ fn k8s_core_1463_only_a_read_only_plain_root_is_marked_optional() {
         .collect();
     assert_eq!(optional, vec![&ro]);
 }
+
+// ── core#2121: an escaping link the seat ADDED is left out of the write-back, not a lost result ──
+
+/// A kubectl that runs the pod codec on this host against `replica` (the sync pod's replica
+/// root), as the sync pod runs it. With `forged`, a `pack` answers that file instead: the stream
+/// a seat that controls its replica could send.
+#[cfg(unix)]
+fn local_codec_kube(dir: &Path, replica: &Path, forged: Option<&Path>) -> super::Kube {
+    let kubectl = dir.join("kubectl");
+    let forged = match forged {
+        Some(f) => format!(
+            "if [ \"$5\" = pack ]; then cat > /dev/null; exec cat '{}'; fi\n",
+            f.display()
+        ),
+        None => String::new(),
+    };
+    crate::test_env::install_stub(
+        &kubectl,
+        &format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+             [ \"$#\" -gt 0 ] || exit 0\nshift\n{forged}\
+             WICKED_SYNC_ROOT='{replica}' WICKED_SYNC_JAIL=- exec \"$@\"\n",
+            replica = replica.display()
+        ),
+    );
+    super::Kube {
+        kubectl,
+        kubeconfig: None,
+        context: "t".into(),
+        owner: "o".into(),
+    }
+}
+
+/// A written-back root at `host`, plain (a QE unit's notes root) or the seat's tree.
+#[cfg(unix)]
+fn back_root(host: &Path, mode: Mode) -> PlanRoot {
+    PlanRoot {
+        host: host.to_path_buf(),
+        mode,
+        skip: if mode == Mode::Tree {
+            vec![".git".into()]
+        } else {
+            Vec::new()
+        },
+        back: true,
+        files: Vec::new(),
+        masks: Vec::new(),
+        repo: false,
+        ro: false,
+        optional: false,
+    }
+}
+
+/// The copy-in baseline of `host`'s `files` (path -> digest of what the host gave the seat).
+#[cfg(unix)]
+fn baseline_of(host: &Path, files: &[&str]) -> std::collections::HashMap<String, [u8; 32]> {
+    files
+        .iter()
+        .map(|p| {
+            let at = host.join(p);
+            let e = if at.is_symlink() {
+                let t = std::fs::read_link(&at).unwrap();
+                entry(Kind::Link, p, t.to_str().unwrap().as_bytes())
+            } else {
+                entry(Kind::File, p, &std::fs::read(&at).unwrap())
+            };
+            (p.to_string(), sync::digest(&e))
+        })
+        .collect()
+}
+
+/// The replica dir of host path `p` under the sync root `replica`.
+#[cfg(unix)]
+fn replica_dir(replica: &Path, p: &Path) -> PathBuf {
+    replica.join(seat::replica_of(None, p).unwrap())
+}
+
+/// Copy `host`'s top-level regular files into `to` (the copy-in, for a plain root).
+#[cfg(unix)]
+fn copy_in_plain(host: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(host).unwrap() {
+        let e = e.unwrap();
+        let p = e.path();
+        if p.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&p).unwrap(), to.join(e.file_name()))
+                .unwrap();
+        } else if p.is_file() {
+            std::fs::copy(&p, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// A QE unit's notes root (a plain, written-back root): pytest's own `pytest-current` link in a
+/// basetemp under the root names its absolute target. Red on main: the whole write-back was
+/// refused ("a symlink that leaves its root") and the unit's verdict was lost (core#1743). Now the
+/// verdict and the basetemp's files land, the link is never created on the host, and the step
+/// warning names the path and its root.
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_an_added_escaping_link_in_a_qe_notes_root_is_left_out_and_the_result_lands() {
+    let dir = tmp("2121-notes");
+    let host = dir.join("notes");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("brief.md"), "the brief").unwrap();
+    let sync_root = dir.join("replica");
+    let rep = replica_dir(&sync_root, &host);
+    copy_in_plain(&host, &rep);
+    // What the unit did in the pod: its verdict, and pytest's basetemp under the notes root.
+    std::fs::write(rep.join("verdict.md"), "PASS").unwrap();
+    std::fs::create_dir_all(rep.join("tmp/pytest-of-u/pytest-0")).unwrap();
+    std::fs::write(rep.join("tmp/pytest-of-u/pytest-0/case.log"), "ok").unwrap();
+    std::os::unix::fs::symlink(
+        "/tmp/pytest-of-u/pytest-0",
+        rep.join("tmp/pytest-of-u/pytest-current"),
+    )
+    .unwrap();
+    let kube = local_codec_kube(&dir, &sync_root, None);
+    let seat = seat::write_back_seat_for_test(
+        &kube,
+        &dir.join("tree"),
+        vec![back_root(&host, Mode::Plain)],
+        None,
+        [(host.clone(), baseline_of(&host, &["brief.md"]))].into(),
+        [(host.clone(), None)].into(),
+    );
+    let warnings = seat::write_back(&seat, &|| false).expect("the write-back keeps the result");
+    assert_eq!(std::fs::read(host.join("verdict.md")).unwrap(), b"PASS");
+    assert_eq!(
+        std::fs::read(host.join("tmp/pytest-of-u/pytest-0/case.log")).unwrap(),
+        b"ok"
+    );
+    assert!(
+        std::fs::symlink_metadata(host.join("tmp/pytest-of-u/pytest-current")).is_err(),
+        "the left-out link was created on the host"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("tmp/pytest-of-u/pytest-current")
+                && w.contains(&host.display().to_string())),
+        "{warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A creator unit's worktree (a git tree, written back): an untracked, not-ignored link to an
+/// absolute path is left out with a warning; the unit's new file lands. Red on main (the whole
+/// write-back refused).
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_an_untracked_escaping_link_in_a_creator_worktree_is_left_out_and_the_result_lands()
+{
+    let dir = tmp("2121-tree");
+    let host = dir.join("wt");
+    std::fs::create_dir_all(&host).unwrap();
+    git_in(&host, &["init", "-q"]);
+    std::fs::write(host.join("README"), "readme").unwrap();
+    std::fs::write(host.join(".gitignore"), "build/\n").unwrap();
+    git_in(&host, &["add", "README", ".gitignore"]);
+    git_in(
+        &host,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
+    );
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .hardened()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&host)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let sync_root = dir.join("replica");
+    let rep = replica_dir(&sync_root, &host);
+    std::fs::create_dir_all(rep.parent().unwrap()).unwrap();
+    git_in(
+        rep.parent().unwrap(),
+        &["clone", "-q", host.to_str().unwrap(), rep.to_str().unwrap()],
+    );
+    // The unit's work, and a link it made to an absolute path (untracked, not ignored).
+    std::fs::write(rep.join("fix.rs"), "fn fix() {}").unwrap();
+    std::fs::create_dir_all(rep.join("cache")).unwrap();
+    std::os::unix::fs::symlink("/home/u/.cache/tool", rep.join("cache/current")).unwrap();
+    let kube = local_codec_kube(&dir, &sync_root, None);
+    let seat = seat::write_back_seat_for_test(
+        &kube,
+        &host,
+        vec![back_root(&host, Mode::Tree)],
+        Some(base),
+        [(host.clone(), baseline_of(&host, &["README", ".gitignore"]))].into(),
+        [(
+            host.clone(),
+            Some(vec!["README".into(), ".gitignore".into()]),
+        )]
+        .into(),
+    );
+    let warnings = seat::write_back(&seat, &|| false).expect("the write-back keeps the result");
+    assert_eq!(std::fs::read(host.join("fix.rs")).unwrap(), b"fn fix() {}");
+    assert!(
+        std::fs::symlink_metadata(host.join("cache")).is_err(),
+        "the left-out link or its new parent dir was created on the host"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("cache/current")),
+        "{warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Condition 1 guard: a stream (untrusted) naming an escaping link under a NEW link of its own
+/// (`p -> sub`, then `p/x -> /etc`) is still refused whole, as on main: nothing of the root is
+/// created, the inside link `p` included.
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_an_escaping_link_under_a_new_link_is_never_created() {
+    let dir = tmp("2121-under-link");
+    let host = dir.join("notes");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("brief.md"), "the brief").unwrap();
+    let sync_root = dir.join("replica");
+    let forged = dir.join("forged.stream");
+    std::fs::write(
+        &forged,
+        sync::encode(&[Root {
+            replica: seat::replica_of(None, &host).unwrap(),
+            mode: Mode::Plain,
+            entries: vec![
+                entry(Kind::File, "brief.md", b"the brief"),
+                entry(Kind::File, "verdict.md", b"PASS"),
+                entry(Kind::Link, "p", b"sub"),
+                entry(Kind::Link, "p/x", b"/etc"),
+            ],
+        }]),
+    )
+    .unwrap();
+    let kube = local_codec_kube(&dir, &sync_root, Some(&forged));
+    let seat = seat::write_back_seat_for_test(
+        &kube,
+        &dir.join("tree"),
+        vec![back_root(&host, Mode::Plain)],
+        None,
+        [(host.clone(), baseline_of(&host, &["brief.md"]))].into(),
+        [(host.clone(), None)].into(),
+    );
+    let refused = seat::write_back(&seat, &|| false).unwrap_err();
+    assert!(refused.contains("p/x"), "{refused}");
+    assert!(std::fs::symlink_metadata(host.join("p")).is_err());
+    assert!(!host.join("verdict.md").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Condition 2 guard: a link that was in the copy-in baseline and that the seat changed to escape
+/// still refuses the whole write-back (main's rule): the host keeps its link and nothing lands.
+/// So does a new escaping link where the baseline had a directory (leaving it out would delete
+/// the directory's files).
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_a_baseline_link_changed_to_escape_still_refuses_the_whole_write_back() {
+    for case in ["changed-link", "dir-replaced"] {
+        let dir = tmp("2121-changed");
+        let host = dir.join("notes");
+        std::fs::create_dir_all(host.join("d")).unwrap();
+        std::fs::write(host.join("d/kept.md"), "kept").unwrap();
+        std::os::unix::fs::symlink("brief.md", host.join("l")).unwrap();
+        std::fs::write(host.join("brief.md"), "the brief").unwrap();
+        let sync_root = dir.join("replica");
+        let rep = replica_dir(&sync_root, &host);
+        copy_in_plain(&host, &rep);
+        std::fs::write(rep.join("verdict.md"), "PASS").unwrap();
+        match case {
+            "changed-link" => {
+                std::fs::create_dir_all(rep.join("d")).unwrap();
+                std::fs::write(rep.join("d/kept.md"), "kept").unwrap();
+                std::fs::remove_file(rep.join("l")).unwrap();
+                std::os::unix::fs::symlink("/etc/hosts", rep.join("l")).unwrap();
+            }
+            _ => std::os::unix::fs::symlink("/etc", rep.join("d")).unwrap(),
+        }
+        let kube = local_codec_kube(&dir, &sync_root, None);
+        let seat = seat::write_back_seat_for_test(
+            &kube,
+            &dir.join("tree"),
+            vec![back_root(&host, Mode::Plain)],
+            None,
+            [(
+                host.clone(),
+                baseline_of(&host, &["brief.md", "l", "d/kept.md"]),
+            )]
+            .into(),
+            [(host.clone(), None)].into(),
+        );
+        let refused = seat::write_back(&seat, &|| false).unwrap_err();
+        assert!(refused.contains("leaves its root"), "{case}: {refused}");
+        assert_eq!(
+            std::fs::read_link(host.join("l")).unwrap(),
+            Path::new("brief.md"),
+            "{case}"
+        );
+        assert_eq!(
+            std::fs::read(host.join("d/kept.md")).unwrap(),
+            b"kept",
+            "{case}"
+        );
+        assert!(!host.join("verdict.md").exists(), "{case}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

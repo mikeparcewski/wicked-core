@@ -5398,6 +5398,43 @@ pub(crate) fn register_for_test(kube: &Kube, id: &str, tree: &Path, cli: &str) -
     })
 }
 
+/// An unregistered seat with `roots` and the copy-in's `base`, `baseline` and `tracked` sets, for
+/// the write-back's end-to-end tests (core#2121): `write_back` packs its replica through `kube`.
+#[cfg(all(test, unix))]
+pub(crate) fn write_back_seat_for_test(
+    kube: &Kube,
+    tree: &Path,
+    roots: Vec<PlanRoot>,
+    base: Option<String>,
+    baseline: Baseline,
+    tracked: Tracked,
+) -> Seat {
+    Seat {
+        id: "writeback".into(),
+        kube: kube.clone(),
+        ns: "ns".into(),
+        sandbox: "seat-1".into(),
+        pod: "seat-1".into(),
+        scope: None,
+        cli: "claude".into(),
+        tree: tree.to_path_buf(),
+        roots,
+        base,
+        branch: None,
+        baseline: Mutex::new(baseline),
+        tracked: Mutex::new(tracked),
+        seat_dirs: Vec::new(),
+        scratch: Vec::new(),
+        mounted: vec![tree.to_path_buf()],
+        writable: vec![tree.to_path_buf()],
+        unit_label: "u".into(),
+        settled: Mutex::new(false),
+        deps: false,
+        warm: Mutex::new(None),
+        claude_record: Mutex::new(None),
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn forget_for_test(id: &str) {
     unregister(id);
