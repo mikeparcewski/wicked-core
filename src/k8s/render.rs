@@ -387,6 +387,10 @@ pub(crate) struct SeatPod {
     /// The pod's own deadline (`activeDeadlineSeconds`): the kubelet kills it past this, even
     /// with no controller or API server left.
     pub(crate) deadline_secs: u64,
+    /// (core#2109) The pod keeps its ephemeral ports in the seat's loopback window
+    /// ([`crate::container_floor::LOOPBACK_SYSCTL`]).
+    #[allow(dead_code)] // RED (throwaway): the fix reads it
+    pub(crate) loopback: bool,
     /// The replica sub-directory every path of this pod lives under (a one-shot engine session's
     /// own scope in the shared session namespace); `None` = the replica's root.
     pub(crate) scope: Option<String>,
