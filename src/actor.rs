@@ -50467,7 +50467,8 @@ mod base_snapshot_boot_tests {
         let (parked_base, ended_base) = ("c".repeat(40), "d".repeat(40));
         let swept = snapshot_at(&graph, &ended_base);
         let kept = snapshot_at(&graph, &parked_base);
-        let half = std::path::PathBuf::from(format!("{}.tmp-1", kept.display()));
+        // A dead daemon's copy, at the writer's temp name with another pid.
+        let half = std::path::PathBuf::from(format!("{}.migrating-1", kept.display()));
         std::fs::write(&half, b"half-written").unwrap();
 
         let db = dir.join("live.db");

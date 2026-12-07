@@ -1016,12 +1016,13 @@ fn install_completed_temp(tmp: &Path, to: &Path) -> Result<Install, String> {
     }
 }
 
-/// The temp sibling [`copy_sqlite_db`] writes before it installs `to`.
+/// The temp sibling [`copy_sqlite_db`] writes before it installs `to`: `<to>.migrating-<pid>`. For
+/// the boot migration that is `estate.db.migrating-<pid>`, which [`sweep_stray_migrations`] owns;
+/// for a base snapshot it is `estate.db.at-<commit>.db.migrating-<pid>`, which the snapshot sweep
+/// owns (core#2093: under the migration's name, a dead copy was collected by neither).
 fn copy_temp(to: &Path) -> Option<PathBuf> {
-    Some(to.parent()?.join(format!(
-        "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
-        std::process::id()
-    )))
+    let name = to.file_name()?.to_str()?;
+    Some(to.with_file_name(format!("{name}{MIGRATING_INFIX}{}", std::process::id())))
 }
 
 /// Copy one SQLite database `from` → `to` with the online-backup API: a page-consistent snapshot
@@ -2722,7 +2723,8 @@ mod tests {
         let stale = snapshot_graph_at(&db, &ended).expect("the writer copies the graph");
         graph_at(&db, &live);
         let kept = snapshot_graph_at(&db, &live).expect("the writer copies the graph");
-        let half = PathBuf::from(format!("{}.tmp-1", kept.display()));
+        // A dead daemon's copy, at the writer's temp name with another pid.
+        let half = PathBuf::from(format!("{}{MIGRATING_INFIX}1", kept.display()));
         std::fs::write(&half, b"half-written").unwrap();
         SNAPSHOT_MISSES
             .lock()
