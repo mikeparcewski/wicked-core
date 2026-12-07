@@ -184,6 +184,12 @@ pub struct AgentSession {
     /// resume, a pre-provisioned tree) whose base was never observed. `#[serde(default)]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// (core#2100) The pull request branch a revision run was launched to revise (the launch's
+    /// explicit `base_ref`). The deliver gate checks every revision against the default branch's
+    /// current tip, whether or not the engine minted a merge for it. `None` for any other run.
+    /// `#[serde(default)]` back-compat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<String>,
     /// (F-7R2-013) When this run reached a TERMINAL status (Completed / Failed / Cancelled), unix
     /// millis. A COMPLETED run's worktree is RETAINED from here until the run is archived or the
     /// retention window elapses (`actor::completed_worktree_retention`) — the bounded reaper.
@@ -2964,6 +2970,7 @@ mod tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
