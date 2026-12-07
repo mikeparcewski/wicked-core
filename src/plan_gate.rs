@@ -933,8 +933,8 @@ pub(crate) fn intent_score(plan: &PlanSteps, graph: Graph<'_>) -> Scored {
 }
 
 /// A preset launch's plan state as the launch decides it (no graph, no rules, auto mode), for
-/// tests that need a run's real `team_plan`.
-#[cfg(test)]
+/// tests that need a run's real `team_plan` (the unix-only repo-graph tests).
+#[cfg(all(test, unix))]
 pub(crate) fn launched_state(preset: &str) -> TeamPlanState {
     let plan = PlanSteps {
         steps: crate::catalog::builtin_preset(preset).expect("a built-in preset"),
@@ -971,7 +971,8 @@ pub(crate) fn launched_state(preset: &str) -> TeamPlanState {
 }
 
 /// [`intent_score`] against the run's repo graph: the code graph identified by `graph_key`, read AT
-/// `base_commit` (S4's `graph_age` check). No repo, no base commit, no graph or an unreadable one
+/// `base_commit` (S4's `graph_age` check), or its snapshot there (core#2093,
+/// [`crate::code_graph::graph_at_base`]). No repo, no base commit, no graph or an unreadable one
 /// is `Graph::Unavailable` with the reason, so a declared touch set fails closed at 100.
 pub(crate) fn intent_score_for_run(
     plan: &PlanSteps,
@@ -990,6 +991,11 @@ pub(crate) fn intent_score_for_run(
     };
     let Some(db) = crate::code_graph::existing_code_graph(key) else {
         return unavailable(format!("no code graph is indexed for {key}"));
+    };
+    // core#2093: a graph moved off the run's base since is read from its snapshot at the base.
+    let db = match crate::code_graph::graph_at_base(&db, base) {
+        Ok(db) => db,
+        Err(why) => return unavailable(why),
     };
     match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
         Ok(store) => intent_score(

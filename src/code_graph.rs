@@ -1130,8 +1130,17 @@ pub(crate) fn graph_lease_holders(db: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The run has ended (or its launch failed): its mapping lease and its base pin
+/// ([`pin_run_base`]) go.
 pub(crate) fn release_graph_lease(run_id: &str) {
     GRAPH_LEASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, runs| {
+            runs.remove(run_id);
+            !runs.is_empty()
+        });
+    BASE_PINS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, runs| {
@@ -1157,43 +1166,264 @@ fn other_graph_leases(db: &Path, run_id: &str, base: &str) -> Vec<(String, Optio
         .unwrap_or_default()
 }
 
-// core#2093 red-first stubs: the API the new tests call, with main's behaviour (nothing is pinned,
-// snapshotted or swept). The fix replaces them.
-#[cfg(test)]
-#[allow(dead_code)]
+/// core#2093: the base commit of every live run on a graph. A writer about to move the graph off a
+/// commit one of them is based at copies it there first ([`snapshot_before_move`]), so that run's
+/// later scores and floor still read its base ([`graph_at_base`]); parked runs hold nothing. Set by
+/// D8 for every run ([`index_at_base`]) and by the actor for every non-terminal run with a base (at
+/// boot and when its worktree is ready); cleared by [`release_graph_lease`].
+type BasePins = HashMap<PathBuf, BTreeMap<String, String>>;
+static BASE_PINS: LazyLock<Mutex<BasePins>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn pin_run_base(db: &Path, run_id: &str, base: &str) {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(db.to_path_buf())
+        .or_default()
+        .insert(run_id.to_string(), base.to_string());
+}
+
+fn pinned_bases(db: &Path) -> HashSet<String> {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(db)
+        .map(|runs| runs.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A snapshot's infix: `estate.db.at-<commit>.db`, beside the graph in its key dir (so the seat's
+/// per-key read grant covers it). Not `-wal`/`-shm`, and not `estate.db` itself.
+const SNAPSHOT_INFIX: &str = ".at-";
+
+/// The largest graph one snapshot copies: 4 GiB. Graphs measured on a proof daemon are about 40 MB
+/// per repo; a larger one fails its run's later reads closed rather than fill the disk.
+const SNAPSHOT_MAX_BYTES: u64 = 4 << 30;
+
+/// Why a graph has no snapshot at a pinned base (skipped for disk, or the copy failed), so the
+/// run's later score fails closed with that reason. Swept with the snapshots.
+type SnapshotMisses = HashMap<(PathBuf, String), String>;
+static SNAPSHOT_MISSES: LazyLock<Mutex<SnapshotMisses>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// What bounds one snapshot's copy: a cap on its size, and the free space it must leave on the
+/// graph's volume.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SnapshotDisk {
     pub(crate) max_bytes: u64,
+    /// Bytes free on the volume now; `None` when it cannot be read (the copy runs, and a full disk
+    /// fails it).
     pub(crate) free: Option<u64>,
     pub(crate) min_free: u64,
 }
 
 #[cfg(test)]
 thread_local! {
+    /// The disk a snapshot on this thread sees. Unset, a test build reads no host disk: a nearly
+    /// full CI runner must never decide a fixture.
     pub(crate) static SNAPSHOT_DISK_FOR_TEST: std::cell::Cell<Option<SnapshotDisk>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn pin_run_base(_db: &Path, _run_id: &str, _base: &str) {}
-
-#[cfg(test)]
-pub(crate) fn gc_base_snapshots(_db: &Path) {}
-
-#[cfg(test)]
-pub(crate) fn base_snapshot_path(db: &Path, commit: &str) -> Option<PathBuf> {
-    let name = db.file_name()?.to_str()?;
-    Some(db.with_file_name(format!("{name}.at-{commit}.db")))
+/// The cap ([`SNAPSHOT_MAX_BYTES`]), and the floor's own admission minimum as the free space a
+/// copy must leave (`WICKED_FLOOR_MIN_FREE_GB`, default 15 GiB): a snapshot never takes the host
+/// below the line where every floor refuses to start.
+fn snapshot_disk(dir: &Path) -> SnapshotDisk {
+    #[cfg(test)]
+    {
+        if let Some(disk) = SNAPSHOT_DISK_FOR_TEST.with(std::cell::Cell::get) {
+            return disk;
+        }
+    }
+    SnapshotDisk {
+        max_bytes: SNAPSHOT_MAX_BYTES,
+        free: if cfg!(test) {
+            None
+        } else {
+            crate::repo_checks::volume_space(dir).map(|s| s.free)
+        },
+        min_free: crate::repo_checks::floor_min_free_gib().saturating_mul(1 << 30),
+    }
 }
 
-/// A plain copy, for the tests' fixtures.
-#[cfg(test)]
+/// A full commit id (SHA-1 or SHA-256 hex), the only spelling a snapshot name takes.
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `<db>.at-<commit>.db`, or `None` when `commit` is not a full commit id.
+pub(crate) fn base_snapshot_path(db: &Path, commit: &str) -> Option<PathBuf> {
+    if !is_commit_id(commit) {
+        return None;
+    }
+    let name = db.file_name()?.to_str()?;
+    Some(db.with_file_name(format!("{name}{SNAPSHOT_INFIX}{commit}.db")))
+}
+
+/// Whether the graph at `db` is a file indexed exactly at `base`
+/// ([`crate::review_scale::graph_age`]).
+fn current_at(db: &Path, base: &str) -> bool {
+    db.is_file()
+        && wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())).is_ok_and(|s| {
+            crate::review_scale::graph_age(&s, base) == crate::review_scale::GraphAge::Current
+        })
+}
+
+/// Copy `db` to its snapshot at `commit` ([`base_snapshot_path`]) within the disk bound
+/// ([`snapshot_disk`]): `VACUUM INTO` a temp sibling (`.tmp-<pid>`), settled into DELETE journal
+/// mode so a seat can read it, then renamed to the final name, so a reader only ever opens a
+/// finished copy. `Err` says why there is none: skipped for disk, or the copy failed (the temp
+/// is removed).
 pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, String> {
-    let to = base_snapshot_path(db, commit).ok_or("no name")?;
-    let src = rusqlite::Connection::open(db).map_err(|e| e.to_string())?;
-    src.execute("VACUUM INTO ?1", [to.to_string_lossy()])
-        .map_err(|e| e.to_string())?;
+    const GIB: f64 = (1u64 << 30) as f64;
+    let to = base_snapshot_path(db, commit)
+        .ok_or_else(|| format!("`{commit}` is not a full commit id"))?;
+    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let size = len(db) + len(Path::new(&wal));
+    let disk = snapshot_disk(db.parent().unwrap_or(db));
+    if size > disk.max_bytes {
+        return Err(format!(
+            "skipped for disk: the graph is {} MiB, over the {} MiB cap on one snapshot",
+            size >> 20,
+            disk.max_bytes >> 20
+        ));
+    }
+    if let Some(free) = disk.free {
+        let left = free.saturating_sub(size);
+        if left < disk.min_free {
+            return Err(format!(
+                "skipped for disk: copying {} MiB would leave {:.1} GiB free, under the {:.1} GiB \
+                 the floor needs to start (WICKED_FLOOR_MIN_FREE_GB)",
+                size >> 20,
+                left as f64 / GIB,
+                disk.min_free as f64 / GIB
+            ));
+        }
+    }
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let copied = (|| -> Result<(), String> {
+        use rusqlite::{Connection, OpenFlags};
+        let into = tmp.to_str().ok_or("the snapshot path is not UTF-8")?;
+        let src = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open {}: {e}", db.display()))?;
+        src.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("busy timeout: {e}"))?;
+        src.execute("VACUUM INTO ?1", [into])
+            .map_err(|e| format!("copy: {e}"))?;
+        drop(src);
+        settle_graph_journal(&tmp).map_err(|e| format!("journal mode: {e}"))?;
+        std::fs::rename(&tmp, &to).map_err(|e| format!("install {}: {e}", to.display()))
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("the copy failed: {e}"));
+    }
     Ok(to)
+}
+
+/// Under [`BASE_INDEX_LOCK`], right before a writer moves `db` (core#2093): when the graph is at a
+/// commit a live run is based at, keep a copy there for that run (once per commit; a skip or a
+/// failed copy is remembered for the run's reads), then sweep the snapshots no live run needs.
+fn snapshot_before_move(db: &Path) {
+    let pinned = pinned_bases(db);
+    let at = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
+        .ok()
+        .and_then(|s| s.repo_info().ok().flatten())
+        .filter(|info| !info.dirty)
+        .and_then(|info| info.commit)
+        .filter(|commit| pinned.contains(commit));
+    if let Some(commit) = at {
+        if !base_snapshot_path(db, &commit).is_some_and(|p| current_at(&p, &commit)) {
+            let taken = snapshot_graph_at(db, &commit);
+            let mut misses = SNAPSHOT_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+            match taken {
+                Ok(_) => {
+                    misses.remove(&(db.to_path_buf(), commit));
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        db = %db.display(), %commit,
+                        "no snapshot of the repo graph at a live run's base: {why}"
+                    );
+                    misses.insert((db.to_path_buf(), commit), why);
+                }
+            }
+        }
+    }
+    sweep_base_snapshots(db, &pinned);
+}
+
+/// Remove every `<db>.at-*` that is not the snapshot of a `pinned` base: a run's that ended, a copy
+/// a dead daemon left half-written (`.tmp-<pid>`), any sidecar. Its remembered misses go too.
+fn sweep_base_snapshots(db: &Path, pinned: &HashSet<String>) {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}{SNAPSHOT_INFIX}");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else {
+                continue;
+            };
+            if !rest
+                .strip_suffix(".db")
+                .is_some_and(|commit| pinned.contains(commit))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    SNAPSHOT_MISSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(graph, commit), _| graph != db || pinned.contains(commit));
+}
+
+/// At boot, once the actor has pinned every non-terminal run's base from the store: sweep `db`'s
+/// snapshots, so one whose run ended while no daemon ran, or a dead daemon's half-written copy,
+/// goes.
+pub(crate) fn gc_base_snapshots(db: &Path) {
+    let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sweep_base_snapshots(db, &pinned_bases(db));
+}
+
+/// The graph a run based at `base` reads (core#2093): `db` when it is at `base`, else its snapshot
+/// at `base` when that is (`graph_age` re-checked on it). `Err` gives `db`'s own reason, and why no
+/// snapshot was taken when one was skipped or failed. A `db` that cannot be opened, with no
+/// snapshot, comes back as it is, so the caller reports its own open error.
+pub(crate) fn graph_at_base(db: &Path, base: &str) -> Result<PathBuf, String> {
+    let reason = match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+        Ok(store) => match crate::review_scale::graph_age(&store, base).reason() {
+            None => return Ok(db.to_path_buf()),
+            Some(why) => Some(why),
+        },
+        Err(_) => None,
+    };
+    if let Some(snapshot) = base_snapshot_path(db, base).filter(|p| current_at(p, base)) {
+        return Ok(snapshot);
+    }
+    let Some(reason) = reason else {
+        return Ok(db.to_path_buf());
+    };
+    match SNAPSHOT_MISSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(db.to_path_buf(), base.to_string()))
+    {
+        Some(miss) => Err(format!(
+            "{reason}; its snapshot at the run base was not taken: {miss}"
+        )),
+        None => Err(reason),
+    }
 }
 
 static CHECKOUT_INDEXING: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -1278,7 +1508,8 @@ pub(crate) enum BaseIndex {
 /// Runs on the launch's worktree thread, off the actor, bounded by the worktree's index budget. `root` is
 /// the repo-graph root the actor resolved (the thread has no state-home binding). `Err` says why
 /// it did not happen, including a linked graph path; the run then scores as before (a stale graph
-/// fails closed).
+/// fails closed). The run's base is pinned, and a graph it moves off another live run's base is
+/// snapshotted there first (core#2093, [`snapshot_before_move`]).
 pub(crate) fn index_at_base(
     repo: &Path,
     key: &str,
@@ -1320,6 +1551,8 @@ fn index_at_base_with(
     let Some(db) = existing_code_graph_at(key, root) else {
         return Ok(BaseIndex::NoGraph);
     };
+    // core#2093: a later writer moving the graph off this run's base snapshots it there first.
+    pin_run_base(&db, run_id, base_commit);
     let current = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
         .map(|s| crate::review_scale::graph_age(&s, base_commit))
         .is_ok_and(|age| age == crate::review_scale::GraphAge::Current);
@@ -1333,6 +1566,7 @@ fn index_at_base_with(
     if !held.is_empty() {
         return Ok(BaseIndex::Held(held));
     }
+    snapshot_before_move(&db);
     if let Err(e) = run_indexer(bin, worktree, &db, &budget_for(worktree, bound)) {
         mark_not_a_base(&db, "a launch's base index did not finish");
         return Err(e);
@@ -1434,7 +1668,8 @@ pub enum CheckoutIndex {
 /// watcher, wicked-core#1230). wicked-core#1681: a checkout proved clean at the same HEAD before and
 /// after a successful index keeps estate's provenance for the run-base checkpoint; otherwise the
 /// graph is marked not-a-base ([`mark_not_a_base`]) so later checks fail closed. A repo with no graph
-/// yet is left to onboarding (`NoGraph`); linked graph paths return an error.
+/// yet is left to onboarding (`NoGraph`); linked graph paths return an error. A graph it moves off a
+/// live run's base is snapshotted there first (core#2093, `snapshot_before_move`).
 pub fn index_checkout(
     repo: &Path,
     key: &str,
@@ -1472,6 +1707,7 @@ fn index_checkout_with(
     if !held.is_empty() {
         return Ok(CheckoutIndex::Held(held));
     }
+    snapshot_before_move(&db);
     let before = clean_head(repo);
     indexing.started = true;
     run_indexer(bin, repo, &db, &budget_for(repo, bound))?;

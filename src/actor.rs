@@ -1194,10 +1194,16 @@ pub(crate) fn run(
     }
     if let Ok(sessions) = crate::domain::all_sessions(&store) {
         for session in &sessions {
-            lease_mapping_graph(&store, session);
+            claim_run_graph(&store, session);
         }
     }
     let boot_repos = crate::repo::list_repos(&store);
+    // core#2093: every live run's base is pinned above, so a snapshot no live run needs goes.
+    if let Ok(repos) = &boot_repos {
+        for repo in repos.iter().filter(|r| !r.code_graph_db.is_empty()) {
+            crate::code_graph::gc_base_snapshots(std::path::Path::new(&repo.code_graph_db));
+        }
+    }
     // One-time repo-graph migration (core#406, `code_graph.rs` ADR): a registered repo whose graph
     // sits under the pre-#406 estate home (`~/.wicked-estate/repo-graphs/<key>`) and nowhere under
     // this daemon's root is copied — page-consistent, through SQLite's backup API — and logged once
@@ -2451,7 +2457,7 @@ pub(crate) fn run(
                     true,
                 );
                 if let Ok(Some(session)) = crate::domain::get_session(&store, &run_id) {
-                    lease_mapping_graph(&store, &session);
+                    claim_run_graph(&store, &session);
                 }
                 let (team_workflow, team_registry) = match team {
                     Ok(Some((_, id, reg))) => (Ok(Some(id)), Some(reg)),
@@ -11944,27 +11950,33 @@ fn reap_terminal_worktree(store: &dyn GraphStore, session: &crate::domain::Agent
     });
 }
 
-/// Restore a mapping's lease from its durable preset and base, including a reused worktree.
-fn lease_mapping_graph(store: &dyn GraphRead, session: &AgentSession) {
+/// Restore a live run's claims on its repo graph from its durable state (at boot, and once its
+/// worktree is ready): its base pin when it has a base (core#2093, so a re-index that moves the
+/// graph off that base snapshots it first), and a mapping's lease from its preset and base,
+/// including a reused worktree.
+fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) {
     if matches!(
         session.status,
         SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
-    ) || session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
-        != Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
-    {
+    ) {
         return;
     }
-    if let Some(repo) = session
+    let Some(repo) = session
         .repo_ref
         .as_deref()
         .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
         .filter(|r| !r.code_graph_db.is_empty())
+    else {
+        return;
+    };
+    let db = std::path::Path::new(&repo.code_graph_db);
+    if let Some(base) = session.base_commit.as_deref() {
+        crate::code_graph::pin_run_base(db, &session.id, base);
+    }
+    if session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
+        == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
     {
-        crate::code_graph::lease_graph(
-            std::path::Path::new(&repo.code_graph_db),
-            &session.id,
-            session.base_commit.as_deref(),
-        );
+        crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
     }
 }
 
