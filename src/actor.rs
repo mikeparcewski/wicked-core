@@ -1192,14 +1192,26 @@ pub(crate) fn run(
         }
         Err(e) => eprintln!("wicked-core: could not pin repo graph keys (core#1419): {e:#}"),
     }
-    if let Ok(sessions) = crate::domain::all_sessions(&store) {
-        for session in &sessions {
-            claim_run_graph(&store, session);
+    // core#2093: true once every live run's base is pinned; the snapshot sweep below needs that.
+    let mut pins_restored = false;
+    match crate::domain::all_sessions(&store) {
+        Ok(sessions) => {
+            pins_restored = true;
+            for session in &sessions {
+                if let Err(e) = claim_run_graph(&store, session) {
+                    pins_restored = false;
+                    eprintln!("wicked-core: boot could not restore a run's graph claims: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("wicked-core: boot could not read the runs to restore graph claims: {e:#}")
         }
     }
     let boot_repos = crate::repo::list_repos(&store);
-    // core#2093: every live run's base is pinned above, so a snapshot no live run needs goes.
-    if let Ok(repos) = &boot_repos {
+    // core#2093: a snapshot no live run needs goes. Skipped when a live run's base could not be
+    // pinned: a sweep then could remove the snapshot that run reads.
+    if let (true, Ok(repos)) = (pins_restored, &boot_repos) {
         for repo in repos.iter().filter(|r| !r.code_graph_db.is_empty()) {
             crate::code_graph::gc_base_snapshots(std::path::Path::new(&repo.code_graph_db));
         }
@@ -2456,8 +2468,14 @@ pub(crate) fn run(
                     base_commit.as_deref(),
                     true,
                 );
-                if let Ok(Some(session)) = crate::domain::get_session(&store, &run_id) {
-                    claim_run_graph(&store, &session);
+                match crate::domain::get_session(&store, &run_id) {
+                    Ok(Some(session)) => {
+                        if let Err(e) = claim_run_graph(&store, &session) {
+                            tracing::warn!(run_id = %run_id, "graph claims not restored: {e}");
+                        }
+                    }
+                    Ok(None) => crate::code_graph::release_graph_lease(&run_id),
+                    Err(_) => {}
                 }
                 let (team_workflow, team_registry) = match team {
                     Ok(Some((_, id, reg))) => (Ok(Some(id)), Some(reg)),
@@ -6936,6 +6954,10 @@ pub(crate) fn resume_run_inner(
         let mut s = session;
         s.status = SessionStatus::Executing;
         put_node(store, s.to_node())?;
+        // core#2093: its failure gave up its base pin; back to live, it pins it again.
+        if let Err(e) = claim_run_graph(&*store, &s) {
+            tracing::warn!(run_id = %s.id, "graph claims not restored on resume: {e}");
+        }
         // No UnitExecuting here: `dispatch_unit` (reached via `advance_or_pause` below) is the
         // single emit point, and a second emission would duplicate the event (Copilot).
         s
@@ -11950,24 +11972,28 @@ fn reap_terminal_worktree(store: &dyn GraphStore, session: &crate::domain::Agent
     });
 }
 
-/// Restore a live run's claims on its repo graph from its durable state (at boot, and once its
-/// worktree is ready): its base pin when it has a base (core#2093, so a re-index that moves the
-/// graph off that base snapshots it first), and a mapping's lease from its preset and base,
-/// including a reused worktree.
-fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) {
+/// Restore a run's claims on its repo graph from its durable state (at boot, once its worktree is
+/// ready, and when a resume brings a failed run back): its base pin when it has a base (core#2093,
+/// so a re-index that moves the graph off that base snapshots it first), and a mapping's lease from
+/// its preset and base, including a reused worktree. A run already ended gives both up (a cancel
+/// can land while its launch still waits for the index lock). `Err` when its repo could not be
+/// read, so the caller knows the pins are incomplete.
+fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) -> Result<(), String> {
     if matches!(
         session.status,
         SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
     ) {
-        return;
+        crate::code_graph::release_graph_lease(&session.id);
+        return Ok(());
     }
-    let Some(repo) = session
-        .repo_ref
-        .as_deref()
-        .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
+    let Some(repo_id) = session.repo_ref.as_deref() else {
+        return Ok(());
+    };
+    let Some(repo) = crate::repo::get_repo(store, repo_id)
+        .map_err(|e| format!("repo `{repo_id}` of run {}: {e:#}", session.id))?
         .filter(|r| !r.code_graph_db.is_empty())
     else {
-        return;
+        return Ok(());
     };
     let db = std::path::Path::new(&repo.code_graph_db);
     if let Some(base) = session.base_commit.as_deref() {
@@ -11978,6 +12004,7 @@ fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) {
     {
         crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
     }
+    Ok(())
 }
 
 /// The run's registered repository, when it has one that still resolves.
@@ -50520,7 +50547,7 @@ mod base_snapshot_boot_tests {
             base_commit: Some("a".repeat(40)),
             ..super::sessions_detail_fold_tests::session(&id)
         };
-        claim_run_graph(&store, &ended);
+        assert_eq!(claim_run_graph(&store, &ended), Ok(()));
         assert!(
             crate::code_graph::base_pin_holders(&db).is_empty(),
             "an ended run kept its base pin"

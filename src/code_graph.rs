@@ -1217,15 +1217,15 @@ type SnapshotMisses = HashMap<(PathBuf, String), String>;
 static SNAPSHOT_MISSES: LazyLock<Mutex<SnapshotMisses>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// What bounds one snapshot's copy: a cap on its size, and the free space it must leave on the
-/// graph's volume.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SnapshotDisk {
-    pub(crate) max_bytes: u64,
+/// What bounds one snapshot's copy: a cap on its size, the free space it must leave on the graph's
+/// volume, and the copy's own budget.
+struct SnapshotDisk {
+    max_bytes: u64,
     /// Bytes free on the volume now; `None` when it cannot be read (the copy runs, and a full disk
     /// fails it).
-    pub(crate) free: Option<u64>,
-    pub(crate) min_free: u64,
+    free: Option<u64>,
+    min_free: u64,
+    budget: StepBudget,
 }
 
 /// A test's stand-in for the disk a snapshot sees: the cap, the free-space minimum, a reading of
@@ -1247,19 +1247,23 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The cap ([`SNAPSHOT_MAX_BYTES`]), and the floor's own admission minimum as the free space a
-/// copy must leave (`WICKED_FLOOR_MIN_FREE_GB`, default 15 GiB): a snapshot never takes the host
-/// below the line where every floor refuses to start.
+/// The cap ([`SNAPSHOT_MAX_BYTES`]); the floor's own admission minimum as the free space a copy
+/// must leave (`WICKED_FLOOR_MIN_FREE_GB`, default 15 GiB), so a snapshot never takes the host below
+/// the line where every floor refuses to start; and the boot migration's copy budget (a 60 s wall
+/// clock), so a copy never holds [`BASE_INDEX_LOCK`] past it. Read after the sweep, so an ended
+/// run's copy is already gone.
 fn snapshot_disk(dir: &Path) -> SnapshotDisk {
     #[cfg(all(test, unix))]
     {
         if let Some(t) = SNAPSHOT_DISK_FOR_TEST.with(std::cell::Cell::get) {
-            // The copy has no step budget here (red stub, core#2093 R-A).
-            let _ = t.max_steps;
             return SnapshotDisk {
                 max_bytes: t.max_bytes,
                 free: (t.free)(dir),
                 min_free: t.min_free,
+                budget: StepBudget {
+                    max_steps: t.max_steps,
+                    ..StepBudget::BOOT
+                },
             };
         }
     }
@@ -1271,6 +1275,7 @@ fn snapshot_disk(dir: &Path) -> SnapshotDisk {
             crate::repo_checks::volume_space(dir).map(|s| s.free)
         },
         min_free: crate::repo_checks::floor_min_free_gib().saturating_mul(1 << 30),
+        budget: StepBudget::BOOT,
     }
 }
 
@@ -1298,10 +1303,10 @@ fn current_at(db: &Path, base: &str) -> bool {
 }
 
 /// Copy `db` to its snapshot at `commit` ([`base_snapshot_path`]) within the disk bound
-/// ([`snapshot_disk`]): `VACUUM INTO` a temp sibling (`.tmp-<pid>`), settled into DELETE journal
-/// mode so a seat can read it, then renamed to the final name, so a reader only ever opens a
-/// finished copy. `Err` says why there is none: skipped for disk, or the copy failed (the temp
-/// is removed).
+/// ([`snapshot_disk`]), through [`copy_sqlite_db`]: SQLite's online backup into a temp sibling under
+/// a step and wall-clock budget, installed at the final name only once complete (a reader only ever
+/// opens a finished copy), then settled into DELETE journal mode so a seat can read it. A stale copy
+/// at that name is removed first. `Err` says why there is none: skipped for disk, or the copy failed.
 pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, String> {
     const GIB: f64 = (1u64 << 30) as f64;
     let to = base_snapshot_path(db, commit)
@@ -1311,90 +1316,86 @@ pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, Stri
     wal.push("-wal");
     let size = len(db) + len(Path::new(&wal));
     let disk = snapshot_disk(db.parent().unwrap_or(db));
+    let mib = |b: u64| b.div_ceil(1 << 20);
     if size > disk.max_bytes {
         return Err(format!(
             "skipped for disk: the graph is {} MiB, over the {} MiB cap on one snapshot",
-            size >> 20,
+            mib(size),
             disk.max_bytes >> 20
         ));
     }
     if let Some(free) = disk.free {
-        let left = free.saturating_sub(size);
-        if left < disk.min_free {
+        if free < size.saturating_add(disk.min_free) {
             return Err(format!(
-                "skipped for disk: copying {} MiB would leave {:.1} GiB free, under the {:.1} GiB \
-                 the floor needs to start (WICKED_FLOOR_MIN_FREE_GB)",
-                size >> 20,
-                left as f64 / GIB,
+                "skipped for disk: copying {} MiB with {:.1} GiB free would leave less than the \
+                 {:.1} GiB the floor needs to start (WICKED_FLOOR_MIN_FREE_GB)",
+                mib(size),
+                free as f64 / GIB,
                 disk.min_free as f64 / GIB
             ));
         }
     }
-    let mut tmp = to.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let copied = (|| -> Result<(), String> {
-        use rusqlite::{Connection, OpenFlags};
-        let into = tmp.to_str().ok_or("the snapshot path is not UTF-8")?;
-        let src = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| format!("open {}: {e}", db.display()))?;
-        src.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| format!("busy timeout: {e}"))?;
-        src.execute("VACUUM INTO ?1", [into])
-            .map_err(|e| format!("copy: {e}"))?;
-        drop(src);
-        settle_graph_journal(&tmp).map_err(|e| format!("journal mode: {e}"))?;
-        std::fs::rename(&tmp, &to).map_err(|e| format!("install {}: {e}", to.display()))
-    })();
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("the copy failed: {e}"));
+    match std::fs::remove_file(&to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "the stale copy {} could not be removed: {e}",
+                to.display()
+            ))
+        }
+        _ => {}
+    }
+    copy_sqlite_db(db, &to, &disk.budget).map_err(|e| format!("the copy failed: {e}"))?;
+    if let Err(e) = settle_graph_journal(&to) {
+        let _ = std::fs::remove_file(&to);
+        return Err(format!("the copy failed: journal mode: {e}"));
     }
     Ok(to)
 }
 
-/// Under [`BASE_INDEX_LOCK`], right before a writer moves `db` (core#2093): when the graph is at a
-/// commit a live run is based at, keep a copy there for that run (once per commit; a skip or a
-/// failed copy is remembered for the run's reads), then sweep the snapshots no live run needs.
-fn snapshot_before_move(db: &Path) {
+/// Under [`BASE_INDEX_LOCK`], right before a writer moves `db` (core#2093): first sweep the
+/// snapshots no live run needs (their space counts toward the next copy), then, when the graph is
+/// at a commit a live run is based at, keep a copy there for that run (once per commit; a skip or
+/// a failed copy is remembered for the run's reads). `staying_at` is the commit the writer is
+/// proved to leave the graph at (a clean checkout at the graph's own commit): no copy then.
+fn snapshot_before_move(db: &Path, staying_at: Option<&str>) {
+    sweep_base_snapshots(db);
     let pinned = pinned_bases(db);
     let at = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
         .ok()
         .and_then(|s| s.repo_info().ok().flatten())
-        .filter(|info| !info.dirty)
         .and_then(|info| info.commit)
-        .filter(|commit| pinned.contains(commit));
-    if let Some(commit) = at {
-        if !base_snapshot_path(db, &commit).is_some_and(|p| current_at(&p, &commit)) {
-            let taken = snapshot_graph_at(db, &commit);
-            let mut misses = SNAPSHOT_MISSES.lock().unwrap_or_else(|e| e.into_inner());
-            match taken {
-                Ok(_) => {
-                    misses.remove(&(db.to_path_buf(), commit));
-                }
-                Err(why) => {
-                    tracing::warn!(
-                        db = %db.display(), %commit,
-                        "no snapshot of the repo graph at a live run's base: {why}"
-                    );
-                    misses.insert((db.to_path_buf(), commit), why);
-                }
-            }
+        .filter(|commit| pinned.contains(commit) && staying_at != Some(commit.as_str()))
+        .filter(|commit| current_at(db, commit));
+    let Some(commit) = at else {
+        return;
+    };
+    if base_snapshot_path(db, &commit).is_some_and(|p| current_at(&p, &commit)) {
+        return;
+    }
+    let taken = snapshot_graph_at(db, &commit);
+    let mut misses = SNAPSHOT_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    match taken {
+        Ok(_) => {
+            misses.remove(&(db.to_path_buf(), commit));
+        }
+        Err(why) => {
+            tracing::warn!(
+                db = %db.display(), %commit,
+                "no snapshot of the repo graph at a live run's base: {why}"
+            );
+            misses.insert((db.to_path_buf(), commit), why);
         }
     }
-    sweep_base_snapshots(db, &pinned);
 }
 
-/// Remove every `<db>.at-*` that is not the snapshot of a `pinned` base: a run's that ended, a copy
-/// a dead daemon left half-written (`.tmp-<pid>`), any sidecar. Its remembered misses go too.
-fn sweep_base_snapshots(db: &Path, pinned: &HashSet<String>) {
+/// Remove every `<db>.at-*` that is not the snapshot of a base pinned now: a run's that ended, any
+/// sidecar or stray name. Its remembered misses go too. A removal that fails (a reader holding the
+/// file on Windows) is logged; the next sweep tries again.
+fn sweep_base_snapshots(db: &Path) {
     let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
         return;
     };
+    let pinned = pinned_bases(db);
     let prefix = format!("{name}{SNAPSHOT_INFIX}");
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1402,11 +1403,18 @@ fn sweep_base_snapshots(db: &Path, pinned: &HashSet<String>) {
             let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else {
                 continue;
             };
-            if !rest
+            if rest
                 .strip_suffix(".db")
                 .is_some_and(|commit| pinned.contains(commit))
             {
-                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                    path = %entry.path().display(),
+                    "a graph snapshot no live run needs could not be removed: {e}"
+                ),
+                _ => {}
             }
         }
     }
@@ -1421,7 +1429,7 @@ fn sweep_base_snapshots(db: &Path, pinned: &HashSet<String>) {
 /// goes.
 pub(crate) fn gc_base_snapshots(db: &Path) {
     let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    sweep_base_snapshots(db, &pinned_bases(db));
+    sweep_base_snapshots(db);
 }
 
 /// The graph a run based at `base` reads (core#2093): `db` when it is at `base`, else its snapshot
@@ -1594,7 +1602,7 @@ fn index_at_base_with(
     if !held.is_empty() {
         return Ok(BaseIndex::Held(held));
     }
-    snapshot_before_move(&db);
+    snapshot_before_move(&db, None);
     if let Err(e) = run_indexer(bin, worktree, &db, &budget_for(worktree, bound)) {
         mark_not_a_base(&db, "a launch's base index did not finish");
         return Err(e);
@@ -1735,8 +1743,9 @@ fn index_checkout_with(
     if !held.is_empty() {
         return Ok(CheckoutIndex::Held(held));
     }
-    snapshot_before_move(&db);
     let before = clean_head(repo);
+    // A clean checkout at the graph's own commit leaves it there (proved again below): no copy.
+    snapshot_before_move(&db, before.as_deref());
     indexing.started = true;
     run_indexer(bin, repo, &db, &budget_for(repo, bound))?;
     let after = clean_head(repo);
