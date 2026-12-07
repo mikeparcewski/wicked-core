@@ -1556,6 +1556,198 @@ fn q2_check(input: &StepInput, judge: &Q2Judge) -> crate::rule_check::RuleCheckR
     .expect("a report")
 }
 
+/// Uses the real pack, creator-record writer and rule-check entry point. Only model launches
+/// are replaced; provider facts go through the same receipt writer as a seat launch.
+struct MixedRuleJudges2105 {
+    calls: Mutex<Vec<(String, String)>>,
+    sharing: Vec<String>,
+    provider: String,
+    malformed_record_once: std::sync::atomic::AtomicBool,
+    answers: Q2Judge,
+}
+
+impl StepRunner for MixedRuleJudges2105 {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let key = input.unit.assigned_cli.clone().expect("assigned judge");
+        let prompt = &input.unit.description;
+        self.calls
+            .lock()
+            .unwrap()
+            .push((key.clone(), prompt.clone()));
+        let provider = if self.sharing.contains(&key) {
+            self.provider.clone()
+        } else {
+            format!("independent-{key}:443")
+        };
+        crate::observed_provider::record_receipt(&key, Some(vec![provider]));
+        let mut result = self.answers.run_unit(input);
+        if prompt.contains("THE STEP RECORDS follow.")
+            && self
+                .malformed_record_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Deliberately exercise the ordinary asked-alone retry, with no provider refusal.
+            result.output = "No framed rule answer this time.".into();
+        }
+        result
+    }
+}
+
+fn mixed_rule_check_2105(
+    tag: &str,
+    known_sharing: bool,
+    malformed_record_once: bool,
+    exclude_independent: bool,
+) -> (
+    crate::rule_check::RuleCheckReport,
+    MixedRuleJudges2105,
+    Vec<String>,
+) {
+    let (repo, base, db) = q2_fixture(tag);
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    // Unique keys prevent process-wide LAST_SEEN receipts leaking between concurrent tests.
+    // Binary identities remain the actual roles, so the real creator/exclusion filter runs.
+    let pool: Vec<_> = ["claude", "codex", "copilot", "pi", "opencode"]
+        .into_iter()
+        .map(|role| {
+            let mut cli = seat(role);
+            cli.key = format!("{role}#{instance}");
+            cli
+        })
+        .collect();
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let provider = format!("creator-{instance}:443");
+    let mut input = q2_input(&repo, &base, &db, None);
+    input.unit.assigned_cli = Some(keys[1].clone());
+    if exclude_independent {
+        input.unit.exclude_seats = vec![keys[1].clone(), keys[2].clone()];
+    }
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers = vec![provider.clone()];
+        put_creator_record(&mut store, &creator, Q2_RECORD);
+    }
+    crate::observed_provider::take_receipts();
+    for key in &keys[1..3] {
+        crate::observed_provider::record_receipt(key, Some(vec![format!("independent-{key}:443")]));
+    }
+    if known_sharing {
+        for key in &keys[3..] {
+            crate::observed_provider::record_receipt(key, Some(vec![provider.clone()]));
+        }
+    }
+    // The workers must consult historical observations, not these thread-local receipts.
+    crate::observed_provider::take_receipts();
+    let runner = MixedRuleJudges2105 {
+        calls: Mutex::new(Vec::new()),
+        sharing: keys[3..].to_vec(),
+        provider,
+        malformed_record_once: std::sync::atomic::AtomicBool::new(malformed_record_once),
+        answers: Q2Judge {
+            small: false,
+            asked: Mutex::new(Vec::new()),
+        },
+    };
+    let report = run_rule_check(
+        &input,
+        &[keys[0].clone()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        None,
+        &runner,
+        &|_| {},
+    )
+    .expect("the real stored rules yield a report");
+    (report, runner, keys)
+}
+
+#[test]
+fn mixed_roster_record_rotation_uses_an_independent_judge_2105() {
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-known", true, false, false);
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls
+        .iter()
+        .any(|(_, prompt)| prompt.contains("THE STEP RECORDS follow.")));
+    assert!(
+        calls.iter().all(|(key, _)| keys[1..3].contains(key)),
+        "known sharing seats must not launch while an independent seat is live: {calls:?}"
+    );
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{record:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+}
+
+#[test]
+fn asked_alone_rotation_prefers_the_other_independent_judge_2105() {
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-reask", true, true, false);
+    let calls = runner.calls.lock().unwrap();
+    let record_calls: Vec<_> = calls
+        .iter()
+        .filter(|(_, prompt)| prompt.contains("THE STEP RECORDS follow."))
+        .collect();
+    assert_eq!(
+        record_calls.len(),
+        2,
+        "one ordinary re-ask: {record_calls:?}"
+    );
+    assert!(record_calls.iter().all(|(key, _)| keys[1..3].contains(key)));
+    assert_ne!(
+        record_calls[0].0, record_calls[1].0,
+        "retry another eligible seat"
+    );
+    assert_eq!(
+        row(&report, "POL-2101").status,
+        crate::rule_check::RuleStatus::Kept
+    );
+}
+
+#[test]
+fn newly_observed_shared_providers_do_not_exhaust_the_independent_roster_2105() {
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-learned", false, false, false);
+    let calls = runner.calls.lock().unwrap();
+    for key in &keys[3..] {
+        assert!(
+            calls.iter().any(|(asked, _)| asked == key),
+            "learned by actual launch"
+        );
+    }
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "a live independent judge remains after both provider refusals: {record:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(
+        calls.len() <= 5,
+        "provider fallback must be bounded: {calls:?}"
+    );
+}
+
+#[test]
+fn excluded_independent_seats_are_never_added_back_to_the_roster_2105() {
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-excluded", true, false, true);
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().all(|(key, _)| keys[3..].contains(key)));
+    assert!(calls.len() <= 6, "exhaustion is bounded: {calls:?}");
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Unchecked,
+        "{record:?}"
+    );
+    assert!(record.reason.contains("provider"), "{record:?}");
+    assert!(report.hold().is_some());
+}
+
 fn row<'a>(
     r: &'a crate::rule_check::RuleCheckReport,
     id: &str,
