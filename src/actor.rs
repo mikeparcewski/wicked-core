@@ -1988,6 +1988,10 @@ pub(crate) fn run(
                         }
                         EntityMode::Isolated => None,
                     };
+                    // A relaunch of the same id on the same repo keeps what its worktree records:
+                    // a reused worktree reports no fresh base (core#2100: nor a revision).
+                    let prior = crate::domain::get_session(&store, &run_id)?
+                        .filter(|s| s.repo_ref == repo_ref);
                     let stub = AgentSession {
                         intent_amendments: Vec::new(),
                         id: run_id.clone(),
@@ -2012,9 +2016,7 @@ pub(crate) fn run(
                         archive_note: None,
                         verified_tree: None,
                         run_branch: None,
-                        base_commit: crate::domain::get_session(&store, &run_id)?
-                            .filter(|s| s.repo_ref == repo_ref)
-                            .and_then(|s| s.base_commit),
+                        base_commit: prior.as_ref().and_then(|s| s.base_commit.clone()),
                         finished_at: None,
                         // The launch bench (`distribute::launch_benched`): seats that cannot keep a
                         // per-call check on the host floor (C5), and codex on a worktree-bound run
@@ -2064,6 +2066,7 @@ pub(crate) fn run(
                             })?,
                         ),
                         run_context: None,
+                        revision_of: prior.and_then(|s| s.revision_of),
                     };
                     // ONE batch: the launch record and (when filed) its membership commit together
                     // — a crash between "run exists" and "run is in the project" cannot happen.
@@ -2405,6 +2408,18 @@ pub(crate) fn run(
                         s.run_branch = Some(crate::repo::worktree_branch(&run_id));
                         if base_commit.is_some() {
                             s.base_commit = base_commit.clone();
+                        }
+                        // (core#2100) A revision run stays one at deliver, merge or no merge. A
+                        // fresh mint records what this launch asked for; a reused worktree keeps
+                        // the revision it was minted for unless the launch names one.
+                        let revision = spec
+                            .base_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .map(str::to_string);
+                        if base_commit.is_some() || revision.is_some() {
+                            s.revision_of = revision;
                         }
                     }
                     if let Err(e) = put_node(&mut store, s.to_node()) {
@@ -24992,6 +25007,7 @@ pub(crate) mod sessions_detail_fold_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -25328,6 +25344,7 @@ mod gate_pause_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
     fn unit(ord: u32, gate: GateSpec, status: UnitStatus) -> WorkUnit {
@@ -25655,6 +25672,7 @@ mod terminal_gate_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         // One APPROVED terminal unit whose OWN gate is `terminal_gate`.
@@ -25997,6 +26015,7 @@ retry the deliver phase";
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(
@@ -26794,6 +26813,7 @@ mod substance_gate_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -28840,6 +28860,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -28925,6 +28946,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -30390,6 +30412,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -30540,6 +30563,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -31250,6 +31274,7 @@ mod request_changes_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         s.assurance.floor_overrides = overrides
             .into_iter()
@@ -38364,6 +38389,7 @@ mod code_evidence_floor_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:build"), run_id, 1, "build the feature");
@@ -39005,6 +39031,7 @@ mod deliverable_floor_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -39716,6 +39743,7 @@ mod seat_failover_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
     }
@@ -42550,6 +42578,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("d:u1", "d", 1, "clarify the problem");
@@ -42666,6 +42695,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending("d:u1", "d", 1, "the verdict phase");
@@ -42773,6 +42803,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let u1 = WorkUnit::pending("rl:u1", "rl", 1, "build the feature");
@@ -43137,6 +43168,7 @@ mod terminal_worktree_reap_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         (root, wt)
@@ -44123,6 +44155,7 @@ mod terminal_worktree_reap_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         let term_session = AgentSession {
             id: "s-term".into(),
@@ -44325,6 +44358,7 @@ mod worker_code_graph_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -44804,6 +44838,7 @@ mod project_graph_binding_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -45564,6 +45599,7 @@ mod phase_boundary_governance_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         // One unit at ord=1 (phase "unit-1").
@@ -46038,6 +46074,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "work");
@@ -46827,6 +46864,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
@@ -46896,6 +46934,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         let archived = AgentSession {
             id: "s-archived".into(),
@@ -46983,6 +47022,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
         assert!(crate::domain::bench_seat(
@@ -48200,6 +48240,7 @@ mod dead_seat_park_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -48352,6 +48393,7 @@ mod plan_gate_confirm_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("r:understand", "r", 1, "understand the problem");
@@ -48888,6 +48930,7 @@ mod catalog_alias_governance_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("r:{phase_id}"), "r", 1, "a unit");
@@ -49017,6 +49060,7 @@ mod consent_plan_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut plan = WorkUnit::pending(format!("{run_id}:install-plan"), run_id, 1, "plan");
@@ -49310,6 +49354,7 @@ mod work_author_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -49723,6 +49768,7 @@ mod council_ballot_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 

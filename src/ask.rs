@@ -550,6 +550,7 @@ mod tests {
                 intent_amendments: vec![],
                 power: None,
                 run_context: None,
+                revision_of: None,
             };
             // Seed before the actor starts; never open a second writer beside it.
             {

@@ -50,6 +50,7 @@ fn session(clis: &[&str], reduced: bool) -> AgentSession {
         assurance: RunAssurance::new(Some(&declared), reduced),
         power: None,
         run_context: None,
+        revision_of: None,
     }
 }
 
