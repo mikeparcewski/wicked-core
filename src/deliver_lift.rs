@@ -1919,16 +1919,16 @@ fn occurrences(lines: &[&[u8]], window: &[&[u8]], spans: &[(usize, usize)]) -> u
 /// One kept conflict: its lines in a row, as [`revision_conflicts`] reads them.
 type Window<'a> = Vec<&'a [u8]>;
 
-/// (core#2107) Each conflict the revision merge wrote into one file (`blob`, its lines), as a run
-/// that deleted only the two labelled lines leaves it: this PR's side, the separator, the default
-/// branch's side, in a row. A `diff3`/`zdiff3` merge also has a `|` line and the ancestor's text
-/// before the separator; that conflict gives both forms, with and without the ancestor block.
-/// The opening line is `<` labelled `pr_head` (bare, or `pr_head:<path>` when a side renamed the
-/// file); its width is the conflict's: the separator is exactly that many `=` and the closing line
-/// exactly that many `>` labelled `merged_tip`. A conflict where either side has no text but
-/// blanks is left out: what it leaves (one side and a line of `=`) is any heading's bytes too.
-/// Also returns where every such conflict is in `lines` (its labelled lines, inclusive), so what
-/// the file holds outside them can be counted on its own.
+/// (core#2107) Each conflict the revision merge wrote into one file (its `lines`), as a run that
+/// deleted only its labelled lines leaves it: everything between the opening `<` line labelled
+/// `pr_head` (bare, or `pr_head:<path>` when a side renamed the file) and the closing `>` line
+/// labelled `merged_tip`, both of the conflict's width. A `diff3`/`zdiff3` conflict also gives
+/// the forms without its `|` line, and without its whole ancestor block. The separator is not
+/// parsed out first, since either side's own text may hold a line of the same `=`: a form counts
+/// when some line of exactly that many `=` in it has text (not only blanks) on both sides of it.
+/// A conflict with an empty side leaves one side and a line of `=`, which is any heading's bytes
+/// too, so it is left out. Also returns where every such conflict is in `lines` (its labelled
+/// lines, inclusive), so what the file holds outside them can be counted on its own.
 fn revision_conflicts<'a>(
     lines: &[&'a [u8]],
     pr_head: &str,
@@ -1944,83 +1944,64 @@ fn revision_conflicts<'a>(
             && (rest.len() == label.len() || rest[label.len()] == b':'))
             .then_some(w)
     };
-    #[derive(PartialEq)]
-    enum At {
-        Ours,
-        Ancestor,
-        Theirs,
-    }
-    struct Hunk<'a> {
-        start: usize,
-        w: usize,
-        at: At,
-        ours: Vec<&'a [u8]>,
-        ancestor: Vec<&'a [u8]>,
-        sep: &'a [u8],
-        theirs: Vec<&'a [u8]>,
-    }
+    let sep = |line: &[u8], w: usize| line.len() == w && line.iter().all(|b| *b == b'=');
+    let bar = |line: &[u8], w: usize| {
+        line.len() >= w
+            && line[..w].iter().all(|b| *b == b'|')
+            && line.get(w).is_none_or(|b| *b == b' ')
+    };
     let text = |side: &[&[u8]]| {
         side.iter()
             .any(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
     };
     let (mut windows, mut spans) = (Vec::new(), Vec::new());
-    let mut cur: Option<Hunk> = None;
+    // (start, width, body) of the conflict being read.
+    let mut cur: Option<(usize, usize, Vec<&'a [u8]>)> = None;
     for (i, &line) in lines.iter().enumerate() {
         if let Some(w) = labelled(line, b'<', &open) {
-            // A second opening line before the separator: the first was not one of the merge's.
-            if cur.as_ref().is_none_or(|h| h.at == At::Ours) {
-                cur = Some(Hunk {
-                    start: i,
-                    w,
-                    at: At::Ours,
-                    ours: Vec::new(),
-                    ancestor: Vec::new(),
-                    sep: &[],
-                    theirs: Vec::new(),
-                });
+            // A second opening line before any separator: the first was not one of the merge's.
+            if cur
+                .as_ref()
+                .is_none_or(|(_, cw, body)| !body.iter().any(|l| sep(l, *cw)))
+            {
+                cur = Some((i, w, Vec::new()));
                 continue;
             }
         }
-        let Some(h) = cur.as_mut() else {
+        let Some((start, w, body)) = cur.as_mut() else {
             continue;
         };
-        let all = |c: u8| line.len() >= h.w && line[..h.w].iter().all(|b| *b == c);
-        match h.at {
-            At::Ours | At::Ancestor if line.len() == h.w && all(b'=') => {
-                h.sep = line;
-                h.at = At::Theirs;
+        if labelled(line, b'>', &close) != Some(*w) {
+            body.push(line);
+            continue;
+        }
+        let (start, w, body) = (*start, *w, std::mem::take(body));
+        cur = None;
+        spans.push((start, i));
+        let mut forms: Vec<Window<'a>> = vec![body.clone()];
+        for a in (0..body.len()).filter(|a| bar(body[*a], w)) {
+            let mut no_bar = body.clone();
+            no_bar.remove(a);
+            forms.push(no_bar);
+            for s in (a + 1..body.len()).filter(|s| sep(body[*s], w)) {
+                let mut no_ancestor = body[..a].to_vec();
+                no_ancestor.extend_from_slice(&body[s..]);
+                forms.push(no_ancestor);
             }
-            At::Ours if all(b'|') && line.get(h.w).is_none_or(|b| *b == b' ') => {
-                h.ancestor.push(line);
-                h.at = At::Ancestor;
+        }
+        for form in forms {
+            let two_sided = (0..form.len())
+                .any(|s| sep(form[s], w) && text(&form[..s]) && text(&form[s + 1..]));
+            if two_sided && !windows.contains(&form) {
+                windows.push(form);
             }
-            At::Ours => h.ours.push(line),
-            At::Ancestor => h.ancestor.push(line),
-            At::Theirs if labelled(line, b'>', &close) == Some(h.w) => {
-                spans.push((h.start, i));
-                if text(&h.ours) && text(&h.theirs) {
-                    let joined = |ancestor: &[&'a [u8]]| -> Vec<&'a [u8]> {
-                        let mut w = h.ours.clone();
-                        w.extend_from_slice(ancestor);
-                        w.push(h.sep);
-                        w.extend_from_slice(&h.theirs);
-                        w
-                    };
-                    windows.push(joined(&[]));
-                    if !h.ancestor.is_empty() {
-                        windows.push(joined(&h.ancestor));
-                    }
-                }
-                cur = None;
-            }
-            At::Theirs => h.theirs.push(line),
         }
     }
     (windows, spans)
 }
 
 /// (core#2107) The files in `tree` that still carry one of the revision merge's (`merge`)
-/// conflicts with its separator, as [`kept_conflict_windows`] reads them off the merge's own
+/// conflicts with its separator, as [`revision_conflicts`] reads them off the merge's own
 /// conflicted files (so the width is the one the merge wrote, whatever `conflict-marker-size` says
 /// now). Every file the run added or changed since the merge is searched, under any name, so a
 /// conflict moved, copied or renamed past git's rename detection is found too; a file the run left
@@ -2028,7 +2009,10 @@ fn revision_conflicts<'a>(
 /// A file is named when such a conflict occurs in it more often than it did in the merge (in the
 /// conflicted file or at the same path), so a heading that already read the same is not one.
 /// Known limits: a run that also edits either side's text, or moves the separator away from the
-/// two sides, is not caught. Objects are read by id: a name that is not UTF-8 is never passed to
+/// two sides, is not caught; nor one that keeps the conflict and deletes a copy of the same lines
+/// that was already in the file (the count stays). A file the run writes that happens to hold
+/// both sides' exact lines around that `=` line is named, though it is new (it reads as a copy of
+/// the conflict). Objects are read by id: a name that is not UTF-8 is never passed to
 /// git, and a path the run turned into a submodule ships no blob. `Err` when git fails outright,
 /// or when a conflicted file cannot be read from the merge.
 fn files_with_kept_separators(
@@ -7119,6 +7103,69 @@ mod tests {
         }
     }
 
+    /// core#2107 (R-A round 2 on #2115): the forms [`revision_conflicts`] reads off one merged
+    /// file, its labels as `git merge-tree` writes them when a side renamed the file
+    /// (`<id>:<path>`). A side whose own text holds a line of the separator's `=` (an RST
+    /// overline) still gives the conflict; a narrower `=` line is not a separator, nor is a
+    /// narrower `>` line labelled main a closing line; a diff3 conflict gives its three forms; a
+    /// conflict with an empty or blank side gives none.
+    #[test]
+    fn revision_conflicts_reads_each_form_of_a_conflict_2107() {
+        let (pr, tip) = ("1".repeat(40), "2".repeat(40));
+        let text = [
+            format!("<<<<<<< {pr}:a.rst"),
+            "=======".into(),
+            "Heading".into(),
+            "=======".into(),
+            "=======".into(),
+            "Other".into(),
+            format!(">>>>>>> {tip}:a.rst"),
+            "between".into(),
+            format!("<<<<<<<<< {pr}"),
+            "Title".into(),
+            "=======".into(),
+            format!("> {tip}"),
+            "=========".into(),
+            format!(">>>>>>>>> {tip}"),
+            format!("<<<<<<< {pr}"),
+            "ours".into(),
+            "||||||| 3333333:a.rst".into(),
+            "base".into(),
+            "=======".into(),
+            "theirs".into(),
+            format!(">>>>>>> {tip}"),
+            format!("<<<<<<< {pr}"),
+            "Summary".into(),
+            "=======".into(),
+            format!(">>>>>>> {tip}"),
+            format!("<<<<<<< {pr}"),
+            "x".into(),
+            "=======".into(),
+            "".into(),
+            format!(">>>>>>> {tip}"),
+        ]
+        .join("\n");
+        let lines = lines_of(text.as_bytes());
+        let (windows, spans) = revision_conflicts(&lines, &pr, &tip);
+        let got: Vec<Vec<String>> = windows
+            .iter()
+            .map(|w| {
+                w.iter()
+                    .map(|l| String::from_utf8_lossy(l).into_owned())
+                    .collect()
+            })
+            .collect();
+        let want: Vec<Vec<&str>> = vec![
+            vec!["=======", "Heading", "=======", "=======", "Other"],
+            vec!["ours", "||||||| 3333333:a.rst", "base", "=======", "theirs"],
+            vec!["ours", "base", "=======", "theirs"],
+            vec!["ours", "=======", "theirs"],
+        ];
+        assert_eq!(got, want);
+        // The width-9 conflict (no 9-wide separator between text) is still a conflict's span.
+        assert_eq!(spans, [(0, 6), (8, 13), (14, 20), (21, 24), (25, 29)]);
+    }
+
     /// core#2107 (R-A on #2115): the merge as git writes it when this PR renamed the file (each
     /// label is `<id>:<path>`) and under `merge.conflictStyle=diff3` (a `|` line and the
     /// ancestor's text before the separator). The merge is minted by the command the engine runs
@@ -7194,6 +7241,12 @@ mod tests {
                 .filter(|l| !l.starts_with("|||||||") && *l != "line 6")
                 .map(|l| format!("{l}\n"))
                 .collect();
+            // Every labelled line deleted, the ancestor's text kept (R-A round 2).
+            let no_bar: String = kept
+                .lines()
+                .filter(|l| !l.starts_with("|||||||"))
+                .map(|l| format!("{l}\n"))
+                .collect();
             // The run's work, as `act` stages it, committed and read by the gate.
             let gate = |act: &dyn Fn()| {
                 act();
@@ -7216,6 +7269,11 @@ mod tests {
                 gate(&|| write("s.txt", &no_ancestor)),
                 ["s.txt"],
                 "{style}: without the ancestor block"
+            );
+            assert_eq!(
+                gate(&|| write("s.txt", &no_bar)),
+                ["s.txt"],
+                "{style}: without the ancestor's labelled line"
             );
             assert!(
                 gate(&|| write("s.txt", &resolved)).is_empty(),
