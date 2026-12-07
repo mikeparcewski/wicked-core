@@ -8351,8 +8351,9 @@ fn k8s_core_2121_the_left_out_link_warning_is_in_the_returned_step_output() {
     cmd.args(&wrapper[1..])
         .args(["claude", "-p", "hello"])
         .current_dir(&tree);
-    let streamed = std::sync::Mutex::new(String::new());
-    let emit = |d: &str| streamed.lock().unwrap().push_str(d);
+    let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&streamed);
+    let emit = move |d: &str| sink.lock().unwrap().push_str(d);
     let (code, out, _err, ..) = crate::execute_wrapped::run_bounded(
         cmd,
         Duration::from_secs(20),
