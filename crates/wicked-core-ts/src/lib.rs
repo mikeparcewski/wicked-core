@@ -570,6 +570,21 @@ impl Task for CloseAskTask {
     }
 }
 
+/// `Core.shutdown()` off the JS thread → a JS `Promise<boolean>` (core#2101).
+pub struct ShutdownTask {
+    core: wicked_core::Core,
+}
+impl Task for ShutdownTask {
+    type Output = bool;
+    type JsValue = bool;
+    fn compute(&mut self) -> napi::Result<bool> {
+        Ok(self.core.shutdown(std::time::Duration::from_secs(10)))
+    }
+    fn resolve(&mut self, _env: Env, output: bool) -> napi::Result<bool> {
+        Ok(output)
+    }
+}
+
 /// `Core.busRead()`'s JSON `{ next, rows }`.
 fn bus_read_json(
     core: &wicked_core::Core,
@@ -1433,6 +1448,18 @@ impl Core {
     #[napi]
     pub fn actor_stats(&self) -> napi::Result<String> {
         serde_json::to_string(&self.inner.actor_stats()).map_err(err)
+    }
+
+    /// (core#2101) Stop the engine: resolves once its actor has returned (at most 10 s) and the
+    /// event log's writer has written what it drained (at most 5 s more). A host that ends its own
+    /// process (`process.exit`, where no handle is dropped) calls it before exiting. Resolves
+    /// `false` when either did not finish in time: the last output may not be on disk. Every later
+    /// call on this core answers as stopped.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn shutdown(&self) -> AsyncTask<ShutdownTask> {
+        AsyncTask::new(ShutdownTask {
+            core: self.inner.clone(),
+        })
     }
 
     /// Liveness probe — emits a `Heartbeat` to subscribers and resolves once the actor acks (`"ok"`).

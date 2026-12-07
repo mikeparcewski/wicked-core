@@ -823,12 +823,12 @@ pub struct Core {
     /// (`spawn_with_acp_sessions` with a bus): stopped when the last handle drops.
     _team_supervisor: Option<Arc<crate::team::supervisor::SupervisorHandle>>,
     /// (core#1305) Disconnects once the actor thread has returned (its store connection is closed
-    /// by then); see [`Core::actor_exit_for_test`]. Nothing outside tests reads it.
+    /// by then); [`Core::shutdown`] waits on it, and [`Core::actor_exit_for_test`] takes it.
     _actor_exit: ActorExit,
     _shutdown: Arc<ShutdownGuard>,
 }
 
-/// The receiving end of [`actor_exit_signal`], taken once by a test.
+/// The receiving end of [`actor_exit_signal`]: waited on by [`Core::shutdown`], taken once by a test.
 type ActorExit = Arc<std::sync::Mutex<Option<Receiver<()>>>>;
 
 /// (core#1305) A sender the actor thread holds until `actor::run` has returned, and the receiver
@@ -1301,6 +1301,28 @@ impl Core {
     /// commands waited behind it. Read without the actor: it answers while the actor is busy.
     pub fn actor_stats(&self) -> actor_stats::ActorStatsView {
         self.stats.view(actor_stats::slow_threshold_from_env())
+    }
+
+    /// (core#2101) Stop the engine now and wait, at most `within`, until its actor has returned
+    /// (the `Shutdown` arm drains every run's held output), then until the log's writer has
+    /// written it (the bounded barrier, [`event_log::flush`]). For a host that ends its own process
+    /// (crew's daemon exits with `process.exit`, where no handle is dropped): call it before
+    /// exiting. True when both finished in time (an actor already stopped counts as returned); false
+    /// means the last output may not be on disk. Every handle answers as stopped after.
+    pub fn shutdown(&self, within: std::time::Duration) -> bool {
+        let _ = self.tx.send(Command::Shutdown);
+        let returned = self
+            ._actor_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|rx| {
+                matches!(
+                    rx.recv_timeout(within),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                )
+            });
+        returned && crate::event_log::flush()
     }
 
     /// Liveness probe — emits a `Heartbeat` to subscribers and waits for the actor to ack.

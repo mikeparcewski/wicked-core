@@ -42065,9 +42065,8 @@ mod live_output_stream_tests {
             for chunk in ["first line\n", "held line\n", "last words"] {
                 send_chunk(&core, run_id, 2, 1, chunk);
             }
-            // As the R-B found it: dropping the last handle only queues Shutdown.
-            drop(core);
-            std::process::exit(0);
+            let stopped = core.shutdown(Duration::from_secs(20));
+            std::process::exit(if stopped { 0 } else { 3 });
         }
         let dir = std::env::temp_dir().join(format!("wicked-2101-exit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -42079,6 +42078,7 @@ mod live_output_stream_tests {
             crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
         } // Release the seed writer before the child starts its actor.
         let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .hardened()
             .args([
                 "--exact",
                 "actor::live_output_stream_tests::shutdown_before_process_exit_keeps_held_output_2101",
