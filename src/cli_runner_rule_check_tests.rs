@@ -4624,6 +4624,12 @@ fn a_reviews_pol_2101_verdict_is_still_reused_on_the_same_change_2128() {
         u.rule_check = Some(first.clone());
         crate::domain::put_node(&mut store, u.to_node()).unwrap();
     }
+    // Nothing on this thread vouches for the review's judge: the reuse rests on its history alone.
+    crate::observed_provider::take_receipts();
+    let reviewed_by = reviewed.judge.clone().expect("a judge");
+    assert!(crate::observed_provider::observed_this_thread(&reviewed_by)
+        .known()
+        .is_none());
     let asked_before = runner.calls.lock().unwrap().len();
     let mut qe = q2_input(&repo, &base, &db, None);
     qe.unit.id = "s:qe".into();
@@ -4649,4 +4655,98 @@ fn a_reviews_pol_2101_verdict_is_still_reused_on_the_same_change_2128() {
         asked_before,
         "no judge is asked on the same change"
     );
+    // Once that judge's latest launch is seen calling the work's provider, its row is not reused.
+    crate::observed_provider::record_receipt(
+        &reviewed_by,
+        Some(vec![format!("creator-{instance}:443")]),
+    );
+    crate::observed_provider::take_receipts();
+    let mut later = q2_input(&repo, &base, &db, None);
+    later.unit.id = "s:later".into();
+    later.unit.ord = 4;
+    later.unit.assigned_cli = Some(keys[1].clone());
+    let third = check(&later);
+    assert!(
+        !row(&third, "POL-2101")
+            .reason
+            .starts_with(crate::rule_check::SAME_CHANGE_REUSED),
+        "{third:?}"
+    );
+}
+
+/// One judge seat whose successive launches leave the receipts in `shapes`, in order.
+struct SequencedJudge2128(Mutex<Vec<Seen2128>>);
+
+impl StepRunner for SequencedJudge2128 {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let who = input.unit.assigned_cli.clone().unwrap_or_default();
+        let own = || Some(vec![format!("own-{who}:443")]);
+        match self.0.lock().unwrap().remove(0) {
+            Seen2128::Own => crate::observed_provider::record_receipt(&who, own()),
+            Seen2128::NoLease => crate::observed_provider::record_receipt(&who, None),
+            Seen2128::NoReceipt => {}
+            Seen2128::Partly => {
+                crate::observed_provider::record_receipt(&who, own());
+                crate::observed_provider::record_receipt(&who, None);
+            }
+        }
+        StepOutput {
+            run_id: input.run_id.clone(),
+            unit_ix: 0,
+            attempt: 0,
+            output: "VERDICT: PASS\nPASS".into(),
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: false,
+        }
+    }
+}
+
+/// (core#2128, R-A codex P2) A pool worker asks the same seat again for another batch. Each call
+/// is judged on its own launches: an unobserved earlier call does not refuse an observed later
+/// one, and an observed earlier call does not vouch for a later one that left no receipt.
+#[test]
+fn each_judge_call_is_judged_on_its_own_launches_2128() {
+    use crate::rule_check::RuleJudge;
+    let mut pi = seat("pi");
+    pi.key = format!("pi#{}", uuid::Uuid::new_v4().simple());
+    let seats = vec![pi.clone()];
+    let work = vec![format!("work-{}:443", pi.key)];
+    let runner = SequencedJudge2128(Mutex::new(vec![
+        Seen2128::NoLease,
+        Seen2128::Own,
+        Seen2128::NoReceipt,
+        Seen2128::Partly,
+    ]));
+    let judge = SeatRuleJudge {
+        seats: &seats,
+        runner: &runner,
+        parent_run_id: None,
+        creator_providers: &work,
+        stand_in: None,
+    };
+    crate::observed_provider::take_receipts();
+    let refused = |judge: &SeatRuleJudge<'_>| {
+        judge
+            .approval_failure(&pi.key)
+            .is_some_and(|why| why.contains("launch not observed"))
+    };
+    judge.ask(&pi.key, "RULE R1");
+    assert!(refused(&judge), "no lease");
+    judge.ask(&pi.key, "RULE R1");
+    assert_eq!(
+        judge.approval_failure(&pi.key),
+        None,
+        "observed, after an unobserved call"
+    );
+    judge.ask(&pi.key, "RULE R1");
+    assert!(refused(&judge), "no receipt, after an observed call");
+    judge.ask(&pi.key, "RULE R1");
+    assert!(
+        refused(&judge),
+        "one launch observed and one not, in one call"
+    );
+    crate::observed_provider::take_receipts();
 }
