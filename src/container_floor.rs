@@ -2042,12 +2042,13 @@ pub(crate) const LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 61000..=61015;
 /// armed with the window.
 pub(crate) const LOOPBACK_PORTS_ENV: &str = "WICKED_LOOPBACK_PORTS";
 
-/// (core#2109) What a unit whose seat armed with the loopback window is handed (pure): the env
-/// var naming the window and the note that says how to use it.
-pub(crate) fn loopback_grant() -> ((String, String), String) {
+/// (core#2109) What the unit is handed about the loopback window (pure), from the arm's fallback
+/// note (`off`, [`arm_loopback`]): armed with the window, the env var naming it and the note that
+/// says how to use it; armed without it, no env var and the fallback's note.
+pub(crate) fn loopback_handoff(off: Option<String>) -> (Option<(String, String)>, String) {
     // RED (core#2109 ruling A): #2119 told the unit nothing.
     let _ = LOOPBACK_PORTS_ENV;
-    ((String::new(), String::new()), String::new())
+    (None, off.unwrap_or_default())
 }
 
 /// The Landlock policy from the same mounts as the runtime: writable trees are executable too
@@ -3625,14 +3626,9 @@ pub(crate) fn arm_noting(
             )
         })?;
     let mut env = env;
-    match loopback_off {
-        Some(note) => notes.push(note),
-        None => {
-            let (var, note) = loopback_grant();
-            env.push(var);
-            notes.push(note);
-        }
-    }
+    let (var, note) = loopback_handoff(loopback_off);
+    env.extend(var);
+    notes.push(note);
     // The gate hook judges this unit as a pod seat's (B17).
     env.push((crate::gate_hook::SEAT_POD_ENV.to_string(), "1".to_string()));
     let cleanup = ReapOnDrop(Some(SeatContainer {
@@ -3685,12 +3681,14 @@ pub(crate) fn arm_loopback<T>(
         return arm(false).map(|t| (t, Some(note)));
     }
     match arm(true) {
-        Err((_, e)) if e.contains(crate::k8s::seat::LOOPBACK_NODE_OPEN) => {
+        Err((FloorUnarmed::PolicyRefused, e))
+            if e.contains(crate::k8s::seat::LOOPBACK_NODE_OPEN) =>
+        {
             let note = format!(
                 "[engine — seat network] the cluster refused this seat with its loopback window \
                  (Landlock bind and connect on ports {}-{}): {}. The seat runs without it: a \
-                 server it starts on 127.0.0.1 is refused (EACCES), so an acceptance check that \
-                 needs a local listener is INCONCLUSIVE.",
+                 server it starts on 127.0.0.1 is refused (EACCES) on every port its own CLI does \
+                 not hold, so an acceptance check that needs a local listener is INCONCLUSIVE.",
                 LOOPBACK_PORTS.start(),
                 LOOPBACK_PORTS.end(),
                 e.trim()
@@ -8987,20 +8985,28 @@ esac
     }
 
     /// core#2109 ruling A (R5): a unit whose seat armed with the window is told the ports, in its
-    /// env and in its note, and that port 0 is refused.
+    /// env and in its note, and that port 0 is refused; one armed without it (the fallback) gets
+    /// no env var, only the fallback's note.
     #[test]
     fn a_loopback_unit_is_told_its_window_2109() {
-        let ((var, value), note) = loopback_grant();
+        let (var, note) = loopback_handoff(None);
         assert_eq!(
-            (var.as_str(), value.as_str()),
-            ("WICKED_LOOPBACK_PORTS", "61000-61015")
+            var,
+            Some((
+                "WICKED_LOOPBACK_PORTS".to_string(),
+                "61000-61015".to_string()
+            ))
         );
         assert!(
             note.contains("61000-61015")
                 && note.contains("WICKED_LOOPBACK_PORTS")
-                && note.contains("port 0 is refused"),
+                && note.contains("Port 0 is refused")
+                && note.contains("own CLI does not hold"),
             "{note}"
         );
+        let (var, note) = loopback_handoff(Some("the fallback's note".into()));
+        assert_eq!(var, None, "no window, no env var");
+        assert_eq!(note, "the fallback's note");
     }
 
     /// core#2109 (coord condition c): a cluster whose node answers on the loopback window still
@@ -9075,6 +9081,8 @@ esac
             ("the seat's network policy did not hold before its first exec (net=open node0:61001=open)", FloorUnarmed::PolicyRefused),
             ("forbidden sysctls (net.ipv4.ip_local_port_range)", FloorUnarmed::PolicyRefused),
             ("no seat image", FloorUnarmed::NoSeatImage),
+            // The window's words on a refusal of another kind are not the deny check's.
+            (deny, FloorUnarmed::AdmissionPending),
         ] {
             let memo: Memo = std::sync::Mutex::new(None);
             let err = arm_loopback(&memo, "k", refused(msg, why)).unwrap_err();

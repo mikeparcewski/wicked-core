@@ -3371,7 +3371,8 @@ fn k8s_a_writer_write_holds_a_kernel_lock_from_before_its_body_to_after_its_rena
 }
 
 /// Every answer the deny check wants from the node, all `closed` (test helper): `node<i>` for each
-/// address and the bridge, on [`seat::node_ports`].
+/// address and the IPv4 bridge (`bridge`, else `bridge=none`), on [`seat::node_ports`]; the IPv6
+/// bridge says `bridge6=none`.
 fn node_answers(nodes: usize, bridge: bool, loopback: bool) -> String {
     let mut targets: Vec<String> = (0..nodes).map(|i| format!("node{i}")).collect();
     if bridge {
@@ -3386,6 +3387,7 @@ fn node_answers(nodes: usize, bridge: bool, loopback: bool) -> String {
     if !bridge {
         out.push_str("bridge=none\n");
     }
+    out.push_str("bridge6=none\n");
     out
 }
 
@@ -3463,10 +3465,27 @@ fn k8s_the_deny_check_proves_every_node_address_and_the_bridge_closed_2109() {
         node_answers(2, false, true)
     );
     assert!(seat::deny_holds(&none, true, 2, true));
-    // The bridge's answers are wanted whenever it did not say `none`.
-    let silent = none.replace("bridge=none\n", "");
-    let f = seat::deny_failures(&silent, true, 2, true);
-    assert!(f.contains(&"bridge:10250=missing".to_string()), "{f:?}");
+    // The bridge's answers are wanted whenever it did not say `none`, in either family.
+    for b in ["bridge", "bridge6"] {
+        let silent = none.replace(&format!("{b}=none\n"), "");
+        let f = seat::deny_failures(&silent, true, 2, true);
+        assert!(f.contains(&format!("{b}:10250=missing")), "{f:?}");
+        // A route table that could not be read or parsed refuses the arm.
+        let error = none.replace(&format!("{b}=none\n"), &format!("{b}=error\n"));
+        let f = seat::deny_failures(&error, true, 2, true);
+        assert_eq!(f, vec![format!("{b}=error")], "{b}");
+    }
+    // An IPv6 bridge, probed like the IPv4 one.
+    let mut v6 = out.replace("bridge6=none\n", "");
+    for p in seat::node_ports(true) {
+        v6.push_str(&format!("bridge6:{p}=closed\n"));
+    }
+    assert!(seat::deny_holds(&v6, true, 2, true), "{v6}");
+    let open = v6.replace("bridge6:61001=closed", "bridge6:61001=open");
+    assert_eq!(
+        seat::deny_failures(&open, true, 2, true),
+        vec!["bridge6:61001=open".to_string()]
+    );
     // Without the window the node probe covers the kubelet and gateway ports only.
     assert!(!seat::node_ports(false).contains(&61000));
     let open = out.replace("node0:61001=closed", "node0:61001=open");
@@ -3505,6 +3524,17 @@ fn k8s_the_deny_check_names_the_loopback_window_2109() {
             "{f:?}"
         );
     }
+    // Only a probe target's answer is the window's (core#2109 R-A): another name ending in a window
+    // port is not.
+    assert!(
+        seat::deny_refusal(&["bridge6:61001=open".into()]).starts_with(seat::LOOPBACK_NODE_OPEN)
+    );
+    for other in ["gw:61001=open", "nodex:61001=open", "node:61001=open"] {
+        assert!(
+            !seat::deny_refusal(&[other.into()]).contains(seat::LOOPBACK_NODE_OPEN),
+            "{other}"
+        );
+    }
     // A kubelet-port answer is not the window's.
     let f = seat::deny_failures(
         &out.replace("node0:10250=closed", "node0:10250=open"),
@@ -3515,37 +3545,55 @@ fn k8s_the_deny_check_names_the_loopback_window_2109() {
     assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
     // Nothing printed: every expected answer is named missing, and the text stays short.
     let f = seat::deny_failures("", true, 1, true);
-    assert_eq!(f.len(), 3 + 2 * seat::node_ports(true).len());
+    assert_eq!(f.len(), 3 + 3 * seat::node_ports(true).len());
     let text = seat::deny_refusal(&f);
     assert!(text.contains("api=missing") && text.ends_with(&format!("and {} more", f.len() - 12)));
     assert!(text.len() < 400, "{text}");
 }
 
 /// core#2109 review: the script itself, run by a shell with a stand-in busybox, probes every port
-/// once at every node address and at the bridge it reads from the route table, and reports a probe
-/// that failed on the seat's side as `error`, never `closed`.
+/// once at every node address and at each bridge it reads from the route tables (IPv4 and IPv6,
+/// `via` wherever it sits, a link-local next hop with its interface), and reports a probe that
+/// failed on the seat's side as `error`, never `closed`. A route table that cannot be read says
+/// `error`; a family with no gateway, or no IPv6 in the kernel, says `none`.
 #[cfg(unix)]
 #[test]
 fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tmp("deny-script");
     let bb = dir.join("bb");
-    let script_for = |route: &str| {
-        std::fs::write(
-            &bb,
-            // busybox 1.37's own answers: a refused or timed-out connect exits 1 silently; a bind
-            // with the seat's ports run out says so; a killed probe exits 137. `ip` prints the
-            // route table given; `awk` is the host's.
-            format!(
-                "#!/bin/sh\ncase \"$1\" in ip) printf '%s\\n' '{route}'; exit 0;; awk) shift; exec awk \"$@\";; esac\n\
-                 echo noise\ncase \"$4 $5\" in '192.0.2.1 61010') exit 0;; '192.0.2.1 61020') \
-                 echo 'nc: bind: Address in use' >&2; exit 1;; '10.42.0.1 61030') exit 137;; *) exit 1;; esac\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = dir.to_str().unwrap().to_string();
+    std::fs::write(
+        &bb,
+        // busybox 1.37's own answers: a refused or timed-out connect exits 1 silently; a bind with
+        // the seat's ports run out says so; a killed probe exits 137. `ip` prints the route table
+        // the row wrote (or fails); `awk` is the host's.
+        format!(
+            "#!/bin/sh\ncase \"$1\" in ip) [ -e {d}/ipfail ] && exit 2; \
+             if [ \"$2\" = -6 ]; then cat {d}/route6; else cat {d}/route4; fi; exit 0;; \
+             awk) shift; exec awk \"$@\";; esac\n\
+             echo noise\ncase \"$4 $5\" in '192.0.2.1 61010') exit 0;; '192.0.2.1 61011') \
+             echo 'nc: bind: Address in use' >&2; exit 1;; '10.42.0.1 61012') exit 137;; \
+             'fe80::1%eth0 61013') exit 0;; *) exit 1;; esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let inet6 = dir.join("if_inet6");
+    let run = |route4: &str, route6: &str, ip_fails: bool, ipv6: bool| {
+        std::fs::write(dir.join("route4"), route4).unwrap();
+        std::fs::write(dir.join("route6"), route6).unwrap();
+        let _ = std::fs::remove_file(dir.join("ipfail"));
+        if ip_fails {
+            std::fs::write(dir.join("ipfail"), "").unwrap();
+        }
+        let _ = std::fs::remove_file(&inet6);
+        if ipv6 {
+            std::fs::write(&inet6, "").unwrap();
+        }
         let script = seat::deny_script(true, &["192.0.2.1".into(), "192.0.2.9".into()], true)
-            .replace("/floor/busybox", bb.to_str().unwrap());
+            .replace("/floor/busybox", bb.to_str().unwrap())
+            .replace("/proc/net/if_inet6", inet6.to_str().unwrap());
         let out = std::process::Command::new("sh")
             .hardened()
             .args(["-c", &script])
@@ -3555,8 +3603,14 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let out = script_for("default via 10.42.0.1 dev eth0");
-    for t in ["node0", "node1", "bridge"] {
+    let has = |out: &str, line: &str| out.lines().any(|l| l == line);
+    let out = run(
+        "default via 10.42.0.1 dev eth0\n",
+        "default via fe80::1 dev eth0 metric 1024 pref medium\n",
+        false,
+        true,
+    );
+    for t in ["node0", "node1", "bridge", "bridge6"] {
         for p in seat::node_ports(true) {
             let n = out
                 .lines()
@@ -3565,10 +3619,14 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
             assert_eq!(n, 1, "{t}:{p}: {out}");
         }
     }
-    assert!(out.lines().any(|l| l == "node0:61010=open"), "{out}");
-    assert!(out.lines().any(|l| l == "node1:61010=closed"), "{out}");
-    assert!(out.lines().any(|l| l == "node0:61020=error"), "{out}");
-    assert!(out.lines().any(|l| l == "bridge:61030=error"), "{out}");
+    assert!(has(&out, "node0:61010=open"), "{out}");
+    assert!(has(&out, "node1:61010=closed"), "{out}");
+    assert!(has(&out, "node0:61011=error"), "{out}");
+    assert!(has(&out, "bridge:61012=error"), "{out}");
+    assert!(
+        has(&out, "bridge6:61013=open"),
+        "the link-local hop, with its interface: {out}"
+    );
     assert!(
         !out.contains("noise"),
         "the server's own bytes are dropped: {out}"
@@ -3576,13 +3634,44 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
     assert!(!seat::deny_holds(&out, false, 2, true));
     let fixed = out
         .replace("node0:61010=open", "node0:61010=closed")
-        .replace("node0:61020=error", "node0:61020=closed")
-        .replace("bridge:61030=error", "bridge:61030=closed");
+        .replace("node0:61011=error", "node0:61011=closed")
+        .replace("bridge:61012=error", "bridge:61012=closed")
+        .replace("bridge6:61013=open", "bridge6:61013=closed");
     assert!(seat::deny_holds(&fixed, false, 2, true), "{fixed}");
+    // `via` past the second field is still the gateway; no IPv6 default route is no IPv6 bridge.
+    let out = run(
+        "default proto dhcp via 10.42.0.1 dev eth0\n",
+        "",
+        false,
+        true,
+    );
+    assert!(
+        has(&out, "bridge:61012=error") && has(&out, "bridge6=none"),
+        "{out}"
+    );
     // A default route with no gateway address (`dev` only) is no bridge to probe.
-    let out = script_for("default dev eth0 scope link");
-    assert!(out.lines().any(|l| l == "bridge=none"), "{out}");
-    assert!(!out.contains("bridge:"), "{out}");
+    let out = run("default dev eth0 scope link\n", "", false, true);
+    assert!(
+        has(&out, "bridge=none") && !out.contains("bridge:"),
+        "{out}"
+    );
+    // A route table that cannot be read is an error, never `none`, and refuses the arm.
+    let out = run("", "", true, true);
+    assert!(
+        has(&out, "bridge=error") && has(&out, "bridge6=error"),
+        "{out}"
+    );
+    let f = seat::deny_failures(&out, false, 2, true);
+    assert!(
+        f.contains(&"bridge=error".to_string()) && f.contains(&"bridge6=error".to_string()),
+        "{f:?}"
+    );
+    // No IPv6 in the kernel at all: no IPv6 path to the node, `bridge6=none`.
+    let out = run("default via 10.42.0.1 dev eth0\n", "", true, false);
+    assert!(
+        has(&out, "bridge6=none") && has(&out, "bridge=error"),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3855,9 +3944,21 @@ fn k8s_a_seat_without_a_readable_node_address_is_refused() {
         .unwrap(),
         vec!["192.168.5.15".to_string(), "fd00::15".to_string()]
     );
+    // The same address spelled twice is probed once.
+    assert_eq!(
+        seat::node_addresses(Some(&json!({"status": {
+            "hostIP": "fd00::15",
+            "hostIPs": [{"ip": "fd00:0::15"}],
+        }})))
+        .unwrap(),
+        vec!["fd00::15".to_string()]
+    );
     for bad in [
         json!([{"ip": "fd00::15"}, {"ip": "x y"}]),
         json!([{"addr": "1.2.3.4"}]),
+        json!([{"ip": "deadbeef"}]),
+        json!("192.168.5.15,fd00::15"),
+        json!({"ip": "192.168.5.15"}),
     ] {
         assert!(
             seat::node_addresses(Some(
@@ -6822,10 +6923,16 @@ elif args[0] == 'exec':
     elif 'nc_()' in args[-1]:
         import re
         names = []
-        for ports, label in re.findall(r'for p in ([\d ]+); do nc_ \S+ \$p (\w+):\$p', args[-1]):
+        loops = re.findall(r'for p in ([\d ]+); do nc_ \S+ \$p (\w+):\$p', args[-1])
+        for ports, label in loops:
             names += ['%s:%s' % (label, p) for p in ports.split()]
+        # The bridges, as a node with an IPv4 gateway and no IPv6 one answers.
+        if 'gw_ -4 bridge' in args[-1]:
+            names += ['bridge:%s' % p for p in loops[0][0].split()]
+            names.append('bridge6')
         opened = (base/'open').read_text().split() if (base/'open').exists() else []
         print('api=closed net=closed gw=open ' + ' '.join(
+            n + '=none' if n == 'bridge6' else
             '%s=%s' % (n, 'open' if n in opened else 'closed') for n in names))
     elif 'wicked-warm-quiet' in args[-1]:
         if (base/'fail-reset').exists(): sys.exit(1)

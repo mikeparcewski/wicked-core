@@ -3045,9 +3045,11 @@ pub(crate) fn sandbox_refusal(sbx: &Value) -> Option<(FloorUnarmed, String)> {
 /// fresh pod's policy is programmed asynchronously.
 /// The deny check's in-pod script (pure): the API server, the internet and the pod's node must be
 /// closed, the gateway open when `online`. The node is probed on every port [`node_ports`] names,
-/// at every address in `host_ips` (`node<i>:<port>`) and at the pod's default-route gateway, the
-/// CNI bridge's address on the node (`bridge:<port>`; `bridge=none` when the pod has no IPv4
-/// default route). No addresses: no node probe.
+/// at every address in `host_ips` (`node<i>:<port>`) and at the pod's default-route gateways, the
+/// CNI bridge's addresses on the node (`bridge:<port>` for IPv4, `bridge6:<port>` for IPv6, a
+/// link-local one with its interface). A family with no default gateway says `<name>=none` (no
+/// IPv6 in the kernel at all: `bridge6=none`); a route table that cannot be read or parsed says
+/// `<name>=error`, which refuses the arm. No addresses: no node probe.
 pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> String {
     let ports = node_ports(loopback)
         .iter()
@@ -3063,11 +3065,19 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
     }
     if host_ips.is_empty() {
         // (core#2109 ruling A) The node answers on every address it has, its bridge's included,
-        // and the seat's Landlock grants name ports, never addresses.
-        node.push_str(&format!(
-            "g=$(/floor/busybox ip -4 route show default 2>/dev/null | /floor/busybox awk '$2 == \"via\" {{ print $3; exit }}'); \
-             if [ -n \"$g\" ]; then for p in {ports}; do nc_ \"$g\" $p bridge:$p & done; else echo bridge=none; fi; "
-        ));
+        // and the seat's Landlock grants name ports, never addresses. `via` is found wherever it
+        // sits in the route; a link-local next hop keeps its interface (`fe80::1%eth0`).
+        node.push_str(
+            &"gw_() { r=$(/floor/busybox ip \"$1\" route show default 2>/dev/null) || r=error; \
+              if [ \"$r\" = error ]; then g=error; else g=$(printf '%s\\n' \"$r\" | /floor/busybox awk \
+              'BEGIN { g = \"none\" } { v = \"\"; d = \"\"; for (i = 1; i < NF; i++) { if ($i == \"via\") v = $(i + 1); \
+              if ($i == \"dev\") d = $(i + 1) } if (v != \"\") { g = v; if (g ~ /^fe80:/ && d != \"\") g = g \"%\" d; exit } } \
+              END { print g }') || g=error; fi; \
+              case \"$g\" in none) echo \"$2=none\";; ''|error|*[!0-9A-Za-z.:%_-]*) echo \"$2=error\";; \
+              *) for p in PORTS; do nc_ \"$g\" $p $2:$p & done;; esac; }; \
+              gw_ -4 bridge; if [ -e /proc/net/if_inet6 ]; then gw_ -6 bridge6; else echo bridge6=none; fi; "
+                .replace("PORTS", &ports),
+        );
     }
     // busybox nc fails a refused or timed-out connect with exit 1 and nothing on stderr; anything
     // it says (`bind: Address in use` when the seat's own ports run out, a bad address) or any
@@ -3110,7 +3120,18 @@ pub(crate) fn deny_failures(out: &str, online: bool, nodes: usize, loopback: boo
     if online {
         want.push(("gw".into(), "open"));
     }
-    let targets: Vec<String> = (0..nodes.min(1)).map(|i| format!("node{i}")).collect();
+    let mut targets: Vec<String> = (0..nodes.min(1)).map(|i| format!("node{i}")).collect();
+    if nodes > 0 && answers.contains_key("red: never") {
+        for bridge in ["bridge", "bridge6"] {
+            match answers.get(bridge) {
+                // No default gateway in that family: nothing to probe.
+                Some(&"none") => {}
+                // The route table could not be read or parsed: a failure, never skipped.
+                Some(_) => want.push((bridge.to_string(), "none")),
+                None => targets.push(bridge.into()),
+            }
+        }
+    }
     for t in &targets {
         want.extend(
             node_ports(loopback)
@@ -3139,6 +3160,11 @@ pub(crate) fn deny_refusal(failures: &[String]) -> String {
         && failures.iter().all(|f| {
             f.strip_suffix("=open")
                 .and_then(|f| f.rsplit_once(':'))
+                .filter(|(t, _)| {
+                    matches!(*t, "bridge" | "bridge6")
+                        || t.strip_prefix("node")
+                            .is_some_and(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_digit()))
+                })
                 .and_then(|(_, p)| p.parse::<u16>().ok())
                 .is_some_and(|p| crate::container_floor::LOOPBACK_PORTS.contains(&p))
         });
@@ -3211,9 +3237,10 @@ fn deny_check(
 }
 
 /// The node addresses a seat pod's deny check probes (pure): every `status.hostIPs` entry, and
-/// `status.hostIP` (core#2109 ruling A: a node answers on each of its addresses). Without one,
-/// or with one that is not an address, the node probe cannot run: the arm is refused, never the
-/// probe skipped (review r6 #9).
+/// `status.hostIP` (core#2109 ruling A: a node answers on each of its addresses), each parsed as an
+/// IP address and kept once. Without one, with one that is not an address, or with a `hostIPs`
+/// that is not a list, the node probe cannot run: the arm is refused, never the probe skipped
+/// (review r6 #9).
 pub(crate) fn node_addresses(pod: Option<&Value>) -> Result<Vec<String>, (FloorUnarmed, String)> {
     let refused = || {
         (
@@ -3224,31 +3251,26 @@ pub(crate) fn node_addresses(pod: Option<&Value>) -> Result<Vec<String>, (FloorU
         )
     };
     let status = pod.and_then(|p| p.get("status"));
-    let listed = status
-        .and_then(|s| s.get("hostIPs"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|e| e.get("ip").and_then(Value::as_str));
+    let listed: Vec<Option<&str>> = match status.and_then(|s| s.get("hostIPs")) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|e| e.get("ip").and_then(Value::as_str))
+            .collect(),
+        Some(_) => return Err(refused()),
+    };
     let primary = status.and_then(|s| s.get("hostIP")).map(Value::as_str);
-    let mut out: Vec<String> = Vec::new();
-    for ip in listed.chain(primary) {
-        let ip = ip
-            .filter(|ip| {
-                !ip.is_empty()
-                    && ip
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
-            })
-            .ok_or_else(refused)?;
-        if !out.iter().any(|o| o == ip) {
-            out.push(ip.to_string());
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for ip in listed.into_iter().chain(primary) {
+        let ip: std::net::IpAddr = ip.and_then(|i| i.parse().ok()).ok_or_else(refused)?;
+        if !out.contains(&ip) {
+            out.push(ip);
         }
     }
     if out.is_empty() {
         return Err(refused());
     }
-    Ok(out)
+    Ok(out.iter().map(ToString::to_string).collect())
 }
 
 /// Arm one seat pod: the run's namespace and sync pod, the copy-in, the Sandbox, the bound-pod
