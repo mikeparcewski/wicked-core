@@ -4875,6 +4875,25 @@ mod tests {
             "engine merge, pinned"
         );
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+
+        // (E) Fail closed: git cannot say where the branch is (the worktree is gone), so there is
+        // no new base, pinned or not, and the recorded one stands.
+        let gone = LiftContext {
+            base_commit: Some(pr_head),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert!(!wt.exists(), "premise: the worktree is gone");
+        assert_eq!(delivered_base(&gone, run, SCRIPT), None, "no worktree");
+        assert_eq!(
+            delivered_base(&gone, run, None),
+            None,
+            "no worktree, refused"
+        );
+        assert_eq!(
+            delivered_base(&gone, run, Some(Some(tip.as_str()))),
+            None,
+            "no worktree, pinned"
+        );
     }
 
     /// Copilot on #433: `origin/HEAD` pointing at a tracking ref that no longer exists (the remote

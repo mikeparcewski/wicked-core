@@ -45997,6 +45997,14 @@ mod turn_timeout_vs_cancel_tests {
             );
             let mut store = open_store(Some(":memory:")).unwrap();
             seed_run(&mut store, &run_id, 1);
+            // The orchestration workflow an Ok fold ticks (as `pre_distribute` registers it).
+            wicked_orchestration::register_workflow(
+                &mut store,
+                format!("wf-{run_id}"),
+                "p",
+                &[(format!("wf-{run_id}:unit-1"), "work")],
+            )
+            .unwrap();
             if done {
                 // `seed_run`'s unit, already done.
                 let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
@@ -46041,34 +46049,36 @@ mod turn_timeout_vs_cancel_tests {
                 uuid::Uuid::nil(),
                 false,
             )
-            .expect("the fold applies");
+            .map(|a| matches!(a, StepApplied::Stale))
+            .map_err(|e| e.to_string());
             let base = crate::domain::get_session(&store, &run_id)
                 .unwrap()
                 .unwrap()
                 .base_commit;
-            (matches!(applied, StepApplied::Stale), base)
+            (applied, base)
         };
         assert_eq!(
             fold_base(1, StepStatus::Ok, Some(&tip), false),
-            (false, Some(tip.clone()))
+            (Ok(false), Some(tip.clone()))
         );
+        // (The base is the assertion here: what the fold does next with a failed unit is not.)
         assert_eq!(
-            fold_base(1, StepStatus::Failed, Some(&tip), false),
-            (false, Some(tip.clone())),
+            fold_base(1, StepStatus::Failed, Some(&tip), false).1,
+            Some(tip.clone()),
             "a failed deliver whose lift moved the branch moves the base too"
         );
         assert_eq!(
             fold_base(1, StepStatus::Ok, None, false),
-            (false, Some(minted.clone()))
+            (Ok(false), Some(minted.clone()))
         );
         assert_eq!(
             fold_base(0, StepStatus::Ok, Some(&tip), false),
-            (true, Some(minted.clone())),
+            (Ok(true), Some(minted.clone())),
             "a stale attempt moves nothing"
         );
         assert_eq!(
             fold_base(1, StepStatus::Ok, Some(&tip), true),
-            (true, Some(minted.clone())),
+            (Ok(true), Some(minted.clone())),
             "a result for a unit already done moves nothing"
         );
     }
