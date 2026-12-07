@@ -3580,11 +3580,11 @@ fn k8s_the_deny_check_names_the_loopback_window_2109() {
 }
 
 /// core#2109 review: the script itself, run by a shell with a stand-in busybox, probes every port
-/// once at every node address and at each bridge it reads from the route tables (IPv4 and IPv6,
-/// every table, `via` wherever it sits, a link-local next hop with its interface), and reports a
-/// probe that failed on the seat's side as `error`, never `closed`. A route table that cannot be
-/// read, or a route it cannot decode, says `error`; a family with no gateway, or no IPv6 in the
-/// kernel, says `none`.
+/// once at each node address it is given and at each bridge it reads from the route tables (IPv4
+/// and IPv6, every table, `via` wherever it sits, a link-local next hop with its interface), and
+/// reports a probe that failed on the seat's side as `error`, never `closed`. A route table that
+/// cannot be read, or a route it cannot decode, says `error`; a family with no gateway, or no IPv6
+/// in the kernel, says `none`.
 #[cfg(unix)]
 #[test]
 fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {

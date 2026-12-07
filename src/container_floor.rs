@@ -2030,8 +2030,11 @@ fn memory_from(choice: Option<&str>) -> &str {
 /// client connects to. Landlock's network rules name ports, never addresses, so a seat may
 /// bind and connect on these ports for any address; the run namespace's NetworkPolicy denies
 /// every pod all ingress and every egress but the gateway's, and the deny check proves the
-/// seat's node closed on each of them, at every node address and the CNI bridge's
-/// ([`crate::k8s::seat::deny_script`]). A fixed window (core#2109 ruling A): above Linux's default
+/// seat's node closed on each of them, once, at arm time, at each address the pod's status names
+/// (`status.hostIPs`, `status.hostIP`) and each default-route next hop of the pod (IPv4 and IPv6,
+/// every routing table: the CNI bridge) ([`crate::k8s::seat::deny_script`]). Not covered: a node
+/// address that is neither (another interface), and a listener started after the arm; the
+/// NetworkPolicy alone stands there. A fixed window (core#2109 ruling A): above Linux's default
 /// ephemeral range (32768-60999), so no outbound connection's source port lands in it and
 /// nothing exhausts it, above the NodePort range (30000-32767), and clear of every gateway port.
 /// Sized for listeners, like the gateway's 16 ports. A bind to port 0 stays refused (the kernel's
