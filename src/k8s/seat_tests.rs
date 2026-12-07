@@ -8158,6 +8158,6 @@ fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
     // A forged path of thousands of components (the stream allows 64 KiB) is indexed by slices
     // of itself, never by a copy of each ancestor.
     let deep = vec!["d"; 30_000].join("/");
-    assert_eq!(taken(vec![link(&deep)], &[]).0, [deep.clone()]);
+    assert_eq!(taken(vec![link(&deep)], &[]).0, std::slice::from_ref(&deep));
     assert_eq!(taken(vec![link(&deep)], &["d/d"]).0.len(), 0);
 }
