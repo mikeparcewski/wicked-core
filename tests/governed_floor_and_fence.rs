@@ -1296,21 +1296,13 @@ fn clone_with_the_pull_request(run: &Run2124, branch: &str) -> PathBuf {
     other
 }
 
-/// The pull request merges by fast-forward: the default branch IS the run branch's tip. (Its
-/// name is whatever `git init` gave the fixture: `master` or `main`.)
+/// The pull request merges by fast-forward, on the forge: the default branch IS the run branch's
+/// tip. The operator's clone has not fetched it.
 #[cfg(unix)]
 fn fast_forward_merge(run: &Run2124, branch: &str) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&run.repo)
-        .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
-        .output()
-        .unwrap();
-    let default = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let default = default
-        .strip_prefix("origin/")
-        .expect("origin/HEAD names a branch");
-    push_to_origin(&run.repo, &format!("{branch}:refs/heads/{default}"));
+    let other = clone_with_the_pull_request(run, branch);
+    git(&other, &["merge", "-q", "--ff-only", "pr"]);
+    push_to_origin(&other, "HEAD");
 }
 
 /// The pull request merges with a merge commit on main (the retry's rebase then moves the branch
@@ -1430,6 +1422,20 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(
     );
     let (after, _) = run.base_and_branch();
     assert_eq!(after, tip, "the base stayed where the first attempt put it");
+    // Premise: the retry rebased the branch onto the merged tip, which holds the run's commit.
+    let merged = run.rev("origin/HEAD");
+    assert_ne!(merged, tip, "premise: main moved");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&run.repo)
+        .args(["diff", "--name-only", &format!("{merged}..{branch}")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "src/b.txt",
+        "premise: from the merged tip the branch adds only the follow-up"
+    );
 }
 
 #[cfg(unix)]
