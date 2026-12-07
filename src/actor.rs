@@ -7753,7 +7753,10 @@ fn apply_step_result(
     // (core#2124) The deliver phase moved the run's branch onto main's newer tip: that tip is the
     // run's base from here on, so `WICKED_RUN_BASE` for the Tool units after deliver and the run's
     // diff (`base_commit..run_branch`) hold the run's own change, not main's commits. Recorded
-    // before any path below returns, whatever the deliver unit's outcome.
+    // before any path below returns, whatever the deliver unit's outcome: a failed deliver moves
+    // the base only when the branch was moved and still holds commits past the new base
+    // (`deliver_lift::delivered_base` never answers the branch tip, so a retry after the pull
+    // request merged, or a refused lift of uncommitted work, moves nothing).
     if let Some(b) = evidence
         .delivered_base
         .as_ref()

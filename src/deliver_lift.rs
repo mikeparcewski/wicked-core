@@ -1837,10 +1837,15 @@ pub(crate) fn lift_context(
 /// (the tip the script rebases onto or refuses, `LiftClearance::verified_base`): that tip is the
 /// answer, never re-read from refs another worktree's fetch can move. `Some(None)` when it cleared
 /// it without one (the lift skipped: the script rebased onto its own fetch): the merge-base of the
-/// run branch and the remote default ref, refused when that is the branch's own tip (the run's
-/// commits already reached the default branch, so the ref no longer says where the rebase went).
-/// `None` when the lift refused and no command ran: the merge-base, the tip included (a lift of
-/// uncommitted work leaves the branch AT the tip).
+/// run branch and the remote default ref. `None` when the lift refused and no command ran: the
+/// same merge-base.
+///
+/// On every path the answer must be a STRICT ancestor of the branch tip (core#2124 R-B): a base
+/// equal to the tip, or holding it, would leave the run's diff empty. That is the shape of a
+/// deliver retried after its pull request merged (fast-forward, or a merge commit the retry's
+/// rebase moves the branch onto): the pin is main's tip, which now holds the run's commits. It
+/// also means a lift that moved uncommitted work onto the tip, then refused, moves nothing: the
+/// base follows once a deliver commits the work on top of it.
 ///
 /// `None` when `HEAD` is not attached to the run branch (a rebase stopped part-way, another branch
 /// checked out), when nothing moved, when the base is not on the default branch's line (a
@@ -1861,15 +1866,16 @@ pub(crate) fn delivered_base(
         Some(Some(pin)) => pin.to_string(),
         _ => {
             let default = resolve_remote_default_env(wt, &env)?;
-            let new = merge_base(wt, &env, &head, &default)?;
-            if cleared.is_some() && new == head {
-                return None;
-            }
-            new
+            merge_base(wt, &env, &head, &default)?
         }
     };
-    (new != old && is_ancestor(wt, &env, old, &new) && is_ancestor(wt, &env, &new, &head))
-        .then_some(new)
+    // `new` an ancestor of `head` and not `head` itself: a strict ancestor, so the branch tip is
+    // never in the base.
+    (new != old
+        && new != head
+        && is_ancestor(wt, &env, old, &new)
+        && is_ancestor(wt, &env, &new, &head))
+    .then_some(new)
 }
 
 /// The env var the deliver command receives with the remote-tip commit the engine verified
@@ -4768,17 +4774,41 @@ mod tests {
             "premise: main holds the run's commit"
         );
         assert_eq!(delivered_base(&ctx, run, SCRIPT), None, "the run's own tip");
+        assert_eq!(
+            delivered_base(&ctx, run, None),
+            None,
+            "the run's own tip, after a refused lift"
+        );
         // A pinned tip is the engine's own reading, made before the command: the moved ref does
         // not change it.
         assert_eq!(
             delivered_base(&ctx, run, Some(Some(tip.as_str()))),
             Some(tip.clone())
         );
+        // A deliver retried after the pull request merged (core#2124 R-B): the lift pins main's
+        // tip, which is now the run's own tip. Never the base, whatever cleared it.
+        let merged = run_git(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            delivered_base(&ctx, run, Some(Some(merged.as_str()))),
+            None,
+            "a pin that is the branch tip"
+        );
+        let past_tip = LiftContext {
+            base_commit: Some(tip.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(
+            delivered_base(&past_tip, run, Some(Some(merged.as_str()))),
+            None,
+            "a pin that is the branch tip, from the recorded tip"
+        );
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
 
         // (B) The engine's lift: the run's work is uncommitted on the minted base, and the lift
-        // leaves the branch AT the tip. A cleared lift pins it (`LiftClearance::verified_base`,
-        // the tip, as `lift_and_reverify`'s own rows assert); a refused one pins nothing.
+        // leaves the branch AT the tip. A refused re-verify runs no command: the branch tip is the
+        // tip, which is never the base (it moves nothing). A cleared lift pins the tip
+        // (`LiftClearance::verified_base`, as `lift_and_reverify`'s own rows assert) and the
+        // command commits the work on top of it, as `deliver.ts` does: the tip is the base.
         let run = "base2124b";
         let (clone, wt) = stale_base_layout_seeded(run, &giphy);
         let minted = run_git(&wt, &["rev-parse", "HEAD"]);
@@ -4792,14 +4822,17 @@ mod tests {
             ..ctx_for(&clone, &wt, None)
         };
         assert_eq!(
+            delivered_base(&ctx, run, None),
+            None,
+            "the engine's lift, then a refused re-verify: nothing committed past the tip"
+        );
+        identity(&wt);
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "deliver: the run's work"]);
+        assert_eq!(
             delivered_base(&ctx, run, Some(Some(tip.as_str()))),
             Some(tip.clone()),
-            "the engine's lift, cleared"
-        );
-        assert_eq!(
-            delivered_base(&ctx, run, None),
-            Some(tip.clone()),
-            "the engine's lift, then a refused re-verify"
+            "the engine's lift, cleared, and the command committed the work"
         );
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
 
