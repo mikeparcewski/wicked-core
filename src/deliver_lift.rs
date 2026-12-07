@@ -1937,7 +1937,8 @@ type Window<'a> = Vec<&'a [u8]>;
 /// parsed out first, since either side's own text may hold a line of the same `=`: a form counts
 /// when some line of exactly that many `=` in it has text (not only blanks) on both sides of it.
 /// A conflict with an empty side leaves one side and a line of `=`, which is any heading's bytes
-/// too, so it is left out. Also returns where every such conflict is in `lines` (its labelled
+/// too, so it is left out. With one separator, each side's line next to it, paired with it, is a
+/// form too, so a run that edits inside a side is still found. Also returns where every such conflict is in `lines` (its labelled
 /// lines, inclusive), so what the file holds outside them can be counted on its own.
 fn revision_conflicts<'a>(
     lines: &[&'a [u8]],
@@ -1999,11 +2000,34 @@ fn revision_conflicts<'a>(
                 forms.push(no_ancestor);
             }
         }
+        // (R-B on #2115) A run that edits inside a side but keeps the separator still leaves it
+        // next to that side's unedited boundary line: our side's last line before it, or their
+        // side's first line after it. Taken only when the form has one separator, the line has
+        // text, and the file does not already hold the same pair just outside the conflict (a
+        // heading over its underline, which resolving to that side writes).
+        let underline_after = lines.get(i + 1).is_some_and(|l| sep(l, w));
+        let overline_before = start > 0 && sep(lines[start - 1], w);
         for form in forms {
-            let two_sided = (0..form.len())
-                .any(|s| sep(form[s], w) && text(&form[..s]) && text(&form[s + 1..]));
-            if two_sided && !windows.contains(&form) {
-                windows.push(form);
+            let seps: Vec<usize> = (0..form.len()).filter(|s| sep(form[*s], w)).collect();
+            if !seps
+                .iter()
+                .any(|&s| text(&form[..s]) && text(&form[s + 1..]))
+            {
+                continue;
+            }
+            let mut found = vec![form.clone()];
+            if let [s] = seps[..] {
+                if !underline_after && text(&form[s - 1..s]) {
+                    found.push(form[s - 1..=s].to_vec());
+                }
+                if !overline_before && text(&form[s + 1..s + 2]) {
+                    found.push(form[s..=s + 1].to_vec());
+                }
+            }
+            for f in found {
+                if !windows.contains(&f) {
+                    windows.push(f);
+                }
             }
         }
     }
@@ -2018,8 +2042,9 @@ fn revision_conflicts<'a>(
 /// as the merge wrote it still has its labelled lines, which [`files_with_revision_markers`] finds.
 /// A file is named when such a conflict occurs in it more often than it did in the merge (in the
 /// conflicted file or at the same path), so a heading that already read the same is not one.
-/// Known limits: a run that also edits either side's text, or moves the separator away from the
-/// two sides, is not caught; nor one that keeps the conflict and deletes a copy of the same lines
+/// Known limits: a run that also edits the side lines next to the separator (or a side holds a
+/// second line of the separator's `=`), or moves the separator away from the two sides, is not
+/// caught; nor one that keeps the conflict and deletes a copy of the same lines
 /// that was already in the file (the count stays). A file the run writes that happens to hold
 /// both sides' exact lines around that `=` line is named, though it is new (it reads as a copy of
 /// the conflict). A blob over [`KEPT_SEPARATOR_BLOB_CAP`] is not searched; binary blobs are.
@@ -7197,6 +7222,59 @@ mod tests {
         }
     }
 
+    /// core#2107 (R-B on #2115): a run that keeps the separator but edits inside both sides (our
+    /// first line, their last) still ships the separator between our unedited last line and
+    /// their unedited first line. Refused, naming the file.
+    #[test]
+    fn a_kept_conflict_with_edited_sides_is_refused_2107() {
+        let out = readme_revision_gate(
+            "rev2107g",
+            "Intro\nfirst by the PR\nlast by the PR\n",
+            "Intro\nfirst by main\nlast by main\n",
+            |wt, readme| {
+                assert!(
+                    readme.contains("first by the PR\nlast by the PR\n=======\nfirst by main\n"),
+                    "both lines conflict: {readme}"
+                );
+                let edited = strip_labelled(readme, 7)
+                    .replace("first by the PR", "first, reworded")
+                    .replace("last by main", "last, reworded");
+                std::fs::write(wt.join("README.md"), edited).unwrap();
+            },
+        );
+        assert_separator_refused(out, "README.md", "kept with edited sides");
+    }
+
+    /// core#2107 (R-B on #2115): a heading both sides changed, over the underline they share
+    /// just after the conflict. Resolving to either side writes that side's line over the
+    /// underline: cleared. Keeping both sides is refused.
+    #[test]
+    fn a_heading_conflict_over_a_shared_underline_resolves_to_either_side_2107() {
+        let (pr, main) = ("Install\n=======\n\nbody\n", "Setup!!\n=======\n\nbody\n");
+        let shape = |readme: &str| {
+            assert!(
+                readme.contains("\nInstall\n=======\nSetup!!\n>>>>>>> ")
+                    && readme.contains("\n>>>>>>> ")
+                    && readme.ends_with("\n=======\n\nbody\n"),
+                "the merge conflicts on the heading only: {readme}"
+            );
+        };
+        for (tag, side) in [("rev2107h1", pr), ("rev2107h2", main)] {
+            let out = readme_revision_gate(tag, pr, main, |wt, readme| {
+                shape(readme);
+                std::fs::write(wt.join("README.md"), side).unwrap();
+            });
+            if let Err(e) = out {
+                panic!("a heading conflict resolved to one side was refused: {e}");
+            }
+        }
+        let kept = readme_revision_gate("rev2107h3", pr, main, |wt, readme| {
+            shape(readme);
+            std::fs::write(wt.join("README.md"), strip_labelled(readme, 7)).unwrap();
+        });
+        assert_separator_refused(kept, "README.md", "a kept heading conflict");
+    }
+
     /// core#2107 (R-A round 2 on #2115): the forms [`revision_conflicts`] reads off one merged
     /// file, its labels as `git merge-tree` writes them when a side renamed the file
     /// (`<id>:<path>`). A side whose own text holds a line of the separator's `=` (an RST
@@ -7237,6 +7315,12 @@ mod tests {
             "=======".into(),
             "".into(),
             format!(">>>>>>> {tip}"),
+            format!("<<<<<<< {pr}"),
+            "Title A".into(),
+            "=======".into(),
+            "Title B".into(),
+            format!(">>>>>>> {tip}"),
+            "=======".into(),
         ]
         .join("\n");
         let lines = lines_of(text.as_bytes());
@@ -7252,12 +7336,23 @@ mod tests {
         let want: Vec<Vec<&str>> = vec![
             vec!["=======", "Heading", "=======", "=======", "Other"],
             vec!["ours", "||||||| 3333333:a.rst", "base", "=======", "theirs"],
+            // (R-B) The separator with the side line next to it, each way.
+            vec!["base", "======="],
+            vec!["=======", "theirs"],
             vec!["ours", "base", "=======", "theirs"],
             vec!["ours", "=======", "theirs"],
+            vec!["ours", "======="],
+            // A heading over an underline just after the conflict: our line over it is what
+            // resolving to our side writes, so only their side's pair is taken.
+            vec!["Title A", "=======", "Title B"],
+            vec!["=======", "Title B"],
         ];
         assert_eq!(got, want);
         // The width-9 conflict (no 9-wide separator between text) is still a conflict's span.
-        assert_eq!(spans, [(0, 6), (8, 13), (14, 20), (21, 24), (25, 29)]);
+        assert_eq!(
+            spans,
+            [(0, 6), (8, 13), (14, 20), (21, 24), (25, 29), (30, 34)]
+        );
     }
 
     /// core#2107 (R-A on #2115): the merge as git writes it when this PR renamed the file (each
