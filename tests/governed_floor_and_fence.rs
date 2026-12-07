@@ -1534,7 +1534,7 @@ fn fast_forward_merge_then_a_giphy_bump(run: &Run2124, branch: &str) {
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_the_merge_was_reverted_is_refused_2131() {
-    let Some((run, tip, _, evs)) =
+    let Some((run, tip, branch, evs)) =
         retry_a_follow_up_after("deliver-2131-rv", fast_forward_merge_then_revert, false)
     else {
         return;
@@ -1547,9 +1547,18 @@ fn a_follow_up_after_the_merge_was_reverted_is_refused_2131() {
         evs.contains("no longer holds its changes as they merged"),
         "the retry is refused, naming the revert: {tail}"
     );
-    assert!(
-        !evs.contains("delivered the follow-up"),
-        "the deliver command did not run: {tail}"
+    // The command's own text rides the dispatch event, so its output is not what tells: the
+    // command rebases the branch onto main's tip, and the branch is not there.
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&run.repo)
+        .args(["merge-base", "--is-ancestor", "origin/HEAD", &branch])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the deliver command did not run: the branch was not rebased onto main: {out:?}"
     );
     let (after, _) = run.base_and_branch();
     assert_eq!(after, tip, "the base stayed");
