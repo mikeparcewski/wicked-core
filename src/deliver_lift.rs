@@ -1834,7 +1834,9 @@ pub(crate) fn lift_context(
 /// advances in that window the script's rebase would move the base again, past what was
 /// verified. The script can close the window itself: after its fetch, refuse (or re-verify) when
 /// `origin/<default>` is no longer this commit. Absent when the lift was skipped (no remote /
-/// no default ref / a history the engine does not lift).
+/// no default ref / a history the engine does not lift), except (core#2100) for a revision the
+/// gate cleared against the default tip ([`refuse_unresolved_revision`]): its pin is that tip,
+/// which is not the re-verify's baseline.
 pub(crate) const VERIFIED_BASE_ENV: &str = "WICKED_DELIVER_VERIFIED_BASE";
 
 /// (core#2098) The files in `tree` that still carry a conflict marker of the revision merge whose
@@ -1934,8 +1936,8 @@ fn refuse_unresolved_revision(
     let wt = ctx.worktree.as_path();
     // The engine's merge this run was minted on: `(default ref, PR head, merged tip)`.
     let merge = match base {
-        Some(base) => minted_revision_merge(wt, &env, base, run_id)
-            .map_err(|e| unreadable("the base's parents", &e))?,
+        Some(base) => minted_revision_merge(wt, &env, base, run_id, ctx.revision_of.is_some())
+            .map_err(|e| unreadable("the base commit", &e))?,
         None => None,
     };
     let default_ref = match (&merge, &ctx.revision_of) {
@@ -2029,9 +2031,14 @@ fn refuse_unresolved_revision(
     match merge_tree(wt, &env, tip, &probe) {
         Ok(Ok(_)) => Ok(Some(tip.to_string())),
         Ok(Err(c)) => Err(strand(format!(
-            "{tip_ref} is at {}, and the run's work would conflict with it in: {}. The pull \
+            "{tip_ref} {} {}, and the run's work would conflict with it in: {}. The pull \
              request would still conflict with {tip_ref}. Revise the pull request again to bring \
              {tip_ref} in",
+            if merge.is_some() {
+                "has moved to"
+            } else {
+                "is at"
+            },
             short(tip),
             c.paths().join(", ")
         ))),
@@ -2043,16 +2050,19 @@ fn refuse_unresolved_revision(
 /// with exactly two parents whose message carries [`crate::repo::REVISION_MERGE_TRAILER`] and a
 /// [`crate::repo::REVISION_RUN_TRAILER`] naming this run. `(default ref, PR head, merged tip)`.
 /// `Ok(None)` for any other base. The base is the commit the run was minted on, so its message
-/// reads; if it ever does not, which run it was cannot be told and every other run must still
-/// deliver: said, not refused.
+/// reads. If it ever does not, a run the session records as a `revision` is refused (`Err`), and
+/// for any other run which run it was cannot be told, and every other run must still deliver:
+/// said, not refused.
 fn minted_revision_merge(
     wt: &Path,
     env: &[(&str, &Path)],
     base: &str,
     run_id: &str,
+    revision: bool,
 ) -> Result<Option<(String, String, String)>, String> {
     let message = match git_string(wt, &["log", "-1", "--format=%B", base], env) {
         Ok(m) => m,
+        Err(e) if revision => return Err(format!("its message does not read ({e})")),
         Err(e) => {
             eprintln!(
                 "wicked-core: deliver: could not read the message of base {} ({e}); the \
@@ -6803,6 +6813,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 
+    /// core#2100 (1b): a revision with no engine merge whose deliver fetch failed is not pushed
+    /// unchecked (approve to retry); an ordinary run on the same tree is not held.
+    #[test]
+    fn a_revision_with_no_engine_merge_is_held_when_main_cannot_be_read_2100() {
+        let (clone, wt, base) = revision_without_merge("rev2100d");
+        let ctx = revision_ctx(&clone, &wt, &base);
+        let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let failed = LiftReport::skipped("`git fetch origin` failed (unreachable)");
+        match refuse_unresolved_revision(&ctx, "rev2100d", &now, &failed) {
+            Err(e) => assert!(
+                e.contains("where the default branch is now") && e.contains("Approve to retry"),
+                "{}",
+                e.text
+            ),
+            Ok(t) => panic!("a revision was cleared with main unknown: {t:?}"),
+        }
+        let ordinary = LiftContext {
+            revision_of: None,
+            ..revision_ctx(&clone, &wt, &base)
+        };
+        match refuse_unresolved_revision(&ordinary, "rev2100d", &now, &failed) {
+            Ok(None) => {}
+            Ok(Some(t)) => panic!("an ordinary run was checked as a revision against {t}"),
+            Err(e) => panic!("an ordinary run was held by the revision gate: {}", e.text),
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
     /// core#2100 (2): a revision cleared against a main it does not hold yet hands that tip to the
     /// deliver script as its pin, so the script can refuse a main that moves again before its push.
     #[test]
@@ -6875,7 +6913,10 @@ mod tests {
         let emit = |_: CoreEvent| {};
         match lift_and_reverify(&ctx, "rev2100c", 5, 0, &emit) {
             Err(e) => assert!(
-                e.contains(LIFT_CONFLICT_MARKER) && e.contains("src/math.js"),
+                e.contains(LIFT_CONFLICT_MARKER)
+                    && e.contains("with no merge of")
+                    && e.contains("src/math.js")
+                    && e.contains("would still conflict"),
                 "{}",
                 e.text
             ),

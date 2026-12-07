@@ -1988,6 +1988,10 @@ pub(crate) fn run(
                         }
                         EntityMode::Isolated => None,
                     };
+                    // A relaunch of the same id on the same repo keeps what its worktree records:
+                    // a reused worktree reports no fresh base (core#2100: nor a revision).
+                    let prior = crate::domain::get_session(&store, &run_id)?
+                        .filter(|s| s.repo_ref == repo_ref);
                     let stub = AgentSession {
                         intent_amendments: Vec::new(),
                         id: run_id.clone(),
@@ -2012,9 +2016,7 @@ pub(crate) fn run(
                         archive_note: None,
                         verified_tree: None,
                         run_branch: None,
-                        base_commit: crate::domain::get_session(&store, &run_id)?
-                            .filter(|s| s.repo_ref == repo_ref)
-                            .and_then(|s| s.base_commit),
+                        base_commit: prior.as_ref().and_then(|s| s.base_commit.clone()),
                         finished_at: None,
                         // The launch bench (`distribute::launch_benched`): seats that cannot keep a
                         // per-call check on the host floor (C5), and codex on a worktree-bound run
@@ -2064,7 +2066,7 @@ pub(crate) fn run(
                             })?,
                         ),
                         run_context: None,
-                        revision_of: None,
+                        revision_of: prior.and_then(|s| s.revision_of),
                     };
                     // ONE batch: the launch record and (when filed) its membership commit together
                     // — a crash between "run exists" and "run is in the project" cannot happen.
@@ -2407,9 +2409,17 @@ pub(crate) fn run(
                         if base_commit.is_some() {
                             s.base_commit = base_commit.clone();
                         }
-                        // (core#2100) A revision run stays one at deliver, merge or no merge.
-                        if spec.base_ref.is_some() {
-                            s.revision_of = spec.base_ref.clone();
+                        // (core#2100) A revision run stays one at deliver, merge or no merge. A
+                        // fresh mint records what this launch asked for; a reused worktree keeps
+                        // the revision it was minted for unless the launch names one.
+                        let revision = spec
+                            .base_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .map(str::to_string);
+                        if base_commit.is_some() || revision.is_some() {
+                            s.revision_of = revision;
                         }
                     }
                     if let Err(e) = put_node(&mut store, s.to_node()) {

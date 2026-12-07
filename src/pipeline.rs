@@ -530,12 +530,13 @@ pub(crate) fn pre_distribute(
     }
     if session_already_started {
         // (F-7R2-013 / F-7R2-006) The launch stub on the store already carries what the
-        // worktree handler recorded (`run_branch`, `base_commit`) and any seats benched before
+        // worktree handler recorded (`run_branch`, `base_commit`, `revision_of`) and any seats benched before
         // this plan (a re-plan): the record written from here MUST carry them forward, or the
         // plan overwrites the durable fields with `None` the moment it lands.
         if let Ok(Some(existing)) = crate::domain::get_session(&*store, session_id) {
             session.run_branch = existing.run_branch;
             session.base_commit = existing.base_commit;
+            session.revision_of = existing.revision_of;
             // The launch bench computed above (the floor in force NOW) is folded in, the
             // recorded reason winning for a seat both name.
             let launch_bench =
@@ -5011,6 +5012,58 @@ mod resolve_tests {
             "every pinned phase came back with an APPROVED validator attached"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2100 (codex/agy R-A): the worktree handler records the revision on the launch stub,
+    /// then the plan lands on that started session. The plan's record must carry the revision
+    /// forward with the base, or deliver no longer knows the run revises a pull request.
+    #[test]
+    fn the_plan_landing_keeps_the_revision_the_worktree_recorded_2100() {
+        use wicked_apps_core::open_store;
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let registry = crate::workflow::WorkflowRegistry::legacy_fixtures();
+        let plan = |store: &mut dyn wicked_apps_core::GraphStore, started: bool| {
+            pre_distribute(
+                store,
+                &[],
+                "revise it",
+                EntityMode::Isolated,
+                "s-rev2100",
+                crate::domain::HumanConfirm::None,
+                false,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                Some("feature"),
+                &mut |_| {},
+                Some(&registry),
+                started,
+                false,
+                Vec::new(),
+                None,
+                false,
+                &crate::assurance::QeOverride::Auto,
+            )
+            .expect("plan")
+        };
+        plan(&mut store, false);
+        // What `WorktreeReady` writes for a revision minted with no merge.
+        let mut stub = crate::domain::get_session(&store, "s-rev2100")
+            .unwrap()
+            .unwrap();
+        stub.base_commit = Some("0123abcd".into());
+        stub.revision_of = Some("wicked/prior-run".into());
+        crate::domain::put_node(&mut store, stub.to_node()).unwrap();
+        plan(&mut store, true);
+        let kept = crate::domain::get_session(&store, "s-rev2100")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.base_commit.as_deref(), Some("0123abcd"));
+        assert_eq!(kept.revision_of.as_deref(), Some("wicked/prior-run"));
     }
 
     /// FINDING-066. Naming a command is only half a remedy when the vault is per-database, so every
