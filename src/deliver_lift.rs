@@ -5420,7 +5420,14 @@ mod tests {
                 ..pre.clone()
             };
             run_git(&wt, &["fetch", "-q", "origin"]);
-            run_git(&wt, &["rebase", "-q", "origin/main"]);
+            if shape == "squash-2-same-file" {
+                // A plain rebase stops here: the first commit's change to `src/a.ts` conflicts
+                // with the squash, which holds the second's. The deliver that gets past it drops
+                // the merged commits and replays the follow-up alone.
+                run_git(&wt, &["rebase", "-q", "--onto", "origin/main", &delivered]);
+            } else {
+                run_git(&wt, &["rebase", "-q", "origin/main"]);
+            }
             let tip = run_git(&wt, &["rev-parse", "origin/main"]);
             let ctx = LiftContext {
                 base_commit: Some(t1.clone()),
