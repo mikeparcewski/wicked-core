@@ -6079,3 +6079,63 @@ fn core_2058_a_change_over_the_cap_is_unchecked_naming_its_size_and_the_cap() {
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].1.contains(fits) && !prompts[0].1.contains(DIFF_CUT_MARK));
 }
+
+// Scheduling-unit controls; primary regressions use the real stored rules and receipt writer.
+struct ProviderBudgetJudge2105 {
+    timeout: bool,
+    calls: Mutex<Vec<String>>,
+}
+
+impl RuleJudge for ProviderBudgetJudge2105 {
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.calls.lock().unwrap().push(seat.into());
+        if seat.starts_with("bad-") {
+            if self.timeout {
+                JudgeAnswer::TimedOut("the ordinary attempt reached its turn ceiling".into())
+            } else {
+                JudgeAnswer::Answered("No framed answer for this attempt.".into())
+            }
+        } else {
+            let nonce = nonce_of(prompt);
+            JudgeAnswer::Answered(format!(
+                "BEGIN VERDICTS {nonce}\nRULE A: KEPT — src/add.rs has the typed change\nEND VERDICTS {nonce}"
+            ))
+        }
+    }
+
+    fn approval_failure(&self, seat: &str) -> Option<String> {
+        seat.starts_with("shared-")
+            .then(|| "this launch used the creator's provider".into())
+    }
+}
+
+fn provider_refusal_preserves_the_ordinary_budget_2105(timeout: bool) {
+    let judge = ProviderBudgetJudge2105 {
+        timeout,
+        calls: Mutex::new(Vec::new()),
+    };
+    let report = run_seated(
+        &[rule("A", "keep")],
+        &change(),
+        &judge,
+        &["shared-a", "bad-a", "shared-b", "bad-b", "independent-last"],
+        None,
+    );
+    assert_eq!(report.rows[0].status, RuleStatus::Unchecked);
+    assert_eq!(
+        *judge.calls.lock().unwrap(),
+        ["shared-a", "bad-a", "shared-b", "bad-b"],
+        "provider refusals do not spend an ordinary attempt; malformed answers/timeouts still spend both, so the last candidate is not asked"
+    );
+    assert_eq!(report.calls, 4);
+}
+
+#[test]
+fn provider_refusals_do_not_extend_the_malformed_answer_budget_2105() {
+    provider_refusal_preserves_the_ordinary_budget_2105(false);
+}
+
+#[test]
+fn provider_refusals_do_not_extend_the_timeout_budget_2105() {
+    provider_refusal_preserves_the_ordinary_budget_2105(true);
+}
