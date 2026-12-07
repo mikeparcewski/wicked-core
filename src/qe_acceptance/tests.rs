@@ -42,6 +42,7 @@ fn session(assurance: RunAssurance) -> AgentSession {
         assurance,
         power: None,
         run_context: None,
+        revision_of: None,
     }
 }
 

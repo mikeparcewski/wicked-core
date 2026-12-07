@@ -5278,7 +5278,7 @@ impl DiskProbe {
 /// `statvfs(at)`: the volume's size and its free bytes an unprivileged process may use.
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn volume_space(at: &Path) -> Option<VolumeSpace> {
+pub(crate) fn volume_space(at: &Path) -> Option<VolumeSpace> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(at.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` only writes the zeroed struct it is handed; `c` is NUL-terminated.
@@ -5299,7 +5299,7 @@ fn volume_space(at: &Path) -> Option<VolumeSpace> {
 
 /// The volume's bytes available to this caller, including Windows quota limits.
 #[cfg(windows)]
-fn volume_space(at: &Path) -> Option<VolumeSpace> {
+pub(crate) fn volume_space(at: &Path) -> Option<VolumeSpace> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -5336,7 +5336,7 @@ fn volume_space(at: &Path) -> Option<VolumeSpace> {
 
 /// Other targets have no free-space probe: the fixed caps alone decide.
 #[cfg(not(any(unix, windows)))]
-fn volume_space(_at: &Path) -> Option<VolumeSpace> {
+pub(crate) fn volume_space(_at: &Path) -> Option<VolumeSpace> {
     None
 }
 

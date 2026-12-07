@@ -179,11 +179,20 @@ pub struct AgentSession {
     /// when the checkout is gone. `None` for an unbound run. `#[serde(default)]` back-compat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_branch: Option<String>,
-    /// (F-7R2-013) The commit the worktree was minted FROM (`runBaseResolved.baseCommit`) — the
-    /// diff base. `None` for an unbound run, or a worktree reused from an existing branch (a
-    /// resume, a pre-provisioned tree) whose base was never observed. `#[serde(default)]`.
+    /// (F-7R2-013) The run's diff base: the commit the worktree was minted FROM
+    /// (`runBaseResolved.baseCommit`) until deliver moves the run onto a newer tip of the default
+    /// branch, then that tip (core#2124: the deliver unit's `UnitEvidence::delivered_base`; the
+    /// mint event keeps the original). `None` for an unbound run, or a worktree reused from an
+    /// existing branch (a resume, a pre-provisioned tree) whose base was never observed.
+    /// `#[serde(default)]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// (core#2100) The pull request branch a revision run was launched to revise (the launch's
+    /// explicit `base_ref`). The deliver gate checks every revision against the default branch's
+    /// current tip, whether or not the engine minted a merge for it. `None` for any other run.
+    /// `#[serde(default)]` back-compat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<String>,
     /// (F-7R2-013) When this run reached a TERMINAL status (Completed / Failed / Cancelled), unix
     /// millis. A COMPLETED run's worktree is RETAINED from here until the run is archived or the
     /// retention window elapses (`actor::completed_worktree_retention`) — the bounded reaper.
@@ -2964,6 +2973,7 @@ mod tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 

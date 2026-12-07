@@ -54,8 +54,9 @@ thread_local! {
     };
 }
 
-/// The providers each seat's latest observed launch called, process-wide: the judge rotation
-/// tries first the seats not known to share the work's provider.
+/// The providers each seat's latest observed launch called, process-wide. Judge searches prefer
+/// seats not known to share the work's provider. Rule checks additionally prefer observed
+/// independent providers over unseen ones when the creator's provider observations are known.
 static LAST_SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<Provider>>>> =
     std::sync::Mutex::new(None);
 
@@ -167,9 +168,33 @@ pub(crate) fn observation_required() -> bool {
     AVOID.with(|a| a.borrow().require_observed)
 }
 
+thread_local! {
+    /// (core#2128) Where this thread's current judge call began in [`RECEIPTS`] ([`begin_call`]).
+    static CALL_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// (core#2128) A judge call starts on this thread: [`observed_this_call`] reads only the
+/// receipts recorded from here on, so an earlier call of the same seat on a reused worker neither
+/// spoils nor vouches for this one.
+pub(crate) fn begin_call() {
+    let at = RECEIPTS.with(|r| r.borrow().len());
+    CALL_FROM.with(|c| c.set(at));
+}
+
 /// What `seat`'s launches on this thread were observed calling (empty: nothing observed).
 pub(crate) fn observed_this_thread(seat: &str) -> Vec<Provider> {
     RECEIPTS.with(|r| observed_for(&r.borrow(), seat).providers)
+}
+
+/// What `seat`'s launches in this thread's current judge call (since the last [`begin_call`]) were
+/// observed calling, and whether every one of them was observed ([`observed_for`]; never launched:
+/// nothing, not complete).
+pub(crate) fn observed_this_call(seat: &str) -> Observed {
+    let from = CALL_FROM.with(|c| c.get());
+    RECEIPTS.with(|r| {
+        let r = r.borrow();
+        observed_for(&r[from.min(r.len())..], seat)
+    })
 }
 
 /// Whether an approval `seat` just gave on this thread stands as independent of the work being
@@ -205,6 +230,7 @@ pub(crate) fn record_receipt(seat: &str, providers: Option<Vec<Provider>>) {
 
 /// The engine's half: every receipt recorded on this thread since the last take.
 pub(crate) fn take_receipts() -> Vec<LaunchReceipt> {
+    CALL_FROM.with(|c| c.set(0));
     RECEIPTS.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
