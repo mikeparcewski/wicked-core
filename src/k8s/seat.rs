@@ -4451,7 +4451,7 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
         let empty = HashMap::new();
         let given = baseline.get(&want.host).unwrap_or(&empty);
         // (core#2121) A link the seat added that leaves its root is left out, not a lost result.
-        for p in sync::take_added_escaping_links(got, given) {
+        for p in sync::take_added_escaping_links(got, &want.skip, given) {
             warnings.push(format!(
                 "the write-back left out {p} in {}: a symlink the seat added that leaves its \
                  root; it stays in the seat",

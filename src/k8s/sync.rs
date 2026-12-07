@@ -911,12 +911,14 @@ pub(crate) fn check_entries_against(
 
 /// (core#2121) Takes out of `root` the links the seat ADDED that leave it (pytest's absolute
 /// `pytest-current`, a tool's link to a home cache) and returns their paths: never written, and
-/// never a deletion, since nothing the host gave the seat is at, under or above them. Only a link
-/// with a plain path ([`components`], no git name) that is not in `baseline` (any spelling), and
-/// that no other entry or baseline path lies at, under or above, is taken. Everything else stays
-/// for [`check_entries_against`], so a baseline link changed to escape still refuses the root.
+/// nothing the host gave the seat is at, under or above them. Only a link with a plain path
+/// ([`components`], no git name), outside `skip` (no mask or nested root at, under or above it),
+/// that is not in `baseline` (any spelling), and that no other entry or baseline path lies at,
+/// under or above, is taken. Everything else stays for [`check_entries_against`], so a baseline
+/// link changed to escape still refuses the root.
 pub(crate) fn take_added_escaping_links(
     root: &mut Root,
+    skip: &[String],
     baseline: &std::collections::HashMap<String, [u8; 32]>,
 ) -> Vec<String> {
     let escaping = |e: &Entry| {
@@ -924,28 +926,35 @@ pub(crate) fn take_added_escaping_links(
             && !baseline.contains_key(&e.path)
             && !link_stays_inside(&e.path, &e.data)
             && components(&e.path).is_ok_and(|c| !c.iter().any(|c| is_git_name(c)))
+            && !skip.iter().any(|s| under(&e.path, s) || under(s, &e.path))
     };
     if !root.entries.iter().any(escaping) {
         return Vec::new();
     }
     // Every path of the stream and the baseline, folded, with how many times it appears, and
-    // every directory above one of them.
-    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut parents: HashSet<String> = HashSet::new();
-    for p in root.entries.iter().map(|e| &e.path).chain(baseline.keys()) {
-        let f = fold(p);
-        let parts: Vec<&str> = f.split('/').collect();
-        for i in 1..parts.len() {
-            parents.insert(parts[..i].join("/"));
+    // every directory above one of them. The directories are slices of the folded paths, so the
+    // index is no larger than its input, however deep a forged path is.
+    let folded: Vec<String> = root
+        .entries
+        .iter()
+        .map(|e| &e.path)
+        .chain(baseline.keys())
+        .map(|p| fold(p))
+        .collect();
+    let mut count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut parents: HashSet<&str> = HashSet::new();
+    for f in &folded {
+        for (i, _) in f.match_indices('/') {
+            parents.insert(&f[..i]);
         }
-        *count.entry(f).or_default() += 1;
+        *count.entry(f.as_str()).or_default() += 1;
     }
     let alone = |p: &str| {
         let f = fold(p);
-        let parts: Vec<&str> = f.split('/').collect();
-        count.get(&f) == Some(&1)
-            && !parents.contains(&f)
-            && (1..parts.len()).all(|i| !count.contains_key(&parts[..i].join("/")))
+        count.get(f.as_str()) == Some(&1)
+            && !parents.contains(f.as_str())
+            && f.match_indices('/')
+                .all(|(i, _)| !count.contains_key(&f[..i]))
     };
     let mut left = Vec::new();
     root.entries.retain(|e| {

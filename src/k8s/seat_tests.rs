@@ -8008,23 +8008,35 @@ fn k8s_core_2121_a_baseline_link_changed_to_escape_still_refuses_the_whole_write
 }
 
 /// core#2121: only a lone added link is taken out of the stream. Another spelling of it, a path
-/// under or above it, or a path the checks refuse anyway stays in, for the checks to refuse.
+/// under or above it, a mask or nested root at, under or above it, or a path the checks refuse
+/// anyway stays in, for the checks to refuse.
 #[test]
 fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
-    let taken = |entries: Vec<Entry>, base: &[&str]| {
+    let taken_skipping = |entries: Vec<Entry>, skip: &[&str], base: &[&str]| {
         let mut r = root(entries);
+        let skip: Vec<String> = skip.iter().map(|s| s.to_string()).collect();
         let base: std::collections::HashMap<String, [u8; 32]> =
             base.iter().map(|p| (p.to_string(), [0; 32])).collect();
         (
-            sync::take_added_escaping_links(&mut r, &base),
+            sync::take_added_escaping_links(&mut r, &skip, &base),
             r.entries.len(),
         )
     };
+    let taken = |entries: Vec<Entry>, base: &[&str]| taken_skipping(entries, &[], base);
     let link = |p: &str| entry(Kind::Link, p, b"/etc");
     let file = |p: &str| entry(Kind::File, p, b"x");
     assert_eq!(
         taken(vec![file("a.txt"), link("t/l")], &[]),
         (vec!["t/l".to_string()], 1)
+    );
+    // A relative link that walks out is taken; one that stays inside is not.
+    assert_eq!(
+        taken(vec![entry(Kind::Link, "a/l", b"../../etc")], &[]).0,
+        ["a/l"]
+    );
+    assert_eq!(
+        taken(vec![entry(Kind::Link, "a/l", b"../ok")], &[]).0.len(),
+        0
     );
     // An inside link, or one the host gave the seat, is not taken.
     assert_eq!(
@@ -8032,15 +8044,36 @@ fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
         0
     );
     assert_eq!(taken(vec![link("l")], &["l"]).0.len(), 0);
-    // Another spelling in the stream or the baseline.
+    // Another spelling in the stream or the baseline (case, NFC and NFD), or the same twice.
     assert_eq!(taken(vec![file("L"), link("l")], &[]).0.len(), 0);
     assert_eq!(taken(vec![link("l")], &["L"]).0.len(), 0);
-    // Something under it, or above it, in the stream or the baseline.
+    assert_eq!(taken(vec![link("cafe\u{301}")], &["caf\u{e9}"]).0.len(), 0);
+    assert_eq!(taken(vec![link("l"), link("l")], &[]).0.len(), 0);
+    // Something under it, or above it, in the stream or the baseline, in any spelling.
     assert_eq!(taken(vec![link("d"), file("d/x")], &[]).0.len(), 0);
     assert_eq!(taken(vec![link("d")], &["d/x"]).0.len(), 0);
+    assert_eq!(taken(vec![link("d")], &["D/x"]).0.len(), 0);
     assert_eq!(taken(vec![file("d"), link("d/l")], &[]).0.len(), 0);
     assert_eq!(taken(vec![link("d/l")], &["d"]).0.len(), 0);
+    assert_eq!(
+        taken(vec![entry(Kind::Link, "P", b"sub"), link("p/x")], &[])
+            .0
+            .len(),
+        0
+    );
+    // A mask or nested root at, under or above it.
+    assert_eq!(taken_skipping(vec![link("m")], &["m"], &[]).0.len(), 0);
+    assert_eq!(taken_skipping(vec![link("m/x")], &["M"], &[]).0.len(), 0);
+    assert_eq!(
+        taken_skipping(vec![link("m")], &["m/secret"], &[]).0.len(),
+        0
+    );
     // A path the checks refuse.
     assert_eq!(taken(vec![link(".git/l")], &[]).0.len(), 0);
     assert_eq!(taken(vec![link("../l")], &[]).0.len(), 0);
+    // A forged path of thousands of components (the stream allows 64 KiB) is indexed by slices
+    // of itself, never by a copy of each ancestor.
+    let deep = vec!["d"; 30_000].join("/");
+    assert_eq!(taken(vec![link(&deep)], &[]).0, [deep.clone()]);
+    assert_eq!(taken(vec![link(&deep)], &["d/d"]).0.len(), 0);
 }
