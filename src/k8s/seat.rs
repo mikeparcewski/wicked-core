@@ -3101,7 +3101,7 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
 /// single quote may appear in it (the script quotes it with them).
 const GW_AWK: &str = "NF { d = \"\"; via = 0; for (i = 1; i < NF; i++) if ($i == \"dev\") d = $(i + 1); \
      for (i = 1; i <= NF; i++) if ($i == \"via\") { via = 1; v = (i < NF) ? $(i + 1) : \"\"; \
-     if (v !~ /^[0-9A-Fa-f.:]+$/) { bad = 1; continue } \
+     if (v !~ /^[0-9A-Fa-f.:]+$/ || v !~ /[.:]/) { bad = 1; continue } \
      if (tolower(v) ~ /^fe[89ab][0-9a-f]:/) { if (d !~ /^[0-9A-Za-z_.-]+$/) { bad = 1; continue } v = v \"%\" d } \
      if (!(v in seen)) { seen[v] = 1; gw[n++] = v } } \
      if (!via && d == \"\") bad = 1 } \
