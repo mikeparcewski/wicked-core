@@ -1512,6 +1512,9 @@ pub(crate) struct LiftContext {
     /// deliver re-verify when the lift was skipped (no tip to measure against); a lift that
     /// reached the remote tip measures against THAT instead (DES-L2 2E, D-22 / core #489).
     pub base_commit: Option<String>,
+    /// (core#2100) The pull request branch this run revises ([`crate::domain::AgentSession::revision_of`]):
+    /// the deliver gate checks it against the default branch's current tip. `None` for any other run.
+    pub revision_of: Option<String>,
     /// (core#850) The delivery's receipt, aggregated on the actor thread from the run's contract
     /// and every unit's gate receipt; `deliverLiftEvaluated.assurance` stamps it with the attempt
     /// and the tree delivered.
@@ -1818,6 +1821,7 @@ pub(crate) fn lift_context(
         repo_root: PathBuf::from(repo.root_path),
         verified_tree: session.verified_tree.clone(),
         base_commit: session.base_commit.clone(),
+        revision_of: session.revision_of.clone(),
         assurance: delivery_receipt(session, &units),
         gateway_dir: crate::actor::armed_gateway_dir(),
         floor_overrides: overridden_floors(session, &units),
@@ -4396,6 +4400,7 @@ mod tests {
             repo_root: clone.to_path_buf(),
             verified_tree,
             base_commit: None,
+            revision_of: None,
             assurance: Default::default(),
             gateway_dir: None,
             floor_overrides: Vec::new(),
@@ -6234,7 +6239,7 @@ mod tests {
             &lift_onto_remote_default(&wt, &clone),
         ) {
             Err(e) => assert!(e.contains("conflict markers: src/sum.js"), "{}", e.text),
-            Ok(()) => panic!("a moved file that still carries conflict markers was cleared"),
+            Ok(_) => panic!("a moved file that still carries conflict markers was cleared"),
         }
         std::fs::rename(wt.join("src/sum.js"), wt.join("src/math.js")).unwrap();
 
@@ -6300,7 +6305,7 @@ mod tests {
                 "{}",
                 e.text
             ),
-            Ok(()) => {
+            Ok(_) => {
                 panic!("a revision that would still conflict with the moved main was cleared")
             }
         }
@@ -6545,7 +6550,9 @@ mod tests {
     fn revision_gate_after(tag: &str, attrs: &str, act: impl FnOnce(&Path)) -> Result<(), String> {
         let (clone, ctx, now) = revision_after(tag, attrs, act);
         let report = lift_onto_remote_default(&ctx.worktree, &clone);
-        let out = refuse_unresolved_revision(&ctx, tag, &now, &report).map_err(|e| e.text);
+        let out = refuse_unresolved_revision(&ctx, tag, &now, &report)
+            .map(|_| ())
+            .map_err(|e| e.text);
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
         out
     }
@@ -6652,6 +6659,170 @@ mod tests {
         if let Err(e) = out {
             panic!("a resolved revision documenting conflict markers was refused: {e}");
         }
+    }
+
+    /// core#2100: the sweep's PR after a person merged main into it, so a revise of it mints no
+    /// engine merge and the run starts from the PR head. The run adds `docs/usage.md` and commits.
+    /// Returns `(clone, worktree, base commit)`.
+    fn revision_without_merge(tag: &str) -> (PathBuf, PathBuf, String) {
+        let (clone, _, _) =
+            conflicting_pr_layout(tag, &[], &[("README.md", "tiny math, moved on\n")]);
+        let other = clone.parent().unwrap().join("other");
+        run_git(&other, &["checkout", "-q", "wicked/prior-run"]);
+        run_git(&other, &["merge", "-q", "--no-edit", "main"]);
+        run_git(&other, &["push", "-q", "origin", "wicked/prior-run"]);
+        let pr_head = run_git(&other, &["rev-parse", "HEAD"]);
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            tag,
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let base = r.expect("a fresh mint reports its base").commit;
+        assert_eq!(
+            base, pr_head,
+            "the PR head already holds main: no merge is minted"
+        );
+        run_work(&wt);
+        (clone, wt, base)
+    }
+
+    fn run_work(wt: &Path) {
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/usage.md"), "Call sum(a, b).\n").unwrap();
+        run_git(wt, &["add", "-A"]);
+        run_git(wt, &["commit", "-qm", "docs: usage"]);
+    }
+
+    fn revision_ctx(clone: &Path, wt: &Path, base: &str) -> LiftContext {
+        let now = crate::worktree_guard::snapshot(wt, clone).unwrap();
+        LiftContext {
+            base_commit: Some(base.to_string()),
+            revision_of: Some("wicked/prior-run".into()),
+            ..ctx_for(clone, wt, Some(now.tree))
+        }
+    }
+
+    fn sum_reworded_on_main(other: &Path) {
+        std::fs::write(
+            other.join("src/math.js"),
+            "/** Sums a and b. */\nexport const sum = (a, b) => a + b;\n",
+        )
+        .unwrap();
+    }
+
+    /// core#2100 (1): a revision with no engine merge (its PR head already held main) is checked
+    /// like any revision: main that moved into a conflict with the PR strands the delivery instead
+    /// of a fast-forward that leaves the PR conflicting. The same tree on an ordinary run is not
+    /// held by the revision gate.
+    #[test]
+    fn a_revision_with_no_engine_merge_is_refused_when_main_moved_into_a_conflict_2100() {
+        let (clone, wt, base) = revision_without_merge("rev2100a");
+        land_on_origin("rev2100a", &clone, sum_reworded_on_main);
+        let ctx = revision_ctx(&clone, &wt, &base);
+        let emit = |_: CoreEvent| {};
+        match lift_and_reverify(&ctx, "rev2100a", 5, 0, &emit) {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER)
+                    && e.contains("src/math.js")
+                    && e.contains("would still conflict")
+                    && e.contains("Nothing was pushed"),
+                "{}",
+                e.text
+            ),
+            Ok(_) => panic!("a revision that leaves the PR conflicting with main was cleared"),
+        }
+        let ordinary = LiftContext {
+            revision_of: None,
+            ..revision_ctx(&clone, &wt, &base)
+        };
+        let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let report = lift_onto_remote_default(&wt, &clone);
+        if let Err(e) = refuse_unresolved_revision(&ordinary, "rev2100a", &now, &report) {
+            panic!("an ordinary run was held by the revision gate: {}", e.text);
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// core#2100 (2): a revision cleared against a main it does not hold yet hands that tip to the
+    /// deliver script as its pin, so the script can refuse a main that moves again before its push.
+    #[test]
+    fn a_revision_cleared_against_a_moved_main_pins_that_tip_2100() {
+        let (clone, wt, base) = revision_without_merge("rev2100b");
+        land_on_origin("rev2100b", &clone, |other| {
+            std::fs::write(other.join("CHANGES.md"), "moved on\n").unwrap();
+        });
+        let tip = run_git(
+            &clone.parent().unwrap().join("other-rev2100b"),
+            &["rev-parse", "HEAD"],
+        );
+        let ctx = revision_ctx(&clone, &wt, &base);
+        let emit = |_: CoreEvent| {};
+        match lift_and_reverify(&ctx, "rev2100b", 5, 0, &emit) {
+            Ok(c) => assert_eq!(c.verified_base.as_deref(), Some(tip.as_str())),
+            Err(e) => panic!(
+                "a revision that merges cleanly into main was refused: {}",
+                e.text
+            ),
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+    }
+
+    /// core#2100 (3): the launch's fetch failed, so the stale origin/main looked merged and no
+    /// merge was minted, while the PR conflicts with the real main. Deliver must not push it.
+    #[test]
+    fn a_revision_minted_on_a_stale_main_is_refused_when_the_pr_conflicts_2100() {
+        let (clone, _, main_tip) = conflicting_pr_layout(
+            "rev2100c",
+            &[],
+            &[(
+                "src/math.js",
+                "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
+            )],
+        );
+        // The clone knows the PR branch, but its origin/main is from before main moved.
+        run_git(
+            &clone,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "wicked/prior-run:refs/remotes/origin/wicked/prior-run",
+            ],
+        );
+        let origin = clone.parent().unwrap().join("origin.git");
+        let gone = clone.parent().unwrap().join("gone.git");
+        run_git(
+            &clone,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        let (wt, r) = crate::repo::create_worktree_based(
+            clone.to_str().unwrap(),
+            "rev2100c",
+            Some("wicked/prior-run"),
+        )
+        .unwrap();
+        let r = r.expect("a fresh mint reports its base");
+        assert!(
+            !git_ok(&wt, &["merge-base", "--is-ancestor", &main_tip, "HEAD"]),
+            "the stale mint holds no main: {r:?}"
+        );
+        run_git(
+            &clone,
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        );
+        run_work(&wt);
+        let ctx = revision_ctx(&clone, &wt, &r.commit);
+        let emit = |_: CoreEvent| {};
+        match lift_and_reverify(&ctx, "rev2100c", 5, 0, &emit) {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER) && e.contains("src/math.js"),
+                "{}",
+                e.text
+            ),
+            Ok(_) => panic!("a revision whose PR still conflicts with main was cleared"),
+        }
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 }
 

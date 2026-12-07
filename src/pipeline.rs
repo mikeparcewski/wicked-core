@@ -519,6 +519,7 @@ pub(crate) fn pre_distribute(
             reduced_assurance,
         ),
         run_context: None,
+        revision_of: None,
     };
     // (QE acceptance) The operator's word applies where the contract is BUILT. A session whose
     // launch stub already exists carries the stub's contract forward below (the word was applied
