@@ -1233,8 +1233,19 @@ fn push_to_origin(repo: &Path, refspec: &str) {
 #[test]
 fn a_deliver_retried_after_a_fast_forward_merge_keeps_the_run_diff_2124() {
     a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-ff", |run, branch| {
-        // The pull request merges by fast-forward: main IS the run branch's tip.
-        push_to_origin(&run.repo, &format!("{branch}:main"));
+        // The pull request merges by fast-forward: the default branch IS the run branch's tip.
+        // (Its name is whatever `git init` gave the fixture: `master` or `main`.)
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&run.repo)
+            .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
+            .output()
+            .unwrap();
+        let default = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let default = default
+            .strip_prefix("origin/")
+            .expect("origin/HEAD names a branch");
+        push_to_origin(&run.repo, &format!("{branch}:refs/heads/{default}"));
     });
 }
 
@@ -1269,7 +1280,8 @@ fn a_deliver_retried_after_a_merge_commit_keeps_the_run_diff_2124() {
             &other,
             &["merge", "-q", "--no-ff", "-m", "Merge pull request", "pr"],
         );
-        push_to_origin(&other, "HEAD:main");
+        // The clone's checked-out branch is origin's default: the merge lands there.
+        push_to_origin(&other, "HEAD");
     });
 }
 
