@@ -1157,6 +1157,45 @@ fn other_graph_leases(db: &Path, run_id: &str, base: &str) -> Vec<(String, Optio
         .unwrap_or_default()
 }
 
+// core#2093 red-first stubs: the API the new tests call, with main's behaviour (nothing is pinned,
+// snapshotted or swept). The fix replaces them.
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnapshotDisk {
+    pub(crate) max_bytes: u64,
+    pub(crate) free: Option<u64>,
+    pub(crate) min_free: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNAPSHOT_DISK_FOR_TEST: std::cell::Cell<Option<SnapshotDisk>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn pin_run_base(_db: &Path, _run_id: &str, _base: &str) {}
+
+#[cfg(test)]
+pub(crate) fn gc_base_snapshots(_db: &Path) {}
+
+#[cfg(test)]
+pub(crate) fn base_snapshot_path(db: &Path, commit: &str) -> Option<PathBuf> {
+    let name = db.file_name()?.to_str()?;
+    Some(db.with_file_name(format!("{name}.at-{commit}.db")))
+}
+
+/// A plain copy, for the tests' fixtures.
+#[cfg(test)]
+pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, String> {
+    let to = base_snapshot_path(db, commit).ok_or("no name")?;
+    let src = rusqlite::Connection::open(db).map_err(|e| e.to_string())?;
+    src.execute("VACUUM INTO ?1", [to.to_string_lossy()])
+        .map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
 static CHECKOUT_INDEXING: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static CHECKOUT_INDEX_DONE: Condvar = Condvar::new();
@@ -1812,6 +1851,429 @@ mod tests {
         let ages = (age(&db, &head), age(&db, &after));
         let _ = std::fs::remove_dir_all(dir);
         (head, after, ages.0, ages.1)
+    }
+
+    /// core#2093: an indexer stub that writes a graph at `commit` over `--db` (what a real index
+    /// of a tree at that commit records).
+    #[cfg(unix)]
+    fn indexer_writing(dir: &Path, name: &str, commit: &str) -> PathBuf {
+        let graph = dir.join(format!("{name}.db"));
+        graph_at(&graph, commit);
+        let bin = dir.join(format!("index-{name}"));
+        crate::test_env::install_stub(
+            &bin,
+            &format!("#!/bin/sh\ncp '{}' \"$4\"\n", graph.display()),
+        );
+        bin
+    }
+
+    #[cfg(unix)]
+    fn registered(id: &str, key: &str, root: &Path) -> crate::repo::RepoEntry {
+        crate::repo::RepoEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            graph_key: key.to_string(),
+            root_path: root.to_string_lossy().into_owned(),
+            default_branch: "main".to_string(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+        }
+    }
+
+    /// A code-changing run parked at its plan gate, as its row is stored.
+    #[cfg(unix)]
+    fn parked(id: &str, repo: &str, base: &str) -> crate::domain::AgentSession {
+        crate::domain::AgentSession {
+            repo_ref: Some(repo.to_string()),
+            status: crate::domain::SessionStatus::AwaitingHuman,
+            base_commit: Some(base.to_string()),
+            team_plan: Some(crate::plan_gate::launched_state("bug")),
+            ..crate::actor::sessions_detail_fold_tests::session(id)
+        }
+    }
+
+    /// A launch's D8 for `run` at `base` (the stub ignores the tree it is handed).
+    #[cfg(unix)]
+    fn d8(
+        bin: &Path,
+        repo: &Path,
+        key: &str,
+        root: &Path,
+        base: &str,
+        run: &str,
+    ) -> Result<BaseIndex, String> {
+        index_at_base_with(
+            &bin.to_string_lossy(),
+            repo,
+            key,
+            repo,
+            base,
+            Some(root),
+            Some(crate::test_env::PATIENT),
+            run,
+            false,
+        )
+    }
+
+    /// Crew's repo watcher: the engine's checkout re-index with the real hold rule.
+    #[cfg(unix)]
+    fn watcher_index(
+        bin: &Path,
+        repo: &Path,
+        key: &str,
+        root: &Path,
+        daemon: &dyn GraphRead,
+        repo_id: &str,
+    ) -> Result<CheckoutIndex, String> {
+        index_checkout_with(
+            &bin.to_string_lossy(),
+            repo,
+            key,
+            Some(root),
+            Some(crate::test_env::PATIENT),
+            || crate::repo::active_runs_on_repo(daemon, repo_id).map_err(|e| e.to_string()),
+        )
+    }
+
+    /// The run's settled-diff re-score at its base, as the engine runs it while the run is parked.
+    #[cfg(unix)]
+    fn settled_score(key: &str, base: &str) -> crate::review_scale::Assessment {
+        crate::plan_gate::diff_score_for_run(&["tracked.rs".to_string()], Some(key), Some(base))
+            .assessment
+    }
+
+    #[cfg(unix)]
+    fn fails_closed(a: &crate::review_scale::Assessment) -> bool {
+        a.reasons.iter().any(|r| r.starts_with("fail closed"))
+    }
+
+    /// A checkout at main with a PR commit beside it, its graph indexed at main (onboarding).
+    #[cfg(unix)]
+    fn pr_fixture(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        test_support::GraphRootPin,
+        PathBuf,
+        String,
+        String,
+        String,
+        PathBuf,
+    ) {
+        let dir = scratch(tag);
+        let pin = test_support::GraphRootPin::at(&dir);
+        let repo = dir.join("repo");
+        let main = committed_checkout(&repo);
+        checkout_git(&repo, &["switch", "--quiet", "-c", "pr"]);
+        std::fs::write(repo.join("tracked.rs"), "fn original() {}\nfn fixed() {}\n").unwrap();
+        checkout_git(&repo, &["commit", "--quiet", "-am", "the PR"]);
+        let pr_head = checkout_git(&repo, &["rev-parse", "HEAD"]);
+        checkout_git(&repo, &["switch", "--quiet", "-"]);
+        assert_eq!(checkout_git(&repo, &["rev-parse", "HEAD"]), main);
+        let key = mint_repo_graph_key(tag);
+        let db = repo_graph_db_at(&pin.root, &key);
+        graph_at(&db, &main);
+        (dir, pin, repo, main, pr_head, key, db)
+    }
+
+    /// core#2093 (a): a "Revise this PR" run starts at the PR head, and its launch (D8) indexes the
+    /// repo graph there. Parked at its plan gate it holds nothing, so crew's watcher re-indexes the
+    /// checkout (main); the run is still scored after (its settled diff, while parked and after),
+    /// and reads its base from the snapshot that re-index took first. Once the run ends, the next
+    /// re-index sweeps the snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_revise_run_reads_its_pr_head_from_a_snapshot_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-revise");
+        let index_pr = indexer_writing(&dir, "pr", &pr_head);
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "revise-2093a";
+        assert_eq!(
+            d8(&index_pr, &repo, &key, &pin.root, &pr_head, run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-revise", &key, &repo).to_node(),
+                parked(run, "snap-revise", &pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        let watch = || watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-revise");
+        assert_eq!(
+            watch(),
+            Ok(CheckoutIndex::Indexed),
+            "a parked run holds nothing"
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        let snapshot = base_snapshot_path(&db, &pr_head).unwrap();
+        assert!(snapshot.is_file(), "no snapshot at the PR head");
+        assert_eq!(
+            age(&snapshot, &pr_head),
+            crate::review_scale::GraphAge::Current
+        );
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        // The run ends: the next re-index sweeps its snapshot.
+        release_graph_lease(run);
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(!snapshot.exists(), "an ended run's snapshot was kept");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 (b), (c): a registered clone behind `origin` lifts an ordinary run's base to the
+    /// remote tip (`resolve_run_base`), so its base is not the checkout's HEAD from launch. Parked at
+    /// its plan gate, it does not hold the graph (the watcher's index runs), and its later scores
+    /// read the tip from the snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn a_lifted_run_on_a_behind_clone_reads_its_base_from_a_snapshot_2093() {
+        use wicked_apps_core::ToNode;
+        let dir = scratch("snap-lifted");
+        let pin = test_support::GraphRootPin::at(&dir);
+        let origin = dir.join("origin");
+        let first = committed_checkout(&origin);
+        let clone = dir.join("clone");
+        checkout_git(
+            &dir,
+            &[
+                "clone",
+                "--quiet",
+                &origin.to_string_lossy(),
+                &clone.to_string_lossy(),
+            ],
+        );
+        std::fs::write(
+            origin.join("tracked.rs"),
+            "fn original() {}\nfn landed() {}\n",
+        )
+        .unwrap();
+        checkout_git(&origin, &["commit", "--quiet", "-am", "landed upstream"]);
+        let tip = checkout_git(&origin, &["rev-parse", "HEAD"]);
+        let base = crate::repo::resolve_run_base(&clone.to_string_lossy(), None).unwrap();
+        assert!(
+            base.lifted && base.commit == tip && base.local_head == first,
+            "{base:?}"
+        );
+        let key = mint_repo_graph_key("snap-lifted");
+        let db = repo_graph_db_at(&pin.root, &key);
+        graph_at(&db, &first);
+        let index_tip = indexer_writing(&dir, "tip", &tip);
+        let index_clone = indexer_writing(&dir, "clone", &first);
+        let run = "ordinary-2093b";
+        assert_eq!(
+            d8(&index_tip, &clone, &key, &pin.root, &base.commit, run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-lifted", &key, &clone).to_node(),
+                parked(run, "snap-lifted", &tip).to_node(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            watcher_index(
+                &index_clone,
+                &clone,
+                &key,
+                &pin.root,
+                &daemon,
+                "snap-lifted"
+            ),
+            Ok(CheckoutIndex::Indexed),
+            "a parked ordinary run off the checkout's HEAD holds nothing"
+        );
+        assert_eq!(age(&db, &first), crate::review_scale::GraphAge::Current);
+        let scored = settled_score(&key, &tip);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 (e): a run whose base the graph never had (its D8 failed, so the graph was marked
+    /// not-a-base) gets no snapshot, and its later score fails closed with the graph's reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_base_index_failed_gets_no_snapshot_and_fails_closed_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-never");
+        let failing = dir.join("index-fails");
+        crate::test_env::install_stub(&failing, "#!/bin/sh\nexit 1\n");
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "never-2093e";
+        assert!(d8(&failing, &repo, &key, &pin.root, &pr_head, run).is_err());
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-never", &key, &repo).to_node(),
+                parked(run, "snap-never", &pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-never"),
+            Ok(CheckoutIndex::Indexed)
+        );
+        assert!(!base_snapshot_path(&db, &pr_head).unwrap().exists());
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            fails_closed(&scored)
+                && scored
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("is not the run base")),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093: a snapshot over the size cap, or one that would take the volume under the floor's
+    /// free-space minimum, is skipped; the run's later score fails closed and says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_skipped_for_disk_fails_the_score_closed_with_why_2093() {
+        use wicked_apps_core::ToNode;
+        let cases = [
+            (
+                "snap-cap",
+                SnapshotDisk {
+                    max_bytes: 0,
+                    free: None,
+                    min_free: 0,
+                },
+                "cap on one snapshot",
+            ),
+            (
+                "snap-floor",
+                SnapshotDisk {
+                    max_bytes: u64::MAX,
+                    free: Some(1 << 30),
+                    min_free: 15 << 30,
+                },
+                "WICKED_FLOOR_MIN_FREE_GB",
+            ),
+        ];
+        for (tag, disk, says) in cases {
+            let (dir, pin, repo, main, pr_head, key, db) = pr_fixture(tag);
+            let index_pr = indexer_writing(&dir, "pr", &pr_head);
+            let index_main = indexer_writing(&dir, "main", &main);
+            let run = format!("{tag}-2093");
+            assert_eq!(
+                d8(&index_pr, &repo, &key, &pin.root, &pr_head, &run),
+                Ok(BaseIndex::Indexed)
+            );
+            let mut daemon = open_store(Some(":memory:")).unwrap();
+            crate::domain::put_nodes(
+                &mut daemon,
+                &[
+                    registered(tag, &key, &repo).to_node(),
+                    parked(&run, tag, &pr_head).to_node(),
+                ],
+            )
+            .unwrap();
+            SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(Some(disk)));
+            let watched = watcher_index(&index_main, &repo, &key, &pin.root, &daemon, tag);
+            SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(None));
+            assert_eq!(watched, Ok(CheckoutIndex::Indexed));
+            assert!(
+                !base_snapshot_path(&db, &pr_head).unwrap().exists(),
+                "{tag}"
+            );
+            let scored = settled_score(&key, &pr_head);
+            assert!(
+                fails_closed(&scored)
+                    && scored.reasons.iter().any(|r| {
+                        r.contains("its snapshot at the run base was not taken: skipped for disk")
+                            && r.contains(says)
+                    }),
+                "{tag}: {:?}",
+                scored.reasons
+            );
+            release_graph_lease(&run);
+            drop(pin);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// core#2093: while run A is parked at its base, a later launch's D8 at another base moves the
+    /// graph; it snapshots A's base first, so A's later score is still read at its base.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_launch_at_another_base_keeps_an_earlier_runs_base_2093() {
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-launch");
+        let index_pr = indexer_writing(&dir, "pr", &pr_head);
+        let index_main = indexer_writing(&dir, "main", &main);
+        assert_eq!(
+            d8(&index_pr, &repo, &key, &pin.root, &pr_head, "earlier-2093"),
+            Ok(BaseIndex::Indexed)
+        );
+        assert_eq!(
+            d8(&index_main, &repo, &key, &pin.root, &main, "later-2093"),
+            Ok(BaseIndex::Indexed)
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease("earlier-2093");
+        release_graph_lease("later-2093");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 GC: a sweep keeps the snapshot of a pinned base only; an ended run's snapshot and a
+    /// half-written copy go, and the graph itself is never touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_keeps_only_the_snapshots_of_live_bases_2093() {
+        let dir = scratch("snap-gc");
+        let db = dir.join("key").join(CODE_GRAPH_DB_FILE);
+        let (live, ended) = ("a".repeat(40), "b".repeat(40));
+        graph_at(&db, &ended);
+        let stale = snapshot_graph_at(&db, &ended).expect("the writer copies the graph");
+        graph_at(&db, &live);
+        let kept = snapshot_graph_at(&db, &live).expect("the writer copies the graph");
+        let half = PathBuf::from(format!("{}.tmp-1", kept.display()));
+        std::fs::write(&half, b"half-written").unwrap();
+        pin_run_base(&db, "live-2093gc", &live);
+        gc_base_snapshots(&db);
+        assert!(db.is_file() && kept.is_file());
+        assert!(
+            !stale.exists() && !half.exists(),
+            "an unpinned snapshot or a temp was kept"
+        );
+        release_graph_lease("live-2093gc");
+        gc_base_snapshots(&db);
+        assert!(db.is_file() && !kept.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

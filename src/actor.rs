@@ -50318,3 +50318,130 @@ mod floor_launch_tests {
         );
     }
 }
+
+/// core#2093: a run's base snapshot outlives a daemon restart while the run lives, and no longer.
+#[cfg(test)]
+mod base_snapshot_boot_tests {
+    use super::*;
+    use crate::repo::RepoEntry;
+    use wicked_apps_core::{open_store, GraphWrite, ToNode};
+    use wicked_council::types::{AgenticCli, Dispatcher, Vote};
+    use wicked_council::CouncilTask;
+
+    struct StubDispatcher;
+    impl Dispatcher for StubDispatcher {
+        fn dispatch(&self, _cli: &AgenticCli, _task: &CouncilTask) -> Option<Vote> {
+            None // never convened: this test launches no run
+        }
+    }
+
+    struct NoopRunner;
+    impl StepRunner for NoopRunner {
+        fn run_unit(&self, i: &StepInput) -> crate::workflow::StepOutput {
+            crate::workflow::StepOutput {
+                run_id: i.run_id.clone(),
+                unit_ix: i.unit_ix,
+                attempt: i.attempt,
+                output: "unused".into(),
+                status: crate::workflow::StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            }
+        }
+    }
+
+    /// The graph at `db` recording `commit`, then the engine's own snapshot of it there.
+    fn snapshot_at(db: &std::path::Path, commit: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut g = open_store(Some(&db.to_string_lossy())).unwrap();
+        g.set_repo_info(&wicked_estate_core::RepoInfo {
+            commit: Some(commit.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(g);
+        crate::code_graph::snapshot_graph_at(db, commit).expect("the snapshot writer")
+    }
+
+    /// At boot the engine pins every live run's base from the store, then sweeps the snapshots no
+    /// live run needs: a parked run's survives the restart; an ended run's, and a copy a dead
+    /// daemon left half-written, go.
+    #[test]
+    fn boot_keeps_a_parked_runs_snapshot_and_sweeps_the_rest_2093() {
+        let tag = format!("boot-snap-{}", uuid::Uuid::new_v4());
+        let dir = std::env::temp_dir().join(&tag);
+        let pin = crate::code_graph::test_support::GraphRootPin::at(&dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let key = crate::code_graph::mint_repo_graph_key(&tag);
+        let graph = crate::code_graph::repo_graph_db_at(&pin.root, &key);
+        let (parked_base, ended_base) = ("c".repeat(40), "d".repeat(40));
+        let swept = snapshot_at(&graph, &ended_base);
+        let kept = snapshot_at(&graph, &parked_base);
+        let half = std::path::PathBuf::from(format!("{}.tmp-1", kept.display()));
+        std::fs::write(&half, b"half-written").unwrap();
+
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let entry = RepoEntry {
+                id: tag.clone(),
+                name: tag.clone(),
+                graph_key: key.clone(),
+                root_path: root.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                registered_at: 0,
+                code_graph_db: String::new(),
+                findings: Vec::new(),
+                seat_layers: Vec::new(),
+                seat_layers_off: Vec::new(),
+                seat_base_image: None,
+                seat_memory: None,
+            };
+            let run = |id: &str, status: SessionStatus, base: &str| AgentSession {
+                repo_ref: Some(tag.clone()),
+                status,
+                base_commit: Some(base.to_string()),
+                ..super::sessions_detail_fold_tests::session(id)
+            };
+            crate::domain::put_nodes(
+                &mut store,
+                &[
+                    entry.to_node(),
+                    run(
+                        &format!("{tag}-parked"),
+                        SessionStatus::AwaitingHuman,
+                        &parked_base,
+                    )
+                    .to_node(),
+                    run(
+                        &format!("{tag}-ended"),
+                        SessionStatus::Completed,
+                        &ended_base,
+                    )
+                    .to_node(),
+                ],
+            )
+            .unwrap();
+        }
+        let core = crate::Core::spawn_with_engine(
+            db.to_string_lossy().into_owned(),
+            Arc::new(StubDispatcher),
+            Arc::new(NoopRunner),
+        );
+        // A round trip through the actor: its boot has run.
+        core.ping();
+        assert!(
+            graph.is_file() && kept.is_file(),
+            "the parked run's snapshot was swept"
+        );
+        assert!(!swept.exists(), "the ended run's snapshot was kept");
+        assert!(!half.exists(), "a half-written copy was kept");
+        drop(core);
+        crate::code_graph::release_graph_lease(&format!("{tag}-parked"));
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
