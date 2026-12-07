@@ -3384,7 +3384,7 @@ fn agent_validate_in(
                         seat.key
                     );
                     not_independent.push(seat.key.clone());
-                    let calls = crate::observed_provider::observed_this_thread(&seat.key).providers;
+                    let calls = crate::observed_provider::observed_this_thread(&seat.key);
                     seen.push(format!(
                         "{} called {}",
                         seat.key,

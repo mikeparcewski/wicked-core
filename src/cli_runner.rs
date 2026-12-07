@@ -1135,7 +1135,7 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
         if self.is_stand_in(seat) {
             return None;
         }
-        let observed = crate::observed_provider::observed_this_thread(seat);
+        let observed = crate::observed_provider::observed_this_call(seat);
         if let Some(why) = crate::observed_provider::shares_identity(
             seat,
             Some(&observed.providers),

@@ -4520,6 +4520,11 @@ fn a_check_run_again_after_it_succeeded_keeps_the_observed_judges_row_2128() {
     );
     assert_eq!(row(&first, "R1").judge.as_deref(), Some(keys[3].as_str()));
     let asked = runner.asked.lock().unwrap().len();
+    // Nothing on this thread vouches for the seat: the second run rests on the cache alone.
+    crate::observed_provider::take_receipts();
+    assert!(crate::observed_provider::observed_this_call(&keys[3])
+        .known()
+        .is_none());
     input.unit.rule_check = Some(first.clone());
     let again = check_2128(&input, &pool, &runner);
     let kept = row(&again, "R1");
@@ -4683,7 +4688,7 @@ fn a_reviews_pol_2101_verdict_is_still_reused_on_the_same_change_2128() {
     // Nothing on this thread vouches for the review's judge: the reuse rests on its history alone.
     crate::observed_provider::take_receipts();
     let reviewed_by = reviewed.judge.clone().expect("a judge");
-    assert!(crate::observed_provider::observed_this_thread(&reviewed_by)
+    assert!(crate::observed_provider::observed_this_call(&reviewed_by)
         .known()
         .is_none());
     let asked_before = runner.calls.lock().unwrap().len();
@@ -4813,5 +4818,9 @@ fn each_judge_call_is_judged_on_its_own_launches_2128() {
         why.starts_with("observed calling the work's provider"),
         "{why}"
     );
+    // A take ends the call: a receipt recorded after it is read with no new mark.
+    crate::observed_provider::take_receipts();
+    crate::observed_provider::record_receipt(&pi.key, Some(vec![format!("own-{}:443", pi.key)]));
+    assert_eq!(judge.approval_failure(&pi.key), None);
     crate::observed_provider::take_receipts();
 }

@@ -173,7 +173,7 @@ thread_local! {
     static CALL_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// (core#2128) A judge call starts on this thread: [`observed_this_thread`] reads only the
+/// (core#2128) A judge call starts on this thread: [`observed_this_call`] reads only the
 /// receipts recorded from here on, so an earlier call of the same seat on a reused worker neither
 /// spoils nor vouches for this one.
 pub(crate) fn begin_call() {
@@ -181,9 +181,15 @@ pub(crate) fn begin_call() {
     CALL_FROM.with(|c| c.set(at));
 }
 
-/// What `seat`'s launches on this thread since the last [`begin_call`] were observed calling, and
-/// whether every one of them was observed ([`observed_for`]; never launched: nothing, not complete).
-pub(crate) fn observed_this_thread(seat: &str) -> Observed {
+/// What `seat`'s launches on this thread were observed calling (empty: nothing observed).
+pub(crate) fn observed_this_thread(seat: &str) -> Vec<Provider> {
+    RECEIPTS.with(|r| observed_for(&r.borrow(), seat).providers)
+}
+
+/// What `seat`'s launches in this thread's current judge call (since the last [`begin_call`]) were
+/// observed calling, and whether every one of them was observed ([`observed_for`]; never launched:
+/// nothing, not complete).
+pub(crate) fn observed_this_call(seat: &str) -> Observed {
     let from = CALL_FROM.with(|c| c.get());
     RECEIPTS.with(|r| {
         let r = r.borrow();
