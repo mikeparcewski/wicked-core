@@ -1069,14 +1069,30 @@ function probe() {
         "open",
         "an unrestricted pod reaches the node listener"
     );
-    assert_eq!(
-        reach(&bridge),
-        "open",
-        "an unrestricted pod reaches it on the bridge {bridge}"
-    );
+    // A cluster whose node refuses its own bridge address even to an unrestricted pod
+    // (rancher-desktop's k3s: ECONNREFUSED) has no open bridge path for the seat's deny to close:
+    // the bridge row is skipped there, and said. Anything else must be open.
+    let bridge_control = reach(&bridge);
+    let bridge_row = bridge_control != "ECONNREFUSED";
+    if bridge_row {
+        assert_eq!(
+            bridge_control, "open",
+            "an unrestricted pod reaches it on the bridge {bridge}"
+        );
+    } else {
+        say(&format!(
+            "bridge row skipped: control refused for an unrestricted pod ({bridge}:61001 \
+             {bridge_control})"
+        ));
+    }
     say(&format!(
         "control: a hostNetwork listener on 0.0.0.0:61001, reached from an unrestricted pod at \
-         {node} and {bridge}"
+         {node}{}",
+        if bridge_row {
+            format!(" and {bridge}")
+        } else {
+            String::new()
+        }
     ));
 
     let script = format!(
@@ -1149,6 +1165,9 @@ function probe() {
         node_win.as_str(),
         bridge_win.as_str(),
     ] {
+        if t == bridge_win && !bridge_row {
+            continue;
+        }
         let a = answer(t);
         assert!(
             a != "open" && a != "EACCES" && a != "missing",
