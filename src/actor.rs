@@ -42110,6 +42110,96 @@ mod live_output_stream_tests {
         );
     }
 
+    /// A store at `<dir>/live.db` with one `Executing` run, its seed writer released.
+    fn seeded_store_2101(dir: &std::path::Path, run_id: &str) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = dir.join("live.db");
+        let mut store = wicked_apps_core::open_store(Some(db.to_str().unwrap())).unwrap();
+        let mut session = super::sessions_detail_fold_tests::session(run_id);
+        session.status = SessionStatus::Executing;
+        crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        db.to_string_lossy().into_owned()
+    }
+
+    /// core#2101 R-A: while the actor is busy, `shutdown` answers false at its own bound, and
+    /// concurrent callers each keep theirs; once the actor returns it answers true, again on a repeat.
+    #[test]
+    fn shutdown_keeps_each_callers_bound_and_answers_true_once_stopped_2101() {
+        let dir = std::env::temp_dir().join(format!("wicked-2101-busy-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "busy-run");
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        core.hold_actor(entered_tx, release_rx);
+        entered
+            .recv_timeout(crate::test_env::PATIENT)
+            .expect("the actor parks");
+        // Four callers of 1 s at once: each answers near its own bound, never after the others'.
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let core = core.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    (core.shutdown(Duration::from_secs(1)), started.elapsed())
+                })
+            })
+            .collect();
+        for caller in callers {
+            let (stopped, took) = caller.join().unwrap();
+            assert!(!stopped, "a busy actor has not returned");
+            assert!(
+                took < Duration::from_millis(2500),
+                "{took:?} past a 1 s bound"
+            );
+        }
+        drop(release);
+        assert!(core.shutdown(crate::test_env::PATIENT));
+        assert!(
+            core.shutdown(Duration::from_millis(300)),
+            "a repeat call answers true"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: an actor that panics is not a finished shutdown.
+    #[test]
+    fn shutdown_answers_false_when_the_actor_panics_2101() {
+        struct PanicsAtShutdown;
+        impl StepRunner for PanicsAtShutdown {
+            fn run_unit(&self, i: &StepInput) -> crate::workflow::StepOutput {
+                NoopRunner.run_unit(i)
+            }
+            fn on_shutdown(&self) {
+                panic!("core#2101 test: the actor panics in its Shutdown arm");
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-panic-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "panic-run");
+        let core = crate::Core::spawn_with_engine(
+            db,
+            Arc::new(StubDispatcher),
+            Arc::new(PanicsAtShutdown),
+        );
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: output the log's writer could not write (its directory is a file) is not on
+    /// disk, so `shutdown` answers false.
+    #[test]
+    fn shutdown_answers_false_when_the_log_cannot_be_written_2101() {
+        let run_id = "unwritable-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-unw-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        std::fs::write(crate::event_log::log_root(&db), b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        send_chunk(&core, run_id, 1, 1, "lost line\n");
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
