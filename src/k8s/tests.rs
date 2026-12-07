@@ -366,7 +366,7 @@ fn k8s_a_loopback_seat_pod_keeps_its_ephemeral_ports_in_the_window_2109() {
     .unwrap();
     assert_eq!(
         spec["securityContext"]["sysctls"],
-        json!([{"name": "net.ipv4.ip_local_port_range", "value": "40000 40255"}])
+        json!([{"name": "net.ipv4.ip_local_port_range", "value": "61000 62023"}])
     );
     // The rest of the pod's security context is unchanged.
     assert_eq!(spec["securityContext"]["runAsNonRoot"], json!(true));

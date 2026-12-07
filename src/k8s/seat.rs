@@ -2727,10 +2727,22 @@ pub(crate) fn pod_state(pod: &Value, sandbox: &str, unit: &str) -> PodState {
     }
     match pod.pointer("/status/phase").and_then(Value::as_str) {
         Some("Failed") | Some("Succeeded") => {
+            // The kubelet's reason (`SysctlForbidden` for a sysctl it does not allow, core#2109),
+            // so the refusal names it.
+            let why = ["reason", "message"]
+                .iter()
+                .filter_map(|k| pod.pointer(&format!("/status/{k}")).and_then(Value::as_str))
+                .map(|v| v.chars().take(300).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(": ");
             return PodState::Failed(
                 FloorUnarmed::PolicyRefused,
-                "the seat pod ended before its unit ran".into(),
-            )
+                if why.is_empty() {
+                    "the seat pod ended before its unit ran".into()
+                } else {
+                    format!("the seat pod ended before its unit ran ({why})")
+                },
+            );
         }
         _ => {}
     }
@@ -3048,13 +3060,29 @@ pub(crate) fn sandbox_refusal(sbx: &Value) -> Option<(FloorUnarmed, String)> {
 pub(crate) fn deny_script(online: bool, host_ip: Option<&str>, loopback: bool) -> String {
     let mut node = String::new();
     if let Some(ip) = host_ip {
-        for p in node_ports(loopback) {
+        for p in node_ports(false) {
             node.push_str(&format!("nc_ {ip} {p} node{p} & "));
         }
+        if loopback {
+            // core#2109 review: the window is 1024 ports, so it is probed 64 at a time rather than
+            // forking every probe at once.
+            let (lo, hi) = (
+                crate::container_floor::LOOPBACK_PORTS.start(),
+                crate::container_floor::LOOPBACK_PORTS.end(),
+            );
+            node.push_str(&format!(
+                "wait; p={lo}; while [ $p -le {hi} ]; do nc_ {ip} $p node$p & \
+                 if [ $(( (p - {lo} + 1) % 64 )) -eq 0 ]; then wait; fi; p=$((p + 1)); done; "
+            ));
+        }
     }
+    // A probe that fails on the seat's own side (no socket, no local port) is `error`, which
+    // never counts as closed (core#2109 review).
     format!(
-        "nc_() {{ if /floor/busybox nc -w 2 \"$1\" \"$2\" </dev/null >/dev/null 2>&1; then echo \"$3=open\"; else echo \"$3=closed\"; fi; }}; \
-         nc_ \"$KUBERNETES_SERVICE_HOST\" \"$KUBERNETES_SERVICE_PORT\" api & nc_ 1.1.1.1 443 net & {node}{} wait",
+        "nc_() {{ if o=$(/floor/busybox nc -w 2 \"$1\" \"$2\" </dev/null 2>&1); then echo \"$3=open\"; \
+         else case \"$o\" in *\"ddress not available\"*|*\"assign requested address\"*|*\"pen files\"*|\
+         *\"emporarily unavailable\"*|*\"buffer space\"*) echo \"$3=error\";; *) echo \"$3=closed\";; esac; fi; }}; \
+         nc_ \"$KUBERNETES_SERVICE_HOST\" \"$KUBERNETES_SERVICE_PORT\" api & nc_ 1.1.1.1 443 net & {}{node}wait",
         if online { "nc_ agw 3000 gw & " } else { "" }
     )
 }
@@ -3073,13 +3101,15 @@ pub(crate) fn node_ports(loopback: bool) -> Vec<u16> {
 /// Whether the deny check's output holds (pure). `node`: the node probe ran, on
 /// [`node_ports`]`(loopback)`.
 pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
-    out.contains("api=closed")
-        && out.contains("net=closed")
-        && (!online || out.contains("gw=open"))
+    let words: std::collections::HashSet<&str> = out.split_whitespace().collect();
+    let has = |w: String| words.contains(w.as_str());
+    has("api=closed".into())
+        && has("net=closed".into())
+        && (!online || has("gw=open".into()))
         && (!node
             || node_ports(loopback)
                 .iter()
-                .all(|p| out.contains(&format!("node{p}=closed"))))
+                .all(|p| has(format!("node{p}=closed"))))
 }
 
 fn deny_check(
@@ -3390,6 +3420,8 @@ fn arm_physical(
     ));
     fingerprint["images"] = serde_json::json!(images);
     fingerprint["launcher"] = serde_json::json!([s.cli, s.sync_image, format!("{landrun:?}")]);
+    // core#2109: a pod armed without the loopback window is never reused by an arm with it.
+    fingerprint["loopback"] = Value::Bool(s.loopback);
     // File subPaths pin inodes: the codec replaces files. Reuse only when their trusted
     // contents are identical; changed files must be bound afresh by a cold arm.
     let mut file_hashes = Vec::new();

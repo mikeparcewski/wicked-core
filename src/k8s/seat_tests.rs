@@ -1164,6 +1164,35 @@ fn k8s_exec_targets_only_the_pod_bound_to_this_claim() {
     );
 }
 
+/// core#2109 review: a kubelet that refuses the seat pod's sysctl fails the pod
+/// (`status.reason: SysctlForbidden`); the refusal names that reason, so the arm falls back
+/// without the loopback window and says why, and it is a policy refusal, never retried.
+#[test]
+fn k8s_a_failed_seat_pod_names_the_kubelets_reason_2109() {
+    let mut p = pod("seat-1-abc", "u1", "Failed", false);
+    p["status"]["reason"] = json!("SysctlForbidden");
+    p["status"]["message"] =
+        json!("Pod forbidden sysctl: \"net.ipv4.ip_local_port_range\" not allowlisted");
+    match seat::pod_state(&p, "seat-1-abc", "u1") {
+        PodState::Failed(FloorUnarmed::PolicyRefused, why) => assert!(
+            why.contains("SysctlForbidden") && why.contains("net.ipv4.ip_local_port_range"),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        seat::pod_state(
+            &pod("seat-1-abc", "u1", "Failed", false),
+            "seat-1-abc",
+            "u1"
+        ),
+        PodState::Failed(
+            FloorUnarmed::PolicyRefused,
+            "the seat pod ended before its unit ran".into()
+        )
+    );
+}
+
 // ── B17: the read-only view in the pod ───────────────────────────────────────────────────────
 
 fn seat_pod(view: Option<PathBuf>, scope: Option<String>) -> SeatPod {
@@ -3405,31 +3434,75 @@ fn k8s_the_deny_check_proves_the_seats_own_node_closed_on_every_gateway_port() {
 #[test]
 fn k8s_the_deny_check_proves_the_node_closed_on_the_loopback_window_2109() {
     let s = seat::deny_script(true, Some("192.168.5.15"), true);
-    for p in [40000u16, 40128, 40255] {
-        assert!(
-            s.contains(&format!("nc_ 192.168.5.15 {p} node{p} &")),
-            "{p}"
-        );
-    }
-    assert!(!s.contains("node39999") && !s.contains("node40256"));
-    assert!(!seat::deny_script(true, Some("192.168.5.15"), false).contains("node40000"));
+    // The window is probed by a bounded loop, 64 at a time (core#2109 review), not 1024 forks.
+    assert!(s.contains("p=61000; while [ $p -le 62023 ]") && s.contains("% 64"));
+    assert!(s.contains("nc_ 192.168.5.15 $p node$p &"));
+    assert!(!seat::deny_script(true, Some("192.168.5.15"), false).contains("while"));
     let mut out = String::from("api=closed\nnet=closed\ngw=open\n");
     for p in seat::node_ports(true) {
         out.push_str(&format!("node{p}=closed\n"));
     }
     assert!(seat::deny_holds(&out, true, true, true));
-    let open = out.replace("node40200=closed", "node40200=open");
-    assert!(
-        !seat::deny_holds(&open, true, true, true),
-        "a window port answered"
-    );
-    let missing = out.replace("node40255=closed\n", "");
-    assert!(
-        !seat::deny_holds(&missing, true, true, true),
-        "a window port was not probed"
-    );
+    // Every port of the window, checked as its own word, not as a substring of another.
+    for p in 61000u16..=62023 {
+        let open = out.replace(&format!("node{p}=closed\n"), &format!("node{p}=open\n"));
+        assert!(!seat::deny_holds(&open, true, true, true), "{p} answered");
+        let missing = out.replace(&format!("node{p}=closed\n"), "");
+        assert!(
+            !seat::deny_holds(&missing, true, true, true),
+            "{p} not probed"
+        );
+        let error = out.replace(&format!("node{p}=closed\n"), &format!("node{p}=error\n"));
+        assert!(!seat::deny_holds(&error, true, true, true), "{p} errored");
+    }
     // Without the window the node probe is as it was.
+    let open = out.replace("node61900=closed", "node61900=open");
     assert!(seat::deny_holds(&open, true, true, false));
+    assert!(!seat::node_ports(false).contains(&61000));
+    assert!(seat::node_ports(true).contains(&61000) && seat::node_ports(true).contains(&62023));
+    assert!(!seat::node_ports(true).contains(&60999) && !seat::node_ports(true).contains(&62024));
+}
+
+/// core#2109 review: the script itself, run by a shell with a stand-in `nc`, probes every window
+/// port once and reports a probe that failed on the seat's side as `error`, never `closed`.
+#[cfg(unix)]
+#[test]
+fn k8s_the_deny_script_probes_each_window_port_once_and_reports_local_errors_2109() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("deny-script");
+    let nc = dir.join("bb");
+    std::fs::write(
+        &nc,
+        "#!/bin/sh\ncase \"$5\" in 61010) exit 0;; 61020) echo 'nc: bind: Address not available' >&2; exit 1;; \
+         *) echo 'nc: can not connect to remote host: Connection refused' >&2; exit 1;; esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&nc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = seat::deny_script(true, Some("192.0.2.1"), true)
+        .replace("/floor/busybox", nc.to_str().unwrap());
+    let out = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .env("KUBERNETES_SERVICE_HOST", "192.0.2.2")
+        .env("KUBERNETES_SERVICE_PORT", "443")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    for p in seat::node_ports(true) {
+        let n = out
+            .lines()
+            .filter(|l| l.starts_with(&format!("node{p}=")))
+            .count();
+        assert_eq!(n, 1, "{p}: {out}");
+    }
+    assert!(out.lines().any(|l| l == "node61010=open"), "{out}");
+    assert!(out.lines().any(|l| l == "node61020=error"), "{out}");
+    assert!(out.lines().any(|l| l == "node61021=closed"), "{out}");
+    assert!(!seat::deny_holds(&out, false, true, true));
+    let fixed = out
+        .replace("node61010=open", "node61010=closed")
+        .replace("node61020=error", "node61020=closed");
+    assert!(seat::deny_holds(&fixed, false, true, true), "{fixed}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -6645,6 +6718,8 @@ elif args[0] == 'exec':
     elif 'nc_()' in args[-1]:
         import re
         nodes = re.findall(r'node(\d+)', args[-1])
+        w = re.search(r'p=(\d+); while \[ \$p -le (\d+) \]', args[-1])
+        if w: nodes += [str(p) for p in range(int(w.group(1)), int(w.group(2)) + 1)]
         print('api=closed net=closed gw=open ' + ' '.join('node%s=closed'%p for p in nodes))
     elif 'wicked-warm-quiet' in args[-1]:
         if (base/'fail-reset').exists(): sys.exit(1)
@@ -6696,7 +6771,7 @@ fn warm_arm_checkout(
     mounts: &[PlanMount],
     homes: &[PathBuf],
 ) -> (std::sync::Arc<seat::Seat>, Vec<String>) {
-    try_warm_arm(kube, checkout, tree, image, mounts, homes, true, &[]).unwrap()
+    try_warm_arm(kube, checkout, tree, image, mounts, homes, true, &[], false).unwrap()
 }
 
 /// [`warm_arm_checkout`] with the judge's view and write roots spelled, answering the arm.
@@ -6711,6 +6786,7 @@ fn try_warm_arm(
     homes: &[PathBuf],
     view: bool,
     write_roots: &[PathBuf],
+    loopback: bool,
 ) -> Result<(std::sync::Arc<seat::Seat>, Vec<String>), (FloorUnarmed, String)> {
     let call = crate::validator::one_shot_run_id("validator");
     let spec = seat::ArmSpec {
@@ -6736,7 +6812,7 @@ fn try_warm_arm(
         role: "judge",
         deps: &[],
         optional: &[],
-        loopback: false,
+        loopback,
     };
     seat::arm_warm(kube, &spec, vec![], checkout, Some((image, "floor")))
 }
@@ -6765,6 +6841,7 @@ fn warm_judge_the_warm_guard_refuses_still_arms_a_true_cold_seat_w24() {
         &[],
         true,
         std::slice::from_ref(&notes),
+        false,
     )
     .unwrap_or_else(|(_, e)| panic!("the cold fallback after a warm refusal must arm: {e}"));
     assert_ne!(
@@ -6806,6 +6883,7 @@ fn warm_judge_with_its_own_tree_as_write_root_reuses_the_pod_and_writes_nothing_
             &[],
             true,
             std::slice::from_ref(&tree),
+            false,
         )
         .unwrap_or_else(|(_, e)| panic!("a production-shaped warm judge must arm: {e}"))
     };
@@ -6914,6 +6992,46 @@ fn warm_judge_fingerprint_change_and_failed_reset_reap_before_rearm() {
     assert!(state.get(&pod_b).is_none());
     seat::reap(&c.id);
     drop(c);
+    seat::reap_warm_parent(&key.parent);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// core#2109 review: a warm judge pod armed without the loopback window is never reused by an
+/// arm that has it (or the other way round): the window is part of the warm fingerprint.
+#[cfg(unix)]
+#[test]
+fn warm_judge_never_reuses_a_pod_across_the_loopback_window_2109() {
+    let _env = crate::test_env::ENV_LOCK
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let (dir, kube, key, _runtime) = warm_fixture();
+    let tree = dir.join("tree");
+    let arm = |loopback| {
+        let checkout = seat::checkout_warm(key.clone()).unwrap();
+        try_warm_arm(
+            &kube,
+            checkout,
+            &tree,
+            "image",
+            &[],
+            &[],
+            true,
+            &[],
+            loopback,
+        )
+        .unwrap_or_else(|(_, e)| panic!("{e}"))
+        .0
+    };
+    let mut pods = Vec::new();
+    for loopback in [false, false, true, true, false] {
+        let s = arm(loopback);
+        pods.push(s.pod.clone());
+        seat::settle(&s, Ending::Exited(0)).unwrap();
+    }
+    assert_eq!(pods[0], pods[1], "the same window: reused");
+    assert_ne!(pods[1], pods[2], "the window added: a new pod");
+    assert_eq!(pods[2], pods[3]);
+    assert_ne!(pods[3], pods[4], "the window dropped: a new pod");
     seat::reap_warm_parent(&key.parent);
     let _ = std::fs::remove_dir_all(dir);
 }

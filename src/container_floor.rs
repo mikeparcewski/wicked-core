@@ -2032,12 +2032,15 @@ fn memory_from(choice: Option<&str>) -> &str {
 /// every pod all ingress and every egress but the gateway's, and the deny check proves the
 /// seat's own node closed on each of them ([`crate::k8s::seat::deny_script`]). The seat pod's
 /// [`LOOPBACK_SYSCTL`] makes the kernel pick an ephemeral port (a bind to port 0) from it.
-/// Above the NodePort range (30000-32767) and every gateway port.
-pub(crate) const LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 40000..=40255;
+/// 1024 ports (coord 2026-12-07: a seat's test suite or install closes more than 256 connections
+/// to one place within TIME_WAIT's 60 s). In the IANA dynamic range (49152-65535, where nothing
+/// registers), above Linux's default ephemeral range (32768-60999), the NodePort range
+/// (30000-32767) and every gateway port.
+pub(crate) const LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 61000..=62023;
 
 /// (core#2109) The seat pod's sysctl that keeps its ephemeral ports in [`LOOPBACK_PORTS`]: a
 /// Kubernetes safe sysctl (namespaced, admitted under PodSecurity `restricted`).
-pub(crate) const LOOPBACK_SYSCTL: (&str, &str) = ("net.ipv4.ip_local_port_range", "40000 40255");
+pub(crate) const LOOPBACK_SYSCTL: (&str, &str) = ("net.ipv4.ip_local_port_range", "61000 62023");
 
 /// The Landlock policy from the same mounts as the runtime: writable trees are executable too
 /// (test runners exec from them), and read mounts admit executable skills and toolchains. The
@@ -3585,7 +3588,7 @@ pub(crate) fn arm_noting(
     let before = crate::k8s::run_epoch(run_id);
     // (core#2109) With the loopback window first; a cluster that refuses its sysctl gets the seat
     // without it.
-    let ((seat, wrapper), loopback_off) = arm_loopback(|loopback| {
+    let ((seat, wrapper), loopback_off) = arm_loopback(&LOOPBACK_REFUSED, |loopback| {
         let arm_spec = crate::k8s::seat::ArmSpec {
             loopback,
             ..arm_spec
@@ -3638,14 +3641,26 @@ pub(crate) fn arm_noting(
     })
 }
 
+/// (core#2109) A refusal of the loopback window that named a sysctl, kept for this process: the
+/// cluster's policy refuses every such pod, so later seats arm without the window at once (and a
+/// warm judge's pod stays reusable) and carry the same note.
+static LOOPBACK_REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// (core#2109) Arm a seat with the loopback window (`arm(true)`): the seat pod's
 /// [`LOOPBACK_SYSCTL`] and the Landlock grants on [`LOOPBACK_PORTS`]. A cluster that refuses that
-/// (a policy refusal, or any refusal naming a sysctl) arms it once more without them (`arm(false)`):
-/// the seat still starts, and the unit is told why a server it starts on 127.0.0.1 is refused, so
-/// an acceptance check that needs one stays INCONCLUSIVE with that reason. Returns that note.
+/// (a policy refusal, which includes a deny check that found the node open on the window, or any
+/// refusal naming a sysctl) arms it once more without them (`arm(false)`): the seat still starts,
+/// and the unit is told why a server it starts on 127.0.0.1 is refused, so an acceptance check
+/// that needs one stays INCONCLUSIVE with that reason. Returns that note. A refusal naming a
+/// sysctl is kept in `refused`, and later arms go straight to `arm(false)` with its note.
 pub(crate) fn arm_loopback<T>(
+    refused: &std::sync::Mutex<Option<String>>,
     mut arm: impl FnMut(bool) -> Result<T, (FloorUnarmed, String)>,
 ) -> Result<(T, Option<String>), (FloorUnarmed, String)> {
+    let known = refused.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(note) = known {
+        return arm(false).map(|t| (t, Some(note)));
+    }
     match arm(true) {
         Err((why, e))
             if why == FloorUnarmed::PolicyRefused || e.to_ascii_lowercase().contains("sysctl") =>
@@ -3660,6 +3675,9 @@ pub(crate) fn arm_loopback<T>(
                 LOOPBACK_PORTS.end(),
                 e.trim()
             );
+            if e.to_ascii_lowercase().contains("sysctl") {
+                *refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(note.clone());
+            }
             arm(false).map(|t| (t, Some(note)))
         }
         other => other.map(|t| (t, None)),
@@ -8910,20 +8928,38 @@ esac
                 .any(|w| w[0] == flag && w[1] == port.to_string())
         };
         assert!(has(&on, "--bind-tcp", 0), "a bind to port 0");
-        for port in [40000u16, 40128, 40255] {
+        for port in [61000u16, 61512, 62023] {
             assert!(
                 has(&on, "--bind-tcp", port) && has(&on, "--connect-tcp", port),
                 "{port}"
             );
             assert!(!has(&off, "--bind-tcp", port) && !has(&off, "--connect-tcp", port));
         }
-        for port in [39999u16, 40256, 443, 80] {
+        for port in [60999u16, 62024, 443, 80] {
             assert!(
                 !has(&on, "--bind-tcp", port) && !has(&on, "--connect-tcp", port),
                 "{port}"
             );
         }
         assert!(!has(&off, "--bind-tcp", 0));
+        // The full range, from sets built apart from the code under test (core#2109 review): the
+        // grants with the window are exactly those without it plus port 0 (bind only) and
+        // 61000-62023 (both).
+        let ports = |land: &[String], flag: &str| -> std::collections::BTreeSet<u16> {
+            land.windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].parse().unwrap())
+                .collect()
+        };
+        let window: std::collections::BTreeSet<u16> = (61000u16..62024).collect();
+        assert_eq!(window.len(), 1024);
+        let mut bind = ports(&off, "--bind-tcp");
+        bind.insert(0);
+        bind.extend(&window);
+        assert_eq!(ports(&on, "--bind-tcp"), bind);
+        let mut connect = ports(&off, "--connect-tcp");
+        connect.extend(&window);
+        assert_eq!(ports(&on, "--connect-tcp"), connect);
         // Every window grant lands before landrun's own `--` (it is landrun's, not the CLI's).
         let end = on.iter().position(|a| a == "--").unwrap();
         assert!(on[end..]
@@ -8957,7 +8993,8 @@ esac
                 }
             }
         };
-        let (seat, note) = arm_loopback(refused(
+        let memo = std::sync::Mutex::new(None);
+        let (seat, note) = arm_loopback(&memo, refused(
             "pods \"seat-1\" is forbidden: violates PodSecurity \"restricted:latest\": forbidden \
              sysctls (net.ipv4.ip_local_port_range)",
             FloorUnarmed::PolicyRefused,
@@ -8966,28 +9003,56 @@ esac
         assert_eq!((seat, calls.take()), ("seat", vec![true, false]));
         let note = note.expect("the unit is told");
         assert!(
-            note.contains("net.ipv4.ip_local_port_range=\"40000 40255\"")
+            note.contains("net.ipv4.ip_local_port_range=\"61000 62023\"")
                 && note.contains("EACCES")
                 && note.contains("INCONCLUSIVE")
                 && note.contains("forbidden sysctls"),
             "{note}"
         );
-        // A kubelet's refusal (the pod fails, `SysctlForbidden`) is not a policy refusal.
-        let (_, note) = arm_loopback(refused(
-            "the pod failed: SysctlForbidden",
-            FloorUnarmed::PodNotReady,
-        ))
+        // Kept: the next seat arms without the window at once, with the same note.
+        let (_, again) =
+            arm_loopback(&memo, refused("unused", FloorUnarmed::PolicyRefused)).unwrap();
+        assert_eq!((again, calls.take()), (Some(note.clone()), vec![false]));
+        // A kubelet's refusal: the pod fails, which `pod_state` reads as a policy refusal naming
+        // the pod's reason (`SysctlForbidden`), never retried as not-ready.
+        let memo = std::sync::Mutex::new(None);
+        let (_, note) = arm_loopback(
+            &memo,
+            refused(
+                "the seat pod ended before its unit ran (SysctlForbidden: forbidden sysctl: \
+             \"net.ipv4.ip_local_port_range\" not allowlisted)",
+                FloorUnarmed::PolicyRefused,
+            ),
+        )
+        .unwrap();
+        assert!(
+            note.is_some_and(|n| n.contains("SysctlForbidden"))
+                && calls.take() == vec![true, false]
+        );
+        assert!(memo.lock().unwrap().is_some(), "a sysctl refusal is kept");
+        // A policy refusal that does not name a sysctl (the deny check found the node open on the
+        // window) falls back too, but is not kept: the next arm tries the window again.
+        let memo = std::sync::Mutex::new(None);
+        let (_, note) = arm_loopback(
+            &memo,
+            refused(
+                "the deny check found node61001=open",
+                FloorUnarmed::PolicyRefused,
+            ),
+        )
         .unwrap();
         assert!(note.is_some() && calls.take() == vec![true, false]);
+        assert!(memo.lock().unwrap().is_none());
         // Armed with the window: no note, one arm.
-        let (_, note) = arm_loopback(|loopback| {
+        let (_, note) = arm_loopback(&memo, |loopback| {
             calls.borrow_mut().push(loopback);
             Ok::<_, (FloorUnarmed, String)>(())
         })
         .unwrap();
         assert!(note.is_none() && calls.take() == vec![true]);
         // Any other refusal is final, as before.
-        let err = arm_loopback(refused("no seat image", FloorUnarmed::NoSeatImage)).unwrap_err();
+        let err =
+            arm_loopback(&memo, refused("no seat image", FloorUnarmed::NoSeatImage)).unwrap_err();
         assert_eq!(err.0, FloorUnarmed::NoSeatImage);
         assert_eq!(calls.take(), vec![true]);
     }

@@ -787,9 +787,11 @@ s.listen(0, '127.0.0.1', () => {
 });
 function probe() {
   const targets = process.argv.slice(2); let left = targets.length;
-  for (const t of targets) { const [h, p] = t.split(':');
-    const c = net.connect({host: h, port: +p, timeout: 3000});
-    const done = m => { console.log(t + '=' + m); c.destroy(); if (--left === 0) process.exit(0); };
+  for (const t of targets) { const i = t.lastIndexOf(':');
+    const c = net.connect({host: t.slice(0, i), port: +t.slice(i + 1), timeout: 3000});
+    let settled = false;
+    const done = m => { if (settled) return; settled = true; console.log(t + '=' + m); c.destroy();
+      if (--left === 0) process.exit(0); };
     c.on('connect', () => done('open')); c.on('error', e => done(e.code));
     c.on('timeout', () => done('timeout')); }
 }
@@ -853,7 +855,7 @@ function probe() {
     assert_eq!(
         pod.pointer("/spec/securityContext/sysctls"),
         Some(&serde_json::json!([
-            {"name": "net.ipv4.ip_local_port_range", "value": "40000 40255"}
+            {"name": "net.ipv4.ip_local_port_range", "value": "61000 62023"}
         ])),
         "the pod was admitted with its sysctl under PodSecurity restricted"
     );
@@ -864,7 +866,7 @@ function probe() {
         .to_string();
     let script = format!(
         "cat /proc/sys/net/ipv4/ip_local_port_range; \
-         /usr/local/bin/node serve.js 1.1.1.1:443 {node}:40001 agw:3000"
+         /usr/local/bin/node serve.js 1.1.1.1:443 1.1.1.1:61001 {node}:61001 agw:3000"
     );
     let cmd = seat_cmd(&wrapper, &tree, &script, &[]);
     let (fin, _) = super::seat::finalize(&cmd)
@@ -875,7 +877,7 @@ function probe() {
     assert_eq!(code, 0, "{out}\n{err}");
     let code = super::seat::settle(&seat, super::seat::Ending::Exited(code)).expect("settled");
     assert_eq!(code, 0);
-    assert!(out.contains("40000\t40255"), "{out}");
+    assert!(out.contains("61000\t62023"), "{out}");
     let port: u16 = out
         .lines()
         .find_map(|l| l.strip_prefix("listen=ok port="))
@@ -895,15 +897,133 @@ function probe() {
             .trim()
             .to_string()
     };
-    assert_ne!(answer("1.1.1.1:443"), "open", "{out}");
-    assert_ne!(answer(&format!("{node}:40001")), "open", "{out}");
+    // Every probe answered once: Landlock refuses 443 outright (EACCES); a window port is
+    // Landlock's to allow, so the internet and the node there are the NetworkPolicy's and the
+    // deny check's to keep closed.
+    let node_win = format!("{node}:61001");
+    for t in [
+        "1.1.1.1:443",
+        "1.1.1.1:61001",
+        node_win.as_str(),
+        "agw:3000",
+    ] {
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with(&format!("{t}=")))
+                .count(),
+            1,
+            "{t}: {out}"
+        );
+    }
+    assert_eq!(answer("1.1.1.1:443"), "EACCES", "{out}");
+    assert_ne!(answer("1.1.1.1:61001"), "open", "{out}");
+    assert_ne!(answer(&node_win), "open", "{out}");
     assert_eq!(answer("agw:3000"), "open", "{out}");
     say(&format!(
-        "served on 127.0.0.1:{port}; 1.1.1.1:443={}, node:40001={}, gateway=open",
+        "served on 127.0.0.1:{port}; 1.1.1.1:443={}, 1.1.1.1:61001={}, node:61001={}, gateway=open",
         answer("1.1.1.1:443"),
-        answer(&format!("{node}:40001"))
+        answer("1.1.1.1:61001"),
+        answer(&node_win)
     ));
     assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
+
+    // The negative control: a listener on the seat's node on a window port (a hostNetwork pod,
+    // made with the admin context in a namespace of its own) refuses the next loopback arm at
+    // its deny check, naming the port.
+    struct Gone(Kube, &'static str);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let r = self.0.call(
+                None,
+                &[
+                    "delete",
+                    "namespace",
+                    self.1,
+                    "--wait=true",
+                    "--timeout=60s",
+                ],
+                None,
+                Duration::from_secs(70),
+            );
+            eprintln!("control namespace {} deleted: {}", self.1, r.ok());
+        }
+    }
+    let ctl_ns = "wicked-live2109-ctl";
+    let _ctl = Gone(admin.clone(), ctl_ns);
+    let node_name = pod
+        .pointer("/spec/nodeName")
+        .and_then(Value::as_str)
+        .expect("the pod's node name")
+        .to_string();
+    admin
+        .apply(&[
+            serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
+                "name": ctl_ns,
+                "labels": {"pod-security.kubernetes.io/enforce": "privileged"}}}),
+            serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+                "name": "node-listener", "namespace": ctl_ns}, "spec": {
+                "hostNetwork": true, "nodeName": node_name, "restartPolicy": "Never",
+                "terminationGracePeriodSeconds": 0,
+                "containers": [{"name": "l", "image": &seat_image, "imagePullPolicy": "Never",
+                    "command": ["/usr/local/bin/node", "-e",
+                        "require('net').createServer(s => s.end()).listen(61001, '0.0.0.0')"]}]}}),
+        ])
+        .expect("the control listener applies");
+    let up = std::time::Instant::now();
+    while admin
+        .get_json(Some(ctl_ns), "pod", "node-listener")
+        .ok()
+        .flatten()
+        .and_then(|p| {
+            p.pointer("/status/phase")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .as_deref()
+        != Some("Running")
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(60),
+            "the control listener never ran"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    say("control: a hostNetwork listener on the node's port 61001");
+    let ctl_spec = super::seat::ArmSpec {
+        run_id: "live2109-ctl-run",
+        generation: super::lifecycle("live2109-ctl-run"),
+        ..spec
+    };
+    let mut landrun: Vec<String> = vec![
+        "/floor/launch".into(),
+        "/wicked-canary/probe".into(),
+        "--".into(),
+    ];
+    landrun.extend(crate::container_floor::landrun_prefix(
+        &[crate::container_floor::Mount::Bind {
+            path: tree.clone(),
+            rw: true,
+        }],
+        crate::container_floor::GATEWAY_PORTS,
+        &[],
+        true,
+    ));
+    let refused = match super::seat::arm(&engine, &ctl_spec, landrun) {
+        Ok(_) => panic!("a loopback seat armed with its node listening on a window port"),
+        Err(e) => e,
+    };
+    say(&format!(
+        "control arm refused: {:?} {}",
+        refused.0, refused.1
+    ));
+    assert_eq!(
+        refused.0,
+        crate::worker_sandbox::FloorUnarmed::PolicyRefused,
+        "{}",
+        refused.1
+    );
+    assert!(refused.1.contains("node61001=open"), "{}", refused.1);
+    let _ = cluster::delete_run(&engine, "live2109-ctl-run", true);
 }
 
 /// PR-B's deleted Docker-live proofs on real seat pods. These compile in ordinary CI; running
