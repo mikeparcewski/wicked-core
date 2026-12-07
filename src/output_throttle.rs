@@ -23,10 +23,10 @@
 //! State lives on the single-writer actor thread (the actor loop owns the instance); workers only
 //! ever send raw chunks. A buffer that stops receiving chunks mid-window is flushed by the actor's
 //! own clock once its window has passed ([`UnitOutputThrottle::flush_due`], core#2061: held text
-//! used to wait for the next chunk, with no bound), and drained when the unit's result folds or its
-//! run is cancelled ([`UnitOutputThrottle::drain_run`]; a cancelled run's tail is emitted, not
-//! dropped; a run ended by any other path has its held text released by the clock, after the
-//! run's terminal event) — so held text is never dropped.
+//! used to wait for the next chunk, with no bound), and drained when the unit's result folds, its
+//! run is cancelled or the engine shuts down ([`UnitOutputThrottle::drain_run`], core#2101; a
+//! cancelled run's tail is emitted, not dropped; a run ended by any other path has its held text
+//! released by the clock, after the run's terminal event) — so held text is never dropped.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -101,6 +101,23 @@ impl UnitOutputThrottle {
         pieces(std::mem::take(&mut acc.pending))
     }
 
+    /// (core#2101) Append `chunk` to the `(run_id, ord, attempt)` buffer without flushing: a final
+    /// drain adds a finished redaction carry here, so [`Self::drain_run`] emits it after the
+    /// buffers ahead of it in `(ord, attempt)` order. Empty chunks are a no-op.
+    pub(crate) fn hold(&mut self, run_id: &str, ord: u32, attempt: u32, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.units
+            .entry((run_id.to_string(), ord, attempt))
+            .or_insert_with(|| Accum {
+                pending: String::new(),
+                last_flush: None,
+            })
+            .pending
+            .push_str(chunk);
+    }
+
     /// (core#2061) Every buffer whose pending text has waited [`FLUSH_INTERVAL`] since its last
     /// flush at `now`, as `(run_id, ord, attempt, text)` deltas: each buffer's [`pieces`] in order,
     /// buffers `(run_id, ord, attempt)`-ascending. The actor calls it on every turn of its loop, so
@@ -138,6 +155,24 @@ impl UnitOutputThrottle {
                     .map_or_else(Instant::now, |t| t + FLUSH_INTERVAL)
             })
             .min()
+    }
+
+    /// (core#2101) Every run that holds text here or in `carried` (the runs with a redaction
+    /// carry), sorted, each once: what the engine's shutdown drains.
+    pub(crate) fn held_runs<'a>(
+        &'a self,
+        carried: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .units
+            .keys()
+            .map(|(run, ..)| run)
+            .chain(carried)
+            .cloned()
+            .collect();
+        runs.sort();
+        runs.dedup();
+        runs
     }
 
     /// Final drain for `run_id`: return every non-empty pending buffer as
@@ -226,6 +261,38 @@ fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (core#2101) The runs a shutdown drains: each run with a buffer or a redaction carry, once,
+    /// sorted. A run held only by a carry is listed; a carry beside a buffer adds no second entry.
+    #[test]
+    fn held_runs_lists_each_buffered_or_carried_run_once_sorted() {
+        let mut t = UnitOutputThrottle::new();
+        let now = Instant::now();
+        t.push("b", 0, 1, "x\n", now);
+        t.push("b", 1, 1, "y\n", now);
+        let carried = ["c".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(t.held_runs(carried.iter()), vec!["a", "b", "c"]);
+        assert_eq!(t.held_runs(std::iter::empty()), vec!["b"]);
+    }
+
+    /// (core#2101) A held carry never flushes on its own: the final drain emits it after the
+    /// buffers ahead of it, in `(ord, attempt)` order, even when its own buffer is new.
+    #[test]
+    fn a_held_carry_drains_after_the_buffers_ahead_of_it() {
+        let mut t = UnitOutputThrottle::new();
+        let now = Instant::now();
+        assert_eq!(
+            one(t.push("r", 2, 1, "first\n", now)),
+            Some("first\n".into())
+        );
+        assert_eq!(one(t.push("r", 2, 1, "held\n", now)), None);
+        t.hold("r", 2, 2, "carry");
+        t.hold("r", 2, 2, "");
+        assert_eq!(
+            t.drain_run("r"),
+            vec![(2, 1, "held\n".to_string()), (2, 2, "carry".to_string())]
+        );
+    }
 
     /// One flush as the text it carries (its deltas joined); `None` = nothing due.
     fn one(v: Vec<String>) -> Option<String> {
