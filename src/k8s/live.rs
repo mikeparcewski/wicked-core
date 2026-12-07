@@ -718,9 +718,12 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
 /// port 0 is refused (EACCES); the pod carries no sysctl and its ephemeral range is the kernel's
 /// default; the seat holds more than 1100 loopback connections at once. The internet
 /// (1.1.1.1:443) stays closed and the gateway answers. AFTER the seat arms, a listener on the node
-/// itself (hostNetwork, 0.0.0.0:61001) starts: an unrestricted pod reaches it on the node's address
-/// and the bridge's, and the seat reaches it on neither, so the seat's refusals are the policy's,
-/// not an absent listener's. The next loopback arm, with that listener up, arms: its deny check
+/// itself (hostNetwork, 0.0.0.0:61001) starts. An unrestricted pod must reach a peer pod's listener
+/// and this one on the node's address, and the seat must reach neither: those peer and node checks
+/// are mandatory, so the seat's refusals there are the policy's, not an absent listener's. The bridge row runs only when the unrestricted
+/// control reaches the listener on the bridge's address too; a cluster that refuses it there
+/// (ECONNREFUSED, as rancher-desktop's k3s does) skips the row and says so, the bridge W6 the
+/// pull request discloses. The next loopback arm, with that listener up, arms: its deny check
 /// reads the listener closed under the same policy. The run namespaces, the control namespace and
 /// the install are removed at the end.
 #[test]
