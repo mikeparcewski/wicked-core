@@ -1833,60 +1833,13 @@ pub(crate) fn lift_context(
 /// no default ref / a history the engine does not lift).
 pub(crate) const VERIFIED_BASE_ENV: &str = "WICKED_DELIVER_VERIFIED_BASE";
 
-/// (core#2098) The `path:line` of every leftover conflict marker `git diff --check` reports in
-/// `tree` against `from`. Git decides what a marker is, so a `conflict-marker-size` attribute
-/// (read from the run's worktree) is honoured at any width. Only lines `tree` adds count: a
-/// marker-like line `from` already holds is not one. `Err` when git fails outright.
-fn leftover_markers(
-    wt: &Path,
-    env: &[(&str, &Path)],
-    from: &str,
-    tree: &str,
-) -> Result<std::collections::BTreeSet<String>, String> {
-    // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
-    let mut cmd = Command::new("git");
-    cmd.hardened()
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--check",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-color",
-            from,
-            tree,
-        ])
-        .current_dir(wt);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("could not spawn `git diff --check`: {e}"))?;
-    // 0: nothing to report; 2 (or 1): whitespace errors or markers, listed on stdout.
-    if !matches!(out.status.code(), Some(0..=2)) {
-        return Err(format!(
-            "`git diff --check` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_suffix(": leftover conflict marker"))
-        // `path:line`; git also echoes the offending line, which never ends in a line number.
-        .filter(|at| {
-            at.rsplit_once(':')
-                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .map(str::to_string)
-        .collect())
-}
-
 /// (core#2098) The files in `tree` that still carry a conflict marker of the revision merge whose
-/// parents are `pr_head` and `merged_tip`: a leftover marker `git diff --check` finds on a line
-/// that `tree` adds against BOTH parents (a line either side already held is that side's own
-/// text). The whole tree is compared, so a conflicted file the run moved is found too.
+/// parents are `pr_head` and `merged_tip`. Git labels the merge's own markers with those two full
+/// ids, so a line of any number of `<` labelled `pr_head`, or of `>` labelled `merged_tip`, is one
+/// at any `conflict-marker-size`. The whole tree is searched, binary and `-diff` files included,
+/// and no attribute is read, so a file the run moved, re-sized or turned binary is found too.
+/// Not caught: a run that deletes both labelled lines but keeps the `=======` separator (R1).
+/// `Err` when `git grep` fails outright.
 fn files_with_revision_markers(
     wt: &Path,
     env: &[(&str, &Path)],
@@ -1894,15 +1847,34 @@ fn files_with_revision_markers(
     pr_head: &str,
     merged_tip: &str,
 ) -> Result<Vec<String>, String> {
-    let against_pr = leftover_markers(wt, env, pr_head, tree)?;
-    let against_main = leftover_markers(wt, env, merged_tip, tree)?;
-    let mut files: Vec<String> = against_pr
-        .intersection(&against_main)
-        .filter_map(|at| at.rsplit_once(':').map(|(path, _)| path.to_string()))
-        .collect();
-    files.sort();
-    files.dedup();
-    Ok(files)
+    // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
+    let mut cmd = Command::new("git");
+    cmd.hardened()
+        .args(["grep", "-l", "-z", "-E"])
+        .arg("-e")
+        .arg(format!("^<+ {pr_head}"))
+        .arg("-e")
+        .arg(format!("^>+ {merged_tip}"))
+        .arg(tree)
+        .current_dir(wt);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not spawn `git grep`: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(|f| f.strip_prefix(&format!("{tree}:")).unwrap_or(f).to_string())
+            .collect()),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
+            "`git grep` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
 }
 
 /// (core#2098) The deliver gate for a revision run minted on the engine's merge of the default
