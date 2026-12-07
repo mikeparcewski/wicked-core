@@ -822,22 +822,68 @@ pub struct Core {
     /// (DES-TEAMING-002 T6) The team supervisor on the bus, when this core runs one
     /// (`spawn_with_acp_sessions` with a bus): stopped when the last handle drops.
     _team_supervisor: Option<Arc<crate::team::supervisor::SupervisorHandle>>,
-    /// (core#1305) Disconnects once the actor thread has returned (its store connection is closed
-    /// by then); [`Core::shutdown`] waits on it, and [`Core::actor_exit_for_test`] takes it.
-    _actor_exit: ActorExit,
+    /// (core#1305) Marked once the actor thread has returned (its store connection is closed by
+    /// then); [`Core::shutdown`] waits on it, as tests do ([`Core::actor_exit_for_test`]).
+    _actor_exit: Arc<ActorExit>,
     _shutdown: Arc<ShutdownGuard>,
 }
 
-/// The receiving end of [`actor_exit_signal`]: waited on by [`Core::shutdown`], taken once by a test.
-type ActorExit = Arc<std::sync::Mutex<Option<Receiver<()>>>>;
+/// (core#1305, core#2101) How a core's actor thread ended, shared by every handle: `None` while it
+/// runs, `Some(true)` once `actor::run` returned, `Some(false)` when it unwound from a panic. Marked
+/// after its store connection closed.
+#[derive(Default)]
+pub(crate) struct ActorExit {
+    ended: std::sync::Mutex<Option<bool>>,
+    changed: std::sync::Condvar,
+}
 
-/// (core#1305) A sender the actor thread holds until `actor::run` has returned, and the receiver
-/// that disconnects then. A test that reopens a store waits on it rather than sleeping: the actor's
-/// teardown (bus bridge join, bounded exec joins) outlasted a 300 ms sleep on Windows, and the reopen
-/// met `database is locked`.
-fn actor_exit_signal() -> (Sender<()>, ActorExit) {
-    let (tx, rx) = channel();
-    (tx, Arc::new(std::sync::Mutex::new(Some(rx))))
+impl ActorExit {
+    /// Wait until `deadline` for the actor to end: `Some(returned)` once it has, `None` at the
+    /// deadline. The lock is released while waiting, so concurrent callers each keep their own bound.
+    pub(crate) fn wait_until(&self, deadline: std::time::Instant) -> Option<bool> {
+        let mut ended = self
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(returned) = *ended {
+                return Some(returned);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            ended = self
+                .changed
+                .wait_timeout(ended, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Held by the actor thread; marks [`ActorExit`] when dropped, after `actor::run` returned or
+/// while it unwinds.
+struct ActorExitMark(Arc<ActorExit>);
+
+impl Drop for ActorExitMark {
+    fn drop(&mut self) {
+        *self
+            .0
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(!std::thread::panicking());
+        self.0.changed.notify_all();
+    }
+}
+
+/// (core#1305) The mark the actor thread holds until `actor::run` has returned, and the state it
+/// marks. A test that reopens a store waits on it rather than sleeping: the actor's teardown (bus
+/// bridge join, bounded exec joins) outlasted a 300 ms sleep on Windows, and the reopen met
+/// `database is locked`.
+fn actor_exit_signal() -> (ActorExitMark, Arc<ActorExit>) {
+    let exit = Arc::new(ActorExit::default());
+    (ActorExitMark(exit.clone()), exit)
 }
 
 /// Arm the launch bridge for a `Core` about to spawn, when `WICKED_BUS_DB` names a bus
@@ -1303,26 +1349,29 @@ impl Core {
         self.stats.view(actor_stats::slow_threshold_from_env())
     }
 
-    /// (core#2101) Stop the engine now and wait, at most `within`, until its actor has returned
-    /// (the `Shutdown` arm drains every run's held output), then until the log's writer has
-    /// written it (the bounded barrier, [`event_log::flush`]). For a host that ends its own process
-    /// (crew's daemon exits with `process.exit`, where no handle is dropped): call it before
-    /// exiting. True when both finished in time (an actor already stopped counts as returned); false
-    /// means the last output may not be on disk. Every handle answers as stopped after.
+    /// (core#2101) Stop the engine now and wait, at most `within` in all, until its actor has
+    /// returned (the `Shutdown` arm drains every run's held output) and the log's writer has
+    /// written what it drained ([`event_log::flush`]). For a host that ends its own process (crew's
+    /// daemon exits with `process.exit`, where no handle is dropped): call it before exiting, never
+    /// from the actor's own thread (it would wait out `within`). The team supervisor, if any, is
+    /// asked to stop. True only when the actor returned (not a panic), the barrier was reached in
+    /// time and the writer lost nothing under this core's log; false means the last output may not
+    /// be on disk. Once the actor has returned, its commands fail as stopped; reads served off the
+    /// actor (`actor_stats`, `run_events`) still answer.
     pub fn shutdown(&self, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
         let _ = self.tx.send(Command::Shutdown);
-        let returned = self
-            ._actor_exit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|rx| {
-                matches!(
-                    rx.recv_timeout(within),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-                )
-            });
-        returned && crate::event_log::flush()
+        if let Some(supervisor) = &self._team_supervisor {
+            supervisor.stop();
+        }
+        self._actor_exit.wait_until(deadline) == Some(true)
+            && crate::event_log::flush_within(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            && !self
+                .log_root
+                .as_deref()
+                .is_some_and(crate::event_log::losses_pending_under)
     }
 
     /// Liveness probe — emits a `Heartbeat` to subscribers and waits for the actor to ack.
@@ -2349,16 +2398,11 @@ impl Core {
             .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
     }
 
-    /// TEST-ONLY (core#1305): a receiver that disconnects once this core's actor thread has
-    /// returned, so its store connection is closed. Take it before the last handle drops; a
-    /// second call panics.
+    /// TEST-ONLY (core#1305): this core's actor-exit state, marked once its actor thread has
+    /// returned, so its store connection is closed. Take it before the last handle drops.
     #[cfg(test)]
-    pub(crate) fn actor_exit_for_test(&self) -> Receiver<()> {
-        self._actor_exit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .expect("the actor-exit receiver is taken once")
+    pub(crate) fn actor_exit_for_test(&self) -> Arc<ActorExit> {
+        self._actor_exit.clone()
     }
 
     /// TEST-ONLY (core#1390): send the actor `Shutdown` while this handle lives on.

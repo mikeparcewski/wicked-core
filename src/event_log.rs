@@ -463,8 +463,20 @@ fn now_ms() -> u64 {
 /// (`false`: it timed out, or the writer is gone).
 #[must_use = "a barrier that was not reached means records may still be queued"]
 pub fn flush() -> bool {
+    flush_within(FLUSH_BOUND)
+}
+
+/// [`flush`], waiting at most `within`.
+#[must_use = "a barrier that was not reached means records may still be queued"]
+pub(crate) fn flush_within(within: std::time::Duration) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, FLUSH_BOUND)
+    writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, within)
+}
+
+/// (core#2101) Whether the writer lost a record under `root` (a log it could not open or write)
+/// that no gap in the file marks yet: after a [`flush`], that output is not on disk.
+pub(crate) fn losses_pending_under(root: &Path) -> bool {
+    lost_records().keys().any(|path| path.starts_with(root))
 }
 
 /// How long a read waits for the writer to drain.

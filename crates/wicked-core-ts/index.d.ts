@@ -429,11 +429,14 @@ export declare class Core {
    */
   actorStats(): string
   /**
-   * (core#2101) Stop the engine: resolves once its actor has returned (at most 10 s) and the
-   * event log's writer has written what it drained (at most 5 s more). A host that ends its own
-   * process (`process.exit`, where no handle is dropped) calls it before exiting. Resolves
-   * `false` when either did not finish in time: the last output may not be on disk. Every later
-   * call on this core answers as stopped.
+   * (core#2101) Stop the engine. The stop is sent at once, on the calling thread, so the actor
+   * starts draining even when the worker pool is busy. Its wait ends 4 s after the call at the
+   * latest (a pool busy past that only delays the answer). It resolves `true` once the actor has
+   * returned and the event log's writer has written what it drained; `false` when not in time,
+   * when the actor panicked, or when the writer lost output: the last output may not be on disk. A
+   * host that ends its own process (`process.exit`, where no handle is dropped) awaits it before
+   * exiting. Once the actor has returned, its commands fail as stopped; reads served off the actor
+   * still answer.
    */
   shutdown(): Promise<boolean>
   /** Liveness probe — emits a `Heartbeat` to subscribers and resolves once the actor acks (`"ok"`). */
