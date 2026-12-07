@@ -5450,6 +5450,12 @@ pub(crate) fn write_back_seat_for_test(
     }
 }
 
+/// [`register`] a test-built seat, for a test that runs it through `run_bounded` (core#2121).
+#[cfg(all(test, unix))]
+pub(crate) fn register_seat_for_test(seat: Seat) -> Arc<Seat> {
+    register(seat)
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn forget_for_test(id: &str) {
     unregister(id);

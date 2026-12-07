@@ -8250,3 +8250,134 @@ fn k8s_core_2121_a_write_back_after_a_successful_one_leaves_the_link_out_again()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// core#2122 R-B: a write-back's left-out link reaches the step's returned output, the text the
+/// judges read and the attempt record keeps, not only the live stream. Driven through
+/// `run_bounded`'s real return path: a registered pod seat whose notes root holds the unit's
+/// verdict and pytest's escaping `pytest-current` link. Red before the fix: the warning was only
+/// streamed (`emit`) and logged, and the returned output was the CLI's own stdout alone.
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_the_left_out_link_warning_is_in_the_returned_step_output() {
+    if crate::validator::skip_when_nested(
+        "k8s_core_2121_the_left_out_link_warning_is_in_the_returned_step_output",
+    ) {
+        return;
+    }
+    let dir = tmp("2121-output");
+    let host = dir.join("notes");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("brief.md"), "the brief").unwrap();
+    let sync_root = dir.join("replica");
+    let rep = replica_dir(&sync_root, &host);
+    copy_in_plain(&host, &rep);
+    std::fs::write(rep.join("verdict.md"), "PASS").unwrap();
+    std::fs::create_dir_all(rep.join("tmp/pytest-of-u/pytest-0")).unwrap();
+    std::os::unix::fs::symlink(
+        "/tmp/pytest-of-u/pytest-0",
+        rep.join("tmp/pytest-of-u/pytest-current"),
+    )
+    .unwrap();
+    // A fake kubectl: the sync pod's codec runs locally on the replica; the seat's env write
+    // keeps its stdin; the rc read answers 0; the Sandbox is ours; the pod is gone.
+    let kubectl = dir.join("kubectl");
+    crate::test_env::install_stub(
+        &kubectl,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *' -c sync sync '*)\n\
+               while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+               shift\n\
+               WICKED_SYNC_ROOT='{replica}' WICKED_SYNC_JAIL=- exec \"$@\";;\n\
+             *'cat > /wicked-unit/env.tmp'*) cat > /dev/null;;\n\
+             *'cat /wicked-unit/rc'*) echo 0;;\n\
+             *'get sandboxes.agents.x-k8s.io'*) echo '{{\"metadata\":{{\"labels\":{{\"wicked.dev/owner\":\"o\"}}}}}}';;\n\
+             *' get pod '*) :;;\n\
+             *' delete '*) :;;\n\
+             *' exec -i -c seat '*) echo seat-ran;;\n\
+             esac\nexit 0\n",
+            replica = sync_root.display()
+        ),
+    );
+    let kube = super::Kube {
+        kubectl,
+        kubeconfig: None,
+        context: "t".into(),
+        owner: "o".into(),
+    };
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let mut built = seat::write_back_seat_for_test(
+        &kube,
+        &tree,
+        vec![back_root(&host, Mode::Plain)],
+        None,
+        [(host.clone(), baseline_of(&host, &["brief.md"]))].into(),
+        [(host.clone(), None)].into(),
+    );
+    built.id = "wb2122out".into();
+    let registered = seat::register_seat_for_test(built);
+    let mut wrapper = kube.head(Some("ns"));
+    wrapper.extend(
+        [
+            "exec",
+            "-i",
+            "-c",
+            "seat",
+            "seat-1",
+            "--",
+            "/floor/busybox",
+            "sh",
+            "-c",
+            seat::WRAPPER,
+            "wicked-unit-wb2122out",
+            "/floor/launch",
+            "/wicked-canary/probe",
+            "--",
+            "/floor/landrun",
+            "--rox",
+            "/usr",
+            "--",
+            "/floor/launch",
+            "--check",
+            "/wicked-canary/probe",
+            "--",
+        ]
+        .map(str::to_string),
+    );
+    // spawn-audit: test-only — a fake kubectl script; drives a pod seat's settle and write-back.
+    let mut cmd = std::process::Command::new(&wrapper[0]);
+    cmd.args(&wrapper[1..])
+        .args(["claude", "-p", "hello"])
+        .current_dir(&tree);
+    let streamed = std::sync::Mutex::new(String::new());
+    let emit = |d: &str| streamed.lock().unwrap().push_str(d);
+    let (code, out, _err, ..) = crate::execute_wrapped::run_bounded(
+        cmd,
+        Duration::from_secs(20),
+        &emit,
+        Box::new(crate::execute_wrapped::Passthrough),
+        None,
+    )
+    .expect("ran");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read(host.join("verdict.md")).unwrap(), b"PASS");
+    assert!(out.contains("seat-ran"), "{out}");
+    assert!(
+        streamed
+            .lock()
+            .unwrap()
+            .contains("tmp/pytest-of-u/pytest-current"),
+        "the warning was not streamed"
+    );
+    assert!(
+        out.contains("[wicked-core]") && out.contains("tmp/pytest-of-u/pytest-current"),
+        "the returned output (what judges read and the attempt record keeps) lost the warning: {out}"
+    );
+    assert!(
+        seat::lookup(&registered.id).is_none(),
+        "the seat outlived its unit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
