@@ -1075,10 +1075,20 @@ impl Run2124 {
                 },
             )
             .expect("approve the retry");
+        // Only a stop after the unit was dispatched again counts: an event left from the first
+        // stop must not end the wait before the retry ran.
+        let mut redispatched = false;
         let start = Instant::now();
         while start.elapsed() < WAIT_BUDGET {
             match self.events.recv_timeout(Duration::from_millis(400)) {
-                Ok(CoreEvent::AwaitingHuman { session, .. }) if session == self.run_id => return,
+                Ok(CoreEvent::UnitDispatched {
+                    session, attempt, ..
+                }) if session == self.run_id && attempt >= 1 => redispatched = true,
+                Ok(CoreEvent::AwaitingHuman { session, .. })
+                    if session == self.run_id && redispatched =>
+                {
+                    return
+                }
                 Ok(_) => {}
                 Err(_) => {
                     let ended = self.core.sessions_detail().ok().and_then(|views| {
@@ -1087,14 +1097,16 @@ impl Run2124 {
                             .find(|v| v.session.id == self.run_id)
                             .map(|v| v.session.status)
                     });
-                    if matches!(
-                        ended,
-                        Some(
-                            SessionStatus::Completed
-                                | SessionStatus::Failed
-                                | SessionStatus::Cancelled
+                    if redispatched
+                        && matches!(
+                            ended,
+                            Some(
+                                SessionStatus::Completed
+                                    | SessionStatus::Failed
+                                    | SessionStatus::Cancelled
+                            )
                         )
-                    ) {
+                    {
                         return;
                     }
                 }
