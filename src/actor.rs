@@ -7750,7 +7750,21 @@ fn apply_step_result(
     if unit.status == crate::domain::UnitStatus::Done {
         return Ok(StepApplied::Stale);
     }
-    // RED (throwaway): main's fold, which never records a delivered base.
+    // (core#2124) The deliver phase moved the run's branch onto main's newer tip: that tip is the
+    // run's base from here on, so `WICKED_RUN_BASE` for the Tool units after deliver and the run's
+    // diff (`base_commit..run_branch`) hold the run's own change, not main's commits. Recorded
+    // before any path below returns, whatever the deliver unit's outcome: a failed deliver moves
+    // the base only when the branch was moved and still holds commits past the new base
+    // (`deliver_lift::delivered_base` never answers the branch tip, so a retry after the pull
+    // request merged, or a refused lift of uncommitted work, moves nothing).
+    if let Some(b) = evidence
+        .delivered_base
+        .as_ref()
+        .filter(|b| session.base_commit.as_ref() != Some(*b))
+    {
+        session.base_commit = Some(b.clone());
+        put_node(store, session.to_node())?;
+    }
     // The operator retry's armed floor re-run (`RepoChecksReport::recheck`) is CONSUMED by the
     // attempt that just returned, on every path out of here — a worker failure, the substance and
     // deliverable floors (which return before the gate fold), the fold itself — so no later
@@ -15307,6 +15321,9 @@ fn dispatch_unit_with(
             let mut conformance_rec: Option<crate::editor_conformance::ConformanceRecord> = None;
             let mut render_rec: Option<crate::draft_render::DraftRenderRecord> = None;
             let mut lift_verified_tree: Option<String> = None;
+            // (core#2124) How the lift cleared the deliver command: `Some(pin)` when it cleared it,
+            // with the tip the script rebases onto or refuses (`None` inside: the lift skipped).
+            let mut lift_cleared: Option<Option<String>> = None;
             let (output_str, status) = match crate::skills_snapshot::admit_plan(&input) {
                 // (DES-APPS-001 K0; CS6) A crew Tool without its unit token never spawns.
                 _ if apps_unarmed => (
@@ -15544,6 +15561,7 @@ fn dispatch_unit_with(
                             Some(Ok(clearance)) => {
                                 lift_checks = clearance.checks;
                                 lift_verified_tree = clearance.verified_tree;
+                                lift_cleared = Some(clearance.verified_base.clone());
                                 // What the clearance stood on instead of re-running the checks,
                                 // said on the unit's output before the command runs.
                                 if let Some(note) = clearance.reused.as_deref() {
@@ -15616,9 +15634,13 @@ fn dispatch_unit_with(
             // script's rebase may have moved it onto main's newer tip. Read here, off the actor,
             // after the command ran (or was refused: a lift can move the branch before a failed
             // re-verify).
-            let lift_delivered_base = lift_ctx
-                .as_ref()
-                .and_then(crate::deliver_lift::delivered_base);
+            let lift_delivered_base = lift_ctx.as_ref().and_then(|ctx| {
+                crate::deliver_lift::delivered_base(
+                    ctx,
+                    &input.run_id,
+                    lift_cleared.as_ref().map(|p| p.as_deref()),
+                )
+            });
             // (crew#1623) A PR-checks deliver refusal carries a CI job's log: redacted HERE, where the
             // tool's output is captured, before the live delta below and the result both carry it.
             // (The fold redacts again at its top: the same function, idempotent, for any other
@@ -17653,10 +17675,13 @@ struct ToolRunEnv {
     repeat: Option<(u32, Option<String>)>,
     evidence_root: Option<String>,
     tree_from: Option<(String, String)>,
-    /// (e2e F30) The commit the run's worktree was minted from (`AgentSession::base_commit`),
-    /// handed on as [`RUN_BASE_ENV`]: a check that compares head against the base (qe-author-tests'
-    /// `verify`) reads the base the ENGINE recorded, never one derived from refs a worker in the
-    /// same worktree can move. Unset when the run recorded none.
+    /// (e2e F30) The run's diff base (`AgentSession::base_commit`), handed on as [`RUN_BASE_ENV`]:
+    /// a check that compares head against the base (qe-author-tests' `verify`) reads the base the
+    /// ENGINE recorded, not one the unit derives itself. That is the commit the worktree was minted
+    /// from until deliver moves the run onto a newer tip of the default branch; from then on it is
+    /// that tip (core#2124, [`crate::deliver_lift::delivered_base`], which reads the run branch
+    /// and, when the engine's lift did not pin the tip, the remote default ref after the deliver
+    /// command). Unset when the run recorded none.
     base_commit: Option<String>,
 }
 
@@ -45963,16 +45988,34 @@ mod turn_timeout_vs_cancel_tests {
 
     /// core#2124: the deliver unit's result names the tip its phase moved the run onto, and the
     /// fold records it as the run's base (what `WICKED_RUN_BASE` and the run diff read), whatever
-    /// the unit's outcome. A stale result moves nothing, and a result that names no tip leaves the
-    /// base as minted.
+    /// the unit's outcome. A stale result (an older attempt, or a unit already done) moves
+    /// nothing, and a result that names no tip leaves the base as minted.
     #[test]
-    #[ignore = "RED: the stub fails this row (seen in CI on 271787b); ignored so the replay row runs"]
     fn the_tip_deliver_moved_the_run_onto_becomes_the_run_base_2124() {
         let (minted, tip) = ("a".repeat(40), "b".repeat(40));
-        let fold_base = |attempt: u32, status: StepStatus, delivered: Option<&str>| {
-            let run_id = format!("base-2124-{}-{attempt}-{status:?}", std::process::id());
+        let fold_base = |attempt: u32, status: StepStatus, delivered: Option<&str>, done: bool| {
+            let run_id = format!(
+                "base-2124-{}-{attempt}-{status:?}-{done}",
+                std::process::id()
+            );
             let mut store = open_store(Some(":memory:")).unwrap();
             seed_run(&mut store, &run_id, 1);
+            // The orchestration workflow an Ok fold ticks (as `pre_distribute` registers it).
+            wicked_orchestration::register_workflow(
+                &mut store,
+                format!("wf-{run_id}"),
+                "p",
+                &[(format!("wf-{run_id}:unit-1"), "work")],
+            )
+            .unwrap();
+            if done {
+                // `seed_run`'s unit, already done.
+                let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
+                u.assigned_cli = Some("claude".to_string());
+                u.tool_cmd = Some(vec!["true".to_string()]);
+                u.status = UnitStatus::Done;
+                put_node(&mut store, u.to_node()).unwrap();
+            }
             let mut session = crate::domain::get_session(&store, &run_id)
                 .unwrap()
                 .unwrap();
@@ -45992,7 +46035,7 @@ mod turn_timeout_vs_cancel_tests {
                 tools: Vec::new(),
                 governed: false,
             };
-            let _ = apply_step_result(
+            let applied = apply_step_result(
                 &mut store,
                 &mut subs,
                 &runner,
@@ -46008,23 +46051,38 @@ mod turn_timeout_vs_cancel_tests {
                 &None,
                 uuid::Uuid::nil(),
                 false,
-            );
-            crate::domain::get_session(&store, &run_id)
+            )
+            .map(|a| matches!(a, StepApplied::Stale))
+            .map_err(|e| e.to_string());
+            let base = crate::domain::get_session(&store, &run_id)
                 .unwrap()
                 .unwrap()
-                .base_commit
+                .base_commit;
+            (applied, base)
         };
-        assert_eq!(fold_base(1, StepStatus::Ok, Some(&tip)), Some(tip.clone()));
         assert_eq!(
-            fold_base(1, StepStatus::Failed, Some(&tip)),
+            fold_base(1, StepStatus::Ok, Some(&tip), false),
+            (Ok(false), Some(tip.clone()))
+        );
+        // (The base is the assertion here: what the fold does next with a failed unit is not.)
+        assert_eq!(
+            fold_base(1, StepStatus::Failed, Some(&tip), false).1,
             Some(tip.clone()),
             "a failed deliver whose lift moved the branch moves the base too"
         );
-        assert_eq!(fold_base(1, StepStatus::Ok, None), Some(minted.clone()));
         assert_eq!(
-            fold_base(0, StepStatus::Ok, Some(&tip)),
-            Some(minted.clone()),
-            "a stale result moves nothing"
+            fold_base(1, StepStatus::Ok, None, false),
+            (Ok(false), Some(minted.clone()))
+        );
+        assert_eq!(
+            fold_base(0, StepStatus::Ok, Some(&tip), false),
+            (Ok(true), Some(minted.clone())),
+            "a stale attempt moves nothing"
+        );
+        assert_eq!(
+            fold_base(1, StepStatus::Ok, Some(&tip), true),
+            (Ok(true), Some(minted.clone())),
+            "a result for a unit already done moves nothing"
         );
     }
 

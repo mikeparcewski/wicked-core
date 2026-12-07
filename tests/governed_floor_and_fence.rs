@@ -27,8 +27,8 @@ use wicked_council::types::{Category, Confidence, Dispatcher, InputMode, Vote};
 use wicked_council::{AgenticCli, CouncilTask};
 
 use wicked_core::{
-    Core, CoreEvent, HumanConfirm, LaunchSpec, RepoSpec, SessionStatus, StepInput, StepOutput,
-    StepRunner, StepStatus,
+    AmendScope, Core, CoreEvent, HumanConfirm, HumanDecision, LaunchSpec, RepoSpec, SessionStatus,
+    StepInput, StepOutput, StepRunner, StepStatus,
 };
 
 /// Route every fire-and-forget `wicked.*` emission this binary triggers to a per-process temp spool
@@ -888,6 +888,231 @@ fn land_giphy_bump(origin: &Path) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// A launched core#2124 run (test helper): `origin` is a bare clone of a repo holding giphy's
+/// config, the seat commits `src/fix.txt` and lands a giphy bump on `origin` while the run is open,
+/// and the deliver TOOL unit runs `deliver` (the deliver script's stand-in). Returns at the run's
+/// first stop (terminal, or parked at a gate), or `None` when this host has no OS sandbox for the
+/// deliver floor (skipped, said on stderr).
+#[cfg(unix)]
+struct Run2124 {
+    core: Core,
+    events: std::sync::mpsc::Receiver<CoreEvent>,
+    repo: PathBuf,
+    origin: PathBuf,
+    run_id: String,
+    status: Option<SessionStatus>,
+}
+
+#[cfg(unix)]
+impl Run2124 {
+    fn launch(name: &str, deliver: &str) -> Option<Run2124> {
+        let repo = make_git_repo(name);
+        std::fs::create_dir_all(repo.join("servers/giphy")).unwrap();
+        std::fs::write(repo.join("servers/giphy/config.json"), "{\"version\": 1}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "giphy"]);
+        let origin = repo.with_extension("origin.git");
+        let _ = std::fs::remove_dir_all(&origin);
+        let out = Command::new("git")
+            .args(["clone", "-q", "--bare"])
+            .arg(&repo)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["fetch", "-q", "origin"]);
+        git(&repo, &["remote", "set-head", "origin", "-a"]);
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-core-w6floor-db-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("estate.db").to_str().unwrap().to_string();
+        let core = Core::spawn_with_engine(
+            db,
+            Arc::new(StubDispatcher),
+            Arc::new(CommitAndLandSeat {
+                origin: origin.clone(),
+                done: Arc::new(Mutex::new(false)),
+            }),
+        );
+        let entry = core
+            .register_repo(RepoSpec {
+                name: name.into(),
+                root_path: repo.to_str().unwrap().into(),
+                registered_at: 1,
+            })
+            .expect("register");
+        core.register_workflow(
+            serde_json::json!({
+                "id": name,
+                "phases": [
+                    {"id": "fix", "executes_code": true, "role": "creator",
+                     "validator_pin": "e2e7af1db9e48454"},
+                    {"id": "verify", "depends_on": ["fix"],
+                     "executor": {"type": "tool", "cmd": ["true"]}},
+                    {"id": "deliver", "depends_on": ["verify"],
+                     "executor": {"type": "tool", "cmd": ["sh", "-c", deliver]}}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("register the def");
+        let events = core.subscribe();
+        let run_id = format!("r-{name}");
+        core.launch_run(LaunchSpec {
+            scope: None,
+            base_ref: None,
+            project_id: None,
+            problem: "Fix the bug.".into(),
+            clis: vec![cli("a"), cli("b")],
+            entity_mode: wicked_core::EntityMode::Shared,
+            session_id: run_id.clone(),
+            human_confirm: HumanConfirm::None,
+            auto_deliver: true,
+            repo_ref: Some(entry.id.clone()),
+            workflow: Some(name.into()),
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            optional_read_roots: Vec::new(),
+            project_graph: None,
+            plan: None,
+            deliver_step: None,
+            exclude_seats: Vec::new(),
+            evidence_root: None,
+            primary: None,
+            reduced_assurance: false,
+            stand_in: Default::default(),
+            power: false,
+            voice: None,
+            deliverables: Vec::new(),
+            qe_acceptance: Default::default(),
+        })
+        .expect("launch");
+        let status = wait_terminal(&core, &run_id);
+        let evs = drain(&events);
+        if evs.iter().any(|ev| {
+            matches!(
+                ev,
+                CoreEvent::RepoChecksEvaluated {
+                    sandbox_error: Some(_),
+                    ..
+                }
+            )
+        }) {
+            eprintln!(
+                "governed_floor_and_fence: no OS-sandbox tool on this host — the deliver floor \
+                 cannot run; skipped"
+            );
+            drop(core);
+            let _ = std::fs::remove_dir_all(&repo);
+            let _ = std::fs::remove_dir_all(&origin);
+            return None;
+        }
+        Some(Run2124 {
+            core,
+            events,
+            repo,
+            origin,
+            run_id,
+            status,
+        })
+    }
+
+    fn rev(&self, r: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["rev-parse", r])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The run's recorded base and its run branch, as the session stores them.
+    fn base_and_branch(&self) -> (String, String) {
+        let session = self
+            .core
+            .sessions_detail()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.session.id == self.run_id)
+            .map(|v| v.session)
+            .expect("the run");
+        (
+            session.base_commit.expect("the run's base"),
+            session.run_branch.expect("the run branch"),
+        )
+    }
+
+    /// `git diff --name-only base..run_branch`: what the run diff names.
+    fn diff(&self) -> String {
+        let (base, branch) = self.base_and_branch();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["diff", "--name-only", &format!("{base}..{branch}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The deliver unit is parked at a gate; the operator approves the retry and the run stops
+    /// again (terminal, or parked).
+    fn approve_retry(&self) {
+        self.core
+            .confirm_gate(
+                &self.run_id,
+                HumanDecision::Approve {
+                    amend: None,
+                    amend_scope: AmendScope::default(),
+                },
+            )
+            .expect("approve the retry");
+        let start = Instant::now();
+        while start.elapsed() < WAIT_BUDGET {
+            match self.events.recv_timeout(Duration::from_millis(400)) {
+                Ok(CoreEvent::AwaitingHuman { session, .. }) if session == self.run_id => return,
+                Ok(_) => {}
+                Err(_) => {
+                    let ended = self.core.sessions_detail().ok().and_then(|views| {
+                        views
+                            .into_iter()
+                            .find(|v| v.session.id == self.run_id)
+                            .map(|v| v.session.status)
+                    });
+                    if matches!(
+                        ended,
+                        Some(
+                            SessionStatus::Completed
+                                | SessionStatus::Failed
+                                | SessionStatus::Cancelled
+                        )
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("the retried deliver never stopped again");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Run2124 {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.repo);
+        let _ = std::fs::remove_dir_all(&self.origin);
+        let _ = std::fs::remove_dir_all(self.origin.with_extension("other"));
+    }
+}
+
 /// core#2124, through the real entry point (a launched run whose deliver TOOL unit rebases onto
 /// `origin`'s moved default branch, as crew's `deliver.ts` does): the run's base follows deliver.
 /// After the run, the session's `base_commit` is `origin`'s new tip, and `base..run_branch` names
@@ -896,156 +1121,127 @@ fn land_giphy_bump(origin: &Path) {
 #[cfg(unix)]
 #[test]
 fn a_delivered_runs_base_is_the_tip_deliver_rebased_it_onto_2124() {
-    let repo = make_git_repo("deliver-2124");
-    std::fs::create_dir_all(repo.join("servers/giphy")).unwrap();
-    std::fs::write(repo.join("servers/giphy/config.json"), "{\"version\": 1}\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-qm", "giphy"]);
-    let origin = repo.with_extension("origin.git");
-    let _ = std::fs::remove_dir_all(&origin);
-    let out = Command::new("git")
-        .args(["clone", "-q", "--bare"])
-        .arg(&repo)
-        .arg(&origin)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    git(
-        &repo,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    git(&repo, &["fetch", "-q", "origin"]);
-    git(&repo, &["remote", "set-head", "origin", "-a"]);
-    let dir = std::env::temp_dir().join(format!(
-        "wicked-core-w6floor-db-deliver-2124-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("estate.db").to_str().unwrap().to_string();
-    let core = Core::spawn_with_engine(
-        db,
-        Arc::new(StubDispatcher),
-        Arc::new(CommitAndLandSeat {
-            origin: origin.clone(),
-            done: Arc::new(Mutex::new(false)),
-        }),
-    );
-    let entry = core
-        .register_repo(RepoSpec {
-            name: "deliver-2124".into(),
-            root_path: repo.to_str().unwrap().into(),
-            registered_at: 1,
-        })
-        .expect("register");
-    core.register_workflow(
-        serde_json::json!({
-            "id": "deliver-2124",
-            "phases": [
-                {"id": "fix", "executes_code": true, "role": "creator",
-                 "validator_pin": "e2e7af1db9e48454"},
-                {"id": "verify", "depends_on": ["fix"],
-                 "executor": {"type": "tool", "cmd": ["true"]}},
-                // The deliver script's own fetch and rebase (crew `deliver.ts`), nothing pushed.
-                {"id": "deliver", "depends_on": ["verify"],
-                 "executor": {"type": "tool", "cmd": ["sh", "-c",
-                    "git fetch -q origin && git rebase -q origin/HEAD"]}}
-            ]
-        })
-        .to_string(),
-    )
-    .expect("register the def");
-    let events = core.subscribe();
-    let run_id = "r-deliver-2124";
-    core.launch_run(LaunchSpec {
-        scope: None,
-        base_ref: None,
-        project_id: None,
-        problem: "Fix the bug.".into(),
-        clis: vec![cli("a"), cli("b")],
-        entity_mode: wicked_core::EntityMode::Shared,
-        session_id: run_id.into(),
-        human_confirm: HumanConfirm::None,
-        auto_deliver: true,
-        repo_ref: Some(entry.id.clone()),
-        workflow: Some("deliver-2124".into()),
-        extra_write_roots: Vec::new(),
-        extra_read_roots: Vec::new(),
-        optional_read_roots: Vec::new(),
-        project_graph: None,
-        plan: None,
-        deliver_step: None,
-        exclude_seats: Vec::new(),
-        evidence_root: None,
-        primary: None,
-        reduced_assurance: false,
-        stand_in: Default::default(),
-        power: false,
-        voice: None,
-        deliverables: Vec::new(),
-        qe_acceptance: Default::default(),
-    })
-    .expect("launch");
-    let status = wait_terminal(&core, run_id);
-    let evs = drain(&events);
-    if evs.iter().any(|ev| {
-        matches!(
-            ev,
-            CoreEvent::RepoChecksEvaluated {
-                sandbox_error: Some(_),
-                ..
-            }
-        )
-    }) {
-        eprintln!(
-            "governed_floor_and_fence: no OS-sandbox tool on this host — the deliver floor cannot \
-             run; skipped"
-        );
-        drop(core);
-        let _ = std::fs::remove_dir_all(&repo);
-        let _ = std::fs::remove_dir_all(&origin);
+    // The deliver script's own fetch and rebase (crew `deliver.ts`), nothing pushed.
+    let Some(run) = Run2124::launch(
+        "deliver-2124",
+        "git fetch -q origin && git rebase -q origin/HEAD",
+    ) else {
         return;
-    }
-    assert_eq!(status, Some(SessionStatus::Completed), "{evs:?}");
-    let session = core
-        .sessions_detail()
-        .unwrap()
-        .into_iter()
-        .find(|v| v.session.id == run_id)
-        .map(|v| v.session)
-        .expect("the run");
-    let rev = |r: &str| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["rev-parse", r])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
-    let tip = rev("origin/HEAD");
-    let branch = session.run_branch.clone().expect("the run branch");
-    let base = session.base_commit.clone().expect("the run's base");
+    assert_eq!(run.status, Some(SessionStatus::Completed));
+    let (base, _) = run.base_and_branch();
     assert_eq!(
-        base, tip,
+        base,
+        run.rev("origin/HEAD"),
         "the base is the tip deliver rebased the run onto"
     );
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["diff", "--name-only", &format!("{base}..{branch}")])
-        .output()
-        .unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        run.diff(),
         "src/fix.txt",
         "the run's diff holds only its own change, not main's giphy bump"
     );
-    drop(core);
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&origin);
-    let _ = std::fs::remove_dir_all(origin.with_extension("other"));
+}
+
+/// The deliver script's stand-in for the retry rows: fetch and rebase onto `origin`'s default
+/// branch, then refuse, as `deliver.ts` does, with "nothing to deliver" once the branch holds
+/// nothing `origin` lacks, else as a push that failed. Both park the run at the deliver gate.
+#[cfg(unix)]
+const REFUSING_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEAD && \
+    if [ -z \"$(git rev-list origin/HEAD..HEAD)\" ]; then echo 'deliver: nothing to deliver'; \
+    else echo 'deliver: the push was refused'; fi; exit 1";
+
+/// core#2124 R-B: a deliver retried after the run's pull request merged. The first attempt moves
+/// the run onto main's tip and fails (its base is that tip: the branch moved and holds the run's
+/// commit). The pull request then merges (`merge`), and the operator retries: the lift pins main's
+/// new tip, which now holds the run's commit, and the script says there is nothing to deliver.
+/// The run's diff still names only its own file; before the R-B fold the retry recorded main's
+/// tip as the base and the diff went empty.
+#[cfg(unix)]
+fn a_retry_after_the_merge_keeps_the_run_diff(name: &str, merge: impl Fn(&Run2124, &str)) {
+    let Some(run) = Run2124::launch(name, REFUSING_DELIVER) else {
+        return;
+    };
+    assert_eq!(
+        run.status,
+        Some(SessionStatus::AwaitingHuman),
+        "the push refusal parks"
+    );
+    let tip = run.rev("origin/HEAD");
+    let (base, branch) = run.base_and_branch();
+    assert_eq!(
+        base, tip,
+        "the failed first attempt moved the branch: its base followed"
+    );
+    assert_eq!(run.diff(), "src/fix.txt");
+    merge(&run, &branch);
+    run.approve_retry();
+    assert_eq!(
+        run.diff(),
+        "src/fix.txt",
+        "a retry after the merge keeps the run's own diff"
+    );
+    let (after, _) = run.base_and_branch();
+    assert_eq!(after, tip, "the retry moved nothing");
+}
+
+/// A fixture push to the bare remote (`land_giphy_bump`'s hermetic shape).
+#[cfg(unix)]
+fn push_to_origin(repo: &Path, refspec: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["push", "-q", "origin", refspec])
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deliver_retried_after_a_fast_forward_merge_keeps_the_run_diff_2124() {
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-ff", |run, branch| {
+        // The pull request merges by fast-forward: main IS the run branch's tip.
+        push_to_origin(&run.repo, &format!("{branch}:main"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deliver_retried_after_a_merge_commit_keeps_the_run_diff_2124() {
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-mc", |run, branch| {
+        // The pull request merges with a merge commit on main (the retry's rebase then moves the
+        // branch onto it).
+        let other = run.origin.with_extension("other");
+        let _ = std::fs::remove_dir_all(&other);
+        let out = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&run.origin)
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(&other, &["config", "user.email", "t@example.invalid"]);
+        git(&other, &["config", "user.name", "t"]);
+        git(&other, &["config", "commit.gpgsign", "false"]);
+        git(
+            &other,
+            &[
+                "fetch",
+                "-q",
+                run.repo.to_str().unwrap(),
+                &format!("{branch}:pr"),
+            ],
+        );
+        git(
+            &other,
+            &["merge", "-q", "--no-ff", "-m", "Merge pull request", "pr"],
+        );
+        push_to_origin(&other, "HEAD:main");
+    });
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
