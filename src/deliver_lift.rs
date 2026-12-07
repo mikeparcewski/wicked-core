@@ -1838,7 +1838,8 @@ pub(crate) const VERIFIED_BASE_ENV: &str = "WICKED_DELIVER_VERIFIED_BASE";
 /// ids, so a line of any number of `<` labelled `pr_head`, or of `>` labelled `merged_tip`, is one
 /// at any `conflict-marker-size`. The whole tree is searched, binary and `-diff` files included,
 /// and no attribute is read, so a file the run moved, re-sized or turned binary is found too.
-/// Not caught: a run that deletes both labelled lines but keeps the `=======` separator (R1).
+/// A run that deletes both labelled lines but keeps the separator is found by
+/// [`files_with_kept_separators`] (core#2107).
 /// `Err` when `git grep` fails outright.
 fn files_with_revision_markers(
     wt: &Path,
@@ -1877,6 +1878,119 @@ fn files_with_revision_markers(
     }
 }
 
+/// The lines of a file's bytes, without their `\n` or a `\r` before it.
+fn lines_of(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// (core#2107) The files in `tree` that still carry a conflict separator the revision merge
+/// `merge` wrote, between the two sides' text: the lines between a `<` line labelled `pr_head` and
+/// its `>` line labelled `merged_tip` (so the separator is as wide as the merge wrote it, whatever
+/// `conflict-marker-size` says now). Only the merge's conflicted files are read, each followed
+/// to its name in `tree` (`git diff -M`). A file is named when it still holds one of the merge's
+/// conflicts exactly as a run leaves it that deleted only the two labelled lines: this PR's side,
+/// the separator, the default branch's side, in a row. A `=` line the run wrote itself (a setext
+/// heading, an RST underline) is not between those two sides, so it is not one. A run that also
+/// edited either side's text is not caught (a known limit). `Err` when git fails outright.
+fn files_with_kept_separators(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    merge: &str,
+    tree: &str,
+    pr_head: &str,
+    merged_tip: &str,
+) -> Result<Vec<String>, String> {
+    let conflicted = files_with_revision_markers(wt, env, merge, pr_head, merged_tip)?;
+    if conflicted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_git = |args: &[&str]| git(wt, args, env).map_err(|e| e.to_string());
+    // Where each conflicted file is now: renamed, deleted or in place.
+    let moves = run_git(&[
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "-M",
+        "--name-status",
+        "-z",
+        "--no-ext-diff",
+        merge,
+        tree,
+    ])?;
+    let fields: Vec<String> = String::from_utf8_lossy(&moves)
+        .split('\0')
+        .map(str::to_string)
+        .collect();
+    let mut now_name: std::collections::BTreeMap<String, Option<String>> = Default::default();
+    let mut i = 0;
+    while i < fields.len() {
+        let status = fields[i].as_str();
+        if status.starts_with('R') || status.starts_with('C') {
+            if let (Some(from), Some(to)) = (fields.get(i + 1), fields.get(i + 2)) {
+                if status.starts_with('R') {
+                    now_name.insert(from.clone(), Some(to.clone()));
+                }
+            }
+            i += 3;
+        } else {
+            if status == "D" {
+                if let Some(path) = fields.get(i + 1) {
+                    now_name.insert(path.clone(), None);
+                }
+            }
+            i += 2;
+        }
+    }
+    let mut kept = Vec::new();
+    for path in conflicted {
+        let Some(now) = now_name.get(&path).cloned().unwrap_or(Some(path.clone())) else {
+            continue; // the run deleted it: nothing of the merge's ships
+        };
+        let at_merge = run_git(&["cat-file", "blob", &format!("{merge}:{path}")])?;
+        let (open, close) = (format!(" {pr_head}"), format!(" {merged_tip}"));
+        // Each conflict of the merge as the lines a run that only deleted the two labelled lines
+        // leaves: this PR's side, the separator, the default branch's side.
+        let mut hunks: Vec<Vec<&[u8]>> = Vec::new();
+        let mut current: Option<(usize, Vec<&[u8]>)> = None; // (width, lines so far)
+        for line in lines_of(&at_merge) {
+            let run = |c: u8| line.iter().take_while(|b| **b == c).count();
+            let (lt, gt) = (run(b'<'), run(b'>'));
+            if lt > 0 && &line[lt..] == open.as_bytes() {
+                current = Some((lt, Vec::new()));
+            } else if gt > 0 && &line[gt..] == close.as_bytes() {
+                if let Some((w, hunk)) = current.take() {
+                    // A conflict with no text on either side leaves a bare separator, which is
+                    // any heading underline's bytes too: not a sign of anything.
+                    if hunk
+                        .iter()
+                        .any(|l| l.len() != w || l.iter().any(|b| *b != b'='))
+                    {
+                        hunks.push(hunk);
+                    }
+                }
+            } else if let Some((_, hunk)) = current.as_mut() {
+                hunk.push(line);
+            }
+        }
+        if hunks.is_empty() {
+            continue;
+        }
+        let at_now = run_git(&["cat-file", "blob", &format!("{tree}:{now}")])?;
+        let now_lines: Vec<&[u8]> = lines_of(&at_now).collect();
+        if hunks
+            .iter()
+            .any(|h| now_lines.windows(h.len()).any(|w| w == h.as_slice()))
+        {
+            kept.push(now);
+        }
+    }
+    kept.sort();
+    kept.dedup();
+    Ok(kept)
+}
+
 /// (core#2098) The deliver gate for a revision run minted on the engine's merge of the default
 /// branch into the pull request's head: a two-parent base commit carrying
 /// [`crate::repo::REVISION_MERGE_TRAILER`] and [`crate::repo::REVISION_RUN_TRAILER`] naming THIS
@@ -1885,7 +1999,8 @@ fn files_with_revision_markers(
 /// only if the run finished that merge. Refused, with nothing pushed, when:
 ///
 /// 1. the run branch no longer contains the merge (a `LIFT-CONFLICT` strand);
-/// 2. a file in the tree that would ship still carries that merge's conflict markers (a strand);
+/// 2. a file in the tree that would ship still carries that merge's conflict markers, or (core#2107)
+///    a separator of that merge the run kept after deleting the labelled lines (a strand);
 /// 3. where the default branch is now cannot be established (the lift's fetch failed; approve to
 ///    retry); or
 /// 4. the default branch moved since the merge and the run's work would conflict with its new
@@ -1982,6 +2097,18 @@ fn refuse_unresolved_revision(
              ship them. Resolve them on the branch (keep what both sides meant), then deliver it \
              again from the run's delivery card, or revise the pull request again",
             marked.join(", ")
+        )));
+    }
+    // 2b. (core#2107) …nor a separator of that merge left between the two sides' text.
+    let separated = files_with_kept_separators(wt, &env, base, &now.tree, pr_head, merged_tip)
+        .map_err(|why| unreadable("the tree's conflict separators", &why))?;
+    if !separated.is_empty() {
+        return Err(strand(format!(
+            "these files still carry that merge's conflict separator (the line of `=` between \
+             the two sides): {}. The pull request would ship both sides' text. Resolve them on the \
+             branch (keep what both sides meant), then deliver it again from the run's delivery \
+             card, or revise the pull request again",
+            separated.join(", ")
         )));
     }
     // 3. Where is the default branch now?
