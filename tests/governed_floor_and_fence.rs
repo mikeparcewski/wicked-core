@@ -1066,8 +1066,8 @@ impl Run2124 {
     }
 
     /// The deliver unit is parked at a gate; the operator approves the retry and the run stops
-    /// again (terminal, or parked).
-    fn approve_retry(&self) {
+    /// again (terminal, or parked). Answers the events seen meanwhile.
+    fn approve_retry(&self) -> Vec<CoreEvent> {
         self.core
             .confirm_gate(
                 &self.run_id,
@@ -1080,18 +1080,25 @@ impl Run2124 {
         // Only a stop after the unit was dispatched again counts: an event left from the first
         // stop must not end the wait before the retry ran.
         let mut redispatched = false;
+        let mut seen = Vec::new();
         let start = Instant::now();
         while start.elapsed() < WAIT_BUDGET {
             match self.events.recv_timeout(Duration::from_millis(400)) {
-                Ok(CoreEvent::UnitDispatched {
-                    session, attempt, ..
-                }) if session == self.run_id && attempt >= 1 => redispatched = true,
-                Ok(CoreEvent::AwaitingHuman { session, .. })
-                    if session == self.run_id && redispatched =>
-                {
-                    return
+                Ok(ev) => {
+                    match &ev {
+                        CoreEvent::UnitDispatched {
+                            session, attempt, ..
+                        } if *session == self.run_id && *attempt >= 1 => redispatched = true,
+                        CoreEvent::AwaitingHuman { session, .. }
+                            if *session == self.run_id && redispatched =>
+                        {
+                            seen.push(ev);
+                            return seen;
+                        }
+                        _ => {}
+                    }
+                    seen.push(ev);
                 }
-                Ok(_) => {}
                 Err(_) => {
                     let ended = self.core.sessions_detail().ok().and_then(|views| {
                         views
@@ -1109,12 +1116,12 @@ impl Run2124 {
                             )
                         )
                     {
-                        return;
+                        return seen;
                     }
                 }
             }
         }
-        panic!("the retried deliver never stopped again");
+        panic!("the retried deliver never stopped again: {seen:?}");
     }
 }
 
@@ -1188,7 +1195,15 @@ fn a_retry_after_the_merge_keeps_the_run_diff(name: &str, merge: impl Fn(&Run212
     );
     assert_eq!(run.diff(), "src/fix.txt");
     merge(&run, &branch);
-    run.approve_retry();
+    let evs = format!("{:?}", run.approve_retry());
+    let tail: String = evs
+        .chars()
+        .skip(evs.chars().count().saturating_sub(6000))
+        .collect();
+    assert!(
+        evs.contains("nothing to deliver"),
+        "the retry ran the deliver script and it found nothing to deliver: {tail}"
+    );
     assert_eq!(
         run.diff(),
         "src/fix.txt",
