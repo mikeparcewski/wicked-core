@@ -1195,6 +1195,7 @@ fn seat_pod(view: Option<PathBuf>, scope: Option<String>) -> SeatPod {
         gateway_ip: None,
         shutdown_time: "2026-01-01T00:00:00Z".into(),
         deadline_secs: 60,
+        loopback: false,
         scope,
         view,
         deps: Vec::new(),
@@ -3372,7 +3373,7 @@ fn k8s_a_writer_write_holds_a_kernel_lock_from_before_its_body_to_after_its_rena
 
 #[test]
 fn k8s_the_deny_check_proves_the_seats_own_node_closed_on_every_gateway_port() {
-    let s = seat::deny_script(true, Some("192.168.5.15"));
+    let s = seat::deny_script(true, Some("192.168.5.15"), false);
     for p in render::seat_gateway_ports() {
         assert!(s.contains(&format!("nc_ 192.168.5.15 {p} node{p}")), "{s}");
     }
@@ -3384,14 +3385,51 @@ fn k8s_the_deny_check_proves_the_seats_own_node_closed_on_every_gateway_port() {
     for p in render::seat_gateway_ports() {
         out.push_str(&format!("node{p}=closed\n"));
     }
-    assert!(seat::deny_holds(&out, true, true));
+    assert!(seat::deny_holds(&out, true, true, false));
     let open = out.replacen("=closed\n", "=open\n", 3);
-    assert!(!seat::deny_holds(&open, true, true), "a node port answered");
+    assert!(
+        !seat::deny_holds(&open, true, true, false),
+        "a node port answered"
+    );
     assert!(seat::deny_holds(
         "api=closed net=closed gw=open",
         true,
+        false,
         false
     ));
+}
+
+/// core#2109 (coord condition b): a loopback seat's Landlock lets it connect to its window on any
+/// address, and NetworkPolicy does not portably cover the node, so the deny check proves the
+/// seat's own node closed on every window port too: a node-local listener there refuses the arm.
+#[test]
+fn k8s_the_deny_check_proves_the_node_closed_on_the_loopback_window_2109() {
+    let s = seat::deny_script(true, Some("192.168.5.15"), true);
+    for p in [40000u16, 40128, 40255] {
+        assert!(
+            s.contains(&format!("nc_ 192.168.5.15 {p} node{p} &")),
+            "{p}"
+        );
+    }
+    assert!(!s.contains("node39999") && !s.contains("node40256"));
+    assert!(!seat::deny_script(true, Some("192.168.5.15"), false).contains("node40000"));
+    let mut out = String::from("api=closed\nnet=closed\ngw=open\n");
+    for p in seat::node_ports(true) {
+        out.push_str(&format!("node{p}=closed\n"));
+    }
+    assert!(seat::deny_holds(&out, true, true, true));
+    let open = out.replace("node40200=closed", "node40200=open");
+    assert!(
+        !seat::deny_holds(&open, true, true, true),
+        "a window port answered"
+    );
+    let missing = out.replace("node40255=closed\n", "");
+    assert!(
+        !seat::deny_holds(&missing, true, true, true),
+        "a window port was not probed"
+    );
+    // Without the window the node probe is as it was.
+    assert!(seat::deny_holds(&open, true, true, false));
 }
 
 #[cfg(unix)]
@@ -6698,6 +6736,7 @@ fn try_warm_arm(
         role: "judge",
         deps: &[],
         optional: &[],
+        loopback: false,
     };
     seat::arm_warm(kube, &spec, vec![], checkout, Some((image, "floor")))
 }

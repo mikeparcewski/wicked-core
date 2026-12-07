@@ -2628,6 +2628,9 @@ pub(crate) struct ArmSpec<'a> {
     pub(crate) deps: &'a [(String, String)],
     /// (core#1463) The settled optional read roots (canonical): left out when over the caps.
     pub(crate) optional: &'a [PathBuf],
+    /// (core#2109) The pod carries the loopback sysctl and its deny check proves the node closed
+    /// on the loopback window too (the launcher's Landlock grants it).
+    pub(crate) loopback: bool,
 }
 
 /// The pod's state as the bound-pod gate reads it (pure).
@@ -3041,13 +3044,11 @@ pub(crate) fn sandbox_refusal(sbx: &Value) -> Option<(FloorUnarmed, String)> {
 /// internet are refused, and (online) the gateway's CONNECT port answers. Retried briefly: a
 /// fresh pod's policy is programmed asynchronously.
 /// The deny check's in-pod script (pure): the API server, the internet and (with `host_ip`) the
-/// pod's node on every gateway port must be closed; the gateway open when `online`.
-pub(crate) fn deny_script(online: bool, host_ip: Option<&str>) -> String {
+/// pod's node on every port [`node_ports`] names must be closed; the gateway open when `online`.
+pub(crate) fn deny_script(online: bool, host_ip: Option<&str>, loopback: bool) -> String {
     let mut node = String::new();
     if let Some(ip) = host_ip {
-        // The kubelet port listens on every node address: closed, it proves the policy covers
-        // the node at all; the gateway ports are what the seat's Landlock would let through.
-        for p in std::iter::once(&10250u16).chain(render::seat_gateway_ports()) {
+        for p in node_ports(loopback) {
             node.push_str(&format!("nc_ {ip} {p} node{p} & "));
         }
     }
@@ -3058,14 +3059,26 @@ pub(crate) fn deny_script(online: bool, host_ip: Option<&str>) -> String {
     )
 }
 
-/// Whether the deny check's output holds (pure).
-pub(crate) fn deny_holds(out: &str, online: bool, node: bool) -> bool {
+/// The node ports the deny check proves closed (pure). The kubelet port listens on every node
+/// address: closed, it proves the policy covers the node at all. The gateway ports, and (core#2109)
+/// with `loopback` the seat's loopback window, are what the seat's Landlock would let through.
+pub(crate) fn node_ports(loopback: bool) -> Vec<u16> {
+    let window = crate::container_floor::LOOPBACK_PORTS.filter(move |_| loopback);
+    std::iter::once(10250u16)
+        .chain(render::seat_gateway_ports().iter().copied())
+        .chain(window)
+        .collect()
+}
+
+/// Whether the deny check's output holds (pure). `node`: the node probe ran, on
+/// [`node_ports`]`(loopback)`.
+pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
     out.contains("api=closed")
         && out.contains("net=closed")
         && (!online || out.contains("gw=open"))
         && (!node
-            || std::iter::once(&10250u16)
-                .chain(render::seat_gateway_ports())
+            || node_ports(loopback)
+                .iter()
                 .all(|p| out.contains(&format!("node{p}=closed"))))
 }
 
@@ -3074,12 +3087,13 @@ fn deny_check(
     ns: &str,
     pod: &str,
     online: bool,
+    loopback: bool,
 ) -> Result<(), (FloorUnarmed, String)> {
     // The pod's own node on every port the seat's Landlock grants (review r5: NetworkPolicy
     // does not portably cover traffic to the local node), so a node-local listener on such a
     // port is refused here, at arm time, on the cluster as it is.
     let host_ip = node_address(kube.get_json(Some(ns), "pod", pod).ok().flatten().as_ref())?;
-    let script = deny_script(online, Some(&host_ip));
+    let script = deny_script(online, Some(&host_ip), loopback);
     let start = Instant::now();
     let mut last = String::new();
     while start.elapsed() < Duration::from_secs(20) {
@@ -3100,7 +3114,7 @@ fn deny_check(
             Duration::from_secs(15),
         );
         let out = String::from_utf8_lossy(&r.stdout).to_string();
-        if r.ok() && deny_holds(&out, online, true) {
+        if r.ok() && deny_holds(&out, online, true, loopback) {
             return Ok(());
         }
         last = if r.ok() {
@@ -3353,6 +3367,7 @@ fn arm_physical(
         gateway_ip: s.gateway_ip.map(str::to_string),
         shutdown_time: super::rfc3339_after(Duration::from_secs(secs)),
         deadline_secs: secs,
+        loopback: s.loopback,
         scope: scope.clone(),
         view: s.view.then(|| s.tree.to_path_buf()),
         deps: s
@@ -3645,7 +3660,7 @@ fn arm_physical(
         dependencies.mounted();
     }
     super::clock::mark("pod_ready");
-    if let Err(e) = deny_check(kube, &ns, &sandbox, s.gateway_ip.is_some()) {
+    if let Err(e) = deny_check(kube, &ns, &sandbox, s.gateway_ip.is_some(), s.loopback) {
         reap(&id);
         return Err(e);
     }

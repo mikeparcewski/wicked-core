@@ -46,6 +46,7 @@ fn seat() -> SeatPod {
         gateway_ip: Some("10.43.0.50".into()),
         shutdown_time: "2026-11-11T05:00:00Z".into(),
         deadline_secs: 3600,
+        loopback: false,
         scope: None,
         view: None,
         deps: Vec::new(),
@@ -321,6 +322,58 @@ fn k8s_the_run_network_policy_allows_only_gateway_ports() {
     assert_eq!(ports, want);
     assert!(!ports.contains(&53));
     assert!(!ports.contains(&u64::from(crate::seat_gateway::READY_PORT)));
+}
+
+/// core#2109 (coord condition a): a seat may listen on its loopback window for any address
+/// (Landlock names ports only), so nothing may reach a seat pod from outside it. The run
+/// namespace denies every pod all ingress, and no policy there admits any: another pod or a
+/// gateway cannot reach a seat's listener.
+#[test]
+fn k8s_no_policy_in_a_run_namespace_admits_ingress_to_a_seat_2109() {
+    let docs = render::run_namespace_docs("ns", "o", "r", "dns1", &RunBudget::default(), "20Gi");
+    let policies: Vec<&Value> = docs
+        .iter()
+        .filter(|d| d["kind"] == "NetworkPolicy")
+        .collect();
+    let deny = policies
+        .iter()
+        .find(|d| d["metadata"]["name"] == "default-deny")
+        .unwrap();
+    assert_eq!(deny["spec"]["podSelector"], json!({}));
+    assert!(deny["spec"]["policyTypes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("Ingress")));
+    for p in &policies {
+        assert!(
+            p["spec"].get("ingress").is_none(),
+            "{} admits ingress: {p}",
+            p["metadata"]["name"]
+        );
+    }
+}
+
+/// core#2109: a seat pod armed with its loopback window carries the safe sysctl that keeps its
+/// ephemeral ports in that window; one armed without it carries no sysctl at all.
+#[test]
+fn k8s_a_loopback_seat_pod_keeps_its_ephemeral_ports_in_the_window_2109() {
+    let plain = render::seat_pod_spec(&seat()).unwrap();
+    assert!(plain["securityContext"].get("sysctls").is_none(), "{plain}");
+    let spec = render::seat_pod_spec(&SeatPod {
+        loopback: true,
+        ..seat()
+    })
+    .unwrap();
+    assert_eq!(
+        spec["securityContext"]["sysctls"],
+        json!([{"name": "net.ipv4.ip_local_port_range", "value": "40000 40255"}])
+    );
+    // The rest of the pod's security context is unchanged.
+    assert_eq!(spec["securityContext"]["runAsNonRoot"], json!(true));
+    assert_eq!(
+        spec["securityContext"]["seccompProfile"]["type"],
+        json!("RuntimeDefault")
+    );
 }
 
 /// B8, B9: the broker is read-only in the gateway container and writable only in its writer

@@ -387,6 +387,9 @@ pub(crate) struct SeatPod {
     /// The pod's own deadline (`activeDeadlineSeconds`): the kubelet kills it past this, even
     /// with no controller or API server left.
     pub(crate) deadline_secs: u64,
+    /// (core#2109) The pod keeps its ephemeral ports in the seat's loopback window
+    /// ([`crate::container_floor::LOOPBACK_SYSCTL`]).
+    pub(crate) loopback: bool,
     /// The replica sub-directory every path of this pod lives under (a one-shot engine session's
     /// own scope in the shared session namespace); `None` = the replica's root.
     pub(crate) scope: Option<String>,
@@ -597,6 +600,11 @@ pub(crate) fn seat_pod_spec(s: &SeatPod) -> Result<Value, String> {
     }
     if let Some(ip) = &s.gateway_ip {
         spec["hostAliases"] = json!([{"ip": ip, "hostnames": ["agw"]}]);
+    }
+    if s.loopback {
+        // (core#2109) A safe, namespaced sysctl: PodSecurity `restricted` admits it.
+        let (name, value) = crate::container_floor::LOOPBACK_SYSCTL;
+        spec["securityContext"]["sysctls"] = json!([{"name": name, "value": value}]);
     }
     Ok(spec)
 }

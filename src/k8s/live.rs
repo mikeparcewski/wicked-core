@@ -223,6 +223,7 @@ fn k8s_live_the_cluster_round_trip_holds_every_pod_layer_row() {
         gateway_ip: Some(gw.service_ip.clone()),
         shutdown_time: rfc3339_after(Duration::from_secs(15 * 60)),
         deadline_secs: 15 * 60,
+        loopback: false,
         scope: None,
         view: None,
         deps: Vec::new(),
@@ -523,6 +524,7 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
             }],
             crate::container_floor::GATEWAY_PORTS,
             &[],
+            false,
         ));
         v
     };
@@ -562,6 +564,7 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
         role: "seat",
         deps: &[],
         optional: &[],
+        loopback: false,
     };
 
     // B11: a creator unit.
@@ -710,6 +713,199 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
     assert!(cluster::delete_run(&engine, "live2-run", true).unwrap());
 }
 
+/// core#2109 on a real cluster (the train-28 sweep's row 24 shape): a seat armed with its
+/// loopback window starts an HTTP server on 127.0.0.1 port 0 and its own request answers 200,
+/// where the floor used to refuse the `listen` (EACCES) and QE acceptance was INCONCLUSIVE.
+/// The pod reads back its sysctl; the internet (1.1.1.1:443) and the seat's own node on a
+/// window port stay closed; the gateway answers. The arm's deny check (which proves the node
+/// closed on every window port) passed. The run namespace and the install are removed at the end.
+#[test]
+fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
+    let Some((admin_ctx, seat_image)) = live() else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let say = |m: &str| eprintln!("[{:>5.1}s] {m}", t0.elapsed().as_secs_f64());
+    let home = std::env::temp_dir().join(format!(
+        "wicked-k8s-live2109-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let mut admin = resolve_settings(
+        &home,
+        None,
+        None,
+        Some(&admin_ctx),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        crate::validator::find_on_path,
+    )
+    .expect("kubectl and the admin context");
+    admin.owner = owner_id(&home);
+    let _cleanup = Uninstall(admin.clone());
+    let rt = crate::container_floor::runtime().expect("the image builder answers");
+    let floor = crate::container_floor::ensure_floor_image(&rt).expect("the floor image");
+    let sync_image = crate::checks_container::image_tag();
+    if !crate::container_floor::image_present(&rt, &sync_image) {
+        crate::container_floor::build_image(
+            &rt,
+            crate::checks_container::DOCKERFILE,
+            &sync_image,
+            &[],
+        )
+        .expect("the sync image");
+    }
+    cluster::install(&admin, &home).expect("cluster install");
+    let engine = resolve_settings(
+        &home,
+        None,
+        None,
+        None,
+        None,
+        crate::validator::find_on_path,
+    )
+    .expect("the engine's own kubeconfig");
+    cluster::probe_cached(&engine).expect("probe");
+    cluster::ensure_pids_limited(&engine, &floor).expect("pids");
+    let gdir = home.join("gateway");
+    std::fs::create_dir_all(&gdir).unwrap();
+    let gw = super::gw::ensure(&engine, &gdir).expect("the gateway serves");
+    say("installed; gateway up");
+
+    let tree = home.join("repo");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("serve.js"),
+        r#"const http = require('http'); const net = require('net');
+const s = http.createServer((q, r) => r.end('ok'));
+s.on('error', e => { console.log('listen=' + e.code); process.exit(0); });
+s.listen(0, '127.0.0.1', () => {
+  const port = s.address().port; console.log('listen=ok port=' + port);
+  http.get({host: '127.0.0.1', port}, r => { let b = ''; r.on('data', d => b += d);
+    r.on('end', () => { console.log('self=' + r.statusCode + ' ' + b); probe(); }); })
+    .on('error', e => { console.log('self=' + e.code); probe(); });
+});
+function probe() {
+  const targets = process.argv.slice(2); let left = targets.length;
+  for (const t of targets) { const [h, p] = t.split(':');
+    const c = net.connect({host: h, port: +p, timeout: 3000});
+    const done = m => { console.log(t + '=' + m); c.destroy(); if (--left === 0) process.exit(0); };
+    c.on('connect', () => done('open')); c.on('error', e => done(e.code));
+    c.on('timeout', () => done('timeout')); }
+}
+"#,
+    )
+    .unwrap();
+    let mounts = vec![super::seat::PlanMount::Bind {
+        path: tree.clone(),
+        rw: true,
+    }];
+    let spec = super::seat::ArmSpec {
+        run_id: "live2109-run",
+        generation: super::lifecycle("live2109-run"),
+        ord: 1,
+        cli: "codex",
+        image: &seat_image,
+        floor_image: &floor,
+        sync_image: &sync_image,
+        workdir: &tree,
+        tree: &tree,
+        view: false,
+        mounts: &mounts,
+        protected: &[],
+        write_roots: std::slice::from_ref(&tree),
+        seat_dirs: &[],
+        scratch: None,
+        seed_base: None,
+        memory: "1Gi",
+        gateway_ip: Some(&gw.service_ip),
+        deadline: Duration::from_secs(600),
+        role: "seat",
+        deps: &[],
+        optional: &[],
+        loopback: true,
+    };
+    let mut landrun: Vec<String> = vec![
+        "/floor/launch".into(),
+        "/wicked-canary/probe".into(),
+        "--".into(),
+    ];
+    landrun.extend(crate::container_floor::landrun_prefix(
+        &[crate::container_floor::Mount::Bind {
+            path: tree.clone(),
+            rw: true,
+        }],
+        crate::container_floor::GATEWAY_PORTS,
+        &[],
+        true,
+    ));
+    let t_arm = std::time::Instant::now();
+    let (seat, wrapper) = super::seat::arm(&engine, &spec, landrun)
+        .expect("the loopback seat arms (its deny check covers the window)");
+    say(&format!(
+        "loopback seat armed in {:.2}s",
+        t_arm.elapsed().as_secs_f64()
+    ));
+    let pod = engine
+        .get_json(Some(&seat.ns), "pod", &seat.pod)
+        .expect("the pod reads")
+        .expect("the pod exists");
+    assert_eq!(
+        pod.pointer("/spec/securityContext/sysctls"),
+        Some(&serde_json::json!([
+            {"name": "net.ipv4.ip_local_port_range", "value": "40000 40255"}
+        ])),
+        "the pod was admitted with its sysctl under PodSecurity restricted"
+    );
+    let node = pod
+        .pointer("/status/hostIP")
+        .and_then(Value::as_str)
+        .expect("the pod's node")
+        .to_string();
+    let script = format!(
+        "cat /proc/sys/net/ipv4/ip_local_port_range; \
+         /usr/local/bin/node serve.js 1.1.1.1:443 {node}:40001 agw:3000"
+    );
+    let cmd = seat_cmd(&wrapper, &tree, &script, &[]);
+    let (fin, _) = super::seat::finalize(&cmd)
+        .expect("finalize")
+        .expect("a pod seat");
+    let (code, out, err) = run_seat(fin);
+    eprintln!("--- seat output (exit {code}) ---\n{out}--- end ---");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let code = super::seat::settle(&seat, super::seat::Ending::Exited(code)).expect("settled");
+    assert_eq!(code, 0);
+    assert!(out.contains("40000\t40255"), "{out}");
+    let port: u16 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("listen=ok port="))
+        .unwrap_or_else(|| panic!("the seat could not listen on 127.0.0.1: {out}"))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        crate::container_floor::LOOPBACK_PORTS.contains(&port),
+        "{port}"
+    );
+    assert!(out.contains("self=200 ok"), "{out}");
+    let answer = |target: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{target}=")))
+            .unwrap_or("missing")
+            .trim()
+            .to_string()
+    };
+    assert_ne!(answer("1.1.1.1:443"), "open", "{out}");
+    assert_ne!(answer(&format!("{node}:40001")), "open", "{out}");
+    assert_eq!(answer("agw:3000"), "open", "{out}");
+    say(&format!(
+        "served on 127.0.0.1:{port}; 1.1.1.1:443={}, node:40001={}, gateway=open",
+        answer("1.1.1.1:443"),
+        answer(&format!("{node}:40001"))
+    ));
+    assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
+}
+
 /// PR-B's deleted Docker-live proofs on real seat pods. These compile in ordinary CI; running
 /// them needs the same opt-in and admin context as the round trips above.
 #[cfg(unix)]
@@ -823,6 +1019,7 @@ mod parity {
                 gateway_ip: gateway.map(str::to_string),
                 shutdown_time: rfc3339_after(Duration::from_secs(20 * 60)),
                 deadline_secs: 20 * 60,
+                loopback: false,
                 scope: None,
                 view: None,
                 deps: Vec::new(),
