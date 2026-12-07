@@ -772,6 +772,151 @@ fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
     let gw = super::gw::ensure(&engine, &gdir).expect("the gateway serves");
     say("installed; gateway up");
 
+    // The controls (core#2109 review), with the admin context in a namespace of this run's own,
+    // removed at the end: a listener pod on window port 61001 that an unrestricted pod reaches,
+    // so the seat's own probe of it is not vacuous; later, a listener on the node itself.
+    struct Gone(Kube, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let r = self.0.call(
+                None,
+                &[
+                    "delete",
+                    "namespace",
+                    &self.1,
+                    "--wait=true",
+                    "--timeout=60s",
+                ],
+                None,
+                Duration::from_secs(70),
+            );
+            eprintln!("control namespace {} deleted: {}", self.1, r.ok());
+        }
+    }
+    let ctl_ns = format!(
+        "wicked-live2109-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let _ctl = Gone(admin.clone(), ctl_ns.clone());
+    let node_names: Vec<String> = admin
+        .call(
+            None,
+            &["get", "nodes", "-o", "name"],
+            None,
+            Duration::from_secs(30),
+        )
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            String::from_utf8_lossy(l)
+                .trim_start_matches("node/")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        node_names.len(),
+        1,
+        "the node-listener control needs a one-node cluster (rancher-desktop): {node_names:?}"
+    );
+    let listener = |name: &str, host_network: bool, extra: serde_json::Value| {
+        let mut p = serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "name": name, "namespace": &ctl_ns}, "spec": {
+            "hostNetwork": host_network, "nodeName": &node_names[0], "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 0,
+            "containers": [{"name": "l", "image": &seat_image, "imagePullPolicy": "Never",
+                "command": ["/usr/local/bin/node", "-e",
+                    "require('net').createServer(s => s.end('l')).listen(61001); setInterval(() => {}, 1e9)"],
+                "readinessProbe": {"tcpSocket": {"port": 61001}, "periodSeconds": 1}}]}});
+        if let Some(c) = extra.as_object() {
+            let container = p["spec"]["containers"][0].as_object_mut().unwrap();
+            for (k, v) in c {
+                if v.is_null() {
+                    container.remove(k);
+                } else {
+                    container.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        p
+    };
+    let ready = |name: &str| -> Value {
+        let up = std::time::Instant::now();
+        loop {
+            let p = admin
+                .get_json(Some(&ctl_ns), "pod", name)
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            let phase = p.pointer("/status/phase").and_then(Value::as_str);
+            assert!(
+                !matches!(phase, Some("Failed") | Some("Succeeded")),
+                "{name} ended: {p}"
+            );
+            let is_ready = p
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|c| {
+                    c.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                });
+            if is_ready {
+                return p;
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(90),
+                "{name} never ready: {p}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    admin
+        .apply(&[
+            serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
+                "name": &ctl_ns,
+                "labels": {"pod-security.kubernetes.io/enforce": "privileged"}}}),
+            listener("peer", false, Value::Null),
+            listener(
+                "prober",
+                false,
+                serde_json::json!({"command": ["/usr/local/bin/node", "-e", "setInterval(() => {}, 1e9)"],
+                    "readinessProbe": Value::Null}),
+            ),
+        ])
+        .expect("the control pods apply");
+    let peer_ip = ready("peer")
+        .pointer("/status/podIP")
+        .and_then(Value::as_str)
+        .expect("the peer's address")
+        .to_string();
+    let _ = ready("prober");
+    let reach = admin.call(
+        Some(&ctl_ns),
+        &[
+            "exec",
+            "prober",
+            "--",
+            "/usr/local/bin/node",
+            "-e",
+            &format!(
+                "const c = require('net').connect({{host: '{peer_ip}', port: 61001, timeout: 3000}}); \
+                 c.on('connect', () => {{ console.log('open'); process.exit(0); }}); \
+                 c.on('error', e => {{ console.log(e.code); process.exit(0); }}); \
+                 c.on('timeout', () => {{ console.log('timeout'); process.exit(0); }});"
+            ),
+        ],
+        None,
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&reach.stdout).trim(),
+        "open",
+        "an unrestricted pod reaches the peer listener"
+    );
+    say(&format!(
+        "control: an unrestricted pod reaches the peer listener {peer_ip}:61001"
+    ));
+
     let tree = home.join("repo");
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(
@@ -866,7 +1011,7 @@ function probe() {
         .to_string();
     let script = format!(
         "cat /proc/sys/net/ipv4/ip_local_port_range; \
-         /usr/local/bin/node serve.js 1.1.1.1:443 1.1.1.1:61001 {node}:61001 agw:3000"
+         /usr/local/bin/node serve.js 1.1.1.1:443 1.1.1.1:61001 {peer_ip}:61001 {node}:61001 agw:3000"
     );
     let cmd = seat_cmd(&wrapper, &tree, &script, &[]);
     let (fin, _) = super::seat::finalize(&cmd)
@@ -901,12 +1046,15 @@ function probe() {
     // Landlock's to allow, so the internet and the node there are the NetworkPolicy's and the
     // deny check's to keep closed.
     let node_win = format!("{node}:61001");
-    for t in [
+    let peer_win = format!("{peer_ip}:61001");
+    let targets = [
         "1.1.1.1:443",
         "1.1.1.1:61001",
+        peer_win.as_str(),
         node_win.as_str(),
         "agw:3000",
-    ] {
+    ];
+    for t in targets {
         assert_eq!(
             out.lines()
                 .filter(|l| l.starts_with(&format!("{t}=")))
@@ -916,78 +1064,32 @@ function probe() {
         );
     }
     assert_eq!(answer("1.1.1.1:443"), "EACCES", "{out}");
-    assert_ne!(answer("1.1.1.1:61001"), "open", "{out}");
-    assert_ne!(answer(&node_win), "open", "{out}");
+    // The window's ports pass Landlock (never EACCES) and stop at the network: the peer
+    // listener an unrestricted pod reaches is not reached from the seat.
+    for t in ["1.1.1.1:61001", peer_win.as_str(), node_win.as_str()] {
+        let a = answer(t);
+        assert!(
+            a != "open" && a != "EACCES" && a != "missing",
+            "{t}={a}: {out}"
+        );
+    }
     assert_eq!(answer("agw:3000"), "open", "{out}");
     say(&format!(
-        "served on 127.0.0.1:{port}; 1.1.1.1:443={}, 1.1.1.1:61001={}, node:61001={}, gateway=open",
-        answer("1.1.1.1:443"),
-        answer("1.1.1.1:61001"),
-        answer(&node_win)
+        "served on 127.0.0.1:{port}; {}",
+        targets
+            .iter()
+            .map(|t| format!("{t}={}", answer(t)))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
 
-    // The negative control: a listener on the seat's node on a window port (a hostNetwork pod,
-    // made with the admin context in a namespace of its own) refuses the next loopback arm at
-    // its deny check, naming the port.
-    struct Gone(Kube, &'static str);
-    impl Drop for Gone {
-        fn drop(&mut self) {
-            let r = self.0.call(
-                None,
-                &[
-                    "delete",
-                    "namespace",
-                    self.1,
-                    "--wait=true",
-                    "--timeout=60s",
-                ],
-                None,
-                Duration::from_secs(70),
-            );
-            eprintln!("control namespace {} deleted: {}", self.1, r.ok());
-        }
-    }
-    let ctl_ns = "wicked-live2109-ctl";
-    let _ctl = Gone(admin.clone(), ctl_ns);
-    let node_name = pod
-        .pointer("/spec/nodeName")
-        .and_then(Value::as_str)
-        .expect("the pod's node name")
-        .to_string();
+    // The negative control: a listener on the seat's node on a window port (a hostNetwork pod)
+    // refuses the next loopback arm at its deny check, naming the window and the port.
     admin
-        .apply(&[
-            serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
-                "name": ctl_ns,
-                "labels": {"pod-security.kubernetes.io/enforce": "privileged"}}}),
-            serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
-                "name": "node-listener", "namespace": ctl_ns}, "spec": {
-                "hostNetwork": true, "nodeName": node_name, "restartPolicy": "Never",
-                "terminationGracePeriodSeconds": 0,
-                "containers": [{"name": "l", "image": &seat_image, "imagePullPolicy": "Never",
-                    "command": ["/usr/local/bin/node", "-e",
-                        "require('net').createServer(s => s.end()).listen(61001, '0.0.0.0')"]}]}}),
-        ])
-        .expect("the control listener applies");
-    let up = std::time::Instant::now();
-    while admin
-        .get_json(Some(ctl_ns), "pod", "node-listener")
-        .ok()
-        .flatten()
-        .and_then(|p| {
-            p.pointer("/status/phase")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .as_deref()
-        != Some("Running")
-    {
-        assert!(
-            up.elapsed() < Duration::from_secs(60),
-            "the control listener never ran"
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        .apply(&[listener("node-listener", true, Value::Null)])
+        .expect("the node listener applies");
+    let _ = ready("node-listener");
     say("control: a hostNetwork listener on the node's port 61001");
     let ctl_spec = super::seat::ArmSpec {
         run_id: "live2109-ctl-run",
@@ -1022,7 +1124,11 @@ function probe() {
         "{}",
         refused.1
     );
-    assert!(refused.1.contains("node61001=open"), "{}", refused.1);
+    assert!(
+        refused.1.contains(super::seat::LOOPBACK_NODE_OPEN) && refused.1.contains("node61001=open"),
+        "{}",
+        refused.1
+    );
     let _ = cluster::delete_run(&engine, "live2109-ctl-run", true);
 }
 

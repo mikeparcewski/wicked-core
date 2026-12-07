@@ -2732,6 +2732,7 @@ pub(crate) fn pod_state(pod: &Value, sandbox: &str, unit: &str) -> PodState {
             let why = ["reason", "message"]
                 .iter()
                 .filter_map(|k| pod.pointer(&format!("/status/{k}")).and_then(Value::as_str))
+                .filter(|v| !v.is_empty())
                 .map(|v| v.chars().take(300).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(": ");
@@ -3064,27 +3065,46 @@ pub(crate) fn deny_script(online: bool, host_ip: Option<&str>, loopback: bool) -
             node.push_str(&format!("nc_ {ip} {p} node{p} & "));
         }
         if loopback {
-            // core#2109 review: the window is 1024 ports, so it is probed 64 at a time rather than
-            // forking every probe at once.
+            // core#2109 review: the window is 1024 ports, so it is probed DENY_BATCH at a time
+            // rather than forking every probe at once.
             let (lo, hi) = (
                 crate::container_floor::LOOPBACK_PORTS.start(),
                 crate::container_floor::LOOPBACK_PORTS.end(),
             );
             node.push_str(&format!(
                 "wait; p={lo}; while [ $p -le {hi} ]; do nc_ {ip} $p node$p & \
-                 if [ $(( (p - {lo} + 1) % 64 )) -eq 0 ]; then wait; fi; p=$((p + 1)); done; "
+                 if [ $(( (p - {lo} + 1) % {DENY_BATCH} )) -eq 0 ]; then wait; fi; p=$((p + 1)); done; "
             ));
         }
     }
-    // A probe that fails on the seat's own side (no socket, no local port) is `error`, which
-    // never counts as closed (core#2109 review).
+    // busybox nc fails a refused or timed-out connect with exit 1 and nothing on stderr; anything
+    // it says (`bind: Address in use` when the seat's own ports run out, a bad address) or any
+    // other exit is a failure on the seat's side, `error`, which never counts as closed (core#2109
+    // review, seen on the floor's busybox 1.37). A probe that never ran prints nothing: missing.
     format!(
-        "nc_() {{ if o=$(/floor/busybox nc -w 2 \"$1\" \"$2\" </dev/null 2>&1); then echo \"$3=open\"; \
-         else case \"$o\" in *\"ddress not available\"*|*\"assign requested address\"*|*\"pen files\"*|\
-         *\"emporarily unavailable\"*|*\"buffer space\"*) echo \"$3=error\";; *) echo \"$3=closed\";; esac; fi; }}; \
+        "nc_() {{ o=$(/floor/busybox nc -w {DENY_PROBE_SECS} \"$1\" \"$2\" </dev/null 2>&1 >/dev/null); r=$?; \
+         if [ $r -eq 0 ]; then echo \"$3=open\"; elif [ $r -eq 1 ] && [ -z \"$o\" ]; then echo \"$3=closed\"; \
+         else echo \"$3=error\"; fi; }}; \
          nc_ \"$KUBERNETES_SERVICE_HOST\" \"$KUBERNETES_SERVICE_PORT\" api & nc_ 1.1.1.1 443 net & {}{node}wait",
         if online { "nc_ agw 3000 gw & " } else { "" }
     )
+}
+
+/// Each deny probe's connect timeout (`nc -w`), and how many run at once on the loopback window.
+const DENY_PROBE_SECS: u64 = 2;
+const DENY_BATCH: usize = 64;
+
+/// The deny script's worst case (pure): every probe times out (a node that drops), so each round
+/// of parallel probes takes [`DENY_PROBE_SECS`]: the first round, then the window's batches.
+pub(crate) fn deny_worst(loopback: bool) -> Duration {
+    let batches = if loopback {
+        crate::container_floor::LOOPBACK_PORTS
+            .len()
+            .div_ceil(DENY_BATCH)
+    } else {
+        0
+    };
+    Duration::from_secs(DENY_PROBE_SECS * (1 + batches as u64))
 }
 
 /// The node ports the deny check proves closed (pure). The kubelet port listens on every node
@@ -3098,18 +3118,67 @@ pub(crate) fn node_ports(loopback: bool) -> Vec<u16> {
         .collect()
 }
 
-/// Whether the deny check's output holds (pure). `node`: the node probe ran, on
-/// [`node_ports`]`(loopback)`.
-pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
-    let words: std::collections::HashSet<&str> = out.split_whitespace().collect();
-    let has = |w: String| words.contains(w.as_str());
-    has("api=closed".into())
-        && has("net=closed".into())
-        && (!online || has("gw=open".into()))
-        && (!node
-            || node_ports(loopback)
+/// (core#2109) The deny check's refusal when only the seat's own node answered, and only on the
+/// loopback window: the window is refused, not the seat ([`crate::container_floor::arm_loopback`]).
+pub(crate) const LOOPBACK_NODE_OPEN: &str = "the seat's own node answers on its loopback window";
+
+/// What the deny check's output fails on (pure), each as `name=answer` (`missing` when the
+/// probe printed nothing); empty when it holds. `node`: the node probe ran, on
+/// [`node_ports`]`(loopback)`. Read word by word, never as a substring.
+pub(crate) fn deny_failures(out: &str, online: bool, node: bool, loopback: bool) -> Vec<String> {
+    let answers: std::collections::HashMap<&str, &str> = out
+        .split_whitespace()
+        .filter_map(|w| w.split_once('='))
+        .collect();
+    let mut want = vec![("api".to_string(), "closed"), ("net".to_string(), "closed")];
+    if online {
+        want.push(("gw".into(), "open"));
+    }
+    if node {
+        want.extend(
+            node_ports(loopback)
                 .iter()
-                .all(|p| has(format!("node{p}=closed"))))
+                .map(|p| (format!("node{p}"), "closed")),
+        );
+    }
+    want.into_iter()
+        .filter_map(|(name, expect)| {
+            let got = answers.get(name.as_str()).copied().unwrap_or("missing");
+            (got != expect).then(|| format!("{name}={got}"))
+        })
+        .collect()
+}
+
+/// Whether the deny check's output holds (pure): [`deny_failures`] is empty.
+pub(crate) fn deny_holds(out: &str, online: bool, node: bool, loopback: bool) -> bool {
+    deny_failures(out, online, node, loopback).is_empty()
+}
+
+/// The deny check's refusal text (pure): the first failures, with a count past them (the window
+/// alone is 1024 answers), led by [`LOOPBACK_NODE_OPEN`] when every failure is the node answering
+/// on a window port.
+pub(crate) fn deny_refusal(failures: &[String]) -> String {
+    let window_open = !failures.is_empty()
+        && failures.iter().all(|f| {
+            f.strip_prefix("node")
+                .and_then(|f| f.strip_suffix("=open"))
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| crate::container_floor::LOOPBACK_PORTS.contains(&p))
+        });
+    let mut shown = failures
+        .iter()
+        .take(12)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if failures.len() > 12 {
+        shown.push_str(&format!(" and {} more", failures.len() - 12));
+    }
+    if window_open {
+        format!("{LOOPBACK_NODE_OPEN} ({shown})")
+    } else {
+        shown
+    }
 }
 
 fn deny_check(
@@ -3124,9 +3193,12 @@ fn deny_check(
     // port is refused here, at arm time, on the cluster as it is.
     let host_ip = node_address(kube.get_json(Some(ns), "pod", pod).ok().flatten().as_ref())?;
     let script = deny_script(online, Some(&host_ip), loopback);
+    // Long enough for the window on a node that drops (core#2109 review): every try may take the
+    // script's worst case, and the policy still gets its 20 s to be programmed.
+    let worst = deny_worst(loopback);
     let start = Instant::now();
     let mut last = String::new();
-    while start.elapsed() < Duration::from_secs(20) {
+    while start.elapsed() < Duration::from_secs(20) + worst {
         let r = kube.call(
             Some(ns),
             &[
@@ -3141,14 +3213,15 @@ fn deny_check(
                 &script,
             ],
             None,
-            Duration::from_secs(15),
+            worst + Duration::from_secs(13),
         );
         let out = String::from_utf8_lossy(&r.stdout).to_string();
-        if r.ok() && deny_holds(&out, online, true, loopback) {
+        let failures = deny_failures(&out, online, true, loopback);
+        if r.ok() && failures.is_empty() {
             return Ok(());
         }
         last = if r.ok() {
-            out.replace('\n', " ")
+            deny_refusal(&failures)
         } else {
             r.err_text()
         };

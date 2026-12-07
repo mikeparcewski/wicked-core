@@ -3463,6 +3463,60 @@ fn k8s_the_deny_check_proves_the_node_closed_on_the_loopback_window_2109() {
     assert!(!seat::node_ports(true).contains(&60999) && !seat::node_ports(true).contains(&62024));
 }
 
+/// core#2109 review: the deny check waits long enough for the window on a node that drops every
+/// probe (each round of parallel probes then takes its full timeout), names only what failed,
+/// and says the window was the node's when that is all that failed.
+#[test]
+fn k8s_the_deny_check_budgets_and_names_the_loopback_window_2109() {
+    let script = seat::deny_script(true, Some("192.0.2.1"), true);
+    let rounds = 1 + 1024usize.div_ceil(64);
+    assert_eq!(
+        seat::deny_worst(true),
+        Duration::from_secs(2 * rounds as u64)
+    );
+    assert!(script.contains("nc -w 2 "));
+    assert_eq!(seat::deny_worst(false), Duration::from_secs(2));
+    let mut out = String::from("api=closed net=closed gw=open");
+    for p in seat::node_ports(true) {
+        out.push_str(&format!(" node{p}=closed"));
+    }
+    assert!(seat::deny_failures(&out, true, true, true).is_empty());
+    let open = out.replace("node61001=closed", "node61001=open");
+    let f = seat::deny_failures(&open, true, true, true);
+    assert_eq!(f, vec!["node61001=open".to_string()]);
+    assert!(seat::deny_refusal(&f).starts_with(seat::LOOPBACK_NODE_OPEN));
+    // Anything else failing too: not the window's alone.
+    let mixed = open.replace("gw=open", "gw=closed");
+    let f = seat::deny_failures(&mixed, true, true, true);
+    assert_eq!(
+        f,
+        vec!["gw=closed".to_string(), "node61001=open".to_string()]
+    );
+    assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
+    // A window probe that errored or never ran is not the node answering.
+    for bad in ["node61001=error", ""] {
+        let f = seat::deny_failures(&out.replace("node61001=closed", bad), true, true, true);
+        assert!(
+            !seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN),
+            "{f:?}"
+        );
+    }
+    // A kubelet-port answer is not the window's.
+    let f = seat::deny_failures(
+        &out.replace("node10250=closed", "node10250=open"),
+        true,
+        true,
+        true,
+    );
+    assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
+    // Nothing printed: every expected answer is named missing, and the text stays short.
+    let f = seat::deny_failures("", true, true, true);
+    assert_eq!(f.len(), 3 + seat::node_ports(true).len());
+    let text = seat::deny_refusal(&f);
+    assert!(text.contains("api=missing") && text.ends_with(&format!("and {} more", f.len() - 12)));
+    assert!(text.len() < 400, "{text}");
+}
+
 /// core#2109 review: the script itself, run by a shell with a stand-in `nc`, probes every window
 /// port once and reports a probe that failed on the seat's side as `error`, never `closed`.
 #[cfg(unix)]
@@ -3473,8 +3527,10 @@ fn k8s_the_deny_script_probes_each_window_port_once_and_reports_local_errors_210
     let nc = dir.join("bb");
     std::fs::write(
         &nc,
-        "#!/bin/sh\ncase \"$5\" in 61010) exit 0;; 61020) echo 'nc: bind: Address not available' >&2; exit 1;; \
-         *) echo 'nc: can not connect to remote host: Connection refused' >&2; exit 1;; esac\n",
+        // busybox 1.37's own answers: a refused or timed-out connect exits 1 silently; a bind
+        // with the seat's ports run out says so; a killed probe exits 137.
+        "#!/bin/sh\necho noise\ncase \"$5\" in 61010) exit 0;; 61020) echo 'nc: bind: Address in use' >&2; exit 1;; \
+         61030) exit 137;; *) exit 1;; esac\n",
     )
     .unwrap();
     std::fs::set_permissions(&nc, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3496,11 +3552,17 @@ fn k8s_the_deny_script_probes_each_window_port_once_and_reports_local_errors_210
     }
     assert!(out.lines().any(|l| l == "node61010=open"), "{out}");
     assert!(out.lines().any(|l| l == "node61020=error"), "{out}");
+    assert!(out.lines().any(|l| l == "node61030=error"), "{out}");
+    assert!(
+        !out.contains("noise"),
+        "the server's own bytes are dropped: {out}"
+    );
     assert!(out.lines().any(|l| l == "node61021=closed"), "{out}");
     assert!(!seat::deny_holds(&out, false, true, true));
     let fixed = out
         .replace("node61010=open", "node61010=closed")
-        .replace("node61020=error", "node61020=closed");
+        .replace("node61020=error", "node61020=closed")
+        .replace("node61030=error", "node61030=closed");
     assert!(seat::deny_holds(&fixed, false, true, true), "{fixed}");
     let _ = std::fs::remove_dir_all(dir);
 }
