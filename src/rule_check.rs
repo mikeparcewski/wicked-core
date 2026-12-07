@@ -1359,7 +1359,9 @@ pub struct CheckInput<'a> {
     /// (core#1842) The rows of the run's EARLIER gates, each with its report's
     /// [`RuleCheckReport::change_key`], earliest first. On POL-2101 the latest one with this
     /// check's own [`same_change_key`] answers it when it is a KEPT or N/A a judge or council
-    /// reached and its judge may still approve this work ([`RuleJudge::approval_failure`]): the
+    /// reached and its judge is not known to share the work's provider
+    /// ([`RuleJudge::known_approval_failure`]; core#2128: not `approval_failure`, which reads the
+    /// launch this check just made, and the earlier judge made none here): the
     /// change, the instructions and the creator records are the same, and this step's own record
     /// can only add a check. A later BROKEN, or anything else, is judged again.
     pub same_change: &'a [(String, RuleVerdict)],
@@ -3797,7 +3799,7 @@ pub fn check(
                 .filter(|r| matches!(r.status, RuleStatus::Kept | RuleStatus::NotApplicable))
                 .filter(|r| {
                     r.judges()
-                        .all(|seat| judge.approval_failure(seat).is_none())
+                        .all(|seat| judge.known_approval_failure(seat).is_none())
                 })
                 .and_then(reuse)
             {

@@ -4248,6 +4248,10 @@ fn core1842_a_later_step_on_the_same_change_reuses_the_reviews_pol_2101_verdict(
                     .into()
             })
         }
+        // (core#2128) Same-change reuse reads the seat's history, as `SeatRuleJudge` does.
+        fn known_approval_failure(&self, seat: &str) -> Option<String> {
+            self.approval_failure(seat)
+        }
     }
     let sub_k = "KEPT — src/add.rs uses the language's own + operator";
     let rec_k = "KEPT — RECORD 2: \"looked at the std::ops::Add docs at the pinned toolchain\"";

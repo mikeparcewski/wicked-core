@@ -4278,3 +4278,549 @@ fn an_unseen_rule_judge_precedes_a_known_shared_provider_2105() {
     assert_eq!(calls[0].0, keys[2]);
     assert!(report.refused.is_empty());
 }
+
+/// (core#2128) What the carrier records for one judge launch: `execute_wrapped` writes
+/// `record_receipt(&cli_key, observed)` once the launch ends, with the providers its gateway lease
+/// saw (`Seen2128::Own`), or `None` when the launch had no lease (`NoLease`: the host floor, a log
+/// it could not read). A launch no carrier ran leaves no receipt (`NoReceipt`). `Partly`: one
+/// observed launch and one unobserved one of the same seat on this thread.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Seen2128 {
+    Own,
+    NoLease,
+    NoReceipt,
+    Partly,
+}
+
+/// Only the model launches are replaced: every judge answers R1 KEPT, and its receipt goes through
+/// the same writer as a seat launch's.
+struct ObservedJudges2128 {
+    asked: Mutex<Vec<String>>,
+    seen: Vec<(String, Seen2128)>,
+}
+
+impl StepRunner for ObservedJudges2128 {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let who = input.unit.assigned_cli.clone().unwrap_or_default();
+        let prompt = &input.unit.description;
+        let own = || Some(vec![format!("own-{who}:443")]);
+        match self.seen.iter().find(|(k, _)| *k == who).map(|(_, s)| *s) {
+            Some(Seen2128::Own) => crate::observed_provider::record_receipt(&who, own()),
+            Some(Seen2128::NoLease) => crate::observed_provider::record_receipt(&who, None),
+            Some(Seen2128::NoReceipt) => {}
+            Some(Seen2128::Partly) => {
+                crate::observed_provider::record_receipt(&who, own());
+                crate::observed_provider::record_receipt(&who, None);
+            }
+            None => panic!("{who} has no observation in this fixture"),
+        }
+        let output = if prompt.contains("BEGIN VERDICTS ") {
+            self.asked.lock().unwrap().push(who.clone());
+            let nonce = crate::rule_check::tests::nonce_of(prompt);
+            format!(
+                "BEGIN VERDICTS {nonce}\nRULE R1: KEPT — src/a.rs:2 typed signature\n\
+                 END VERDICTS {nonce}"
+            )
+        } else {
+            "VERDICT: PASS\nPASS".to_string()
+        };
+        StepOutput {
+            run_id: input.run_id.clone(),
+            unit_ix: 0,
+            attempt: 0,
+            output,
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: false,
+        }
+    }
+}
+
+/// The R1 check through the real entry point (`run_rule_check`): the fixture's stored rules with
+/// R2 retired, a stored creator step on Claude Code (observed calling `work` when it is `Some`),
+/// and judges seated as `roles` with the receipts `seen`. Keys are unique per test, so the
+/// process-wide history of other tests never answers for these seats.
+fn observed_rule_check_2128(
+    tag: &str,
+    work: bool,
+    roles: &[(&str, Seen2128)],
+) -> (
+    crate::rule_check::RuleCheckReport,
+    ObservedJudges2128,
+    Vec<String>,
+) {
+    let (report, runner, keys, _, _) = observed_rule_check_with_input_2128(tag, work, roles);
+    (report, runner, keys)
+}
+
+/// [`observed_rule_check_2128`], also handing back the unit's input and the pool.
+fn observed_rule_check_with_input_2128(
+    tag: &str,
+    work: bool,
+    roles: &[(&str, Seen2128)],
+) -> (
+    crate::rule_check::RuleCheckReport,
+    ObservedJudges2128,
+    Vec<String>,
+    StepInput,
+    Vec<crate::AgenticCli>,
+) {
+    let (repo, base, db) = fixture(tag);
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let mut pool = vec![{
+        let mut c = seat("claude");
+        c.key = format!("claude#{instance}");
+        c
+    }];
+    pool.extend(roles.iter().map(|(role, _)| {
+        let mut cli = seat(role);
+        cli.key = format!("{role}#{instance}");
+        cli
+    }));
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let mut input = review_input(&repo, &base, &db);
+    input.unit.assigned_cli = Some(keys.last().unwrap().clone());
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        assert!(wicked_governance::retire_rule(&mut store, "R2").unwrap());
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers = if work {
+            vec![format!("work-{instance}:443")]
+        } else {
+            Vec::new()
+        };
+        put_creator_record(&mut store, &creator, "Changed the typed add signature.");
+    }
+    crate::observed_provider::take_receipts();
+    for key in &keys {
+        assert_eq!(crate::observed_provider::last_seen(key), None);
+    }
+    let runner = ObservedJudges2128 {
+        asked: Mutex::new(Vec::new()),
+        seen: keys[1..]
+            .iter()
+            .cloned()
+            .zip(roles.iter().map(|(_, s)| *s))
+            .collect(),
+    };
+    let report = check_2128(&input, &pool, &runner);
+    (report, runner, keys, input, pool)
+}
+
+/// The rule check of [`observed_rule_check_2128`]'s fixture, as `run_rule_check` runs it.
+fn check_2128(
+    input: &StepInput,
+    pool: &[crate::AgenticCli],
+    runner: &ObservedJudges2128,
+) -> crate::rule_check::RuleCheckReport {
+    run_rule_check(
+        input,
+        &[pool[0].key.clone()],
+        Some(&["claude".into()]),
+        pool,
+        pool,
+        None,
+        runner,
+        &|_| {},
+    )
+    .expect("the real stored rule yields a report")
+}
+
+/// (core#2128) The base-vs-head replay row. On main, the first judge's KEPT counted although its
+/// launch had no lease (no provider seen): the rule was KEPT by pi with one call. Now pi's and
+/// opencode's approvals (no lease, no receipt at all) are refused, and the check moves on to the
+/// seat observed calling its own provider.
+#[test]
+fn unobserved_rule_judges_are_refused_and_the_check_moves_on_2128() {
+    let (report, runner, keys) = observed_rule_check_2128(
+        "unobserved-moves-on",
+        true,
+        &[
+            ("pi", Seen2128::NoLease),
+            ("opencode", Seen2128::NoReceipt),
+            ("copilot", Seen2128::Own),
+        ],
+    );
+    let asked = runner.asked.lock().unwrap();
+    let kept = row(&report, "R1");
+    assert_eq!(
+        kept.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{kept:?}; asked: {asked:?}"
+    );
+    assert_eq!(
+        kept.judge.as_deref(),
+        Some(keys[3].as_str()),
+        "only the observed seat's approval counts: {kept:?}; asked: {asked:?}"
+    );
+    assert_eq!(*asked, keys[1..].to_vec(), "each seat once, in order");
+    assert!(report.hold().is_none(), "{report:?}");
+    assert_eq!(report.refused.len(), 2, "{report:?}");
+    assert!(keys[1..3].iter().all(|k| report.refused.contains(k)));
+}
+
+/// (core#2128) Exhaustion, and the fail-closed row of the new refusal: with no judge observed in
+/// full (no lease; one launch observed and one not), the rule ends UNCHECKED and holds, and the
+/// row says why. On main: KEPT by pi.
+#[test]
+fn with_no_judge_observed_the_rule_ends_unchecked_2128() {
+    let (report, runner, keys) = observed_rule_check_2128(
+        "unobserved-exhausted",
+        true,
+        &[("pi", Seen2128::NoLease), ("opencode", Seen2128::Partly)],
+    );
+    let asked = runner.asked.lock().unwrap();
+    let r1 = row(&report, "R1");
+    assert_eq!(
+        r1.status,
+        crate::rule_check::RuleStatus::Unchecked,
+        "{r1:?}; asked: {asked:?}"
+    );
+    assert!(
+        r1.reason.contains("launch not observed"),
+        "the row names the refusal: {}",
+        r1.reason
+    );
+    assert!(report.hold().is_some(), "{report:?}");
+    assert_eq!(*asked, keys[1..].to_vec());
+    assert_eq!(report.refused.len(), 2, "{report:?}");
+}
+
+/// (core#2128) Control: a judge observed, in full, calling only its own provider still approves,
+/// asked once. Green on main and here.
+#[test]
+fn a_fully_observed_independent_judge_still_approves_2128() {
+    let (report, runner, keys) =
+        observed_rule_check_2128("observed-control", true, &[("pi", Seen2128::Own)]);
+    let kept = row(&report, "R1");
+    assert_eq!(kept.status, crate::rule_check::RuleStatus::Kept, "{kept:?}");
+    assert_eq!(kept.judge.as_deref(), Some(keys[1].as_str()));
+    assert_eq!(*runner.asked.lock().unwrap(), keys[1..].to_vec());
+    assert!(report.refused.is_empty(), "{report:?}");
+}
+
+/// (core#2128, standing R-A row (d), retry after success) The check runs again on the same unit
+/// after it succeeded, its last report as the cache (a re-check, or the unit's next attempt): R1
+/// stays KEPT by the observed seat, from the cache, and no seat is asked again, so neither
+/// unobserved seat's approval gets in.
+#[test]
+fn a_check_run_again_after_it_succeeded_keeps_the_observed_judges_row_2128() {
+    let (first, runner, keys, mut input, pool) = observed_rule_check_with_input_2128(
+        "again-after-success",
+        true,
+        &[
+            ("pi", Seen2128::NoLease),
+            ("opencode", Seen2128::NoReceipt),
+            ("copilot", Seen2128::Own),
+        ],
+    );
+    assert_eq!(row(&first, "R1").judge.as_deref(), Some(keys[3].as_str()));
+    let asked = runner.asked.lock().unwrap().len();
+    // Nothing on this thread vouches for the seat: the second run rests on the cache alone.
+    crate::observed_provider::take_receipts();
+    assert!(crate::observed_provider::observed_this_call(&keys[3])
+        .known()
+        .is_none());
+    input.unit.rule_check = Some(first.clone());
+    let again = check_2128(&input, &pool, &runner);
+    let kept = row(&again, "R1");
+    assert_eq!(kept.status, crate::rule_check::RuleStatus::Kept, "{kept:?}");
+    assert_eq!(kept.judge.as_deref(), Some(keys[3].as_str()));
+    assert_eq!(kept.how, crate::rule_check::RuleHow::Cache, "{kept:?}");
+    assert_eq!(
+        runner.asked.lock().unwrap().len(),
+        asked,
+        "no seat asked again"
+    );
+    assert!(again.hold().is_none(), "{again:?}");
+}
+
+/// (core#2128, known limit) When the work's own providers were not observed, there is nothing a
+/// judge could be shown independent of: an unobserved judge's approval stands, as on main.
+#[test]
+fn unobserved_work_keeps_an_unobserved_judges_approval_2128() {
+    let (report, runner, keys) =
+        observed_rule_check_2128("unobserved-work", false, &[("pi", Seen2128::NoLease)]);
+    let kept = row(&report, "R1");
+    assert_eq!(kept.status, crate::rule_check::RuleStatus::Kept, "{kept:?}");
+    assert_eq!(kept.judge.as_deref(), Some(keys[1].as_str()));
+    assert_eq!(runner.asked.lock().unwrap().len(), 1);
+    assert!(report.refused.is_empty(), "{report:?}");
+}
+
+/// (core#2128) The consented stand-in contract holds: once every real seat's approval is refused
+/// for an unobserved launch, the judge stand-in rules, unobserved itself (a stand-in shares its
+/// base's provider by definition). On main: KEPT by pi, the stand-in never asked.
+#[test]
+fn unobserved_real_judges_fall_back_to_the_consented_stand_in_2128() {
+    let (input, offer, _provider, _repo) = one_cli_consented_review("unobserved-stand-in");
+    {
+        let db = &input.governance.as_ref().unwrap().db_path;
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        assert!(wicked_governance::retire_rule(&mut store, "R2").unwrap());
+    }
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let mut pool = vec![seat("claude")];
+    pool.extend(["pi", "opencode"].into_iter().map(|role| {
+        let mut cli = seat(role);
+        cli.key = format!("{role}#{instance}");
+        cli
+    }));
+    let keys: Vec<_> = pool[1..].iter().map(|cli| cli.key.clone()).collect();
+    crate::observed_provider::take_receipts();
+    let runner = ObservedJudges2128 {
+        asked: Mutex::new(Vec::new()),
+        seen: vec![
+            (keys[0].clone(), Seen2128::NoLease),
+            (keys[1].clone(), Seen2128::NoReceipt),
+            (offer.key.clone(), Seen2128::NoLease),
+        ],
+    };
+    let report = run_rule_check_standing_in(
+        &input,
+        &["claude".into()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        &runner,
+        &|_| {},
+        &offer,
+    )
+    .expect("the real stored rules yield a report");
+    let asked = runner.asked.lock().unwrap();
+    let kept = row(&report, "R1");
+    assert_eq!(
+        kept.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{kept:?}; asked: {asked:?}"
+    );
+    assert_eq!(kept.judge.as_deref(), Some(offer.key.as_str()));
+    assert_eq!(
+        *asked,
+        [keys[0].clone(), keys[1].clone(), offer.key.clone()],
+        "both real seats first, then the stand-in"
+    );
+    assert_eq!(report.refused.len(), 2, "{report:?}");
+}
+
+/// (core#2128, core#1842 guard) Same-change reuse through the real entry point, with the work's
+/// providers observed: the review gate's POL-2101 KEPT, by a judge last seen calling only its own
+/// provider, answers the QE gate on the same change with no judge asked. Reuse reads the judge's
+/// history (`known_approval_failure`), not this check's launches: that judge made none here.
+#[test]
+fn a_reviews_pol_2101_verdict_is_still_reused_on_the_same_change_2128() {
+    use wicked_apps_core::ToNode;
+    let (repo, base, db) = q2_fixture("reuse-2128");
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let rules =
+            wicked_governance::list_rules(&store, &wicked_governance::RuleQuery::default(), false)
+                .unwrap();
+        for rule in rules.iter().filter(|r| r.id != "POL-2101") {
+            assert!(wicked_governance::retire_rule(&mut store, &rule.id).unwrap());
+        }
+    }
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let pool: Vec<_> = ["claude", "codex", "copilot"]
+        .into_iter()
+        .map(|role| {
+            let mut cli = seat(role);
+            cli.key = format!("{role}#{instance}");
+            cli
+        })
+        .collect();
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let provider = format!("creator-{instance}:443");
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers = vec![provider.clone()];
+        put_creator_record(&mut store, &creator, Q2_RECORD);
+    }
+    crate::observed_provider::take_receipts();
+    let runner = MixedRuleJudges2105 {
+        calls: Mutex::new(Vec::new()),
+        sharing: Vec::new(),
+        provider,
+        malformed_record_once: std::sync::atomic::AtomicBool::new(false),
+        answers: Q2Judge {
+            small: false,
+            asked: Mutex::new(Vec::new()),
+        },
+    };
+    let check = |input: &StepInput| {
+        run_rule_check(
+            input,
+            &[keys[0].clone()],
+            Some(&["claude".into()]),
+            &pool,
+            &pool,
+            None,
+            &runner,
+            &|_| {},
+        )
+        .expect("the real stored rules yield a report")
+    };
+    let mut review = q2_input(&repo, &base, &db, None);
+    review.unit.assigned_cli = Some(keys[1].clone());
+    let first = check(&review);
+    let reviewed = row(&first, "POL-2101");
+    assert_eq!(
+        reviewed.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{reviewed:?}"
+    );
+    assert!(first.change_key.is_some(), "{first:?}");
+    // The review gate's unit as the fold stores it: done, with its rule check.
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let mut u = review.unit.clone();
+        u.status = crate::domain::UnitStatus::Done;
+        u.rule_check = Some(first.clone());
+        crate::domain::put_node(&mut store, u.to_node()).unwrap();
+    }
+    // Nothing on this thread vouches for the review's judge: the reuse rests on its history alone.
+    crate::observed_provider::take_receipts();
+    let reviewed_by = reviewed.judge.clone().expect("a judge");
+    assert!(crate::observed_provider::observed_this_call(&reviewed_by)
+        .known()
+        .is_none());
+    let asked_before = runner.calls.lock().unwrap().len();
+    let mut qe = q2_input(&repo, &base, &db, None);
+    qe.unit.id = "s:qe".into();
+    qe.unit.ord = 3;
+    qe.unit.assigned_cli = Some(keys[1].clone());
+    let second = check(&qe);
+    assert_eq!(second.change_key, first.change_key);
+    let reused = row(&second, "POL-2101");
+    assert_eq!(
+        reused.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{reused:?}"
+    );
+    assert!(
+        reused
+            .reason
+            .starts_with(crate::rule_check::SAME_CHANGE_REUSED),
+        "reused, not asked again: {}",
+        reused.reason
+    );
+    assert_eq!(
+        runner.calls.lock().unwrap().len(),
+        asked_before,
+        "no judge is asked on the same change"
+    );
+    // Once that judge's latest launch is seen calling the work's provider, its row is not reused.
+    crate::observed_provider::record_receipt(
+        &reviewed_by,
+        Some(vec![format!("creator-{instance}:443")]),
+    );
+    crate::observed_provider::take_receipts();
+    let mut later = q2_input(&repo, &base, &db, None);
+    later.unit.id = "s:later".into();
+    later.unit.ord = 4;
+    later.unit.assigned_cli = Some(keys[1].clone());
+    let third = check(&later);
+    assert!(
+        !row(&third, "POL-2101")
+            .reason
+            .starts_with(crate::rule_check::SAME_CHANGE_REUSED),
+        "{third:?}"
+    );
+}
+
+/// One judge seat whose successive launches leave the receipts in `shapes`, in order.
+struct SequencedJudge2128(Mutex<Vec<Seen2128>>);
+
+impl StepRunner for SequencedJudge2128 {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let who = input.unit.assigned_cli.clone().unwrap_or_default();
+        let own = || Some(vec![format!("own-{who}:443")]);
+        match self.0.lock().unwrap().remove(0) {
+            Seen2128::Own => crate::observed_provider::record_receipt(&who, own()),
+            Seen2128::NoLease => crate::observed_provider::record_receipt(&who, None),
+            Seen2128::NoReceipt => {}
+            Seen2128::Partly => {
+                crate::observed_provider::record_receipt(&who, own());
+                crate::observed_provider::record_receipt(&who, None);
+            }
+        }
+        StepOutput {
+            run_id: input.run_id.clone(),
+            unit_ix: 0,
+            attempt: 0,
+            output: "VERDICT: PASS\nPASS".into(),
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: false,
+        }
+    }
+}
+
+/// (core#2128, R-A codex P2) A pool worker asks the same seat again for another batch. Each call
+/// is judged on its own launches: an unobserved earlier call does not refuse an observed later
+/// one, and an observed earlier call does not vouch for a later one that left no receipt.
+#[test]
+fn each_judge_call_is_judged_on_its_own_launches_2128() {
+    use crate::rule_check::RuleJudge;
+    let mut pi = seat("pi");
+    pi.key = format!("pi#{}", uuid::Uuid::new_v4().simple());
+    let seats = vec![pi.clone()];
+    let work = vec![format!("work-{}:443", pi.key)];
+    let runner = SequencedJudge2128(Mutex::new(vec![
+        Seen2128::NoLease,
+        Seen2128::Own,
+        Seen2128::NoReceipt,
+        Seen2128::Partly,
+    ]));
+    let judge = SeatRuleJudge {
+        seats: &seats,
+        runner: &runner,
+        parent_run_id: None,
+        creator_providers: &work,
+        stand_in: None,
+    };
+    crate::observed_provider::take_receipts();
+    let refused = |judge: &SeatRuleJudge<'_>| {
+        judge
+            .approval_failure(&pi.key)
+            .is_some_and(|why| why.contains("launch not observed"))
+    };
+    judge.ask(&pi.key, "RULE R1");
+    assert!(refused(&judge), "no lease");
+    judge.ask(&pi.key, "RULE R1");
+    assert_eq!(
+        judge.approval_failure(&pi.key),
+        None,
+        "observed, after an unobserved call"
+    );
+    judge.ask(&pi.key, "RULE R1");
+    assert!(refused(&judge), "no receipt, after an observed call");
+    judge.ask(&pi.key, "RULE R1");
+    assert!(
+        refused(&judge),
+        "one launch observed and one not, in one call"
+    );
+    // A provider of the work seen in the call keeps the older, more specific reason.
+    crate::observed_provider::begin_call();
+    crate::observed_provider::record_receipt(&pi.key, Some(work.clone()));
+    crate::observed_provider::record_receipt(&pi.key, None);
+    let why = judge.approval_failure(&pi.key).expect("refused");
+    assert!(
+        why.starts_with("observed calling the work's provider"),
+        "{why}"
+    );
+    // A take ends the call: a receipt recorded after it is read with no new mark.
+    crate::observed_provider::take_receipts();
+    crate::observed_provider::record_receipt(&pi.key, Some(vec![format!("own-{}:443", pi.key)]));
+    assert_eq!(judge.approval_failure(&pi.key), None);
+    crate::observed_provider::take_receipts();
+}
