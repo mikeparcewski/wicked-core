@@ -15363,6 +15363,11 @@ fn dispatch_unit_with(
             // (core#2124) How the lift cleared the deliver command: `Some(pin)` when it cleared it,
             // with the tip the script rebases onto or refuses (`None` inside: the lift skipped).
             let mut lift_cleared: Option<Option<String>> = None;
+            // (core#2131) The run branch's tip before the lift and the command: the run's work so
+            // far, which the base deliver moves the run onto must not already hold.
+            let pre_head = lift_ctx
+                .as_ref()
+                .and_then(|ctx| crate::deliver_lift::run_branch_head(ctx, &input.run_id));
             let (output_str, status) = match crate::skills_snapshot::admit_plan(&input) {
                 // (DES-APPS-001 K0; CS6) A crew Tool without its unit token never spawns.
                 _ if apps_unarmed => (
@@ -15678,6 +15683,7 @@ fn dispatch_unit_with(
                     ctx,
                     &input.run_id,
                     lift_cleared.as_ref().map(|p| p.as_deref()),
+                    pre_head.as_deref(),
                 )
             });
             // (crew#1623) A PR-checks deliver refusal carries a CI job's log: redacted HERE, where the

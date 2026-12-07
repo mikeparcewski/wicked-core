@@ -1053,6 +1053,24 @@ impl Run2124 {
         )
     }
 
+    /// The run's worktree: the one `git worktree list` has on `branch`.
+    fn worktree(&self, branch: &str) -> PathBuf {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout).to_string();
+        let want = format!("branch refs/heads/{branch}");
+        listed
+            .split("\n\n")
+            .find(|entry| entry.lines().any(|l| l == want))
+            .and_then(|entry| entry.lines().next()?.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("no worktree on {branch}: {listed}"))
+    }
+
     /// `git diff --name-only base..run_branch`: what the run diff names.
     fn diff(&self) -> String {
         let (base, branch) = self.base_and_branch();
@@ -1232,57 +1250,188 @@ fn push_to_origin(repo: &Path, refspec: &str) {
 #[cfg(unix)]
 #[test]
 fn a_deliver_retried_after_a_fast_forward_merge_keeps_the_run_diff_2124() {
-    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-ff", |run, branch| {
-        // The pull request merges by fast-forward: the default branch IS the run branch's tip.
-        // (Its name is whatever `git init` gave the fixture: `master` or `main`.)
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&run.repo)
-            .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
-            .output()
-            .unwrap();
-        let default = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let default = default
-            .strip_prefix("origin/")
-            .expect("origin/HEAD names a branch");
-        push_to_origin(&run.repo, &format!("{branch}:refs/heads/{default}"));
-    });
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-ff", fast_forward_merge);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_deliver_retried_after_a_merge_commit_keeps_the_run_diff_2124() {
-    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-mc", |run, branch| {
-        // The pull request merges with a merge commit on main (the retry's rebase then moves the
-        // branch onto it).
-        let other = run.origin.with_extension("other");
-        let _ = std::fs::remove_dir_all(&other);
-        let out = Command::new("git")
-            .args(["clone", "-q"])
-            .arg(&run.origin)
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-mc", merge_commit_merge);
+}
+
+/// A clone of `origin` on its default branch, with the run branch fetched as `pr`: where a
+/// fixture merges the run's pull request, then pushes `HEAD`.
+#[cfg(unix)]
+fn clone_with_the_pull_request(run: &Run2124, branch: &str) -> PathBuf {
+    let other = run.origin.with_extension("other");
+    let _ = std::fs::remove_dir_all(&other);
+    let out = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&run.origin)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(&other, &["config", "user.email", "t@example.invalid"]);
+    git(&other, &["config", "user.name", "merger"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    git(
+        &other,
+        &[
+            "fetch",
+            "-q",
+            run.repo.to_str().unwrap(),
+            &format!("{branch}:pr"),
+        ],
+    );
+    other
+}
+
+/// The pull request merges by fast-forward: the default branch IS the run branch's tip. (Its
+/// name is whatever `git init` gave the fixture: `master` or `main`.)
+#[cfg(unix)]
+fn fast_forward_merge(run: &Run2124, branch: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&run.repo)
+        .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
+        .output()
+        .unwrap();
+    let default = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let default = default
+        .strip_prefix("origin/")
+        .expect("origin/HEAD names a branch");
+    push_to_origin(&run.repo, &format!("{branch}:refs/heads/{default}"));
+}
+
+/// The pull request merges with a merge commit on main (the retry's rebase then moves the branch
+/// onto it). The clone's checked-out branch is origin's default: the merge lands there.
+#[cfg(unix)]
+fn merge_commit_merge(run: &Run2124, branch: &str) {
+    let other = clone_with_the_pull_request(run, branch);
+    git(
+        &other,
+        &["merge", "-q", "--no-ff", "-m", "Merge pull request", "pr"],
+    );
+    push_to_origin(&other, "HEAD");
+}
+
+/// The pull request merges as one squashed commit: main never holds the run's commit itself.
+#[cfg(unix)]
+fn squash_merge(run: &Run2124, branch: &str) {
+    let other = clone_with_the_pull_request(run, branch);
+    git(&other, &["merge", "-q", "--squash", "pr"]);
+    git(&other, &["commit", "-qm", "The pull request (#1)"]);
+    assert_not_ancestor(&other, "pr", "HEAD");
+    push_to_origin(&other, "HEAD");
+}
+
+/// The pull request merges by rebase: main gets a copy of the run's commit (another committer),
+/// never the commit itself.
+#[cfg(unix)]
+fn rebase_merge(run: &Run2124, branch: &str) {
+    let other = clone_with_the_pull_request(run, branch);
+    let base = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
             .arg(&other)
+            .args(["merge-base", "HEAD", "pr"])
             .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        git(&other, &["config", "user.email", "t@example.invalid"]);
-        git(&other, &["config", "user.name", "t"]);
-        git(&other, &["config", "commit.gpgsign", "false"]);
-        git(
-            &other,
-            &[
-                "fetch",
-                "-q",
-                run.repo.to_str().unwrap(),
-                &format!("{branch}:pr"),
-            ],
-        );
-        git(
-            &other,
-            &["merge", "-q", "--no-ff", "-m", "Merge pull request", "pr"],
-        );
-        // The clone's checked-out branch is origin's default: the merge lands there.
-        push_to_origin(&other, "HEAD");
-    });
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    git(
+        &other,
+        &["cherry-pick", "--allow-empty", &format!("{base}..pr")],
+    );
+    assert_not_ancestor(&other, "pr", "HEAD");
+    push_to_origin(&other, "HEAD");
+}
+
+#[cfg(unix)]
+fn assert_not_ancestor(repo: &Path, ancestor: &str, descendant: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "premise: main holds a copy: {out:?}"
+    );
+}
+
+/// core#2131: a follow-up delivered after the run's pull request merged. The first attempt moves
+/// the run onto main's tip, which becomes its base, and fails. The pull request merges (`merge`),
+/// a send-back to the creator commits `src/b.txt` on the run branch, and the operator retries: the
+/// deliver script rebases onto main's tip, which holds the run's merged commit. That tip must not
+/// become the base: before core#2131 it did, and the run diff was `src/b.txt` alone. The base
+/// stays, so the diff keeps the merged commit, whichever way the pull request merged.
+#[cfg(unix)]
+fn a_follow_up_after_the_merge_keeps_the_merged_work(name: &str, merge: impl Fn(&Run2124, &str)) {
+    let Some(run) = Run2124::launch(name, REFUSING_DELIVER) else {
+        return;
+    };
+    assert_eq!(
+        run.status,
+        Some(SessionStatus::AwaitingHuman),
+        "the push refusal parks"
+    );
+    let tip = run.rev("origin/HEAD");
+    let (base, branch) = run.base_and_branch();
+    assert_eq!(
+        base, tip,
+        "the first attempt moved the run: its base followed"
+    );
+    merge(&run, &branch);
+    let wt = run.worktree(&branch);
+    std::fs::write(wt.join("src/b.txt"), "the follow-up\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-qm", "the follow-up"]);
+    let evs = format!("{:?}", run.approve_retry());
+    let tail: String = evs
+        .chars()
+        .skip(evs.chars().count().saturating_sub(6000))
+        .collect();
+    assert!(
+        evs.contains("the push was refused"),
+        "the retry ran the deliver script and it had the follow-up to push: {tail}"
+    );
+    assert_eq!(
+        run.diff(),
+        "src/b.txt\nsrc/fix.txt",
+        "the follow-up's diff keeps the run's merged commit"
+    );
+    let (after, _) = run.base_and_branch();
+    assert_eq!(after, tip, "the base stayed where the first attempt put it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_fast_forward_merge_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-ff", fast_forward_merge);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_merge_commit_merge_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-mc", merge_commit_merge);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_squash_merge_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-sq", squash_merge);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_rebase_merge_keeps_the_merged_work_2131() {
+    a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-rb", rebase_merge);
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
