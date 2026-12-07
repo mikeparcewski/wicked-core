@@ -11775,15 +11775,33 @@ mod tests {
             (false, format!("echo ok \\\n\\\n# \"$(touch {r}/v)\"")),
             // #2104 R-A: inside a bare `${…}` in a substitution a `#` opens no comment, so the
             // substitution closes at its own `)`, and a quote after it is read where bash reads it.
-            (true, format!("echo \"$(echo ${{X:- \\\n#foo}})\"; echo \"'$(touch {r}/v)\"")),
-            (false, format!("echo \"$(echo ${{X:- \\\n#foo}})\"'$(touch {r}/v)'")),
-            (true, format!("echo \"$(echo ${{X:- #foo}})\"; echo \"'$(touch {r}/v)\"")),
-            (false, format!("echo \"$(echo ${{X:- #foo}})\"'$(touch {r}/v)'")),
+            (
+                true,
+                format!("echo \"$(echo ${{X:- \\\n#foo}})\"; echo \"'$(touch {r}/v)\""),
+            ),
+            (
+                false,
+                format!("echo \"$(echo ${{X:- \\\n#foo}})\"'$(touch {r}/v)'"),
+            ),
+            (
+                true,
+                format!("echo \"$(echo ${{X:- #foo}})\"; echo \"'$(touch {r}/v)\""),
+            ),
+            (
+                false,
+                format!("echo \"$(echo ${{X:- #foo}})\"'$(touch {r}/v)'"),
+            ),
             // A grouping `)` ends a word, so a `#` after it opens a comment.
-            (true, format!("echo \"$( (echo ok)\\\n# )\ntouch {r}/v\n)\"")),
+            (
+                true,
+                format!("echo \"$( (echo ok)\\\n# )\ntouch {r}/v\n)\""),
+            ),
             (true, format!("echo \"$( (echo ok)# )\ntouch {r}/v\n)\"")),
             // A continuation between `$` and `(` still opens a nested substitution.
-            (true, format!("echo \"$(echo \"$\\\n(echo \")\")\"; touch {r}/v)\"")),
+            (
+                true,
+                format!("echo \"$(echo \"$\\\n(echo \")\")\"; touch {r}/v)\""),
+            ),
         ];
         let mut failures: Vec<String> = Vec::new();
         for (refuse, cmd) in &rows {
