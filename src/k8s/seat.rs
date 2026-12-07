@@ -3045,11 +3045,12 @@ pub(crate) fn sandbox_refusal(sbx: &Value) -> Option<(FloorUnarmed, String)> {
 /// fresh pod's policy is programmed asynchronously.
 /// The deny check's in-pod script (pure): the API server, the internet and the pod's node must be
 /// closed, the gateway open when `online`. The node is probed on every port [`node_ports`] names,
-/// at every address in `host_ips` (`node<i>:<port>`) and at the pod's default-route gateways, the
-/// CNI bridge's addresses on the node (`bridge:<port>` for IPv4, `bridge6:<port>` for IPv6, a
-/// link-local one with its interface). A family with no default gateway says `<name>=none` (no
-/// IPv6 in the kernel at all: `bridge6=none`); a route table that cannot be read or parsed says
-/// `<name>=error`, which refuses the arm. No addresses: no node probe.
+/// at every address in `host_ips` (`node<i>:<port>`) and at every default-route next hop of the pod,
+/// the CNI bridge's addresses on the node (`bridge.<k>:<port>` for IPv4, `bridge6.<k>:<port>` for
+/// IPv6, a link-local one with its interface; `<name>=<count>` says how many). A family with no
+/// default gateway says `<name>=none` (no IPv6 in the kernel at all: `bridge6=none`); a route
+/// table that cannot be read or parsed says `<name>=error`, which refuses the arm. No addresses:
+/// no node probe.
 pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> String {
     let ports = node_ports(loopback)
         .iter()
@@ -3063,18 +3064,20 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
         ));
     }
     if !host_ips.is_empty() {
-        // (core#2109 ruling A) The node answers on every address it has, its bridge's included,
-        // and the seat's Landlock grants name ports, never addresses. `via` is found wherever it
-        // sits in the route; a link-local next hop keeps its interface (`fe80::1%eth0`).
+        // (core#2109 ruling A) The node answers on every address it has, its bridges' included,
+        // and the seat's Landlock grants name ports, never addresses. Every default next hop of
+        // the family is probed (several routes, ECMP `nexthop` lines; `via` wherever it sits,
+        // `via inet6 <addr>` too), each as `<name>.<k>`, and `<name>=<count>` says how many. A
+        // link-local hop keeps its interface (`fe80::1%eth0`). A hop that is not an address, or a
+        // link-local one with no interface, makes the family `error`.
         node.push_str(
             &"gw_() { r=$(/floor/busybox ip \"$1\" route show default 2>/dev/null) || r=error; \
-              if [ \"$r\" = error ]; then g=error; else g=$(printf '%s\\n' \"$r\" | /floor/busybox awk \
-              'BEGIN { g = \"none\" } { v = \"\"; d = \"\"; for (i = 1; i < NF; i++) { if ($i == \"via\") v = $(i + 1); \
-              if ($i == \"dev\") d = $(i + 1) } if (v != \"\") { g = v; if (g ~ /^fe80:/ && d != \"\") g = g \"%\" d; exit } } \
-              END { print g }') || g=error; fi; \
-              case \"$g\" in none) echo \"$2=none\";; ''|error|*[!0-9A-Za-z.:%_-]*) echo \"$2=error\";; \
-              *) for p in PORTS; do nc_ \"$g\" $p $2:$p & done;; esac; }; \
+              if [ \"$r\" = error ]; then gs=error; else gs=$(printf '%s\\n' \"$r\" | /floor/busybox awk 'AWK') \
+              || gs=error; fi; case \"$gs\" in none) echo \"$2=none\";; error|'') echo \"$2=error\";; \
+              *) n=0; for g in $gs; do for p in PORTS; do nc_ \"$g\" $p $2.$n:$p & done; n=$((n + 1)); done; \
+              echo \"$2=$n\";; esac; }; \
               gw_ -4 bridge; if [ -e /proc/net/if_inet6 ]; then gw_ -6 bridge6; else echo bridge6=none; fi; "
+                .replace("AWK", GW_AWK)
                 .replace("PORTS", &ports),
         );
     }
@@ -3090,6 +3093,17 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
         if online { "nc_ agw 3000 gw & " } else { "" }
     )
 }
+
+/// (core#2109) The deny script's route parser (busybox awk): every default next hop, once, one per
+/// line; `none` when there is none; `error` when one is not an address, or is link-local with no
+/// interface to reach it by. No single quote may appear in it (the script quotes it with them).
+const GW_AWK: &str = "{ d = \"\"; for (i = 1; i < NF; i++) if ($i == \"dev\") d = $(i + 1); \
+     for (i = 1; i < NF; i++) if ($i == \"via\") { v = $(i + 1); \
+     if (v == \"inet\" || v == \"inet6\") { if (i + 2 > NF) { bad = 1; continue } v = $(i + 2) } \
+     if (v !~ /^[0-9A-Fa-f.:]+$/) { bad = 1; continue } \
+     if (tolower(v) ~ /^fe[89ab][0-9a-f]:/) { if (d !~ /^[0-9A-Za-z_.-]+$/) { bad = 1; continue } v = v \"%\" d } \
+     if (!(v in seen)) { seen[v] = 1; gw[n++] = v } } } \
+     END { if (bad) print \"error\"; else if (n == 0) print \"none\"; else for (k = 0; k < n; k++) print gw[k] }";
 
 /// The node ports the deny check proves closed (pure). The kubelet port listens on every node
 /// address: closed, it proves the policy covers the node at all. The gateway ports, and (core#2109)
@@ -3122,12 +3136,16 @@ pub(crate) fn deny_failures(out: &str, online: bool, nodes: usize, loopback: boo
     let mut targets: Vec<String> = (0..nodes).map(|i| format!("node{i}")).collect();
     if nodes > 0 {
         for bridge in ["bridge", "bridge6"] {
-            match answers.get(bridge) {
+            match answers.get(bridge).map(|a| (*a, a.parse::<usize>())) {
                 // No default gateway in that family: nothing to probe.
-                Some(&"none") => {}
-                // The route table could not be read or parsed: a failure, never skipped.
-                Some(_) => want.push((bridge.to_string(), "none")),
-                None => targets.push(bridge.into()),
+                Some(("none", _)) => {}
+                // Every next hop the script found, each on every port.
+                Some((_, Ok(hops))) if hops > 0 => {
+                    targets.extend((0..hops).map(|k| format!("{bridge}.{k}")))
+                }
+                // The route table could not be read or parsed, or the script never said: a
+                // failure, never skipped.
+                _ => want.push((bridge.to_string(), "none")),
             }
         }
     }
@@ -3160,9 +3178,10 @@ pub(crate) fn deny_refusal(failures: &[String]) -> String {
             f.strip_suffix("=open")
                 .and_then(|f| f.rsplit_once(':'))
                 .filter(|(t, _)| {
-                    matches!(*t, "bridge" | "bridge6")
-                        || t.strip_prefix("node")
-                            .is_some_and(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_digit()))
+                    ["node", "bridge.", "bridge6."].iter().any(|pre| {
+                        t.strip_prefix(pre)
+                            .is_some_and(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()))
+                    })
                 })
                 .and_then(|(_, p)| p.parse::<u16>().ok())
                 .is_some_and(|p| crate::container_floor::LOOPBACK_PORTS.contains(&p))
@@ -3258,7 +3277,10 @@ pub(crate) fn node_addresses(pod: Option<&Value>) -> Result<Vec<String>, (FloorU
             .collect(),
         Some(_) => return Err(refused()),
     };
-    let primary = status.and_then(|s| s.get("hostIP")).map(Value::as_str);
+    let primary = status
+        .and_then(|s| s.get("hostIP"))
+        .filter(|v| !v.is_null())
+        .map(Value::as_str);
     let mut out: Vec<std::net::IpAddr> = Vec::new();
     for ip in listed.into_iter().chain(primary) {
         let ip: std::net::IpAddr = ip.and_then(|i| i.parse().ok()).ok_or_else(refused)?;

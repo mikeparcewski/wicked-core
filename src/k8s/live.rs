@@ -945,7 +945,7 @@ function serve() {
   });
 }
 function many() {
-  const held = []; const raw = net.createServer(c => held.push(c));
+  const held = []; const raw = net.createServer(c => { c.on('error', () => {}); held.push(c); });
   let finished = false;
   raw.on('error', e => { if (finished) return; finished = true; console.log('many=' + e.code); probe(); });
   // A backlog above the burst, so no SYN is dropped while the loop below queues every connect.

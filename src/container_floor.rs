@@ -9045,7 +9045,7 @@ esac
         let memo: Memo = std::sync::Mutex::new(None);
         let deny = format!(
             "the seat's network policy did not hold before its first exec ({})",
-            crate::k8s::seat::deny_refusal(&["bridge:61001=open".into()])
+            crate::k8s::seat::deny_refusal(&["bridge.0:61001=open".into()])
         );
         let deny: &'static str = Box::leak(deny.into_boxed_str());
         let (seat, note) = arm_loopback(
@@ -9057,7 +9057,7 @@ esac
         assert_eq!((seat, calls.take()), ("seat", vec![true, false]));
         let note = note.expect("the unit is told");
         assert!(
-            note.contains("bridge:61001=open")
+            note.contains("bridge.0:61001=open")
                 && note.contains("61000-61015")
                 && note.contains("EACCES")
                 && note.contains("INCONCLUSIVE")
