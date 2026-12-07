@@ -15581,6 +15581,8 @@ fn dispatch_unit_with(
                                 ));
                             }
                         }
+                        // (core#2131 R-B r1) After the lift's fetch: a run whose merged pull
+                        // request main has since reverted delivers nothing.
                         let lifted = lift_ctx.as_ref().map(|ctx| {
                             crate::deliver_lift::lift_and_reverify(
                                 ctx,
@@ -15589,6 +15591,13 @@ fn dispatch_unit_with(
                                 attempt,
                                 &emit_ev,
                             )
+                            .and_then(|clearance| {
+                                crate::deliver_lift::refuse_reverted_merge(
+                                    ctx,
+                                    pre_deliver.as_ref(),
+                                )
+                                .map(|()| clearance)
+                            })
                         });
                         match lifted {
                             // (crew#739) The engine's own refusal is sealed with the script's

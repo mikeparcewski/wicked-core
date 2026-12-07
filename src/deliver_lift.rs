@@ -1952,19 +1952,20 @@ pub(crate) fn pre_deliver(ctx: &LiftContext, run_id: &str) -> Option<PreDeliver>
     })
 }
 
-/// (core#2131) `new` already holds work the run committed before this deliver. Two lines of run
-/// commits are checked: the run branch before the deliver, and the line the run last pushed.
-/// Each runs, first parent only, from its fork point with main as the clone last fetched it (the
-/// old base when no default resolves), so commits that came from main (a lift, a rebase or a
-/// merge of main) are not the run's.
-/// - The pushed line is in `new` whole: a fast-forward or merge-commit merge, even when the clone
-///   fetched main after it.
-/// - Some file a run commit changed (against that commit's own fork from main) is, in `new`,
-///   exactly as that commit left it, and differs from the fork point: a squash or rebase merge of
-///   the pull request as it stood at that commit, multi-commit squash included, a run commit
-///   amended after the merge, and a branch the creator rebased onto the merged main.
+/// (core#2131) The base stays: `new` holds the run's merged work, and nothing else main gained
+/// since `old` would join the run's diff. Two lines of run commits are read: the run branch
+/// before the deliver, and the line the run last pushed ([`run_line`]).
+/// - Held: one run commit is in `new` whole, every file it changed exactly as it left it. That is
+///   a fast-forward, merge-commit, squash or rebase merge of the pull request as it stood at that
+///   commit (multi-commit squash included), fetched before the read or not, and a run commit
+///   amended or a branch rebased after the merge while the pushed line still names it.
+/// - Clean: every file `old..new` changed is one a run commit changed. A kept base puts all of
+///   `old..new` into `base..HEAD`, which `WICKED_RUN_BASE` readers take as the run's own change
+///   (garden's install-plan picks the one changed server config from it), so a merge with another
+///   pull request's work beside it moves the base instead (the core#2131 shape, disclosed).
 ///
-/// `true` when git cannot say, or when the pushed branch's tracking ref is gone, so the base stays.
+/// When git cannot say, the base stays. A pruned tracking ref (the forge deleted the merged
+/// branch) counts as held, and still needs a clean `old..new`.
 fn holds_run_work(
     wt: &Path,
     env: &[(&str, &Path)],
@@ -1972,76 +1973,156 @@ fn holds_run_work(
     pre: &PreDeliver,
     new: &str,
 ) -> bool {
-    if pre.pushed_gone {
-        return true;
-    }
-    if let Some(pushed) = pre.pushed_tip.as_deref() {
-        if pushed != old && is_ancestor(wt, env, old, pushed) && is_ancestor(wt, env, pushed, new) {
-            return true;
-        }
-    }
-    let names = |a: &str, b: &str| -> Option<std::collections::HashSet<Vec<u8>>> {
-        let out = git(
-            wt,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "-z",
-                a,
-                b,
-            ],
-            env,
-        )
-        .ok()?;
-        Some(
-            out.split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
-    };
-    // `Some(true)` when the line of run commits ending at `tip` is already in `new`; `None` when
-    // git cannot say.
-    let line_holds = |tip: &str| -> Option<bool> {
-        let fork = match pre.default_tip.as_deref() {
-            Some(main) => merge_base(wt, env, tip, main)?,
-            None => old.to_string(),
-        };
-        // Only a file main changed since the fork point can already hold the run's version.
-        let main_changed = names(&fork, new)?;
-        if main_changed.is_empty() {
+    let read = || -> Option<bool> {
+        let gained = changed_names(wt, env, old, new)?;
+        if gained.is_empty() {
             return Some(false);
         }
-        let commits = git_string(
-            wt,
-            &[
-                "rev-list",
-                "--first-parent",
-                "--reverse",
-                &format!("{fork}..{tip}"),
-            ],
-            env,
-        )
-        .ok()?;
-        for c in commits.lines() {
-            // What the commit changed against its own fork from main: a commit below a merge of
-            // main is compared with the main it was made on, not the one merged in later.
-            let since = merge_base(wt, env, c, &fork)?;
-            let (run_changed, differs) = (names(&since, c)?, names(new, c)?);
-            if run_changed
-                .iter()
-                .any(|p| main_changed.contains(p) && !differs.contains(p))
-            {
-                return Some(true);
-            }
+        let (mut held, mut ran) = (pre.pushed_gone, std::collections::HashSet::new());
+        let pushed = pre.pushed_tip.as_deref().map(|p| (p, true));
+        for (tip, was_pushed) in std::iter::once((pre.head.as_str(), false)).chain(pushed) {
+            // A pushed line `new` holds whole (a fast-forward or merge-commit merge) runs from the
+            // old base; any other from its fork with main as the clone last fetched it. (A run
+            // branch `new` holds whole is main's tip after a lift: those commits are main's.)
+            let merged = was_pushed && merged_line(wt, env, old, tip, new);
+            let fork = match pre.default_tip.as_deref() {
+                _ if merged => old.to_string(),
+                Some(main) => merge_base(wt, env, tip, main)?,
+                None => old.to_string(),
+            };
+            let (line_held, files) = run_line(wt, env, tip, &fork, new)?;
+            held |= line_held;
+            ran.extend(files);
         }
-        Some(false)
+        Some(held && gained.iter().all(|p| ran.contains(p)))
     };
-    std::iter::once(pre.head.as_str())
-        .chain(pre.pushed_tip.as_deref())
-        .any(|tip| line_holds(tip).unwrap_or(true))
+    read().unwrap_or(true)
+}
+
+/// (core#2131) The pushed tip `tip` is past the run's base `old` and inside `new`: the pull request
+/// merged by fast-forward or merge commit.
+fn merged_line(wt: &Path, env: &[(&str, &Path)], old: &str, tip: &str, new: &str) -> bool {
+    tip != old && is_ancestor(wt, env, old, tip) && is_ancestor(wt, env, tip, new)
+}
+
+/// (core#2131) The run commits on the first-parent line `fork..tip`, against `new`: whether one
+/// of them is in `new` whole (every file it changed, against that commit's own fork from main, is
+/// in `new` exactly as it left it), and every file they changed. A commit below a merge of main
+/// is measured against the main it was made on, so main's files are not the run's. `None` when
+/// git cannot say.
+fn run_line(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    tip: &str,
+    fork: &str,
+    new: &str,
+) -> Option<(bool, std::collections::HashSet<Vec<u8>>)> {
+    let commits = git_string(
+        wt,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &format!("{fork}..{tip}"),
+        ],
+        env,
+    )
+    .ok()?;
+    let (mut held, mut files) = (false, std::collections::HashSet::new());
+    for c in commits.lines() {
+        let since = merge_base(wt, env, c, fork)?;
+        let (changed, differs) = (
+            changed_names(wt, env, &since, c)?,
+            changed_names(wt, env, new, c)?,
+        );
+        held |= !changed.is_empty() && changed.iter().all(|p| !differs.contains(p));
+        files.extend(changed);
+    }
+    Some((held, files))
+}
+
+/// The paths `git diff a b` names, as git prints them; `None` when git fails.
+fn changed_names(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    a: &str,
+    b: &str,
+) -> Option<std::collections::HashSet<Vec<u8>>> {
+    let out = git(
+        wt,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            a,
+            b,
+        ],
+        env,
+    )
+    .ok()?;
+    Some(
+        out.split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
+/// (core#2131, R-B r1) The run's pull request merged into main (its pushed tip is past the run's
+/// base and inside main's tip as the lift's fetch left it), but no run commit is in that tip whole
+/// any more: main reverted the merged work, or changed it again. Delivering a follow-up onto that
+/// main would drop the run's work without a word, so the deliver is refused before its command
+/// runs. `Ok` when the run has no recorded base or pushed tip, no default ref resolves, or the
+/// pushed tip is not merged.
+pub(crate) fn refuse_reverted_merge(
+    ctx: &LiftContext,
+    pre: Option<&PreDeliver>,
+) -> Result<(), LiftRefusal> {
+    let (Some(old), Some(pushed)) = (
+        ctx.base_commit.as_deref(),
+        pre.and_then(|p| p.pushed_tip.as_deref()),
+    ) else {
+        return Ok(());
+    };
+    let Ok(git_dir) = pinned_git_dir(&ctx.worktree, &ctx.repo_root) else {
+        return Ok(());
+    };
+    let env: [(&str, &Path); 2] = [("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &ctx.worktree)];
+    let wt = ctx.worktree.as_path();
+    let Some(main) = resolve_remote_default_env(wt, &env).and_then(|d| {
+        git_string(
+            wt,
+            &["rev-parse", "--verify", "-q", &format!("{d}^{{commit}}")],
+            &env,
+        )
+        .ok()
+    }) else {
+        return Ok(());
+    };
+    let main = main.as_str();
+    if !merged_line(wt, &env, old, pushed, main) {
+        return Ok(());
+    }
+    let why = match run_line(wt, &env, pushed, old, main) {
+        Some((true, _)) => return Ok(()),
+        Some((false, _)) => format!(
+            "the run's pull request merged into the default branch ({}), but the default branch \
+             no longer holds its changes as they merged: they were reverted, or changed again",
+            short(main)
+        ),
+        None => format!(
+            "the run's pull request merged into the default branch ({}), and git could not say \
+             whether the default branch still holds its changes",
+            short(main)
+        ),
+    };
+    Err(format!(
+        "deliver: {why}. A follow-up delivered onto it would drop the run's work without a word, \
+         so nothing was pushed. Start a new run for the change."
+    )
+    .into())
 }
 
 /// The env var the deliver command receives with the remote-tip commit the engine verified
@@ -5282,7 +5363,9 @@ mod tests {
     /// rebases onto main's tip, which holds the merged work. That tip must not become the base
     /// (`base..HEAD` would drop the merged files); the base stays and the diff keeps them. Main
     /// that only gained other pull requests' commits still moves the base (core#2124's own case),
-    /// including after the run merged main into its branch.
+    /// including after the run merged main into its branch, and so does main that gained one of
+    /// the run's files with the same content (R-B r1 (a)). A merge with another pull request's
+    /// work beside it moves the base too (R-B r1 (c)): kept, that work would join the run's diff.
     #[test]
     fn a_follow_up_after_the_merge_does_not_move_the_base_past_the_merged_work_2131() {
         let names = |wt: &Path, range: &str| run_git(wt, &["diff", "--name-only", range]);
@@ -5300,6 +5383,7 @@ mod tests {
             "squash-then-other",
             "squash-then-rebase",
             "unmerged",
+            "identical-file",
             "merged-main-in",
             "rebased-onto-main",
         ] {
@@ -5380,6 +5464,13 @@ mod tests {
                     std::fs::write(o.join("README.md"), "hello again, main\n").unwrap();
                 });
             }
+            if shape == "identical-file" {
+                // (R-B r1 (a)) Another pull request sets one of the run's two files to the run's
+                // own content; the run's pull request never merged.
+                land_on_origin(&format!("{run}-2"), &clone, |o| {
+                    std::fs::write(o.join("src/a.ts"), "export const a = 2; // fixed\n").unwrap();
+                });
+            }
             if shape == "merged-main-in" {
                 // The creator merges main into the run branch, then main moves again.
                 run_git(&wt, &["fetch", "-q", "origin"]);
@@ -5444,7 +5535,12 @@ mod tests {
                     Some(tip.clone()),
                     "{shape}: no push, main gained only other pull requests' commits"
                 );
-                assert_eq!(names(&wt, &format!("{tip}..HEAD")), ALL, "{shape}");
+                let own = if shape == "identical-file" {
+                    "src/b.ts\nsrc/fix.ts"
+                } else {
+                    ALL
+                };
+                assert_eq!(names(&wt, &format!("{tip}..HEAD")), own, "{shape}");
             } else {
                 assert_eq!(
                     names(&wt, &format!("{tip}..HEAD")),
@@ -5464,36 +5560,39 @@ mod tests {
                     Some(tip.clone()),
                     "{shape}: the pre-core#2131 reading"
                 );
+                // (R-B r1 (c)) Another pull request main gained after the merge would join the
+                // run's diff from a base that stays: the base moves instead (core#2131's shape).
+                let beside = shape == "squash-then-other";
+                // The answer when the base stays (`keep`), else main's tip.
+                let expect = |keep: bool| (!keep).then(|| tip.clone());
                 assert_eq!(
                     delivered_base(&ctx, &run, SCRIPT, Some(&pre)),
-                    None,
+                    expect(!beside),
                     "{shape}: main's tip holds the run's merged work"
                 );
                 assert_eq!(
                     delivered_base(&ctx, &run, Some(Some(tip.as_str())), Some(&pre)),
-                    None,
+                    expect(!beside),
                     "{shape}: pinned"
                 );
-                // The base stays at the first deliver's tip, so a pull request main gained after
-                // the merge is counted too, as before core#2126.
-                let kept = if shape == "squash-then-other" {
-                    format!("README.md\n{ALL}")
-                } else {
-                    ALL.to_string()
-                };
-                assert_eq!(
-                    names(&wt, &format!("{t1}..HEAD")),
-                    kept,
-                    "{shape}: from the base that stays, the diff keeps the merged work"
-                );
+                if !beside {
+                    assert_eq!(
+                        names(&wt, &format!("{t1}..HEAD")),
+                        ALL,
+                        "{shape}: from the base that stays, the diff keeps the merged work"
+                    );
+                }
                 // With no tracking ref of the push, the run branch alone still tells, unless the
-                // creator rebased it onto the merged main (known limit).
+                // creator rebased it onto the merged main or amended the merged commit (known
+                // limit: no run commit of the branch is in main whole).
+                let branch_alone = !["squash-then-rebase", "squash-then-amend"].contains(&shape);
                 assert_eq!(
                     delivered_base(&ctx, &run, SCRIPT, Some(&unpushed)),
-                    (shape == "squash-then-rebase").then(|| tip.clone()),
+                    expect(branch_alone && !beside),
                     "{shape}: no tracking ref"
                 );
-                // A tracking ref the forge's branch deletion pruned keeps the base.
+                // A tracking ref the forge's branch deletion pruned keeps the base, when every
+                // file main gained is one the run branch changed.
                 assert_eq!(
                     delivered_base(
                         &ctx,
@@ -5504,7 +5603,7 @@ mod tests {
                             ..unpushed.clone()
                         })
                     ),
-                    None,
+                    expect(shape != "squash-then-rebase" && !beside),
                     "{shape}: tracking ref pruned"
                 );
                 // The clone fetched main after the merge, before the deliver read it (another
@@ -5517,25 +5616,109 @@ mod tests {
                 };
                 assert_eq!(
                     delivered_base(&ctx, &run, SCRIPT, Some(&late)),
-                    None,
+                    expect(!beside),
                     "{shape}: fetched after the merge"
                 );
                 // Known limit (core#2131): with no tracking ref of the push (pruned, or a push
                 // by URL), a fast-forward or merge-commit merge fetched before the read is not
-                // told apart from main's work; a squash or rebase merge still is.
+                // told apart from main's work; a squash or rebase merge still is, unless the
+                // branch was rebased or amended as above.
                 let late_unpushed = PreDeliver {
                     pushed_tip: None,
                     ..late
                 };
-                let moved = delivered_base(&ctx, &run, SCRIPT, Some(&late_unpushed));
-                if ["ff", "merge-commit", "squash-then-rebase"].contains(&shape) {
-                    assert_eq!(moved, Some(tip.clone()), "{shape}: late, no tracking ref");
-                } else {
-                    assert_eq!(moved, None, "{shape}: late, no tracking ref");
-                }
+                let ancestry_only = ["ff", "merge-commit"].contains(&shape);
+                assert_eq!(
+                    delivered_base(&ctx, &run, SCRIPT, Some(&late_unpushed)),
+                    expect(branch_alone && !ancestry_only && !beside),
+                    "{shape}: late, no tracking ref"
+                );
             }
             let _ = std::fs::remove_dir_all(clone.parent().unwrap());
         }
+    }
+
+    /// core#2131 R-B r1 (b): the run's pull request merged by fast-forward, then main reverted
+    /// it. Main's tip holds the run's commit by ancestry but not its changes: the deliver is
+    /// refused by name before its command runs, and the base is not kept on ancestry alone. Main
+    /// that still holds the merged changes is not refused.
+    #[test]
+    fn a_follow_up_after_the_merge_was_reverted_is_refused_2131() {
+        const SCRIPT: Option<Option<&str>> = Some(None);
+        let run = "base2131-reverted";
+        let (clone, wt) = stale_base_layout(run);
+        identity(&wt);
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the run's work"]);
+        land_on_origin(run, &clone, |o| {
+            std::fs::write(o.join("README.md"), "hello, main\n").unwrap();
+        });
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        run_git(&wt, &["rebase", "-q", "origin/main"]);
+        let t1 = run_git(&wt, &["rev-parse", "origin/main"]);
+        let delivered = run_git(&wt, &["rev-parse", "HEAD"]);
+        // The first deliver's push, then the fast-forward merge on the forge.
+        run_git(
+            &wt,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{delivered}:refs/heads/main"),
+            ],
+        );
+        std::fs::write(wt.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the follow-up"]);
+        let pre = PreDeliver {
+            pushed_tip: Some(delivered.clone()),
+            ..pre_of(&clone, &wt, run)
+        };
+        let ctx = LiftContext {
+            base_commit: Some(t1.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        // Main as the lift's fetch leaves it: the merged run, not reverted.
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        assert!(
+            refuse_reverted_merge(&ctx, Some(&pre)).is_ok(),
+            "main holds the merged changes"
+        );
+        // Main reverts the pull request.
+        land_on_origin(&format!("{run}-revert"), &clone, |o| {
+            std::fs::write(o.join("src/a.ts"), "export const a = 1;\n").unwrap();
+            std::fs::remove_file(o.join("src/fix.ts")).unwrap();
+        });
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        let refused = refuse_reverted_merge(&ctx, Some(&pre)).expect_err("main reverted the run");
+        assert!(
+            refused
+                .text
+                .contains("no longer holds its changes as they merged"),
+            "{}",
+            refused.text
+        );
+        assert!(
+            refuse_reverted_merge(
+                &ctx,
+                Some(&PreDeliver {
+                    pushed_tip: None,
+                    ..pre.clone()
+                })
+            )
+            .is_ok(),
+            "no pushed tip: nothing tells the merge"
+        );
+        // Were the command to run (a lift that read no fetched main): the base is not kept on
+        // ancestry alone.
+        run_git(&wt, &["rebase", "-q", "origin/main"]);
+        let tip = run_git(&wt, &["rev-parse", "origin/main"]);
+        assert_eq!(
+            delivered_base(&ctx, run, SCRIPT, Some(&pre)),
+            Some(tip),
+            "the reverted work is not held"
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 
     fn ctx_for(clone: &Path, wt: &Path, verified_tree: Option<String>) -> LiftContext {

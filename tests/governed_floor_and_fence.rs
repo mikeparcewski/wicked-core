@@ -1374,22 +1374,17 @@ const FOLLOW_UP_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEA
     if [ -e src/b.txt ]; then echo 'deliver: delivered the follow-up'; \
     else echo 'deliver: the pull request could not be opened'; exit 1; fi";
 
-/// core#2131: a follow-up delivered after the run's pull request merged. The first attempt moves
-/// the run onto main's tip, which becomes its base, and fails. The pull request merges (`merge`),
-/// a send-back to the creator commits `src/b.txt` on the run branch, and the operator retries: the
-/// deliver script rebases onto main's tip, which holds the run's merged commit, and delivers.
-/// That tip must not become the base: before core#2131 it did, and the run diff and the next
-/// Tool unit's `WICKED_RUN_BASE..HEAD` were `src/b.txt` alone. The base stays, so both keep the
-/// merged commit, whichever way the pull request merged.
+/// The core#2131 setup: the first attempt moved the run onto main's tip (its base) and failed
+/// after its push; the pull request merges (`merge`); a send-back commits `src/b.txt`; the
+/// operator retries. Answers the run, the first attempt's base, the run branch and the retry's
+/// events; `None` when this host has no OS sandbox for the deliver floor.
 #[cfg(unix)]
-fn a_follow_up_after_the_merge_keeps_the_merged_work(
+fn retry_a_follow_up_after(
     name: &str,
     merge: impl Fn(&Run2124, &str),
     fetched_after_the_merge: bool,
-) {
-    let Some(run) = Run2124::launch(name, FOLLOW_UP_DELIVER) else {
-        return;
-    };
+) -> Option<(Run2124, String, String, String)> {
+    let run = Run2124::launch(name, FOLLOW_UP_DELIVER)?;
     assert_eq!(
         run.status,
         Some(SessionStatus::AwaitingHuman),
@@ -1414,6 +1409,27 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "the follow-up"]);
     let evs = format!("{:?}", run.approve_retry());
+    Some((run, tip, branch, evs))
+}
+
+/// core#2131: a follow-up delivered after the run's pull request merged. The first attempt moves
+/// the run onto main's tip, which becomes its base, and fails. The pull request merges (`merge`),
+/// a send-back to the creator commits `src/b.txt` on the run branch, and the operator retries: the
+/// deliver script rebases onto main's tip, which holds the run's merged commit, and delivers.
+/// That tip must not become the base: before core#2131 it did, and the run diff and the next
+/// Tool unit's `WICKED_RUN_BASE..HEAD` were `src/b.txt` alone. The base stays, so both keep the
+/// merged commit, whichever way the pull request merged.
+#[cfg(unix)]
+fn a_follow_up_after_the_merge_keeps_the_merged_work(
+    name: &str,
+    merge: impl Fn(&Run2124, &str),
+    fetched_after_the_merge: bool,
+) {
+    let Some((run, tip, branch, evs)) =
+        retry_a_follow_up_after(name, merge, fetched_after_the_merge)
+    else {
+        return;
+    };
     let tail: String = evs
         .chars()
         .skip(evs.chars().count().saturating_sub(6000))
@@ -1486,6 +1502,90 @@ fn a_follow_up_after_a_merge_commit_merge_fetched_before_the_retry_keeps_the_mer
 #[test]
 fn a_follow_up_after_a_rebase_merge_keeps_the_merged_work_2131() {
     a_follow_up_after_the_merge_keeps_the_merged_work("deliver-2131-rb", rebase_merge, false);
+}
+
+/// The pull request merges by fast-forward, then main reverts it (core#2131 R-B r1).
+#[cfg(unix)]
+fn fast_forward_merge_then_revert(run: &Run2124, branch: &str) {
+    let other = clone_with_the_pull_request(run, branch);
+    git(&other, &["merge", "-q", "--ff-only", "pr"]);
+    git(&other, &["revert", "--no-edit", "HEAD"]);
+    push_to_origin(&other, "HEAD");
+}
+
+/// The pull request merges by fast-forward, then another pull request bumps giphy's config.
+#[cfg(unix)]
+fn fast_forward_merge_then_a_giphy_bump(run: &Run2124, branch: &str) {
+    let other = clone_with_the_pull_request(run, branch);
+    git(&other, &["merge", "-q", "--ff-only", "pr"]);
+    std::fs::write(
+        other.join("servers/giphy/config.json"),
+        "{\"version\": 3}\n",
+    )
+    .unwrap();
+    git(&other, &["commit", "-qam", "bump giphy again"]);
+    push_to_origin(&other, "HEAD");
+}
+
+/// core#2131 R-B r1 (b): the run's pull request merged, then main reverted it. A follow-up
+/// delivered onto that main would drop the run's work without a word, and keeping the base on
+/// ancestry alone would read main's other changes as the run's. The deliver is refused, by name,
+/// before its command runs, and the base stays.
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_the_merge_was_reverted_is_refused_2131() {
+    let Some((run, tip, _, evs)) =
+        retry_a_follow_up_after("deliver-2131-rv", fast_forward_merge_then_revert, false)
+    else {
+        return;
+    };
+    let tail: String = evs
+        .chars()
+        .skip(evs.chars().count().saturating_sub(6000))
+        .collect();
+    assert!(
+        evs.contains("no longer holds its changes as they merged"),
+        "the retry is refused, naming the revert: {tail}"
+    );
+    assert!(
+        !evs.contains("delivered the follow-up"),
+        "the deliver command did not run: {tail}"
+    );
+    let (after, _) = run.base_and_branch();
+    assert_eq!(after, tip, "the base stayed");
+}
+
+/// core#2131 R-B r1 (c): the run's pull request merged, then another pull request bumped giphy's
+/// config. A kept base would put that bump into `WICKED_RUN_BASE..HEAD`, where install-plan reads
+/// giphy's as the one config the run changed. The base moves onto main's tip instead (the
+/// core#2131 shape, disclosed): the follow-up's diff and the next Tool unit name only the
+/// follow-up.
+#[cfg(unix)]
+#[test]
+fn a_follow_up_after_a_merge_beside_another_pull_request_moves_the_base_2131() {
+    let Some((run, tip, _, evs)) = retry_a_follow_up_after(
+        "deliver-2131-gb",
+        fast_forward_merge_then_a_giphy_bump,
+        false,
+    ) else {
+        return;
+    };
+    let tail: String = evs
+        .chars()
+        .skip(evs.chars().count().saturating_sub(6000))
+        .collect();
+    assert!(
+        evs.contains("delivered the follow-up"),
+        "the retry delivered the follow-up: {tail}"
+    );
+    assert!(
+        evs.contains("run-base-diff: src/b.txt ") && !evs.contains("run-base-diff: servers"),
+        "the Tool unit after deliver reads only the follow-up, never giphy's config: {tail}"
+    );
+    assert_eq!(run.diff(), "src/b.txt", "the follow-up's diff");
+    let (after, _) = run.base_and_branch();
+    assert_ne!(after, tip, "the base moved");
+    assert_eq!(after, run.rev("origin/HEAD"), "onto main's tip");
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
