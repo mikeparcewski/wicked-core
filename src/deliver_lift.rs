@@ -1848,6 +1848,20 @@ fn files_with_revision_markers(
     pr_head: &str,
     merged_tip: &str,
 ) -> Result<Vec<String>, String> {
+    Ok(revision_marker_paths(wt, env, tree, pr_head, merged_tip)?
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect())
+}
+
+/// [`files_with_revision_markers`] as the raw path bytes git printed (`-z` prints them verbatim).
+fn revision_marker_paths(
+    wt: &Path,
+    env: &[(&str, &Path)],
+    tree: &str,
+    pr_head: &str,
+    merged_tip: &str,
+) -> Result<Vec<Vec<u8>>, String> {
     // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
     let mut cmd = Command::new("git");
     cmd.hardened()
@@ -1864,11 +1878,13 @@ fn files_with_revision_markers(
     let out = cmd
         .output()
         .map_err(|e| format!("could not spawn `git grep`: {e}"))?;
+    let prefix = format!("{tree}:");
     match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
-            .split('\0')
+        Some(0) => Ok(out
+            .stdout
+            .split(|b| *b == 0)
             .filter(|f| !f.is_empty())
-            .map(|f| f.strip_prefix(&format!("{tree}:")).unwrap_or(f).to_string())
+            .map(|f| f.strip_prefix(prefix.as_bytes()).unwrap_or(f).to_vec())
             .collect()),
         Some(1) => Ok(Vec::new()),
         _ => Err(format!(
@@ -1878,22 +1894,143 @@ fn files_with_revision_markers(
     }
 }
 
-/// The lines of a file's bytes, without their `\n` or a `\r` before it.
-fn lines_of(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+/// The lines of a file's bytes, without their `\n` or a `\r` before it (and no empty line after
+/// a final `\n`).
+fn lines_of(bytes: &[u8]) -> Vec<&[u8]> {
     bytes
+        .strip_suffix(b"\n")
+        .unwrap_or(bytes)
         .split(|b| *b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect()
 }
 
-/// (core#2107) The files in `tree` that still carry a conflict separator the revision merge
-/// `merge` wrote, between the two sides' text: the lines between a `<` line labelled `pr_head` and
-/// its `>` line labelled `merged_tip` (so the separator is as wide as the merge wrote it, whatever
-/// `conflict-marker-size` says now). Only the merge's conflicted files are read, each followed
-/// to its name in `tree` (`git diff -M`). A file is named when it still holds one of the merge's
-/// conflicts exactly as a run leaves it that deleted only the two labelled lines: this PR's side,
-/// the separator, the default branch's side, in a row. A `=` line the run wrote itself (a setext
-/// heading, an RST underline) is not between those two sides, so it is not one. A run that also
-/// edited either side's text is not caught (a known limit). `Err` when git fails outright.
+/// How many times `window` occurs, line for line, in `lines`, not counting an occurrence that
+/// overlaps any of the `spans` (first and last line, inclusive).
+fn occurrences(lines: &[&[u8]], window: &[&[u8]], spans: &[(usize, usize)]) -> usize {
+    let n = window.len();
+    lines
+        .windows(n)
+        .enumerate()
+        .filter(|(i, w)| *w == window && !spans.iter().any(|(a, b)| *i <= *b && i + n > *a))
+        .count()
+}
+
+/// One kept conflict: its lines in a row, as [`revision_conflicts`] reads them.
+type Window<'a> = Vec<&'a [u8]>;
+
+/// (core#2107) Each conflict the revision merge wrote into one file (`blob`, its lines), as a run
+/// that deleted only the two labelled lines leaves it: this PR's side, the separator, the default
+/// branch's side, in a row. A `diff3`/`zdiff3` merge also has a `|` line and the ancestor's text
+/// before the separator; that conflict gives both forms, with and without the ancestor block.
+/// The opening line is `<` labelled `pr_head` (bare, or `pr_head:<path>` when a side renamed the
+/// file); its width is the conflict's: the separator is exactly that many `=` and the closing line
+/// exactly that many `>` labelled `merged_tip`. A conflict where either side has no text but
+/// blanks is left out: what it leaves (one side and a line of `=`) is any heading's bytes too.
+/// Also returns where every such conflict is in `lines` (its labelled lines, inclusive), so what
+/// the file holds outside them can be counted on its own.
+fn revision_conflicts<'a>(
+    lines: &[&'a [u8]],
+    pr_head: &str,
+    merged_tip: &str,
+) -> (Vec<Window<'a>>, Vec<(usize, usize)>) {
+    let (open, close) = (format!(" {pr_head}"), format!(" {merged_tip}"));
+    let labelled = |line: &[u8], c: u8, label: &str| -> Option<usize> {
+        let w = line.iter().take_while(|b| **b == c).count();
+        let rest = &line[w..];
+        let label = label.as_bytes();
+        (w > 0
+            && rest.starts_with(label)
+            && (rest.len() == label.len() || rest[label.len()] == b':'))
+            .then_some(w)
+    };
+    #[derive(PartialEq)]
+    enum At {
+        Ours,
+        Ancestor,
+        Theirs,
+    }
+    struct Hunk<'a> {
+        start: usize,
+        w: usize,
+        at: At,
+        ours: Vec<&'a [u8]>,
+        ancestor: Vec<&'a [u8]>,
+        sep: &'a [u8],
+        theirs: Vec<&'a [u8]>,
+    }
+    let text = |side: &[&[u8]]| {
+        side.iter()
+            .any(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+    };
+    let (mut windows, mut spans) = (Vec::new(), Vec::new());
+    let mut cur: Option<Hunk> = None;
+    for (i, &line) in lines.iter().enumerate() {
+        if let Some(w) = labelled(line, b'<', &open) {
+            // A second opening line before the separator: the first was not one of the merge's.
+            if cur.as_ref().is_none_or(|h| h.at == At::Ours) {
+                cur = Some(Hunk {
+                    start: i,
+                    w,
+                    at: At::Ours,
+                    ours: Vec::new(),
+                    ancestor: Vec::new(),
+                    sep: &[],
+                    theirs: Vec::new(),
+                });
+                continue;
+            }
+        }
+        let Some(h) = cur.as_mut() else {
+            continue;
+        };
+        let all = |c: u8| line.len() >= h.w && line[..h.w].iter().all(|b| *b == c);
+        match h.at {
+            At::Ours | At::Ancestor if line.len() == h.w && all(b'=') => {
+                h.sep = line;
+                h.at = At::Theirs;
+            }
+            At::Ours if all(b'|') && line.get(h.w).is_none_or(|b| *b == b' ') => {
+                h.ancestor.push(line);
+                h.at = At::Ancestor;
+            }
+            At::Ours => h.ours.push(line),
+            At::Ancestor => h.ancestor.push(line),
+            At::Theirs if labelled(line, b'>', &close) == Some(h.w) => {
+                spans.push((h.start, i));
+                if text(&h.ours) && text(&h.theirs) {
+                    let joined = |ancestor: &[&'a [u8]]| -> Vec<&'a [u8]> {
+                        let mut w = h.ours.clone();
+                        w.extend_from_slice(ancestor);
+                        w.push(h.sep);
+                        w.extend_from_slice(&h.theirs);
+                        w
+                    };
+                    windows.push(joined(&[]));
+                    if !h.ancestor.is_empty() {
+                        windows.push(joined(&h.ancestor));
+                    }
+                }
+                cur = None;
+            }
+            At::Theirs => h.theirs.push(line),
+        }
+    }
+    (windows, spans)
+}
+
+/// (core#2107) The files in `tree` that still carry one of the revision merge's (`merge`)
+/// conflicts with its separator, as [`kept_conflict_windows`] reads them off the merge's own
+/// conflicted files (so the width is the one the merge wrote, whatever `conflict-marker-size` says
+/// now). Every file the run added or changed since the merge is searched, under any name, so a
+/// conflict moved, copied or renamed past git's rename detection is found too; a file the run left
+/// as the merge wrote it still has its labelled lines, which [`files_with_revision_markers`] finds.
+/// A file is named when such a conflict occurs in it more often than it did in the merge (in the
+/// conflicted file or at the same path), so a heading that already read the same is not one.
+/// Known limits: a run that also edits either side's text, or moves the separator away from the
+/// two sides, is not caught. Objects are read by id: a name that is not UTF-8 is never passed to
+/// git, and a path the run turned into a submodule ships no blob. `Err` when git fails outright,
+/// or when a conflicted file cannot be read from the merge.
 fn files_with_kept_separators(
     wt: &Path,
     env: &[(&str, &Path)],
@@ -1902,88 +2039,97 @@ fn files_with_kept_separators(
     pr_head: &str,
     merged_tip: &str,
 ) -> Result<Vec<String>, String> {
-    let conflicted = files_with_revision_markers(wt, env, merge, pr_head, merged_tip)?;
+    let conflicted = revision_marker_paths(wt, env, merge, pr_head, merged_tip)?;
     if conflicted.is_empty() {
         return Ok(Vec::new());
     }
     let run_git = |args: &[&str]| git(wt, args, env).map_err(|e| e.to_string());
-    // Where each conflicted file is now: renamed, deleted or in place.
-    let moves = run_git(&[
-        "-c",
-        "core.quotePath=false",
+    let blob = |oid: &str| run_git(&["cat-file", "blob", oid]);
+    let is_blob = |mode: &str| matches!(mode, "100644" | "100755" | "120000");
+    // `<mode> <type> <oid>\t<path>` per entry of the merge, NUL-separated.
+    let listing = run_git(&["ls-tree", "-r", "-z", "--full-tree", merge])?;
+    let mut at_merge: Vec<Vec<u8>> = Vec::new();
+    for path in &conflicted {
+        let oid = listing
+            .split(|b| *b == 0)
+            .filter_map(|e| {
+                let tab = e.iter().position(|b| *b == b'\t')?;
+                (&e[tab + 1..] == path.as_slice()).then(|| e[..tab].to_vec())
+            })
+            .find_map(|info| {
+                let info = String::from_utf8_lossy(&info).into_owned();
+                let mut f = info.split(' ');
+                let (mode, oid) = (f.next()?.to_string(), f.nth(1)?.to_string());
+                is_blob(&mode).then_some(oid)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "the merge's conflicted file {} is not a file in the merge",
+                    String::from_utf8_lossy(path)
+                )
+            })?;
+        at_merge.push(blob(&oid)?);
+    }
+    // How often `window` occurs in a file at the merge, outside the merge's own conflicts.
+    let before = |lines: &[&[u8]], window: &[&[u8]]| {
+        let (_, spans) = revision_conflicts(lines, pr_head, merged_tip);
+        occurrences(lines, window, &spans)
+    };
+    // Each kept conflict, and how often it already occurs in its own file at the merge.
+    let mut windows: Vec<(Window, usize)> = Vec::new();
+    for bytes in &at_merge {
+        let lines = lines_of(bytes);
+        for w in revision_conflicts(&lines, pr_head, merged_tip).0 {
+            let n = before(&lines, &w);
+            windows.push((w, n));
+        }
+    }
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `:<old mode> <new mode> <old oid> <new oid> <status>` then the path, NUL-separated.
+    let changed = run_git(&[
         "diff",
-        "-M",
-        "--name-status",
+        "--raw",
         "-z",
+        "--no-abbrev",
+        "--no-renames",
         "--no-ext-diff",
         merge,
         tree,
     ])?;
-    let fields: Vec<String> = String::from_utf8_lossy(&moves)
-        .split('\0')
-        .map(str::to_string)
-        .collect();
-    let mut now_name: std::collections::BTreeMap<String, Option<String>> = Default::default();
-    let mut i = 0;
-    while i < fields.len() {
-        let status = fields[i].as_str();
-        if status.starts_with('R') || status.starts_with('C') {
-            if let (Some(from), Some(to)) = (fields.get(i + 1), fields.get(i + 2)) {
-                if status.starts_with('R') {
-                    now_name.insert(from.clone(), Some(to.clone()));
-                }
-            }
-            i += 3;
-        } else {
-            if status == "D" {
-                if let Some(path) = fields.get(i + 1) {
-                    now_name.insert(path.clone(), None);
-                }
-            }
-            i += 2;
-        }
-    }
+    let mut fields = changed.split(|b| *b == 0).filter(|f| !f.is_empty());
     let mut kept = Vec::new();
-    for path in conflicted {
-        let Some(now) = now_name.get(&path).cloned().unwrap_or(Some(path.clone())) else {
-            continue; // the run deleted it: nothing of the merge's ships
+    while let (Some(info), Some(path)) = (fields.next(), fields.next()) {
+        let info = String::from_utf8_lossy(info);
+        let f: Vec<&str> = info.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old_oid, new_oid, ..] = f[..] else {
+            return Err(format!(
+                "`git diff --raw` printed an entry it does not document: {info}"
+            ));
         };
-        let at_merge = run_git(&["cat-file", "blob", &format!("{merge}:{path}")])?;
-        let (open, close) = (format!(" {pr_head}"), format!(" {merged_tip}"));
-        // Each conflict of the merge as the lines a run that only deleted the two labelled lines
-        // leaves: this PR's side, the separator, the default branch's side.
-        let mut hunks: Vec<Vec<&[u8]>> = Vec::new();
-        let mut current: Option<(usize, Vec<&[u8]>)> = None; // (width, lines so far)
-        for line in lines_of(&at_merge) {
-            let run = |c: u8| line.iter().take_while(|b| **b == c).count();
-            let (lt, gt) = (run(b'<'), run(b'>'));
-            if lt > 0 && &line[lt..] == open.as_bytes() {
-                current = Some((lt, Vec::new()));
-            } else if gt > 0 && &line[gt..] == close.as_bytes() {
-                if let Some((w, hunk)) = current.take() {
-                    // A conflict with no text on either side leaves a bare separator, which is
-                    // any heading underline's bytes too: not a sign of anything.
-                    if hunk
-                        .iter()
-                        .any(|l| l.len() != w || l.iter().any(|b| *b != b'='))
-                    {
-                        hunks.push(hunk);
-                    }
-                }
-            } else if let Some((_, hunk)) = current.as_mut() {
-                hunk.push(line);
+        if !is_blob(new_mode) {
+            continue; // deleted, or no longer a file (a submodule): it ships no text
+        }
+        let now = blob(new_oid)?;
+        let now = lines_of(&now);
+        let mut old: Option<Vec<u8>> = None;
+        for (w, in_merge) in &windows {
+            let n = occurrences(&now, w, &[]);
+            if n <= *in_merge {
+                continue;
             }
-        }
-        if hunks.is_empty() {
-            continue;
-        }
-        let at_now = run_git(&["cat-file", "blob", &format!("{tree}:{now}")])?;
-        let now_lines: Vec<&[u8]> = lines_of(&at_now).collect();
-        if hunks
-            .iter()
-            .any(|h| now_lines.windows(h.len()).any(|w| w == h.as_slice()))
-        {
-            kept.push(now);
+            if old.is_none() {
+                old = Some(if is_blob(old_mode) {
+                    blob(old_oid)?
+                } else {
+                    Vec::new()
+                });
+            }
+            if n > before(&lines_of(old.as_deref().unwrap_or_default()), w) {
+                kept.push(String::from_utf8_lossy(path).into_owned());
+                break;
+            }
         }
     }
     kept.sort();
@@ -6811,50 +6957,289 @@ mod tests {
     /// setext heading in a file that never conflicted is row T5 above.)
     #[test]
     fn a_setext_heading_inside_a_resolved_conflicted_markdown_file_is_cleared_2107() {
-        let (clone, _, _) = conflicting_pr_layout_attrs(
+        let out = readme_revision_gate(
             "rev2107b",
+            "tiny math, by the PR\n",
+            "tiny math, by main\n",
+            |wt, readme| {
+                assert!(
+                    readme.contains("\n=======\n"),
+                    "README.md conflicted: {readme}"
+                );
+                std::fs::write(
+                    wt.join("README.md"),
+                    "Summary\n=======\n\ntiny math, by the PR and by main\n",
+                )
+                .unwrap();
+            },
+        );
+        if let Err(e) = out {
+            panic!("a resolved revision with a setext heading was refused: {e}");
+        }
+    }
+
+    /// The deliver gate on a revision of the sweep's PR whose `README.md` also conflicts (this
+    /// PR's `pr_readme` against main's `main_readme`), after the run resolves `src/math.js` and
+    /// does `act` (given the worktree and the README the merge wrote; committed).
+    fn readme_revision_gate(
+        tag: &str,
+        pr_readme: &str,
+        main_readme: &str,
+        act: impl FnOnce(&Path, &str),
+    ) -> Result<(), String> {
+        let (clone, _, _) = conflicting_pr_layout_attrs(
+            tag,
             "*.js conflict-marker-size=9\n",
-            &[("README.md", "tiny math, by the PR\n")],
+            &[("README.md", pr_readme)],
             &[
                 (
                     "src/math.js",
                     "/** Returns the sum of a and b. */\nexport const sum = (a, b) => a + b;\n",
                 ),
-                ("README.md", "tiny math, by main\n"),
+                ("README.md", main_readme),
             ],
         );
         let (wt, r) = crate::repo::create_worktree_based(
             clone.to_str().unwrap(),
-            "rev2107b",
+            tag,
             Some("wicked/prior-run"),
         )
         .unwrap();
         let r = r.expect("a fresh mint reports its base");
         let readme = std::fs::read_to_string(wt.join("README.md")).unwrap();
-        assert!(
-            readme.contains("\n=======\n"),
-            "README.md conflicted: {readme}"
-        );
         resolve_math(&wt);
-        std::fs::write(
-            wt.join("README.md"),
-            "Summary\n=======\n\ntiny math, by the PR and by main\n",
-        )
-        .unwrap();
-        run_git(&wt, &["commit", "-qam", "resolve both conflicts"]);
+        act(&wt, &readme);
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the run's work"]);
         let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
         let ctx = LiftContext {
             base_commit: Some(r.commit.clone()),
             ..ctx_for(&clone, &wt, Some(now.tree.clone()))
         };
         let report = lift_onto_remote_default(&wt, &clone);
-        if let Err(e) = refuse_unresolved_revision(&ctx, "rev2107b", &now, &report) {
+        let out = refuse_unresolved_revision(&ctx, tag, &now, &report).map_err(|e| e.text);
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+        out
+    }
+
+    /// `text` without the lines that start with `width` `<` or `>` (the merge's labelled lines).
+    fn strip_labelled(text: &str, width: usize) -> String {
+        let (lt, gt) = ("<".repeat(width), ">".repeat(width));
+        text.lines()
+            .filter(|l| !l.starts_with(&lt) && !l.starts_with(&gt))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    fn assert_separator_refused(out: Result<(), String>, path: &str, what: &str) {
+        match out {
+            Err(e) => assert!(
+                e.contains(LIFT_CONFLICT_MARKER)
+                    && e.contains(&format!(
+                        "conflict separator (the line of `=` between the two sides): {path}"
+                    )),
+                "{what}: {e}"
+            ),
+            Ok(()) => panic!("{what}: a revision that kept the merge's separator was cleared"),
+        }
+    }
+
+    /// core#2107 (R-A on #2115): a kept conflict in a small file the run renames is past git's
+    /// rename detection (the labelled lines were most of its bytes, so `diff -M` reports a delete
+    /// and an add). It still ships both sides: refused, naming the new name.
+    #[test]
+    fn a_kept_conflict_renamed_past_rename_detection_is_refused_2107() {
+        let out = readme_revision_gate(
+            "rev2107c",
+            "tiny math, by the PR\n",
+            "tiny math, by main\n",
+            |wt, readme| {
+                std::fs::write(wt.join("README.md"), strip_labelled(readme, 7)).unwrap();
+                run_git(wt, &["mv", "README.md", "DOCS.md"]);
+                run_git(wt, &["add", "-A"]);
+                let moves = run_git(wt, &["diff", "-M", "--cached", "--name-status", "HEAD"]);
+                assert!(
+                    moves.lines().any(|l| l == "A\tDOCS.md"),
+                    "git sees no rename here: {moves}"
+                );
+            },
+        );
+        assert_separator_refused(out, "DOCS.md", "renamed");
+    }
+
+    /// core#2107 (R-A on #2115): a heading that already read exactly like the conflict, outside
+    /// it, is not the merge's separator. Resolving the conflict is cleared; keeping it is refused.
+    #[test]
+    fn a_heading_that_already_reads_like_the_conflict_is_not_counted_2107() {
+        let (pr, main) = (
+            "Intro\n=======\nbody\n\nIntro\n",
+            "Intro\n=======\nbody\n\nbody\n",
+        );
+        let shape = |readme: &str| {
+            assert!(
+                readme.starts_with("Intro\n=======\nbody\n\n<<<<<<< ")
+                    && readme.contains("\nIntro\n=======\nbody\n>>>>>>> "),
+                "the merge conflicts on the last line only: {readme}"
+            );
+        };
+        let resolved = readme_revision_gate("rev2107d1", pr, main, |wt, readme| {
+            shape(readme);
+            std::fs::write(
+                wt.join("README.md"),
+                "Intro\n=======\nbody\n\nIntro and body\n",
+            )
+            .unwrap();
+        });
+        if let Err(e) = resolved {
             panic!(
-                "a resolved revision with a setext heading was refused: {}",
-                e.text
+                "a resolved revision with a heading that predates the conflict was refused: {e}"
             );
         }
-        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+        let kept = readme_revision_gate("rev2107d2", pr, main, |wt, readme| {
+            shape(readme);
+            std::fs::write(wt.join("README.md"), strip_labelled(readme, 7)).unwrap();
+        });
+        assert_separator_refused(kept, "README.md", "kept beside the same heading");
+    }
+
+    /// core#2107 (R-A on #2115): a conflict with one empty side leaves one side and a line of `=`,
+    /// which is any setext heading's bytes. A run that resolves it and writes that heading is
+    /// cleared.
+    #[test]
+    fn a_heading_over_a_one_sided_conflict_is_cleared_2107() {
+        let out = readme_revision_gate("rev2107e", "Summary\n", "", |wt, readme| {
+            assert!(
+                readme.contains("\nSummary\n=======\n>>>>>>> "),
+                "main's side is empty: {readme}"
+            );
+            std::fs::write(wt.join("README.md"), "Summary\n=======\n\nText.\n").unwrap();
+        });
+        if let Err(e) = out {
+            panic!("a resolved one-sided conflict with a setext heading was refused: {e}");
+        }
+    }
+
+    /// core#2107 (R-A on #2115): the merge as git writes it when this PR renamed the file (each
+    /// label is `<id>:<path>`) and under `merge.conflictStyle=diff3` (a `|` line and the
+    /// ancestor's text before the separator). The merge is minted by the command the engine runs
+    /// (`git merge-tree --write-tree`, [`merge_tree`]) with that style set on the repository. A
+    /// kept conflict is found in place, without its ancestor block, and in a copy; a resolution,
+    /// and a submodule in the conflicted file's place, are cleared.
+    #[test]
+    fn a_kept_conflict_is_found_in_renamed_and_diff3_merges_2107() {
+        for style in ["merge", "diff3"] {
+            let repo = scratch(&format!("rev2107f-{style}"));
+            run_git(&repo, &["init", "-q", "-b", "main", "."]);
+            identity(&repo);
+            run_git(&repo, &["config", "merge.conflictStyle", style]);
+            let base: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(repo.join("m.txt"), &base).unwrap();
+            run_git(&repo, &["add", "-A"]);
+            run_git(&repo, &["commit", "-qm", "base"]);
+            run_git(&repo, &["checkout", "-q", "-b", "pr"]);
+            std::fs::write(
+                repo.join("m.txt"),
+                base.replace("line 6\n", "line six by pr\n"),
+            )
+            .unwrap();
+            run_git(&repo, &["commit", "-qam", "pr edits"]);
+            run_git(&repo, &["mv", "m.txt", "s.txt"]);
+            run_git(&repo, &["commit", "-qm", "pr renames"]);
+            run_git(&repo, &["checkout", "-q", "main"]);
+            std::fs::write(
+                repo.join("m.txt"),
+                base.replace("line 6\n", "line six by main\n"),
+            )
+            .unwrap();
+            run_git(&repo, &["commit", "-qam", "main edits"]);
+            let (pr, tip) = (
+                run_git(&repo, &["rev-parse", "pr"]),
+                run_git(&repo, &["rev-parse", "main"]),
+            );
+            let Err(conflict) = merge_tree(&repo, &[], &pr, &tip).unwrap() else {
+                panic!("{style}: the fixture must conflict");
+            };
+            let merge = run_git(
+                &repo,
+                &[
+                    "commit-tree",
+                    &conflict.tree,
+                    "-p",
+                    &pr,
+                    "-p",
+                    &tip,
+                    "-m",
+                    "merge",
+                ],
+            );
+            run_git(&repo, &["checkout", "-q", "-b", "run", &merge]);
+            let merged = std::fs::read_to_string(repo.join("s.txt")).unwrap();
+            assert!(
+                merged.contains(&format!("<<<<<<< {pr}:s.txt\n"))
+                    && merged.contains(&format!(">>>>>>> {tip}:m.txt\n"))
+                    && merged.contains("|||||||") == (style == "diff3"),
+                "{style}: {merged}"
+            );
+            let kept = strip_labelled(&merged, 7);
+            let resolved: String = kept
+                .lines()
+                .filter(|l| {
+                    !l.starts_with("|||||||")
+                        && !["line 6", "=======", "line six by main"].contains(l)
+                })
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let no_ancestor: String = kept
+                .lines()
+                .filter(|l| !l.starts_with("|||||||") && *l != "line 6")
+                .map(|l| format!("{l}\n"))
+                .collect();
+            // The run's work, as `act` stages it, committed and read by the gate.
+            let gate = |act: &dyn Fn()| {
+                act();
+                run_git(&repo, &["commit", "-qm", "the run's work", "--allow-empty"]);
+                let tree = run_git(&repo, &["rev-parse", "HEAD^{tree}"]);
+                let out = files_with_kept_separators(&repo, &[], &merge, &tree, &pr, &tip);
+                run_git(&repo, &["reset", "-q", "--hard", &merge]);
+                out.unwrap()
+            };
+            let write = |path: &str, text: &str| {
+                std::fs::write(repo.join(path), text).unwrap();
+                run_git(&repo, &["add", "--", path]);
+            };
+            assert_eq!(
+                gate(&|| write("s.txt", &kept)),
+                ["s.txt"],
+                "{style}: in place"
+            );
+            assert_eq!(
+                gate(&|| write("s.txt", &no_ancestor)),
+                ["s.txt"],
+                "{style}: without the ancestor block"
+            );
+            assert!(
+                gate(&|| write("s.txt", &resolved)).is_empty(),
+                "{style}: resolved"
+            );
+            assert_eq!(
+                gate(&|| {
+                    write("s.txt", &resolved);
+                    write("other.txt", &kept);
+                }),
+                ["other.txt"],
+                "{style}: copied"
+            );
+            assert!(
+                gate(&|| {
+                    run_git(&repo, &["rm", "-q", "s.txt"]);
+                    let gitlink = format!("160000,{pr},s.txt");
+                    run_git(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+                })
+                .is_empty(),
+                "{style}: a submodule in its place"
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
 }
 
