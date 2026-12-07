@@ -1514,6 +1514,7 @@ pub(crate) struct LiftContext {
     pub base_commit: Option<String>,
     /// (core#2100) The pull request branch this run revises ([`crate::domain::AgentSession::revision_of`]):
     /// the deliver gate checks it against the default branch's current tip. `None` for any other run.
+    #[allow(dead_code)] // red-evidence branch only: the gate does not read it before the fix.
     pub revision_of: Option<String>,
     /// (core#850) The delivery's receipt, aggregated on the actor thread from the run's contract
     /// and every unit's gate receipt; `deliverLiftEvaluated.assurance` stamps it with the attempt
