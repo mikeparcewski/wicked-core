@@ -1051,8 +1051,9 @@ pub(crate) fn rule_check_applies(input: &StepInput, output: &StepOutput) -> bool
 
 /// (core#2128) Why an approval from a judge whose launch was not fully observed does not count
 /// when the work's providers are observed.
-const UNOBSERVED_JUDGE_LAUNCH: &str = "launch not observed: no provider was seen for it, so its \
-     independence from the work's providers is not shown";
+const UNOBSERVED_JUDGE_LAUNCH: &str =
+    "launch not observed in full: no provider was seen for this call \
+     (or for one of its launches), so its independence from the work's providers is not shown";
 
 /// The production judge of the rule check: one headless call on a roster seat, or on the run's
 /// judge stand-in ([`rule_judge_stand_in`]).
@@ -1114,6 +1115,8 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
     }
 
     fn ask(&self, seat: &str, prompt: &str) -> crate::rule_check::JudgeAnswer {
+        // (core#2128) `approval_failure` reads this call's launches only.
+        crate::observed_provider::begin_call();
         // (N2, coord round 2 on #1948) The stand-in's own record before the pool's: a record keyed
         // like it (only an operator's `clis.toml` can name one) never answers as it.
         if let Some(c) = self.stand_in.filter(|c| c.key == seat) {

@@ -4748,5 +4748,14 @@ fn each_judge_call_is_judged_on_its_own_launches_2128() {
         refused(&judge),
         "one launch observed and one not, in one call"
     );
+    // A provider of the work seen in the call keeps the older, more specific reason.
+    crate::observed_provider::begin_call();
+    crate::observed_provider::record_receipt(&pi.key, Some(work.clone()));
+    crate::observed_provider::record_receipt(&pi.key, None);
+    let why = judge.approval_failure(&pi.key).expect("refused");
+    assert!(
+        why.starts_with("observed calling the work's provider"),
+        "{why}"
+    );
     crate::observed_provider::take_receipts();
 }
