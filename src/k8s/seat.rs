@@ -4437,6 +4437,8 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
     // after the commits are in (below), so the conflict check reads the host as it is when the
     // write-back lands, not minutes earlier (codex b2-seat #4).
     let mut checked: Vec<(&PlanRoot, Vec<Entry>, Vec<sync::Skipped>, sync::SkipSet)> = Vec::new();
+    // (core#2121) The links each root's write-back left out, checked against the fetched tip.
+    let mut left_links: Vec<Vec<String>> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     for ((replica, want), got) in refs.iter().zip(roots.iter_mut()) {
         if &got.replica != replica {
@@ -4451,7 +4453,8 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
         let empty = HashMap::new();
         let given = baseline.get(&want.host).unwrap_or(&empty);
         // (core#2121) A link the seat added that leaves its root is left out, not a lost result.
-        for p in sync::take_added_escaping_links(got, &want.skip, given) {
+        let links = sync::take_added_escaping_links(got, &want.skip, given);
+        for p in &links {
             warnings.push(format!(
                 "the write-back left out {p} in {}: a symlink the seat added that leaves its \
                  root; it stays in the seat",
@@ -4477,6 +4480,7 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
             entries.retain(|e| want.files.contains(&e.path));
         }
         checked.push((want, entries, left_out, skips));
+        left_links.push(links);
     }
     let tree_back = back
         .iter()
@@ -4514,7 +4518,7 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
         _ => None,
     };
     // (core#1535 item 2) Check once, with the fetched tip, before HEAD checks or host changes.
-    for (want, _, left_out, _) in &checked {
+    for ((want, _, left_out, _), links) in checked.iter().zip(&left_links) {
         let incoming = if want.mode == Mode::Tree && want.host == seat.tree {
             commits.as_ref().map(|(new, _)| new.as_str())
         } else {
@@ -4522,6 +4526,12 @@ pub(crate) fn write_back(seat: &Seat, cancelled: &dyn Fn() -> bool) -> Result<Ve
         };
         sync::refuse_unsafe_skips(&want.host, want.mode, left_out, incoming)
             .map_err(|e| format!("the write-back of {} was refused: {e}", want.host.display()))?;
+        // (core#2121) Nor may those commits track a link the write-back left out.
+        if let Some(new) = incoming {
+            sync::refuse_tracked_left_out_links(&want.host, links, new).map_err(|e| {
+                format!("the write-back of {} was refused: {e}", want.host.display())
+            })?;
+        }
     }
     // The host's HEAD must still be the base the commits fast-forward (review r2), checked
     // before any file changes.

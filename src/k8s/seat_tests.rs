@@ -7908,6 +7908,72 @@ fn k8s_core_2121_an_untracked_escaping_link_in_a_creator_worktree_is_left_out_an
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A creator unit that COMMITS its escaping link: leaving the link out would land commits whose
+/// index names a file the host never gets, so the whole write-back is refused, as on main
+/// (codex, R-A delta on #2122). The host's HEAD and files stay as they were.
+#[cfg(unix)]
+#[test]
+fn k8s_core_2121_an_escaping_link_the_units_commits_track_refuses_the_write_back() {
+    let dir = tmp("2121-committed");
+    let host = dir.join("wt");
+    std::fs::create_dir_all(&host).unwrap();
+    git_in(&host, &["init", "-q"]);
+    std::fs::write(host.join("README"), "readme").unwrap();
+    git_in(&host, &["add", "README"]);
+    git_in(
+        &host,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
+    );
+    let head = |at: &Path| {
+        String::from_utf8(
+            std::process::Command::new("git")
+                .hardened()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(at)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    };
+    let base = head(&host);
+    let sync_root = dir.join("replica");
+    let rep = replica_dir(&sync_root, &host);
+    std::fs::create_dir_all(rep.parent().unwrap()).unwrap();
+    git_in(
+        rep.parent().unwrap(),
+        &["clone", "-q", host.to_str().unwrap(), rep.to_str().unwrap()],
+    );
+    std::fs::write(rep.join("fix.rs"), "fn fix() {}").unwrap();
+    std::fs::create_dir_all(rep.join("cache")).unwrap();
+    std::os::unix::fs::symlink("/home/u/.cache/tool", rep.join("cache/current")).unwrap();
+    git_in(&rep, &["add", "-A"]);
+    git_in(
+        &rep,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "unit"],
+    );
+    let kube = local_codec_kube(&dir, &sync_root, None);
+    let seat = seat::write_back_seat_for_test(
+        &kube,
+        &host,
+        vec![back_root(&host, Mode::Tree)],
+        Some(base.clone()),
+        [(host.clone(), baseline_of(&host, &["README"]))].into(),
+        [(host.clone(), Some(vec!["README".into()]))].into(),
+    );
+    let refused = seat::write_back(&seat, &|| false).unwrap_err();
+    assert!(
+        refused.contains("cache/current") && refused.contains("commits track"),
+        "{refused}"
+    );
+    assert_eq!(head(&host), base);
+    assert!(!host.join("fix.rs").exists());
+    assert!(std::fs::symlink_metadata(host.join("cache")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Condition 1 guard: a stream (untrusted) naming an escaping link under a NEW link of its own
 /// (`p -> sub`, then `p/x -> /etc`) is still refused whole, as on main: nothing of the root is
 /// created, the inside link `p` included.
@@ -8066,6 +8132,24 @@ fn k8s_core_2121_only_a_lone_added_escaping_link_is_taken_out() {
     assert_eq!(taken_skipping(vec![link("m/x")], &["M"], &[]).0.len(), 0);
     assert_eq!(
         taken_skipping(vec![link("m")], &["m/secret"], &[]).0.len(),
+        0
+    );
+    // A spelling one fold pass leaves apart: the capital sharp s folds to the sharp s, which
+    // folds to `ss` (codex, R-A delta on #2122).
+    assert_eq!(taken(vec![link("\u{1e9e}")], &["\u{df}"]).0.len(), 0);
+    assert_eq!(
+        taken(vec![link("\u{1e9e}")], &["\u{df}/kept.md"]).0.len(),
+        0
+    );
+    // Siblings are each alone; a link inside a baseline directory is too; nested links are not.
+    assert_eq!(taken(vec![link("a/x"), link("a/y")], &[]).0, ["a/x", "a/y"]);
+    assert_eq!(
+        taken(vec![file("d/kept.md"), link("d/l")], &["d/kept.md"]),
+        (vec!["d/l".to_string()], 1)
+    );
+    assert_eq!(taken(vec![link("a"), link("a/x")], &[]).0.len(), 0);
+    assert_eq!(
+        taken_skipping(vec![link("m")], &["M/secret"], &[]).0.len(),
         0
     );
     // A path the checks refuse.

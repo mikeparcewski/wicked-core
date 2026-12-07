@@ -909,11 +909,80 @@ pub(crate) fn check_entries_against(
     Ok(out)
 }
 
+/// (core#2121) [`fold`] repeated until it no longer changes the path: one pass leaves some
+/// aliases apart (`\u{1e9e}`, the capital sharp s, folds to `\u{df}`, which folds to `ss`), and
+/// a link is taken out of the write-back only when no host spelling of it is the host's.
+fn caseless(p: &str) -> String {
+    let mut f = fold(p);
+    for _ in 0..4 {
+        let g = fold(&f);
+        if g == f {
+            break;
+        }
+        f = g;
+    }
+    f
+}
+
+/// (core#2121) The hash of a folded path and the hashes of each directory above it, in one pass:
+/// each component and a byte no UTF-8 text holds go into one running hasher, read after each.
+fn prefix_hashes(f: &str) -> (u64, Vec<u64>) {
+    use std::hash::Hasher as _;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut above: Vec<u64> = Vec::new();
+    let mut parts = f.split('/').peekable();
+    while let Some(c) = parts.next() {
+        h.write(c.as_bytes());
+        h.write_u8(0xff);
+        if parts.peek().is_some() {
+            above.push(h.finish());
+        }
+    }
+    (h.finish(), above)
+}
+
+/// (core#2121) The links [`take_added_escaping_links`] left out of a tree's write-back must not be
+/// paths the unit's commits track (`incoming`, the tip the landing installs): the host would get
+/// an index naming a file it never gets. Either refuses the whole write-back naming the path.
+pub(crate) fn refuse_tracked_left_out_links(
+    host: &Path,
+    links: &[String],
+    incoming: &str,
+) -> Result<(), String> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let out = git(host)
+        .args(["ls-tree", "-r", "-z", "--name-only", incoming])
+        .output()
+        .map_err(|e| format!("git ls-tree in {}: {e}", host.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-tree in {} failed: {}",
+            host.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let tracked: HashSet<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|x| !x.is_empty())
+        .map(|x| caseless(&String::from_utf8_lossy(x)))
+        .collect();
+    match links.iter().find(|p| tracked.contains(&caseless(p))) {
+        Some(p) => Err(format!(
+            "`{p}` is a symlink the seat added that leaves its root, and the unit's commits track \
+             it; nothing was written back"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// (core#2121) Takes out of `root` the links the seat ADDED that leave it (pytest's absolute
 /// `pytest-current`, a tool's link to a home cache) and returns their paths: never written, and
 /// nothing the host gave the seat is at, under or above them. Only a link with a plain path
 /// ([`components`], no git name), outside `skip` (no mask or nested root at, under or above it),
-/// that is not in `baseline` (any spelling), and that no other entry or baseline path lies at,
+/// that is not in `baseline` (any spelling, [`caseless`]), and that no other entry or baseline path lies at,
 /// under or above, is taken. Everything else stays for [`check_entries_against`], so a baseline
 /// link changed to escape still refuses the root.
 pub(crate) fn take_added_escaping_links(
@@ -931,30 +1000,22 @@ pub(crate) fn take_added_escaping_links(
     if !root.entries.iter().any(escaping) {
         return Vec::new();
     }
-    // Every path of the stream and the baseline, folded, with how many times it appears, and
-    // every directory above one of them. The directories are slices of the folded paths, so the
-    // index is no larger than its input, however deep a forged path is.
-    let folded: Vec<String> = root
-        .entries
-        .iter()
-        .map(|e| &e.path)
-        .chain(baseline.keys())
-        .map(|p| fold(p))
-        .collect();
-    let mut count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut parents: HashSet<&str> = HashSet::new();
-    for f in &folded {
-        for (i, _) in f.match_indices('/') {
-            parents.insert(&f[..i]);
-        }
-        *count.entry(f.as_str()).or_default() += 1;
+    // Every path of the stream and the baseline, folded, by how many times it appears, and every
+    // directory above one of them, each kept as a hash of its components made in one pass over
+    // the path: time and memory linear in the input, however deep a forged path is. Two paths
+    // with one hash only keep a link in, for the checks to refuse.
+    let mut count: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut parents: HashSet<u64> = HashSet::new();
+    for p in root.entries.iter().map(|e| &e.path).chain(baseline.keys()) {
+        let (own, above) = prefix_hashes(&caseless(p));
+        parents.extend(above);
+        *count.entry(own).or_default() += 1;
     }
     let alone = |p: &str| {
-        let f = fold(p);
-        count.get(f.as_str()) == Some(&1)
-            && !parents.contains(f.as_str())
-            && f.match_indices('/')
-                .all(|(i, _)| !count.contains_key(&f[..i]))
+        let (own, above) = prefix_hashes(&caseless(p));
+        count.get(&own) == Some(&1)
+            && !parents.contains(&own)
+            && above.iter().all(|a| !count.contains_key(a))
     };
     let mut left = Vec::new();
     root.entries.retain(|e| {
