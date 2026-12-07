@@ -1604,7 +1604,47 @@ fn mixed_rule_check_2105(
     MixedRuleJudges2105,
     Vec<String>,
 ) {
+    mixed_rule_check_scope_2105(
+        tag,
+        known_sharing,
+        malformed_record_once,
+        independent_count,
+        provider_changed,
+        false,
+    )
+}
+
+fn mixed_rule_check_scope_2105(
+    tag: &str,
+    known_sharing: bool,
+    malformed_record_once: bool,
+    independent_count: usize,
+    provider_changed: bool,
+    only_stack_rule: bool,
+) -> (
+    crate::rule_check::RuleCheckReport,
+    MixedRuleJudges2105,
+    Vec<String>,
+) {
     let (repo, base, db) = q2_fixture(tag);
+    if only_stack_rule {
+        // Use the management writer to withdraw other seeded rules. This supported rule set
+        // has one change batch and one record batch, so no extra batch learns the two unseen
+        // providers before POL-2101's retry. The surviving rule retains its shipped shape.
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        let rules =
+            wicked_governance::list_rules(&store, &wicked_governance::RuleQuery::default(), false)
+                .unwrap();
+        assert_eq!(rules.len(), 13);
+        for rule in rules.iter().filter(|r| r.id != "POL-2101") {
+            assert!(wicked_governance::retire_rule(&mut store, &rule.id).unwrap());
+        }
+        let active =
+            wicked_governance::list_rules(&store, &wicked_governance::RuleQuery::default(), false)
+                .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "POL-2101");
+    }
     let instance = uuid::Uuid::new_v4().simple().to_string();
     // Unique keys prevent process-wide LAST_SEEN receipts leaking between concurrent tests.
     // Binary identities remain the actual roles, so the real creator/exclusion filter runs.
@@ -1714,25 +1754,86 @@ fn asked_alone_rotation_prefers_the_other_independent_judge_2105() {
 }
 
 #[test]
-fn newly_observed_shared_providers_do_not_exhaust_the_independent_roster_2105() {
+fn unseen_shared_providers_are_not_asked_while_known_independent_seats_remain_2105() {
     let (report, runner, keys) = mixed_rule_check_2105("mixed-learned", false, false, 2, false);
     let calls = runner.calls.lock().unwrap();
-    for key in &keys[3..] {
-        assert!(
-            calls.iter().any(|(asked, _)| asked == key),
-            "learned by actual launch"
-        );
-    }
+    assert!(
+        calls.iter().all(|(asked, _)| keys[1..3].contains(asked)),
+        "known independent seats precede unseen providers: {calls:?}"
+    );
     let record = row(&report, "POL-2101");
     assert_eq!(
         record.status,
         crate::rule_check::RuleStatus::Kept,
-        "a live independent judge remains after both provider refusals: {record:?}"
+        "known independent judges settle the record without an unseen-provider refusal: {record:?}"
     );
     assert_eq!(record.record_unsettled, None);
     assert!(
         calls.len() <= 5,
-        "provider fallback must be bounded: {calls:?}"
+        "independent judging keeps the normal call bound: {calls:?}"
+    );
+}
+
+#[test]
+fn two_unseen_shared_seats_do_not_exhaust_the_stack_rule_attempts_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack", false, false, 1, false, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "the known independent seat can settle the rule without a waiver: {record:?}; calls: {calls:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    assert!(calls.iter().all(|(key, _)| key == &keys[1]), "{calls:?}");
+    assert_eq!(calls.len(), 2, "one change and one record call");
+}
+
+#[test]
+fn a_stack_rule_reask_uses_the_known_seat_before_two_unseen_seats_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack-reask", false, true, 1, false, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "an ordinary malformed answer must leave an independent retry: {record:?}; calls: {calls:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    let record_calls: Vec<_> = calls
+        .iter()
+        .filter(|(_, prompt)| prompt.contains("THE STEP RECORDS follow."))
+        .collect();
+    assert_eq!(record_calls.len(), 2, "exactly one ordinary retry");
+    assert!(calls.iter().all(|(key, _)| key == &keys[1]), "{calls:?}");
+    assert_eq!(calls.len(), 3, "the existing attempt ceiling is sufficient");
+}
+
+#[test]
+fn unseen_independent_seats_can_settle_the_stack_rule_without_known_seats_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_scope_2105("unseen-stack-only", false, false, 0, true, true);
+    let calls = runner.calls.lock().unwrap();
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{record:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+    assert!(report.hold().is_none(), "{report:?}");
+    assert!(
+        calls.iter().all(|(key, _)| keys[3..].contains(key)),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.len(),
+        2,
+        "actual launch receipts can establish independence"
     );
 }
 
@@ -1817,11 +1918,19 @@ fn a_consented_judge_stand_in_is_not_demoted_by_shared_provider_history_2105() {
         stand_in: Some(&offered),
     };
     assert_eq!(judge.known_approval_failure(&offered.key), None);
+    assert_eq!(
+        judge.provider_history(&offered.key),
+        crate::rule_check::JudgeProviderHistory::KnownIndependent
+    );
     let ordinary = SeatRuleJudge {
         stand_in: None,
         ..judge
     };
     assert!(ordinary.known_approval_failure(&offered.key).is_some());
+    assert_eq!(
+        ordinary.provider_history(&offered.key),
+        crate::rule_check::JudgeProviderHistory::KnownShared
+    );
 }
 
 fn row<'a>(
@@ -3911,4 +4020,261 @@ fn a_split_rows_judge_ids_are_every_judges_or_none() {
         "{both:?}"
     );
     assert!(rc.rows[1].judge_ids.is_empty(), "{:?}", rc.rows[1]);
+}
+
+// Real stored-rule regression: provider refusals must leave the next candidate available.
+#[test]
+fn two_unseen_provider_refusals_leave_an_unseen_independent_seat_available_2105() {
+    let (repo, base, db) = fixture("all-unseen-single-rule");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let pool: Vec<_> = ["claude", "pi", "opencode", "copilot"]
+        .into_iter()
+        .map(|role| {
+            let mut cli = seat(role);
+            cli.key = format!("{role}#{instance}");
+            cli
+        })
+        .collect();
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let provider = format!("unseen-creator-{instance}:443");
+    let mut input = review_input(&repo, &base, &db);
+    input.unit.assigned_cli = Some(keys[3].clone());
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        assert!(wicked_governance::retire_rule(&mut store, "R2").unwrap());
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers = vec![provider.clone()];
+        put_creator_record(&mut store, &creator, "Changed the typed add signature.");
+    }
+    crate::observed_provider::take_receipts();
+    for key in &keys[1..] {
+        assert_eq!(crate::observed_provider::last_seen(key), None);
+    }
+    let runner = LostSeatRunner {
+        asked: Mutex::new(Vec::new()),
+        provider,
+        fails: Vec::new(),
+        shares: keys[1..3].to_vec(),
+    };
+    let report = run_rule_check(
+        &input,
+        &[keys[0].clone()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        None,
+        &runner,
+        &|_| {},
+    )
+    .expect("the real stored rule yields a report");
+    let calls = rule_calls(&runner);
+    let kept = row(&report, "R1");
+    assert_eq!(
+        kept.status,
+        crate::rule_check::RuleStatus::Kept,
+        "two shared-provider receipts must not exhaust the remaining seat: {kept:?}; calls: {calls:?}"
+    );
+    assert_eq!(kept.judge.as_deref(), Some(keys[3].as_str()));
+    assert!(report.hold().is_none(), "{report:?}");
+    assert_eq!(calls.len(), 3, "each real seat is asked once");
+    assert_eq!(
+        calls.iter().map(|(who, _, _)| who).collect::<Vec<_>>(),
+        keys[1..].iter().collect::<Vec<_>>()
+    );
+}
+
+// Real consented fallback regression: exhaust live candidates without losing BROKEN rows.
+#[test]
+fn all_unseen_shared_rule_judges_exhaust_before_the_consented_stand_in_2105() {
+    let (input, offer, provider, _repo) = one_cli_consented_review("three-unseen-shared");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let mut pool = vec![seat("claude")];
+    pool.extend(["pi", "opencode", "copilot"].into_iter().map(|role| {
+        let mut cli = seat(role);
+        cli.key = format!("{role}#{instance}");
+        cli
+    }));
+    let keys: Vec<_> = pool[1..].iter().map(|cli| cli.key.clone()).collect();
+    crate::observed_provider::take_receipts();
+    for key in &keys {
+        assert_eq!(crate::observed_provider::last_seen(key), None);
+    }
+    let runner = LostSeatRunner {
+        asked: Mutex::new(Vec::new()),
+        provider,
+        fails: Vec::new(),
+        shares: keys.clone(),
+    };
+    let report = run_rule_check_standing_in(
+        &input,
+        &["claude".into()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        &runner,
+        &|_| {},
+        &offer,
+    )
+    .expect("the real stored rules yield a report");
+    let calls = rule_calls(&runner);
+    let kept = row(&report, "R1");
+    assert_eq!(
+        kept.status,
+        crate::rule_check::RuleStatus::Kept,
+        "all real candidates must be exhausted before the consented fallback: {kept:?}; calls: {calls:?}"
+    );
+    assert_eq!(kept.judge.as_deref(), Some(offer.key.as_str()));
+    let broken = row(&report, "R2");
+    assert_eq!(broken.status, crate::rule_check::RuleStatus::Broken);
+    assert_eq!(broken.judge.as_deref(), Some(keys[0].as_str()));
+    assert_eq!(report.denial().unwrap().rule_ids, ["R2"]);
+    assert_eq!(
+        calls.len(),
+        4,
+        "three real candidates and one consented fallback"
+    );
+    assert_eq!(calls.last().unwrap().0, offer.key);
+    assert_eq!(
+        calls[..3].iter().map(|(who, _, _)| who).collect::<Vec<_>>(),
+        keys.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(report.refused.len(), 3);
+    assert!(keys.iter().all(|key| report.refused.contains(key)));
+}
+
+// A baseline control for the review's source-derived empty-creator-provider regression.
+struct EmptyCreatorProviders2105 {
+    runner: LostSeatRunner,
+    malformed: String,
+}
+
+impl StepRunner for EmptyCreatorProviders2105 {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let mut output = self.runner.run_unit(input);
+        if input.unit.assigned_cli.as_deref() == Some(self.malformed.as_str()) {
+            output.output = "No framed answer from this seat.".into();
+        }
+        output
+    }
+}
+
+#[test]
+fn unknown_creator_providers_keep_the_ordinary_retry_on_another_seat_2105() {
+    let (repo, base, db) = fixture("unknown-creator-providers");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let pool: Vec<_> = ["claude", "codex", "copilot"]
+        .into_iter()
+        .map(|role| {
+            let mut cli = seat(role);
+            cli.key = format!("{role}#{instance}");
+            cli
+        })
+        .collect();
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let mut input = review_input(&repo, &base, &db);
+    input.unit.assigned_cli = Some(keys[1].clone());
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        assert!(wicked_governance::retire_rule(&mut store, "R2").unwrap());
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers.clear();
+        put_creator_record(&mut store, &creator, "Changed the typed add signature.");
+    }
+    crate::observed_provider::record_receipt(&keys[1], Some(vec![format!("own-{}:443", keys[1])]));
+    crate::observed_provider::take_receipts();
+    assert!(crate::observed_provider::last_seen(&keys[1]).is_some());
+    assert_eq!(crate::observed_provider::last_seen(&keys[2]), None);
+    let runner = EmptyCreatorProviders2105 {
+        runner: LostSeatRunner {
+            asked: Mutex::new(Vec::new()),
+            provider: format!("unused-{instance}:443"),
+            fails: Vec::new(),
+            shares: Vec::new(),
+        },
+        malformed: keys[1].clone(),
+    };
+    let report = run_rule_check(
+        &input,
+        &[keys[0].clone()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        None,
+        &runner,
+        &|_| {},
+    )
+    .expect("the real stored rule yields a report");
+    let calls = rule_calls(&runner.runner);
+    assert_eq!(
+        row(&report, "R1").status,
+        crate::rule_check::RuleStatus::Kept,
+        "{report:?}"
+    );
+    assert_eq!(
+        calls.iter().map(|(who, _, _)| who).collect::<Vec<_>>(),
+        keys[1..].iter().collect::<Vec<_>>(),
+        "without creator-provider observations, history must not undo retry avoidance"
+    );
+    assert_eq!(report.calls, 2);
+}
+
+// A live unseen seat precedes a known shared provider through the actual rule-check entry point.
+#[test]
+fn an_unseen_rule_judge_precedes_a_known_shared_provider_2105() {
+    let (repo, base, db) = fixture("unseen-before-shared");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let pool: Vec<_> = ["claude", "pi", "copilot"]
+        .into_iter()
+        .map(|role| {
+            let mut cli = seat(role);
+            cli.key = format!("{role}#{instance}");
+            cli
+        })
+        .collect();
+    let keys: Vec<_> = pool.iter().map(|cli| cli.key.clone()).collect();
+    let provider = format!("shared-creator-{instance}:443");
+    let mut input = review_input(&repo, &base, &db);
+    input.unit.assigned_cli = Some(keys[2].clone());
+    {
+        let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+        assert!(wicked_governance::retire_rule(&mut store, "R2").unwrap());
+        let mut creator = ruled_creator("unused");
+        creator.stage = crate::domain::StageKind::Build;
+        creator.assigned_cli = Some(keys[0].clone());
+        creator.observed_providers = vec![provider.clone()];
+        put_creator_record(&mut store, &creator, "Changed the typed add signature.");
+    }
+    crate::observed_provider::record_receipt(&keys[1], Some(vec![provider.clone()]));
+    crate::observed_provider::take_receipts();
+    assert_eq!(crate::observed_provider::last_seen(&keys[2]), None);
+    let runner = LostSeatRunner {
+        asked: Mutex::new(Vec::new()),
+        provider,
+        fails: Vec::new(),
+        shares: vec![keys[1].clone()],
+    };
+    let report = run_rule_check(
+        &input,
+        &[keys[0].clone()],
+        Some(&["claude".into()]),
+        &pool,
+        &pool,
+        None,
+        &runner,
+        &|_| {},
+    )
+    .expect("the real stored rule yields a report");
+    let calls = rule_calls(&runner);
+    assert_eq!(
+        row(&report, "R1").status,
+        crate::rule_check::RuleStatus::Kept,
+        "{report:?}"
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, keys[2]);
+    assert!(report.refused.is_empty());
 }
