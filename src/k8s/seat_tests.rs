@@ -3537,6 +3537,7 @@ fn k8s_the_deny_script_probes_each_window_port_once_and_reports_local_errors_210
     let script = seat::deny_script(true, Some("192.0.2.1"), true)
         .replace("/floor/busybox", nc.to_str().unwrap());
     let out = std::process::Command::new("sh")
+        .hardened()
         .args(["-c", &script])
         .env("KUBERNETES_SERVICE_HOST", "192.0.2.2")
         .env("KUBERNETES_SERVICE_PORT", "443")
