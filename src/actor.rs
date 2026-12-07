@@ -2006,6 +2006,10 @@ pub(crate) fn run(
                         }
                         EntityMode::Isolated => None,
                     };
+                    // A relaunch of the same id on the same repo keeps what its worktree records:
+                    // a reused worktree reports no fresh base (core#2100: nor a revision).
+                    let prior = crate::domain::get_session(&store, &run_id)?
+                        .filter(|s| s.repo_ref == repo_ref);
                     let stub = AgentSession {
                         intent_amendments: Vec::new(),
                         id: run_id.clone(),
@@ -2030,9 +2034,7 @@ pub(crate) fn run(
                         archive_note: None,
                         verified_tree: None,
                         run_branch: None,
-                        base_commit: crate::domain::get_session(&store, &run_id)?
-                            .filter(|s| s.repo_ref == repo_ref)
-                            .and_then(|s| s.base_commit),
+                        base_commit: prior.as_ref().and_then(|s| s.base_commit.clone()),
                         finished_at: None,
                         // The launch bench (`distribute::launch_benched`): seats that cannot keep a
                         // per-call check on the host floor (C5), and codex on a worktree-bound run
@@ -2082,6 +2084,7 @@ pub(crate) fn run(
                             })?,
                         ),
                         run_context: None,
+                        revision_of: prior.and_then(|s| s.revision_of),
                     };
                     // ONE batch: the launch record and (when filed) its membership commit together
                     // — a crash between "run exists" and "run is in the project" cannot happen.
@@ -2423,6 +2426,18 @@ pub(crate) fn run(
                         s.run_branch = Some(crate::repo::worktree_branch(&run_id));
                         if base_commit.is_some() {
                             s.base_commit = base_commit.clone();
+                        }
+                        // (core#2100) A revision run stays one at deliver, merge or no merge. A
+                        // fresh mint records what this launch asked for; a reused worktree keeps
+                        // the revision it was minted for unless the launch names one.
+                        let revision = spec
+                            .base_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .map(str::to_string);
+                        if base_commit.is_some() || revision.is_some() {
+                            s.revision_of = revision;
                         }
                     }
                     if let Err(e) = put_node(&mut store, s.to_node()) {
@@ -25031,6 +25046,7 @@ pub(crate) mod sessions_detail_fold_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -25367,6 +25383,7 @@ mod gate_pause_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
     fn unit(ord: u32, gate: GateSpec, status: UnitStatus) -> WorkUnit {
@@ -25694,6 +25711,7 @@ mod terminal_gate_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         // One APPROVED terminal unit whose OWN gate is `terminal_gate`.
@@ -26036,6 +26054,7 @@ retry the deliver phase";
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(
@@ -26833,6 +26852,7 @@ mod substance_gate_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -28879,6 +28899,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -28964,6 +28985,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -30429,6 +30451,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -30579,6 +30602,7 @@ mod request_changes_tests {
             assurance: crate::assurance::RunAssurance::new(None, true),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -31289,6 +31313,7 @@ mod request_changes_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         s.assurance.floor_overrides = overrides
             .into_iter()
@@ -38403,6 +38428,7 @@ mod code_evidence_floor_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:build"), run_id, 1, "build the feature");
@@ -39044,6 +39070,7 @@ mod deliverable_floor_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -39755,6 +39782,7 @@ mod seat_failover_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
     }
@@ -42089,6 +42117,201 @@ mod live_output_stream_tests {
         assert_eq!(carried, vec![(1, 1, "only words".to_string())]);
     }
 
+    /// core#2101: a host that ends with `process::exit` (crew's daemon) drops no `Core` handle, so
+    /// only an explicit `Core::shutdown` runs the Shutdown arm. A child process holds a line and a
+    /// carry, stops its engine, and exits at once; this process then reads the run's log file as
+    /// written.
+    #[test]
+    fn shutdown_before_process_exit_keeps_held_output_2101() {
+        use wicked_apps_core::open_store;
+        const CHILD: &str = "WICKED_TEST_2101_EXIT_CHILD";
+        let run_id = "exit-run";
+        if let Ok(db) = std::env::var(CHILD) {
+            let core =
+                crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+            for chunk in ["first line\n", "held line\n", "last words"] {
+                send_chunk(&core, run_id, 2, 1, chunk);
+            }
+            let stopped = core.shutdown(Duration::from_secs(20));
+            std::process::exit(if stopped { 0 } else { 3 });
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        } // Release the seed writer before the child starts its actor.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .hardened()
+            .args([
+                "--exact",
+                "actor::live_output_stream_tests::shutdown_before_process_exit_keeps_held_output_2101",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &db)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("the child test process runs");
+        let root = crate::event_log::log_root(db.to_str().unwrap());
+        let logged: Vec<String> =
+            std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|e| e["type"] == "unitOutputDelta")
+                .map(|e| e["text"].as_str().unwrap_or_default().to_string())
+                .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child's shutdown finished in time"
+        );
+        assert_eq!(
+            logged.concat(),
+            "first line\nheld line\nlast words",
+            "{logged:?}"
+        );
+    }
+
+    /// A store at `<dir>/live.db` with one `Executing` run, its seed writer released.
+    fn seeded_store_2101(dir: &std::path::Path, run_id: &str) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = dir.join("live.db");
+        let mut store = wicked_apps_core::open_store(Some(db.to_str().unwrap())).unwrap();
+        let mut session = super::sessions_detail_fold_tests::session(run_id);
+        session.status = SessionStatus::Executing;
+        crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        db.to_string_lossy().into_owned()
+    }
+
+    /// core#2101 R-A: while the actor is busy, `shutdown` answers false at its own bound, and
+    /// concurrent callers each keep theirs; once the actor returns it answers true, again on a repeat.
+    #[test]
+    fn shutdown_keeps_each_callers_bound_and_answers_true_once_stopped_2101() {
+        let dir = std::env::temp_dir().join(format!("wicked-2101-busy-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "busy-run");
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        core.hold_actor(entered_tx, release_rx);
+        entered
+            .recv_timeout(crate::test_env::PATIENT)
+            .expect("the actor parks");
+        // Four callers of 1 s at once: each answers near its own bound, never after the others'.
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let core = core.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    (core.shutdown(Duration::from_secs(1)), started.elapsed())
+                })
+            })
+            .collect();
+        for caller in callers {
+            let (stopped, took) = caller.join().unwrap();
+            assert!(!stopped, "a busy actor has not returned");
+            assert!(
+                took < Duration::from_millis(2500),
+                "{took:?} past a 1 s bound"
+            );
+        }
+        drop(release);
+        assert!(core.shutdown(crate::test_env::PATIENT));
+        assert!(
+            core.shutdown(Duration::from_millis(300)),
+            "a repeat call answers true"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: an actor that panics is not a finished shutdown.
+    #[test]
+    fn shutdown_answers_false_when_the_actor_panics_2101() {
+        struct PanicsAtShutdown;
+        impl StepRunner for PanicsAtShutdown {
+            fn run_unit(&self, i: &StepInput) -> crate::workflow::StepOutput {
+                NoopRunner.run_unit(i)
+            }
+            fn on_shutdown(&self) {
+                panic!("core#2101 test: the actor panics in its Shutdown arm");
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-panic-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, "panic-run");
+        let core = crate::Core::spawn_with_engine(
+            db,
+            Arc::new(StubDispatcher),
+            Arc::new(PanicsAtShutdown),
+        );
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-A: output the log's writer could not write (its directory is a file) is not on
+    /// disk, so `shutdown` answers false.
+    #[test]
+    fn shutdown_answers_false_when_the_log_cannot_be_written_2101() {
+        let run_id = "unwritable-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-unw-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        std::fs::write(crate::event_log::log_root(&db), b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        send_chunk(&core, run_id, 1, 1, "lost line\n");
+        assert!(!core.shutdown(crate::test_env::PATIENT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2101 R-B: a record lost earlier stays lost after a later write succeeds. That write puts
+    /// a gap record in the file and clears the writer's pending loss, but the lost output is still
+    /// not on disk, so `shutdown` answers false for any loss since the core opened.
+    #[test]
+    fn shutdown_answers_false_after_a_loss_that_a_later_write_marked_2101() {
+        let run_id = "lost-then-written-run";
+        let dir = std::env::temp_dir().join(format!("wicked-2101-gap-{}", uuid::Uuid::new_v4()));
+        let db = seeded_store_2101(&dir, run_id);
+        let root = crate::event_log::log_root(&db);
+        std::fs::write(&root, b"not a directory").unwrap();
+        let core =
+            crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+        // A unit's first chunk streams at once; the 256-byte tail stays in the redacting carry.
+        let tail = "z".repeat(256);
+        send_chunk(&core, run_id, 1, 0, &format!("lost line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        // The writer remembers a failed open until its handle cache turns over: fill it.
+        let filler = dir.join("filler.events");
+        for i in 0..crate::event_log::HANDLE_CACHE_CAP {
+            crate::event_log::append(
+                &filler,
+                &CoreEvent::UnitDone {
+                    session: format!("filler-{i}"),
+                    ord: 0,
+                },
+            );
+        }
+        send_chunk(&core, run_id, 2, 0, &format!("written line\n{tail}"));
+        core.ping();
+        assert!(crate::event_log::flush());
+        let log = std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id)).unwrap();
+        assert!(
+            log.contains(crate::event_log::GAP_TYPE) && !log.contains("lost line"),
+            "the later write marks the loss with a gap: {log}"
+        );
+        assert!(
+            !core.shutdown(crate::test_env::PATIENT),
+            "a line the writer lost is not on disk, whatever was written after it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
@@ -42394,6 +42617,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("d:u1", "d", 1, "clarify the problem");
@@ -42510,6 +42734,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending("d:u1", "d", 1, "the verdict phase");
@@ -42617,6 +42842,7 @@ mod def_gate_disclosure_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let u1 = WorkUnit::pending("rl:u1", "rl", 1, "build the feature");
@@ -42981,6 +43207,7 @@ mod terminal_worktree_reap_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         (root, wt)
@@ -44015,6 +44242,7 @@ mod terminal_worktree_reap_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         let term_session = AgentSession {
             id: "s-term".into(),
@@ -44217,6 +44445,7 @@ mod worker_code_graph_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -44696,6 +44925,7 @@ mod project_graph_binding_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -45456,6 +45686,7 @@ mod phase_boundary_governance_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         // One unit at ord=1 (phase "unit-1").
@@ -45930,6 +46161,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "work");
@@ -46719,6 +46951,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
@@ -46788,6 +47021,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         let archived = AgentSession {
             id: "s-archived".into(),
@@ -46875,6 +47109,7 @@ mod turn_timeout_vs_cancel_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
         assert!(crate::domain::bench_seat(
@@ -48092,6 +48327,7 @@ mod dead_seat_park_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -48244,6 +48480,7 @@ mod plan_gate_confirm_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("r:understand", "r", 1, "understand the problem");
@@ -48780,6 +49017,7 @@ mod catalog_alias_governance_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("r:{phase_id}"), "r", 1, "a unit");
@@ -48909,6 +49147,7 @@ mod consent_plan_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         let mut plan = WorkUnit::pending(format!("{run_id}:install-plan"), run_id, 1, "plan");
@@ -49202,6 +49441,7 @@ mod work_author_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 
@@ -49615,6 +49855,7 @@ mod council_ballot_tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         }
     }
 

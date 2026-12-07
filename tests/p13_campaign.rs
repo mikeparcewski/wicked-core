@@ -655,6 +655,7 @@ fn session_with(run_id: &str, status: SessionStatus) -> AgentSession {
         assurance: Default::default(),
         power: None,
         run_context: None,
+        revision_of: None,
     }
 }
 

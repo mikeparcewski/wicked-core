@@ -108,8 +108,8 @@ fn stop(e: Engine) {
     let exited = e.core.actor_exit_for_test();
     drop(e);
     assert_eq!(
-        exited.recv_timeout(crate::test_env::PATIENT),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        exited.wait_until(std::time::Instant::now() + crate::test_env::PATIENT),
+        Some(true),
         "the dropped engine's actor never returned"
     );
 }
