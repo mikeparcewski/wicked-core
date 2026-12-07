@@ -1916,6 +1916,10 @@ fn occurrences(lines: &[&[u8]], window: &[&[u8]], spans: &[(usize, usize)]) -> u
         .count()
 }
 
+/// (core#2107) The largest blob [`files_with_kept_separators`] reads (32 MiB): a larger conflicted
+/// file, or a larger file the run wrote, is not searched (a known limit).
+const KEPT_SEPARATOR_BLOB_CAP: u64 = 32 << 20;
+
 /// One kept conflict: its lines in a row, as [`revision_conflicts`] reads them.
 type Window<'a> = Vec<&'a [u8]>;
 
@@ -2012,7 +2016,8 @@ fn revision_conflicts<'a>(
 /// two sides, is not caught; nor one that keeps the conflict and deletes a copy of the same lines
 /// that was already in the file (the count stays). A file the run writes that happens to hold
 /// both sides' exact lines around that `=` line is named, though it is new (it reads as a copy of
-/// the conflict). Objects are read by id: a name that is not UTF-8 is never passed to
+/// the conflict). A blob over [`KEPT_SEPARATOR_BLOB_CAP`] is not searched; binary blobs are.
+/// Objects are read by id: a name that is not UTF-8 is never passed to
 /// git, and a path the run turned into a submodule ships no blob. `Err` when git fails outright,
 /// or when a conflicted file cannot be read from the merge.
 fn files_with_kept_separators(
@@ -2028,7 +2033,18 @@ fn files_with_kept_separators(
         return Ok(Vec::new());
     }
     let run_git = |args: &[&str]| git(wt, args, env).map_err(|e| e.to_string());
-    let blob = |oid: &str| run_git(&["cat-file", "blob", oid]);
+    // A blob over the cap is not read (`None`): cost stays bounded by what the run changed.
+    let blob = |oid: &str| -> Result<Option<Vec<u8>>, String> {
+        let size = run_git(&["cat-file", "-s", oid])?;
+        let size: u64 = String::from_utf8_lossy(&size)
+            .trim()
+            .parse()
+            .map_err(|e| format!("`git cat-file -s {oid}` printed no size: {e}"))?;
+        if size > KEPT_SEPARATOR_BLOB_CAP {
+            return Ok(None);
+        }
+        run_git(&["cat-file", "blob", oid]).map(Some)
+    };
     let is_blob = |mode: &str| matches!(mode, "100644" | "100755" | "120000");
     // `<mode> <type> <oid>\t<path>` per entry of the merge, NUL-separated.
     let listing = run_git(&["ls-tree", "-r", "-z", "--full-tree", merge])?;
@@ -2052,7 +2068,7 @@ fn files_with_kept_separators(
                     String::from_utf8_lossy(path)
                 )
             })?;
-        at_merge.push(blob(&oid)?);
+        at_merge.extend(blob(&oid)?);
     }
     // How often `window` occurs in a file at the merge, outside the merge's own conflicts.
     let before = |lines: &[&[u8]], window: &[&[u8]]| {
@@ -2095,7 +2111,9 @@ fn files_with_kept_separators(
         if !is_blob(new_mode) {
             continue; // deleted, or no longer a file (a submodule): it ships no text
         }
-        let now = blob(new_oid)?;
+        let Some(now) = blob(new_oid)? else {
+            continue;
+        };
         let now = lines_of(&now);
         let mut old: Option<Vec<u8>> = None;
         for (w, in_merge) in &windows {
@@ -2105,7 +2123,7 @@ fn files_with_kept_separators(
             }
             if old.is_none() {
                 old = Some(if is_blob(old_mode) {
-                    blob(old_oid)?
+                    blob(old_oid)?.unwrap_or_default()
                 } else {
                     Vec::new()
                 });
