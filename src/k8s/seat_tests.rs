@@ -3445,7 +3445,7 @@ fn k8s_the_deny_check_proves_every_node_address_and_the_bridge_closed_2109() {
         s.contains("gw_ -4 bridge;") && s.contains("gw_ -6 bridge6;"),
         "{s}"
     );
-    // Two IPv4 next hops (ECMP, or two default routes): each is proved closed.
+    // Two IPv4 next hops (two default routes): each is proved closed.
     let out = format!(
         "api=closed net=closed gw=open\n{}",
         node_answers(2, 2, true)
@@ -3570,7 +3570,10 @@ fn k8s_the_deny_check_names_the_loopback_window_2109() {
     assert!(!seat::deny_refusal(&f).contains(seat::LOOPBACK_NODE_OPEN));
     // Nothing printed: every expected answer is named missing, and the text stays short.
     let f = seat::deny_failures("", true, 1, true);
-    assert_eq!(f.len(), 3 + 3 * seat::node_ports(true).len());
+    assert_eq!(f.len(), 5 + seat::node_ports(true).len());
+    assert!(
+        f.contains(&"bridge=missing".to_string()) && f.contains(&"bridge6=missing".to_string())
+    );
     let text = seat::deny_refusal(&f);
     assert!(text.contains("api=missing") && text.ends_with(&format!("and {} more", f.len() - 12)));
     assert!(text.len() < 400, "{text}");
@@ -3578,9 +3581,10 @@ fn k8s_the_deny_check_names_the_loopback_window_2109() {
 
 /// core#2109 review: the script itself, run by a shell with a stand-in busybox, probes every port
 /// once at every node address and at each bridge it reads from the route tables (IPv4 and IPv6,
-/// `via` wherever it sits, a link-local next hop with its interface), and reports a probe that
-/// failed on the seat's side as `error`, never `closed`. A route table that cannot be read says
-/// `error`; a family with no gateway, or no IPv6 in the kernel, says `none`.
+/// every table, `via` wherever it sits, a link-local next hop with its interface), and reports a
+/// probe that failed on the seat's side as `error`, never `closed`. A route table that cannot be
+/// read, or a route it cannot decode, says `error`; a family with no gateway, or no IPv6 in the
+/// kernel, says `none`.
 #[cfg(unix)]
 #[test]
 fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
@@ -3664,12 +3668,13 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
         .replace("bridge.0:61012=error", "bridge.0:61012=closed")
         .replace("bridge6.0:61013=open", "bridge6.0:61013=closed");
     assert!(seat::deny_holds(&fixed, false, 2, true), "{fixed}");
-    // Several default next hops (ECMP `nexthop` lines, or two default routes): each one is probed,
-    // a repeat once; `via inet6` (an IPv4 route over an IPv6 hop) is still the hop.
+    // Several default routes (two metrics, another routing table): each next hop is probed, a
+    // repeat once. The lines are busybox 1.37 `ip route show table all default` output, read from a
+    // floor container.
     let out = run(
-        "default proto static metric 100\n\tnexthop via 10.42.0.1 dev eth0 weight 1\n\
-         \tnexthop via 10.42.0.7 dev eth1 weight 1\ndefault via 10.42.0.1 dev eth0 metric 200\n",
-        "default via inet6 fe80::1 dev eth0\n",
+        "default via 10.42.0.1 dev eth0  metric 100 \ndefault via 10.42.0.7 dev eth0  metric 200 \n\
+         default via 10.42.0.1 dev eth0 table 100 \n",
+        "default via fe80::1 dev eth0  metric 1024 \n",
         false,
         true,
     );
@@ -3703,9 +3708,14 @@ fn k8s_the_deny_script_probes_each_port_once_and_reports_local_errors_2109() {
     );
     // A next hop that is not an address (a leading `-` would be an nc option), or a link-local hop
     // with no interface, is an error and probes nothing: never skipped, never `none`.
+    // busybox prints an ECMP default as a bare `default` (its next hops undecoded), so that line is
+    // an error too, as is a `via` with nothing after it.
     for (route4, route6) in [
         ("default via -e dev eth0\n", ""),
         ("default via 10.42.0.1;id dev eth0\n", ""),
+        ("default via inet6 fe80::1 dev eth0\n", ""),
+        ("default via\n", ""),
+        ("default table 200 \ndefault via 10.42.0.1 dev eth0 \n", ""),
         ("default via 10.42.0.1 dev eth0\n", "default via fe80::1\n"),
     ] {
         let out = run(route4, route6, false, true);

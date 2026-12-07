@@ -3066,12 +3066,13 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
     if !host_ips.is_empty() {
         // (core#2109 ruling A) The node answers on every address it has, its bridges' included,
         // and the seat's Landlock grants name ports, never addresses. Every default next hop of
-        // the family is probed (several routes, ECMP `nexthop` lines; `via` wherever it sits,
-        // `via inet6 <addr>` too), each as `<name>.<k>`, and `<name>=<count>` says how many. A
-        // link-local hop keeps its interface (`fe80::1%eth0`). A hop that is not an address, or a
-        // link-local one with no interface, makes the family `error`.
+        // the family, in every routing table, is probed, each as `<name>.<k>`, and
+        // `<name>=<count>` says how many. A link-local hop keeps its interface (`fe80::1%eth0`).
+        // The floor's busybox `ip` prints an ECMP default as a bare `default` (no `via`, no
+        // `dev`): that line, a hop that is not an address, or a link-local one with no interface
+        // makes the family `error`.
         node.push_str(
-            &"gw_() { r=$(/floor/busybox ip \"$1\" route show default 2>/dev/null) || r=error; \
+            &"gw_() { r=$(/floor/busybox ip \"$1\" route show table all default 2>/dev/null) || r=error; \
               if [ \"$r\" = error ]; then gs=error; else gs=$(printf '%s\\n' \"$r\" | /floor/busybox awk 'AWK') \
               || gs=error; fi; case \"$gs\" in none) echo \"$2=none\";; error|'') echo \"$2=error\";; \
               *) n=0; for g in $gs; do for p in PORTS; do nc_ \"$g\" $p $2.$n:$p & done; n=$((n + 1)); done; \
@@ -3095,14 +3096,15 @@ pub(crate) fn deny_script(online: bool, host_ips: &[String], loopback: bool) -> 
 }
 
 /// (core#2109) The deny script's route parser (busybox awk): every default next hop, once, one per
-/// line; `none` when there is none; `error` when one is not an address, or is link-local with no
-/// interface to reach it by. No single quote may appear in it (the script quotes it with them).
-const GW_AWK: &str = "{ d = \"\"; for (i = 1; i < NF; i++) if ($i == \"dev\") d = $(i + 1); \
-     for (i = 1; i < NF; i++) if ($i == \"via\") { v = $(i + 1); \
-     if (v == \"inet\" || v == \"inet6\") { if (i + 2 > NF) { bad = 1; continue } v = $(i + 2) } \
+/// line; `none` when there is none; `error` when one is not an address, is link-local with no
+/// interface to reach it by, or a route names neither a hop nor a device (busybox's ECMP line). No
+/// single quote may appear in it (the script quotes it with them).
+const GW_AWK: &str = "NF { d = \"\"; via = 0; for (i = 1; i < NF; i++) if ($i == \"dev\") d = $(i + 1); \
+     for (i = 1; i <= NF; i++) if ($i == \"via\") { via = 1; v = (i < NF) ? $(i + 1) : \"\"; \
      if (v !~ /^[0-9A-Fa-f.:]+$/) { bad = 1; continue } \
      if (tolower(v) ~ /^fe[89ab][0-9a-f]:/) { if (d !~ /^[0-9A-Za-z_.-]+$/) { bad = 1; continue } v = v \"%\" d } \
-     if (!(v in seen)) { seen[v] = 1; gw[n++] = v } } } \
+     if (!(v in seen)) { seen[v] = 1; gw[n++] = v } } \
+     if (!via && d == \"\") bad = 1 } \
      END { if (bad) print \"error\"; else if (n == 0) print \"none\"; else for (k = 0; k < n; k++) print gw[k] }";
 
 /// The node ports the deny check proves closed (pure). The kubelet port listens on every node
