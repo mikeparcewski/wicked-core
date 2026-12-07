@@ -42050,6 +42050,66 @@ mod live_output_stream_tests {
         assert_eq!(carried, vec![(1, 1, "only words".to_string())]);
     }
 
+    /// core#2101: a host that ends with `process::exit` (crew's daemon) drops no `Core` handle, so
+    /// only an explicit `Core::shutdown` runs the Shutdown arm. A child process holds a line and a
+    /// carry, stops its engine, and exits at once; this process then reads the run's log file as
+    /// written.
+    #[test]
+    fn shutdown_before_process_exit_keeps_held_output_2101() {
+        use wicked_apps_core::open_store;
+        const CHILD: &str = "WICKED_TEST_2101_EXIT_CHILD";
+        let run_id = "exit-run";
+        if let Ok(db) = std::env::var(CHILD) {
+            let core =
+                crate::Core::spawn_with_engine(db, Arc::new(StubDispatcher), Arc::new(NoopRunner));
+            for chunk in ["first line\n", "held line\n", "last words"] {
+                send_chunk(&core, run_id, 2, 1, chunk);
+            }
+            // As the R-B found it: dropping the last handle only queues Shutdown.
+            drop(core);
+            std::process::exit(0);
+        }
+        let dir = std::env::temp_dir().join(format!("wicked-2101-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("live.db");
+        {
+            let mut store = open_store(Some(db.to_str().unwrap())).unwrap();
+            let mut session = super::sessions_detail_fold_tests::session(run_id);
+            session.status = SessionStatus::Executing;
+            crate::domain::put_nodes(&mut store, &[session.to_node()]).unwrap();
+        } // Release the seed writer before the child starts its actor.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "actor::live_output_stream_tests::shutdown_before_process_exit_keeps_held_output_2101",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &db)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("the child test process runs");
+        let root = crate::event_log::log_root(db.to_str().unwrap());
+        let logged: Vec<String> =
+            std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|e| e["type"] == "unitOutputDelta")
+                .map(|e| e["text"].as_str().unwrap_or_default().to_string())
+                .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child's shutdown finished in time"
+        );
+        assert_eq!(
+            logged.concat(),
+            "first line\nheld line\nlast words",
+            "{logged:?}"
+        );
+    }
+
     /// core#2061 R-B: a campaign cancel ends its live runs through `cancel_run`, without
     /// `CancelRun`'s drain. A line one of them held inside the throttle's window must still reach
     /// the throttled stream, the only copy the durable log keeps, exactly once. Before the fix
