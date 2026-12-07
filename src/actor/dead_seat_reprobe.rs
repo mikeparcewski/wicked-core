@@ -274,6 +274,7 @@ mod tests {
             assurance: Default::default(),
             power: None,
             run_context: None,
+            revision_of: None,
         };
         put_node(store, session.to_node()).unwrap();
         // The cursor is an index, not its ordinal.
