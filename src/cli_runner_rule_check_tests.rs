@@ -1597,7 +1597,8 @@ fn mixed_rule_check_2105(
     tag: &str,
     known_sharing: bool,
     malformed_record_once: bool,
-    exclude_independent: bool,
+    independent_count: usize,
+    provider_changed: bool,
 ) -> (
     crate::rule_check::RuleCheckReport,
     MixedRuleJudges2105,
@@ -1619,9 +1620,8 @@ fn mixed_rule_check_2105(
     let provider = format!("creator-{instance}:443");
     let mut input = q2_input(&repo, &base, &db, None);
     input.unit.assigned_cli = Some(keys[1].clone());
-    if exclude_independent {
-        input.unit.exclude_seats = vec![keys[1].clone(), keys[2].clone()];
-    }
+    assert!(independent_count <= 2);
+    input.unit.exclude_seats = keys[1 + independent_count..3].to_vec();
     {
         let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
         let mut creator = ruled_creator("unused");
@@ -1643,7 +1643,11 @@ fn mixed_rule_check_2105(
     crate::observed_provider::take_receipts();
     let runner = MixedRuleJudges2105 {
         calls: Mutex::new(Vec::new()),
-        sharing: keys[3..].to_vec(),
+        sharing: if provider_changed {
+            Vec::new()
+        } else {
+            keys[3..].to_vec()
+        },
         provider,
         malformed_record_once: std::sync::atomic::AtomicBool::new(malformed_record_once),
         answers: Q2Judge {
@@ -1667,7 +1671,7 @@ fn mixed_rule_check_2105(
 
 #[test]
 fn mixed_roster_record_rotation_uses_an_independent_judge_2105() {
-    let (report, runner, keys) = mixed_rule_check_2105("mixed-known", true, false, false);
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-known", true, false, 2, false);
     let calls = runner.calls.lock().unwrap();
     assert!(calls
         .iter()
@@ -1687,7 +1691,7 @@ fn mixed_roster_record_rotation_uses_an_independent_judge_2105() {
 
 #[test]
 fn asked_alone_rotation_prefers_the_other_independent_judge_2105() {
-    let (report, runner, keys) = mixed_rule_check_2105("mixed-reask", true, true, false);
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-reask", true, true, 2, false);
     let calls = runner.calls.lock().unwrap();
     let record_calls: Vec<_> = calls
         .iter()
@@ -1711,7 +1715,7 @@ fn asked_alone_rotation_prefers_the_other_independent_judge_2105() {
 
 #[test]
 fn newly_observed_shared_providers_do_not_exhaust_the_independent_roster_2105() {
-    let (report, runner, keys) = mixed_rule_check_2105("mixed-learned", false, false, false);
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-learned", false, false, 2, false);
     let calls = runner.calls.lock().unwrap();
     for key in &keys[3..] {
         assert!(
@@ -1734,8 +1738,12 @@ fn newly_observed_shared_providers_do_not_exhaust_the_independent_roster_2105() 
 
 #[test]
 fn excluded_independent_seats_are_never_added_back_to_the_roster_2105() {
-    let (report, runner, keys) = mixed_rule_check_2105("mixed-excluded", true, false, true);
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-excluded", true, false, 0, false);
     let calls = runner.calls.lock().unwrap();
+    assert!(
+        !calls.is_empty(),
+        "permissible candidates must still be tried"
+    );
     assert!(calls.iter().all(|(key, _)| keys[3..].contains(key)));
     assert!(calls.len() <= 6, "exhaustion is bounded: {calls:?}");
     let record = row(&report, "POL-2101");
@@ -1746,6 +1754,74 @@ fn excluded_independent_seats_are_never_added_back_to_the_roster_2105() {
     );
     assert!(record.reason.contains("provider"), "{record:?}");
     assert!(report.hold().is_some());
+}
+
+#[test]
+fn a_fresh_independent_provider_rehabilitates_a_historically_shared_seat_2105() {
+    let (report, runner, keys) = mixed_rule_check_2105("mixed-recovered", true, false, 0, true);
+    let calls = runner.calls.lock().unwrap();
+    assert!(!calls.is_empty(), "history is a preference, not a ban");
+    assert!(calls.iter().all(|(key, _)| keys[3..].contains(key)));
+    assert!(calls
+        .iter()
+        .any(|(_, prompt)| prompt.contains("THE STEP RECORDS follow.")));
+    let record = row(&report, "POL-2101");
+    assert_eq!(
+        record.status,
+        crate::rule_check::RuleStatus::Kept,
+        "{record:?}"
+    );
+    assert_eq!(record.record_unsettled, None);
+}
+
+#[test]
+fn an_ordinary_reask_keeps_the_only_independent_seat_ahead_of_shared_seats_2105() {
+    let (report, runner, keys) =
+        mixed_rule_check_2105("mixed-one-independent", true, true, 1, false);
+    let calls = runner.calls.lock().unwrap();
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|(key, _)| key == &keys[1]), "{calls:?}");
+    let record_calls: Vec<_> = calls
+        .iter()
+        .filter(|(_, prompt)| prompt.contains("THE STEP RECORDS follow."))
+        .collect();
+    assert_eq!(record_calls.len(), 2, "one ordinary re-ask");
+    assert_eq!(record_calls[0].0, record_calls[1].0);
+    assert_eq!(
+        row(&report, "POL-2101").status,
+        crate::rule_check::RuleStatus::Kept
+    );
+}
+
+#[test]
+fn a_consented_judge_stand_in_is_not_demoted_by_shared_provider_history_2105() {
+    use crate::rule_check::RuleJudge;
+    let (_input, mut offer, provider, _repo) = one_cli_consented_review("mixed-stand-in");
+    // Keep the actual consented offer's shape, isolating this test's credential/history key.
+    let mut base = seat("claude");
+    base.key = format!("claude#{}", uuid::Uuid::new_v4().simple());
+    offer.base = base.key.clone();
+    offer.key = format!("{}~2", base.key);
+    let pool = vec![base];
+    let offered = rule_judge_stand_in(Some(&offer), true, &[], &pool, &pool).unwrap();
+    crate::observed_provider::record_receipt(&offered.key, Some(vec![provider.clone()]));
+    crate::observed_provider::take_receipts();
+    let providers = vec![provider];
+    assert!(crate::observed_provider::shared_with(&offered.key, &providers).is_some());
+    let runner = Recording(Mutex::new(Vec::new()));
+    let judge = SeatRuleJudge {
+        seats: &pool,
+        runner: &runner,
+        parent_run_id: None,
+        creator_providers: &providers,
+        stand_in: Some(&offered),
+    };
+    assert_eq!(judge.known_approval_failure(&offered.key), None);
+    let ordinary = SeatRuleJudge {
+        stand_in: None,
+        ..judge
+    };
+    assert!(ordinary.known_approval_failure(&offered.key).is_some());
 }
 
 fn row<'a>(

@@ -3585,7 +3585,7 @@ fn plugin_change() -> Change {
 fn run_seated(
     rules: &[ConformanceRule],
     c: &Change,
-    judge: &Fake,
+    judge: &dyn RuleJudge,
     seats: &[&str],
     prior: Option<&RuleCheckReport>,
 ) -> RuleCheckReport {
@@ -3619,6 +3619,53 @@ fn run_seated(
         judge,
         &NoMachine,
     )
+}
+
+/// A concurrent launch can replace the provider history between comparisons. Return the
+/// first observation once, then its opposite, so repeated classification is deterministic.
+struct MovingProviderHistory2105 {
+    reads: Mutex<HashMap<String, usize>>,
+    answers: Fake,
+}
+
+impl RuleJudge for MovingProviderHistory2105 {
+    fn known_approval_failure(&self, seat: &str) -> Option<String> {
+        let mut reads = self.reads.lock().unwrap();
+        let count = reads.entry(seat.to_string()).or_default();
+        *count += 1;
+        let initially_shared = seat.starts_with("shared-");
+        let shared = if *count == 1 {
+            initially_shared
+        } else {
+            !initially_shared
+        };
+        shared.then(|| "observed calling the work's provider".into())
+    }
+
+    fn ask(&self, seat: &str, prompt: &str) -> JudgeAnswer {
+        self.answers.ask(seat, prompt)
+    }
+}
+
+#[test]
+fn one_batch_uses_one_provider_classification_per_seat_2105() {
+    let judge = MovingProviderHistory2105 {
+        reads: Mutex::new(HashMap::new()),
+        answers: Fake::new(&[("A", "KEPT — src/add.rs")]),
+    };
+    let report = run_seated(
+        &[rule("A", "keep")],
+        &change(),
+        &judge,
+        &["shared-a", "independent-a", "shared-b", "independent-b"],
+        None,
+    );
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.rows[0].status, RuleStatus::Kept);
+    assert_eq!(report.rows[0].judge.as_deref(), Some("independent-a"));
+    let reads = judge.reads.lock().unwrap();
+    assert_eq!(reads.len(), 4);
+    assert!(reads.values().all(|count| *count == 1), "{reads:?}");
 }
 
 /// Nine rules: the one under test first (batch 0 of 2; the match reads ids in order), then eight
