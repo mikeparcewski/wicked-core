@@ -21,10 +21,12 @@
 //!   convention (same argument as the `apply_step_result` denial snippet).
 //!
 //! State lives on the single-writer actor thread (the actor loop owns the instance); workers only
-//! ever send raw chunks. A buffer that stops receiving chunks mid-window is drained by the actor
-//! when the unit's result folds ([`UnitOutputThrottle::drain_run`] on `ApplyStepResult`) or
-//! discarded on `CancelRun` — so pending text never outlives its run and the map cannot grow
-//! unboundedly.
+//! ever send raw chunks. A buffer that stops receiving chunks mid-window is flushed by the actor's
+//! own clock once its window has passed ([`UnitOutputThrottle::flush_due`], core#2061: held text
+//! used to wait for the next chunk, with no bound), and drained when the unit's result folds, its
+//! run is cancelled or the engine shuts down ([`UnitOutputThrottle::drain_run`], core#2101; a
+//! cancelled run's tail is emitted, not dropped; a run ended by any other path has its held text
+//! released by the clock, after the run's terminal event) — so held text is never dropped.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -99,11 +101,85 @@ impl UnitOutputThrottle {
         pieces(std::mem::take(&mut acc.pending))
     }
 
+    /// (core#2101) Append `chunk` to the `(run_id, ord, attempt)` buffer without flushing: a final
+    /// drain adds a finished redaction carry here, so [`Self::drain_run`] emits it after the
+    /// buffers ahead of it in `(ord, attempt)` order. Empty chunks are a no-op.
+    pub(crate) fn hold(&mut self, run_id: &str, ord: u32, attempt: u32, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.units
+            .entry((run_id.to_string(), ord, attempt))
+            .or_insert_with(|| Accum {
+                pending: String::new(),
+                last_flush: None,
+            })
+            .pending
+            .push_str(chunk);
+    }
+
+    /// (core#2061) Every buffer whose pending text has waited [`FLUSH_INTERVAL`] since its last
+    /// flush at `now`, as `(run_id, ord, attempt, text)` deltas: each buffer's [`pieces`] in order,
+    /// buffers `(run_id, ord, attempt)`-ascending. The actor calls it on every turn of its loop, so
+    /// held text is released within one window even when no further chunk ever arrives.
+    pub(crate) fn flush_due(&mut self, now: Instant) -> Vec<(String, u32, u32, String)> {
+        let mut due: Vec<(&(String, u32, u32), &mut Accum)> = self
+            .units
+            .iter_mut()
+            .filter(|(_, acc)| {
+                !acc.pending.is_empty()
+                    && acc
+                        .last_flush
+                        .is_none_or(|t| now.duration_since(t) >= FLUSH_INTERVAL)
+            })
+            .collect();
+        due.sort_by(|a, b| a.0.cmp(b.0));
+        let mut out = Vec::new();
+        for ((run_id, ord, attempt), acc) in due {
+            acc.last_flush = Some(now);
+            for piece in pieces(std::mem::take(&mut acc.pending)) {
+                out.push((run_id.clone(), *ord, *attempt, piece));
+            }
+        }
+        out
+    }
+
+    /// (core#2061) When the earliest held buffer comes due for [`Self::flush_due`]; `None` when no
+    /// text is held. The actor waits for its next command no longer than this.
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        self.units
+            .values()
+            .filter(|acc| !acc.pending.is_empty())
+            .map(|acc| {
+                acc.last_flush
+                    .map_or_else(Instant::now, |t| t + FLUSH_INTERVAL)
+            })
+            .min()
+    }
+
+    /// (core#2101) Every run that holds text here or in `carried` (the runs with a redaction
+    /// carry), sorted, each once: what the engine's shutdown drains.
+    pub(crate) fn held_runs<'a>(
+        &'a self,
+        carried: impl Iterator<Item = &'a String>,
+    ) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .units
+            .keys()
+            .map(|(run, ..)| run)
+            .chain(carried)
+            .cloned()
+            .collect();
+        runs.sort();
+        runs.dedup();
+        runs
+    }
+
     /// Final drain for `run_id`: return every non-empty pending buffer as
     /// `(ord, attempt, text)` — each pending buffer as its [`pieces`], sorted `(ord, attempt)`-ascending, each labeled with the
     /// attempt its chunks arrived under — and drop ALL of the run's throttle state. Called by
     /// the actor when the worker's stream is over (the step result arrived) — so the live
-    /// stream never loses its tail — and on cancel, where the caller discards the result.
+    /// stream never loses its tail — and on cancel, whose tail is emitted too (core#2061).
     pub(crate) fn drain_run(&mut self, run_id: &str) -> Vec<(u32, u32, String)> {
         let mut out: Vec<(u32, u32, String)> = Vec::new();
         self.units.retain(|(rid, ord, attempt), acc| {
@@ -185,6 +261,38 @@ fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (core#2101) The runs a shutdown drains: each run with a buffer or a redaction carry, once,
+    /// sorted. A run held only by a carry is listed; a carry beside a buffer adds no second entry.
+    #[test]
+    fn held_runs_lists_each_buffered_or_carried_run_once_sorted() {
+        let mut t = UnitOutputThrottle::new();
+        let now = Instant::now();
+        t.push("b", 0, 1, "x\n", now);
+        t.push("b", 1, 1, "y\n", now);
+        let carried = ["c".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(t.held_runs(carried.iter()), vec!["a", "b", "c"]);
+        assert_eq!(t.held_runs(std::iter::empty()), vec!["b"]);
+    }
+
+    /// (core#2101) A held carry never flushes on its own: the final drain emits it after the
+    /// buffers ahead of it, in `(ord, attempt)` order, even when its own buffer is new.
+    #[test]
+    fn a_held_carry_drains_after_the_buffers_ahead_of_it() {
+        let mut t = UnitOutputThrottle::new();
+        let now = Instant::now();
+        assert_eq!(
+            one(t.push("r", 2, 1, "first\n", now)),
+            Some("first\n".into())
+        );
+        assert_eq!(one(t.push("r", 2, 1, "held\n", now)), None);
+        t.hold("r", 2, 2, "carry");
+        t.hold("r", 2, 2, "");
+        assert_eq!(
+            t.drain_run("r"),
+            vec![(2, 1, "held\n".to_string()), (2, 2, "carry".to_string())]
+        );
+    }
 
     /// One flush as the text it carries (its deltas joined); `None` = nothing due.
     fn one(v: Vec<String>) -> Option<String> {
@@ -388,6 +496,75 @@ mod tests {
             t.drain_run("other"),
             vec![(1, 0, "kept-pending".to_string())],
             "an unrelated run's buffer survives another run's drain"
+        );
+    }
+    /// core#2061: text held inside the window with no later chunk is released by the clock once
+    /// the window passes, labeled with its own attempt, and never twice.
+    #[test]
+    fn held_text_is_released_once_its_window_passes_core2061() {
+        let mut t = UnitOutputThrottle::new();
+        let t0 = Instant::now();
+        assert!(t.next_due().is_none(), "nothing held, nothing due");
+        assert!(one(t.push("r", 1, 0, "first", t0)).is_some());
+        assert!(t.next_due().is_none(), "flushed at once, nothing held");
+        let held = t0 + Duration::from_millis(10);
+        assert_eq!(one(t.push("r", 1, 0, "held", held)), None);
+        assert_eq!(t.next_due(), Some(t0 + FLUSH_INTERVAL));
+        assert!(
+            t.flush_due(t0 + FLUSH_INTERVAL - Duration::from_millis(1))
+                .is_empty(),
+            "inside the window: still held"
+        );
+        assert_eq!(
+            t.flush_due(t0 + FLUSH_INTERVAL),
+            vec![("r".to_string(), 1, 0, "held".to_string())]
+        );
+        assert!(t.next_due().is_none());
+        assert!(
+            t.flush_due(t0 + FLUSH_INTERVAL * 4).is_empty(),
+            "released once"
+        );
+        // The released flush opened a new window: a chunk right after it is held again.
+        assert_eq!(
+            one(t.push(
+                "r",
+                1,
+                0,
+                "next",
+                t0 + FLUSH_INTERVAL + Duration::from_millis(1)
+            )),
+            None
+        );
+        assert_eq!(t.next_due(), Some(t0 + FLUSH_INTERVAL * 2));
+    }
+
+    /// core#2061: a due flush covers every held buffer in `(run_id, ord, attempt)` order, each in
+    /// its bounded pieces, and leaves a buffer whose window has not passed alone.
+    #[test]
+    fn flush_due_orders_buffers_and_keeps_pieces_core2061() {
+        let mut t = UnitOutputThrottle::new();
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_millis(400);
+        for (run, ord, attempt) in [("b", 1, 0), ("a", 2, 1), ("a", 2, 0)] {
+            assert!(one(t.push(run, ord, attempt, "x", t0)).is_some());
+        }
+        assert!(one(t.push("c", 1, 0, "x", later)).is_some());
+        let big = "y".repeat(FLUSH_BYTES - 1);
+        assert_eq!(one(t.push("b", 1, 0, &big, t0)), None);
+        assert_eq!(one(t.push("a", 2, 1, "a21", t0)), None);
+        assert_eq!(one(t.push("a", 2, 0, "a20", t0)), None);
+        assert_eq!(one(t.push("c", 1, 0, "c10", later)), None);
+        let got = t.flush_due(t0 + FLUSH_INTERVAL);
+        let keys: Vec<(&str, u32, u32)> = got
+            .iter()
+            .map(|(r, o, a, _)| (r.as_str(), *o, *a))
+            .collect();
+        assert_eq!(keys, vec![("a", 2, 0), ("a", 2, 1), ("b", 1, 0)]);
+        assert_eq!(got[2].3, big);
+        assert_eq!(
+            t.next_due(),
+            Some(later + FLUSH_INTERVAL),
+            "c is still held"
         );
     }
 }
