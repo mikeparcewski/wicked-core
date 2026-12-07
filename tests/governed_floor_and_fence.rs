@@ -26,9 +26,11 @@ use std::time::{Duration, Instant};
 use wicked_council::types::{Category, Confidence, Dispatcher, InputMode, Vote};
 use wicked_council::{AgenticCli, CouncilTask};
 
+#[cfg(unix)]
+use wicked_core::{AmendScope, HumanDecision};
 use wicked_core::{
-    AmendScope, Core, CoreEvent, HumanConfirm, HumanDecision, LaunchSpec, RepoSpec, SessionStatus,
-    StepInput, StepOutput, StepRunner, StepStatus,
+    Core, CoreEvent, HumanConfirm, LaunchSpec, RepoSpec, SessionStatus, StepInput, StepOutput,
+    StepRunner, StepStatus,
 };
 
 /// Route every fire-and-forget `wicked.*` emission this binary triggers to a per-process temp spool
