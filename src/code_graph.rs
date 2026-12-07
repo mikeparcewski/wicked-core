@@ -1016,6 +1016,14 @@ fn install_completed_temp(tmp: &Path, to: &Path) -> Result<Install, String> {
     }
 }
 
+/// The temp sibling [`copy_sqlite_db`] writes before it installs `to`.
+fn copy_temp(to: &Path) -> Option<PathBuf> {
+    Some(to.parent()?.join(format!(
+        "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
+        std::process::id()
+    )))
+}
+
 /// Copy one SQLite database `from` → `to` with the online-backup API: a page-consistent snapshot
 /// even of a WAL-mode db another process still has open, which a byte copy of `estate.db` +
 /// `-wal` + `-shm` is not. CRASH-SAFE: the backup is written to a temp sibling
@@ -1028,10 +1036,7 @@ fn copy_sqlite_db(from: &Path, to: &Path, budget: &StepBudget) -> Result<Install
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", to.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(
-        "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
-        std::process::id()
-    ));
+    let tmp = copy_temp(to).ok_or_else(|| format!("{} has no file name", to.display()))?;
     let _ = std::fs::remove_file(&tmp);
     let result = (|| -> Result<Install, String> {
         let src = Connection::open_with_flags(
@@ -2672,6 +2677,36 @@ mod tests {
         release_graph_lease("earlier-2093");
         release_graph_lease("later-2093");
         drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 R-B: a snapshot copy a dead daemon left half-written, at the temp name the writer
+    /// itself uses, is swept like any other copy no run needs, even at a pinned base. The boot
+    /// migration's temp keeps its own name, which its own sweep owns.
+    #[test]
+    fn a_dead_copys_temp_at_the_writers_own_name_is_swept_2093() {
+        let dir = scratch("snap-temp");
+        let db = dir.join("key").join(CODE_GRAPH_DB_FILE);
+        let base = "c".repeat(40);
+        graph_at(&db, &base);
+        pin_run_base(&db, "temp-2093", &base);
+        let tmp = copy_temp(&base_snapshot_path(&db, &base).unwrap()).unwrap();
+        std::fs::write(&tmp, b"half-written").unwrap();
+        gc_base_snapshots(&db);
+        assert!(
+            !tmp.exists(),
+            "a half-written snapshot copy was kept: {}",
+            tmp.display()
+        );
+        assert!(db.is_file());
+        assert_eq!(
+            copy_temp(&db),
+            Some(dir.join("key").join(format!(
+                "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
+                std::process::id()
+            )))
+        );
+        release_graph_lease("temp-2093");
         let _ = std::fs::remove_dir_all(dir);
     }
 
