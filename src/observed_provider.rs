@@ -168,9 +168,10 @@ pub(crate) fn observation_required() -> bool {
     AVOID.with(|a| a.borrow().require_observed)
 }
 
-/// What `seat`'s launches on this thread were observed calling (empty: nothing observed).
-pub(crate) fn observed_this_thread(seat: &str) -> Vec<Provider> {
-    RECEIPTS.with(|r| observed_for(&r.borrow(), seat).providers)
+/// What `seat`'s launches on this thread were observed calling, and whether every one of them was
+/// observed ([`observed_for`]; never launched here: nothing, not complete).
+pub(crate) fn observed_this_thread(seat: &str) -> Observed {
+    RECEIPTS.with(|r| observed_for(&r.borrow(), seat))
 }
 
 /// Whether an approval `seat` just gave on this thread stands as independent of the work being
