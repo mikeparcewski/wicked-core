@@ -323,6 +323,35 @@ fn k8s_the_run_network_policy_allows_only_gateway_ports() {
     assert!(!ports.contains(&u64::from(crate::seat_gateway::READY_PORT)));
 }
 
+/// core#2109 (coord condition a): a seat may listen on its loopback window for any address
+/// (Landlock names ports only), so nothing may reach a seat pod from outside it. The run
+/// namespace denies every pod all ingress, and no policy there admits any: another pod or a
+/// gateway cannot reach a seat's listener.
+#[test]
+fn k8s_no_policy_in_a_run_namespace_admits_ingress_to_a_seat_2109() {
+    let docs = render::run_namespace_docs("ns", "o", "r", "dns1", &RunBudget::default(), "20Gi");
+    let policies: Vec<&Value> = docs
+        .iter()
+        .filter(|d| d["kind"] == "NetworkPolicy")
+        .collect();
+    let deny = policies
+        .iter()
+        .find(|d| d["metadata"]["name"] == "default-deny")
+        .unwrap();
+    assert_eq!(deny["spec"]["podSelector"], json!({}));
+    assert!(deny["spec"]["policyTypes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("Ingress")));
+    for p in &policies {
+        assert!(
+            p["spec"].get("ingress").is_none(),
+            "{} admits ingress: {p}",
+            p["metadata"]["name"]
+        );
+    }
+}
+
 /// B8, B9: the broker is read-only in the gateway container and writable only in its writer
 /// sidecar; the Service exposes the seat ports and never the readiness port; the gateway admits
 /// only this daemon's run namespaces' seats and judges.

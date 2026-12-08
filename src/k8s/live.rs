@@ -523,6 +523,7 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
             }],
             crate::container_floor::GATEWAY_PORTS,
             &[],
+            false,
         ));
         v
     };
@@ -562,6 +563,7 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
         role: "seat",
         deps: &[],
         optional: &[],
+        loopback: false,
     };
 
     // B11: a creator unit.
@@ -708,6 +710,514 @@ fn k8s_live_a_seat_pod_round_trip_writes_back_only_what_it_may() {
     );
     say("a lost stream read as no result");
     assert!(cluster::delete_run(&engine, "live2-run", true).unwrap());
+}
+
+/// core#2109 on a real cluster (the train-28 sweep's row 24 shape; ruling A's R-LIVE): a seat armed
+/// with its loopback window serves HTTP on 127.0.0.1:61000 and its own request answers 200, where
+/// the floor used to refuse the `listen` (EACCES) and QE acceptance was INCONCLUSIVE. A bind to
+/// port 0 is refused (EACCES); the pod carries no sysctl and its ephemeral range is the kernel's
+/// default; the seat holds more than 1100 loopback connections at once. The internet
+/// (1.1.1.1:443) stays closed and the gateway answers. AFTER the seat arms, a listener on the node
+/// itself (hostNetwork, 0.0.0.0:61001) starts. An unrestricted pod must reach a peer pod's listener
+/// and this one on the node's address, and the seat must reach neither: those peer and node checks
+/// are mandatory, so the seat's refusals there are the policy's, not an absent listener's. The bridge row runs only when the unrestricted
+/// control reaches the listener on the bridge's address too; a cluster that refuses it there
+/// (ECONNREFUSED, as rancher-desktop's k3s does) skips the row and says so, the bridge W6 the
+/// pull request discloses. The next loopback arm, with that listener up, arms: its deny check
+/// reads the listener closed under the same policy. The run namespaces, the control namespace and
+/// the install are removed at the end.
+#[test]
+fn k8s_live_a_loopback_seat_serves_http_on_127_0_0_1_and_stays_closed_2109() {
+    let Some((admin_ctx, seat_image)) = live() else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let say = |m: &str| eprintln!("[{:>5.1}s] {m}", t0.elapsed().as_secs_f64());
+    let home = std::env::temp_dir().join(format!(
+        "wicked-k8s-live2109-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let mut admin = resolve_settings(
+        &home,
+        None,
+        None,
+        Some(&admin_ctx),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        crate::validator::find_on_path,
+    )
+    .expect("kubectl and the admin context");
+    admin.owner = owner_id(&home);
+    let _cleanup = Uninstall(admin.clone());
+    let rt = crate::container_floor::runtime().expect("the image builder answers");
+    let floor = crate::container_floor::ensure_floor_image(&rt).expect("the floor image");
+    let sync_image = crate::checks_container::image_tag();
+    if !crate::container_floor::image_present(&rt, &sync_image) {
+        crate::container_floor::build_image(
+            &rt,
+            crate::checks_container::DOCKERFILE,
+            &sync_image,
+            &[],
+        )
+        .expect("the sync image");
+    }
+    cluster::install(&admin, &home).expect("cluster install");
+    let engine = resolve_settings(
+        &home,
+        None,
+        None,
+        None,
+        None,
+        crate::validator::find_on_path,
+    )
+    .expect("the engine's own kubeconfig");
+    cluster::probe_cached(&engine).expect("probe");
+    cluster::ensure_pids_limited(&engine, &floor).expect("pids");
+    let gdir = home.join("gateway");
+    std::fs::create_dir_all(&gdir).unwrap();
+    let gw = super::gw::ensure(&engine, &gdir).expect("the gateway serves");
+    say("installed; gateway up");
+
+    // The controls (core#2109 review), with the admin context in a namespace of this run's own,
+    // removed at the end: a listener pod on window port 61001 that an unrestricted pod reaches,
+    // so the seat's own probe of it is not vacuous; later, a listener on the node itself.
+    struct Gone(Kube, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let r = self.0.call(
+                None,
+                &[
+                    "delete",
+                    "namespace",
+                    &self.1,
+                    "--wait=true",
+                    "--timeout=60s",
+                ],
+                None,
+                Duration::from_secs(70),
+            );
+            eprintln!("control namespace {} deleted: {}", self.1, r.ok());
+        }
+    }
+    let ctl_ns = format!(
+        "wicked-live2109-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let _ctl = Gone(admin.clone(), ctl_ns.clone());
+    let node_names: Vec<String> = admin
+        .call(
+            None,
+            &["get", "nodes", "-o", "name"],
+            None,
+            Duration::from_secs(30),
+        )
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            String::from_utf8_lossy(l)
+                .trim_start_matches("node/")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        node_names.len(),
+        1,
+        "the node-listener control needs a one-node cluster (rancher-desktop): {node_names:?}"
+    );
+    let listener = |name: &str, host_network: bool, extra: serde_json::Value| {
+        let mut p = serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "name": name, "namespace": &ctl_ns}, "spec": {
+            "hostNetwork": host_network, "nodeName": &node_names[0], "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 0,
+            "containers": [{"name": "l", "image": &seat_image, "imagePullPolicy": "Never",
+                "command": ["/usr/local/bin/node", "-e",
+                    "require('net').createServer(s => s.end('l')).listen(61001); setInterval(() => {}, 1e9)"],
+                "readinessProbe": {"tcpSocket": {"port": 61001}, "periodSeconds": 1}}]}});
+        if let Some(c) = extra.as_object() {
+            let container = p["spec"]["containers"][0].as_object_mut().unwrap();
+            for (k, v) in c {
+                if v.is_null() {
+                    container.remove(k);
+                } else {
+                    container.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        p
+    };
+    let ready = |name: &str| -> Value {
+        let up = std::time::Instant::now();
+        loop {
+            let p = admin
+                .get_json(Some(&ctl_ns), "pod", name)
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            let phase = p.pointer("/status/phase").and_then(Value::as_str);
+            assert!(
+                !matches!(phase, Some("Failed") | Some("Succeeded")),
+                "{name} ended: {p}"
+            );
+            let is_ready = p
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|c| {
+                    c.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                });
+            if is_ready {
+                return p;
+            }
+            assert!(
+                up.elapsed() < Duration::from_secs(90),
+                "{name} never ready: {p}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    admin
+        .apply(&[
+            serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
+                "name": &ctl_ns,
+                "labels": {"pod-security.kubernetes.io/enforce": "privileged"}}}),
+            listener("peer", false, Value::Null),
+            listener(
+                "prober",
+                false,
+                serde_json::json!({"command": ["/usr/local/bin/node", "-e", "setInterval(() => {}, 1e9)"],
+                    "readinessProbe": Value::Null}),
+            ),
+        ])
+        .expect("the control pods apply");
+    let peer_ip = ready("peer")
+        .pointer("/status/podIP")
+        .and_then(Value::as_str)
+        .expect("the peer's address")
+        .to_string();
+    let _ = ready("prober");
+    // From the unrestricted pod: a node script's one line of output.
+    let from_prober = |js: &str| -> String {
+        let r = admin.call(
+            Some(&ctl_ns),
+            &["exec", "prober", "--", "/usr/local/bin/node", "-e", js],
+            None,
+            Duration::from_secs(30),
+        );
+        String::from_utf8_lossy(&r.stdout).trim().to_string()
+    };
+    let reach = |host: &str| {
+        from_prober(&format!(
+            "const c = require('net').connect({{host: '{host}', port: 61001, timeout: 3000}}); \
+             c.on('connect', () => {{ console.log('open'); process.exit(0); }}); \
+             c.on('error', e => {{ console.log(e.code); process.exit(0); }}); \
+             c.on('timeout', () => {{ console.log('timeout'); process.exit(0); }});"
+        ))
+    };
+    assert_eq!(
+        reach(&peer_ip),
+        "open",
+        "an unrestricted pod reaches the peer listener"
+    );
+    say(&format!(
+        "control: an unrestricted pod reaches the peer listener {peer_ip}:61001"
+    ));
+
+    let tree = home.join("repo");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("serve.js"),
+        r#"const http = require('http'); const net = require('net'); const fs = require('fs');
+const route = fs.readFileSync('/proc/net/route', 'utf8').split('\n')
+  .map(l => l.trim().split(/\s+/))
+  .find(f => f[1] === '00000000' && f[7] === '00000000' && f[2] !== '00000000');
+const bridge = route ? [6, 4, 2, 0].map(i => parseInt(route[2].substr(i, 2), 16)).join('.') : 'none';
+console.log('bridge=' + bridge);
+const z = net.createServer();
+z.on('error', e => { console.log('bind0=' + e.code); serve(); });
+z.listen(0, '127.0.0.1', () => { console.log('bind0=ok'); z.close(); serve(); });
+function serve() {
+  const s = http.createServer((q, r) => r.end('ok'));
+  s.on('error', e => { console.log('listen=' + e.code); process.exit(0); });
+  s.listen(61000, '127.0.0.1', () => {
+    console.log('listen=ok port=' + s.address().port);
+    http.get({host: '127.0.0.1', port: 61000, agent: false}, r => { let b = ''; r.on('data', d => b += d);
+      r.on('end', () => { console.log('self=' + r.statusCode + ' ' + b); many(); }); })
+      .on('error', e => { console.log('self=' + e.code); many(); });
+  });
+}
+function many() {
+  const held = []; const raw = net.createServer(c => { c.on('error', () => {}); held.push(c); });
+  let finished = false;
+  raw.on('error', e => { if (finished) return; finished = true; console.log('many=' + e.code); probe(); });
+  // A backlog above the burst, so no SYN is dropped while the loop below queues every connect.
+  raw.listen({host: '127.0.0.1', port: 61002, backlog: 2048}, () => {
+    const n = 1150; let up = 0, failed = 0, first = ''; const socks = [];
+    const fin = () => { if (finished || up + failed < n) return; finished = true;
+      console.log('many=' + up + ' failed=' + failed + (first ? ' ' + first : ''));
+      socks.forEach(c => c.destroy()); held.forEach(c => c.destroy()); raw.close(); probe(); };
+    for (let i = 0; i < n; i++) { const c = net.connect({host: '127.0.0.1', port: 61002}); socks.push(c);
+      let settled = false;
+      c.on('connect', () => { if (settled) return; settled = true; up++; fin(); });
+      c.on('error', e => { if (settled) return; settled = true; first = first || e.code; failed++; fin(); }); }
+  });
+}
+function probe() {
+  const targets = process.argv.slice(2).concat(bridge === 'none' ? [] : [bridge + ':61001']);
+  let left = targets.length;
+  for (const t of targets) { const i = t.lastIndexOf(':');
+    const c = net.connect({host: t.slice(0, i), port: +t.slice(i + 1), timeout: 3000});
+    let settled = false;
+    const done = m => { if (settled) return; settled = true; console.log(t + '=' + m); c.destroy();
+      if (--left === 0) process.exit(0); };
+    c.on('connect', () => done('open')); c.on('error', e => done(e.code));
+    c.on('timeout', () => done('timeout')); }
+}
+"#,
+    )
+    .unwrap();
+    let mounts = vec![super::seat::PlanMount::Bind {
+        path: tree.clone(),
+        rw: true,
+    }];
+    let spec = super::seat::ArmSpec {
+        run_id: "live2109-run",
+        generation: super::lifecycle("live2109-run"),
+        ord: 1,
+        cli: "codex",
+        image: &seat_image,
+        floor_image: &floor,
+        sync_image: &sync_image,
+        workdir: &tree,
+        tree: &tree,
+        view: false,
+        mounts: &mounts,
+        protected: &[],
+        write_roots: std::slice::from_ref(&tree),
+        seat_dirs: &[],
+        scratch: None,
+        seed_base: None,
+        memory: "1Gi",
+        gateway_ip: Some(&gw.service_ip),
+        deadline: Duration::from_secs(600),
+        role: "seat",
+        deps: &[],
+        optional: &[],
+        loopback: true,
+    };
+    let mut landrun: Vec<String> = vec![
+        "/floor/launch".into(),
+        "/wicked-canary/probe".into(),
+        "--".into(),
+    ];
+    landrun.extend(crate::container_floor::landrun_prefix(
+        &[crate::container_floor::Mount::Bind {
+            path: tree.clone(),
+            rw: true,
+        }],
+        crate::container_floor::GATEWAY_PORTS,
+        &[],
+        true,
+    ));
+    let t_arm = std::time::Instant::now();
+    let (seat, wrapper) = super::seat::arm(&engine, &spec, landrun)
+        .expect("the loopback seat arms (its deny check covers the window)");
+    say(&format!(
+        "loopback seat armed in {:.2}s",
+        t_arm.elapsed().as_secs_f64()
+    ));
+    let pod = engine
+        .get_json(Some(&seat.ns), "pod", &seat.pod)
+        .expect("the pod reads")
+        .expect("the pod exists");
+    assert!(
+        pod.pointer("/spec/securityContext/sysctls").is_none(),
+        "no sysctl (ruling A): {pod}"
+    );
+    let node = pod
+        .pointer("/status/hostIP")
+        .and_then(Value::as_str)
+        .expect("the pod's node")
+        .to_string();
+
+    // AFTER the seat armed (its deny check saw nothing there): a listener on the node itself, on
+    // a window port, that an unrestricted pod reaches on the node's address and on the bridge's.
+    admin
+        .apply(&[listener("node-listener", true, Value::Null)])
+        .expect("the node listener applies");
+    let _ = ready("node-listener");
+    let bridge = from_prober(
+        "const f = require('fs').readFileSync('/proc/net/route', 'utf8').split('\\n') \
+         .map(l => l.trim().split(/\\s+/)) \
+         .find(f => f[1] === '00000000' && f[7] === '00000000' && f[2] !== '00000000'); \
+         console.log([6, 4, 2, 0].map(i => parseInt(f[2].substr(i, 2), 16)).join('.'));",
+    );
+    // The kernel's own ephemeral range, as a pod with no sysctl has it.
+    let range = from_prober(
+        "console.log(require('fs').readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8') \
+         .trim().split(/\\s+/).join(' '))",
+    );
+    let top: u16 = range
+        .split(' ')
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("the control's range: {range}"));
+    assert!(
+        top < *crate::container_floor::LOOPBACK_PORTS.start(),
+        "the window sits above the ephemeral range {range}"
+    );
+    assert_eq!(
+        reach(&node),
+        "open",
+        "an unrestricted pod reaches the node listener"
+    );
+    // A cluster whose node refuses its own bridge address even to an unrestricted pod
+    // (rancher-desktop's k3s: ECONNREFUSED) has no open bridge path for the seat's deny to close:
+    // the bridge row is skipped there, and said. Anything else must be open.
+    let bridge_control = reach(&bridge);
+    let bridge_row = bridge_control != "ECONNREFUSED";
+    if bridge_row {
+        assert_eq!(
+            bridge_control, "open",
+            "an unrestricted pod reaches it on the bridge {bridge}"
+        );
+    } else {
+        say(&format!(
+            "bridge row skipped: control refused for an unrestricted pod ({bridge}:61001 \
+             {bridge_control})"
+        ));
+    }
+    say(&format!(
+        "control: a hostNetwork listener on 0.0.0.0:61001, reached from an unrestricted pod at \
+         {node}{}",
+        if bridge_row {
+            format!(" and {bridge}")
+        } else {
+            String::new()
+        }
+    ));
+
+    let script = format!(
+        "cat /proc/sys/net/ipv4/ip_local_port_range; \
+         /usr/local/bin/node serve.js 1.1.1.1:443 1.1.1.1:61001 {peer_ip}:61001 {node}:61001 agw:3000"
+    );
+    let cmd = seat_cmd(&wrapper, &tree, &script, &[]);
+    let (fin, _) = super::seat::finalize(&cmd)
+        .expect("finalize")
+        .expect("a pod seat");
+    let (code, out, err) = run_seat(fin);
+    eprintln!("--- seat output (exit {code}) ---\n{out}--- end ---");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let code = super::seat::settle(&seat, super::seat::Ending::Exited(code)).expect("settled");
+    assert_eq!(code, 0);
+    assert_eq!(
+        out.lines()
+            .next()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")),
+        Some(range.clone()),
+        "the seat's ephemeral range is the kernel's, as the control pod has it: {out}"
+    );
+    let answer = |target: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{target}=")))
+            .unwrap_or("missing")
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        answer("bind0"),
+        "EACCES",
+        "a bind to port 0 is refused: {out}"
+    );
+    assert_eq!(answer("listen"), "ok port=61000", "{out}");
+    assert!(out.contains("self=200 ok"), "{out}");
+    assert_eq!(answer("many"), "1150 failed=0", "{out}");
+    assert_eq!(
+        answer("bridge"),
+        bridge,
+        "the seat's bridge is the control's: {out}"
+    );
+    // Every probe answered once: Landlock refuses 443 outright (EACCES); a window port is
+    // Landlock's to allow, so the internet, the peer and the node there are the NetworkPolicy's to
+    // keep closed, and the node listener an unrestricted pod reaches is not reached from the seat.
+    let node_win = format!("{node}:61001");
+    let bridge_win = format!("{bridge}:61001");
+    let peer_win = format!("{peer_ip}:61001");
+    let targets = [
+        "1.1.1.1:443",
+        "1.1.1.1:61001",
+        peer_win.as_str(),
+        node_win.as_str(),
+        bridge_win.as_str(),
+        "agw:3000",
+    ];
+    for t in targets {
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with(&format!("{t}=")))
+                .count(),
+            1,
+            "{t}: {out}"
+        );
+    }
+    assert_eq!(answer("1.1.1.1:443"), "EACCES", "{out}");
+    for t in [
+        "1.1.1.1:61001",
+        peer_win.as_str(),
+        node_win.as_str(),
+        bridge_win.as_str(),
+    ] {
+        if t == bridge_win && !bridge_row {
+            continue;
+        }
+        let a = answer(t);
+        assert!(
+            a != "open" && a != "EACCES" && a != "missing",
+            "{t}={a}: {out}"
+        );
+    }
+    assert_eq!(answer("agw:3000"), "open", "{out}");
+    say(&format!(
+        "served on 127.0.0.1:61000; bind0={}; many={}; {}",
+        answer("bind0"),
+        answer("many"),
+        targets
+            .iter()
+            .map(|t| format!("{t}={}", answer(t)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    assert!(cluster::delete_run(&engine, "live2109-run", true).unwrap());
+
+    // With the node listener still up, the next loopback arm's deny check (run in the seat pod,
+    // outside Landlock, under the same policy) reads it closed on the node and the bridge, as the
+    // seat did: the policy, not an absent listener, so the window arms. (A node that answers is
+    // refused at arm: the unit rows on the deny check and `arm_loopback`.)
+    let ctl_spec = super::seat::ArmSpec {
+        run_id: "live2109-ctl-run",
+        generation: super::lifecycle("live2109-ctl-run"),
+        ..spec
+    };
+    let mut landrun: Vec<String> = vec![
+        "/floor/launch".into(),
+        "/wicked-canary/probe".into(),
+        "--".into(),
+    ];
+    landrun.extend(crate::container_floor::landrun_prefix(
+        &[crate::container_floor::Mount::Bind {
+            path: tree.clone(),
+            rw: true,
+        }],
+        crate::container_floor::GATEWAY_PORTS,
+        &[],
+        true,
+    ));
+    let (ctl_seat, _) = super::seat::arm(&engine, &ctl_spec, landrun)
+        .expect("the window arms: the policy keeps the live node listener closed");
+    say("control arm with the node listener up: armed (the deny check read it closed)");
+    super::seat::reap(&ctl_seat.id);
+    let _ = cluster::delete_run(&engine, "live2109-ctl-run", true);
 }
 
 /// PR-B's deleted Docker-live proofs on real seat pods. These compile in ordinary CI; running

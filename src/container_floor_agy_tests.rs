@@ -102,7 +102,7 @@ fn only_an_agy_seat_gets_the_pseudo_terminal_devices() {
         assert!(seat_devices(cli).is_empty(), "{cli} gets no devices");
     }
     assert_eq!(seat_devices("agy"), &["/dev/ptmx", "/dev/pts"]);
-    let policy = landrun_prefix(&[], &[], &[]);
+    let policy = landrun_prefix(&[], &[], &[], false);
     assert!(policy.windows(2).any(|p| p == ["--ro", "/dev"]));
     assert!(policy.windows(2).any(|p| p == ["--rw", "/dev/null"]));
     // The assembled launch policy (B-6 review): agy's devices are granted before landrun's own
@@ -115,7 +115,7 @@ fn only_an_agy_seat_gets_the_pseudo_terminal_devices() {
             .unwrap()
             .0
     };
-    let agy = seat_launch_policy("agy", landrun_prefix(&[], &[], &[]));
+    let agy = seat_launch_policy("agy", landrun_prefix(&[], &[], &[], false));
     let at = sep(&agy);
     for d in ["/dev/ptmx", "/dev/pts"] {
         let i = agy
@@ -124,7 +124,7 @@ fn only_an_agy_seat_gets_the_pseudo_terminal_devices() {
             .unwrap_or_else(|| panic!("{d} is not granted: {agy:?}"));
         assert!(i < at, "{d} is granted after the separator: {agy:?}");
     }
-    let codex = seat_launch_policy("codex", landrun_prefix(&[], &[], &[]));
+    let codex = seat_launch_policy("codex", landrun_prefix(&[], &[], &[], false));
     assert!(
         !codex.iter().any(|a| a == "/dev/ptmx" || a == "/dev/pts"),
         "{codex:?}"
