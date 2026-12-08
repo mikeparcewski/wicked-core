@@ -275,6 +275,7 @@ mod tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         // The cursor is an index, not its ordinal.

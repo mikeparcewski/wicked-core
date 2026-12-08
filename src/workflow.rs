@@ -390,6 +390,11 @@ pub struct UnitEvidence {
     /// the run's diff count only the run's own change. `None` = the branch did not move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_base: Option<String>,
+    /// (core#2131) The run branch's tree after the deliver command ran, when the branch forks
+    /// from main at the base the run has after this deliver ([`crate::deliver_lift::delivered_base`]).
+    /// The fold appends it to `AgentSession::delivered_trees`. `None` = record nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_tree: Option<String>,
     /// (F-7R2-005, wave 6) Whether this AGENT unit changed the worktree tree it was handed —
     /// judged on the worker thread against the baseline snapshot taken at dispatch (every bound
     /// agent unit now carries one). `Some(true)` arms the DEFAULT repo-checks floor and the judge;

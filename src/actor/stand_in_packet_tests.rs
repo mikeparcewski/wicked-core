@@ -54,6 +54,7 @@ fn session(run_id: &str) -> AgentSession {
         power: None,
         run_context: None,
         revision_of: None,
+        delivered_trees: Vec::new(),
     }
 }
 

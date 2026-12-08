@@ -1512,6 +1512,10 @@ pub(crate) struct LiftContext {
     /// deliver re-verify when the lift was skipped (no tip to measure against); a lift that
     /// reached the remote tip measures against THAT instead (DES-L2 2E, D-22 / core #489).
     pub base_commit: Option<String>,
+    /// (core#2131) The run trees deliver recorded with `base_commit`
+    /// ([`crate::domain::AgentSession::delivered_trees`]): [`delivered_base`] keeps the base when
+    /// main's new tip carries one of them.
+    pub delivered_trees: Vec<String>,
     /// (core#2100) The pull request branch this run revises ([`crate::domain::AgentSession::revision_of`]):
     /// the deliver gate checks it against the default branch's current tip. `None` for any other run.
     pub revision_of: Option<String>,
@@ -1821,11 +1825,26 @@ pub(crate) fn lift_context(
         repo_root: PathBuf::from(repo.root_path),
         verified_tree: session.verified_tree.clone(),
         base_commit: session.base_commit.clone(),
+        delivered_trees: session.delivered_trees.clone(),
         revision_of: session.revision_of.clone(),
         assurance: delivery_receipt(session, &units),
         gateway_dir: crate::actor::armed_gateway_dir(),
         floor_overrides: overridden_floors(session, &units),
     })
+}
+
+/// (core#2131) How many run trees [`crate::domain::AgentSession::delivered_trees`] keeps: one per
+/// deliver attempt since the base was last set, so a few retries; the oldest drop first.
+pub(crate) const DELIVERED_TREES_CAP: usize = 8;
+
+/// What a deliver attempt leaves for the run's base ([`delivered_base`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeliveredBase {
+    /// The tip the run's base moves onto (`UnitEvidence::delivered_base`). `None`: it stays.
+    pub moved_to: Option<String>,
+    /// The run branch's tree after the deliver command ran, paired with the base the run has
+    /// after this attempt (`UnitEvidence::delivered_tree`). `None`: record nothing.
+    pub head_tree: Option<String>,
 }
 
 /// (core#2124) The commit the deliver phase moved the run's branch onto: the engine's lift resets
@@ -1847,35 +1866,85 @@ pub(crate) fn lift_context(
 /// also means a lift that moved uncommitted work onto the tip, then refused, moves nothing: the
 /// base follows once a deliver commits the work on top of it.
 ///
-/// `None` when `HEAD` is not attached to the run branch (a rebase stopped part-way, another branch
-/// checked out), when nothing moved, when the base is not on the default branch's line (a
+/// No move when `HEAD` is not attached to the run branch (a rebase stopped part-way, another
+/// branch checked out), when nothing moved, when the base is not on the default branch's line (a
 /// revision's engine merge or its pull request head: deliver pushes onto the pull request, never
 /// rebases onto the default branch), or when git cannot say.
+///
+/// (core#2131) Nor when the tip's tree is one the run delivered with this base
+/// (`ctx.delivered_trees`) and the branch forks from main exactly there: the run's pull request
+/// merged (fast-forward, merge commit, squash or rebase, with nothing else landing in between),
+/// and a follow-up was committed on top. `diff(base, tip)` is then the run diff the engine already
+/// served, so `base..HEAD` is that plus the follow-up, and no content from outside the run can
+/// enter. Main's tip is never trusted for anything else: another pull request beside the run's,
+/// a revert, main taken into the pull request's branch, or a git error all move the base, which
+/// is the loud side (the run diff misses the merged work; nothing foreign enters it).
+///
+/// `head_tree` is recorded only after the command ran, with `HEAD` on the run branch, when the
+/// branch forks from main exactly at the base it has after this attempt (or the base was kept as
+/// above): `diff(base, HEAD)` is then the run's own diff. A script that rebased past the engine's
+/// pin, a revision run off main's line, or an attempt that left the branch's tree at the base's
+/// (nothing committed) records nothing. A script that rebased past the pin still moves the base
+/// onto the pin (core#2124's answer, unchanged here), so `base..HEAD` holds what landed between.
 pub(crate) fn delivered_base(
     ctx: &LiftContext,
     run_id: &str,
     cleared: Option<Option<&str>>,
-) -> Option<String> {
-    let old = ctx.base_commit.as_deref()?;
-    require_run_branch(&ctx.worktree, &ctx.repo_root, run_id).ok()?;
-    let git_dir = pinned_git_dir(&ctx.worktree, &ctx.repo_root).ok()?;
+) -> DeliveredBase {
+    let nothing = DeliveredBase::default();
+    let Some(old) = ctx.base_commit.as_deref() else {
+        return nothing;
+    };
+    if require_run_branch(&ctx.worktree, &ctx.repo_root, run_id).is_err() {
+        return nothing;
+    }
+    let Ok(git_dir) = pinned_git_dir(&ctx.worktree, &ctx.repo_root) else {
+        return nothing;
+    };
     let env: [(&str, &Path); 2] = [("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &ctx.worktree)];
     let wt = ctx.worktree.as_path();
-    let head = git_string(wt, &["rev-parse", "--verify", "-q", "HEAD^{commit}"], &env).ok()?;
-    let new = match cleared {
-        Some(Some(pin)) => pin.to_string(),
-        _ => {
-            let default = resolve_remote_default_env(wt, &env)?;
-            merge_base(wt, &env, &head, &default)?
-        }
+    let Ok(head) = git_string(wt, &["rev-parse", "--verify", "-q", "HEAD^{commit}"], &env) else {
+        return nothing;
+    };
+    // Where the run branch forks from main: the script's own rebase target.
+    let fork = resolve_remote_default_env(wt, &env).and_then(|d| merge_base(wt, &env, &head, &d));
+    let Some(new) = (match cleared {
+        Some(Some(pin)) => Some(pin.to_string()),
+        _ => fork.clone(),
+    }) else {
+        return nothing;
+    };
+    let tree = |rev: &str| {
+        git_string(
+            wt,
+            &["rev-parse", "--verify", "-q", &format!("{rev}^{{tree}}")],
+            &env,
+        )
+        .ok()
     };
     // `new` an ancestor of `head` and not `head` itself: a strict ancestor, so the branch tip is
     // never in the base.
-    (new != old
+    let moves = new != old
         && new != head
         && is_ancestor(wt, &env, old, &new)
-        && is_ancestor(wt, &env, &new, &head))
-    .then_some(new)
+        && is_ancestor(wt, &env, &new, &head);
+    // (core#2131) The run rebased onto exactly `new` (an older script that ignores the pin and
+    // rebases past it fails this), and `new` carries a tree the run delivered with `old`.
+    let keeps = moves
+        && fork.as_deref() == Some(new.as_str())
+        && tree(&new).is_some_and(|t| ctx.delivered_trees.contains(&t));
+    let moved_to = (moves && !keeps).then_some(new);
+    let base = moved_to.as_deref().unwrap_or(old);
+    // An attempt that left nothing past the base delivered nothing: its tree is the base's own,
+    // which would later match a main that returned to it (a revert of everything since).
+    let head_tree = (cleared.is_some() && (keeps || fork.as_deref() == Some(base)))
+        .then(|| tree(&head))
+        .flatten()
+        .filter(|t| tree(base).is_some_and(|b| b != *t));
+    DeliveredBase {
+        moved_to,
+        head_tree,
+    }
 }
 
 /// The env var the deliver command receives with the remote-tip commit the engine verified
@@ -4706,6 +4775,11 @@ mod tests {
         assert_eq!(run_git(&wt, &["rev-parse", "HEAD"]), head, "nothing moved");
     }
 
+    /// [`delivered_base`]'s move alone (the core#2124 rows).
+    fn moved(ctx: &LiftContext, run: &str, cleared: Option<Option<&str>>) -> Option<String> {
+        delivered_base(ctx, run, cleared).moved_to
+    }
+
     /// core#2124 (the giphy shape of the garden#1680 adjudication): a run changes only its own
     /// files while another pull request lands a bump to giphy's config on main. Deliver moves the
     /// run onto main's new tip, by the script's own rebase (a run that committed) or by the
@@ -4733,7 +4807,7 @@ mod tests {
             base_commit: Some(minted.clone()),
             ..ctx_for(&clone, &wt, None)
         };
-        assert_eq!(delivered_base(&ctx, run, SCRIPT), None, "nothing moved yet");
+        assert_eq!(moved(&ctx, run, SCRIPT), None, "nothing moved yet");
         land_on_origin(run, &clone, bump);
         run_git(&wt, &["fetch", "-q", "origin"]);
         run_git(&wt, &["rebase", "-q", "origin/main"]);
@@ -4743,7 +4817,7 @@ mod tests {
             "premise: from the minted base the run's diff holds main's giphy bump"
         );
         assert_eq!(
-            delivered_base(&ctx, run, SCRIPT),
+            moved(&ctx, run, SCRIPT),
             Some(tip.clone()),
             "the script's rebase"
         );
@@ -4754,14 +4828,10 @@ mod tests {
             base_commit: Some(tip.clone()),
             ..ctx_for(&clone, &wt, None)
         };
-        assert_eq!(delivered_base(&recorded, run, SCRIPT), None);
+        assert_eq!(moved(&recorded, run, SCRIPT), None);
         // Another branch checked out in the worktree is not the run's: it says nothing.
         run_git(&wt, &["checkout", "-q", "-b", "elsewhere", &tip]);
-        assert_eq!(
-            delivered_base(&ctx, run, SCRIPT),
-            None,
-            "not the run branch"
-        );
+        assert_eq!(moved(&ctx, run, SCRIPT), None, "not the run branch");
         run_git(&wt, &["checkout", "-q", &format!("wicked/{run}")]);
         // The run's commit reached main (its pull request merged, and a fetch — any worktree's:
         // remote-tracking refs are shared — saw it): the merge-base is the run's own tip, which
@@ -4773,23 +4843,23 @@ mod tests {
             run_git(&wt, &["rev-parse", "HEAD"]),
             "premise: main holds the run's commit"
         );
-        assert_eq!(delivered_base(&ctx, run, SCRIPT), None, "the run's own tip");
+        assert_eq!(moved(&ctx, run, SCRIPT), None, "the run's own tip");
         assert_eq!(
-            delivered_base(&ctx, run, None),
+            moved(&ctx, run, None),
             None,
             "the run's own tip, after a refused lift"
         );
         // A pinned tip is the engine's own reading, made before the command: the moved ref does
         // not change it.
         assert_eq!(
-            delivered_base(&ctx, run, Some(Some(tip.as_str()))),
+            moved(&ctx, run, Some(Some(tip.as_str()))),
             Some(tip.clone())
         );
         // A deliver retried after the pull request merged (core#2124 R-B): the lift pins main's
         // tip, which is now the run's own tip. Never the base, whatever cleared it.
         let merged = run_git(&wt, &["rev-parse", "HEAD"]);
         assert_eq!(
-            delivered_base(&ctx, run, Some(Some(merged.as_str()))),
+            moved(&ctx, run, Some(Some(merged.as_str()))),
             None,
             "a pin that is the branch tip"
         );
@@ -4798,7 +4868,7 @@ mod tests {
             ..ctx_for(&clone, &wt, None)
         };
         assert_eq!(
-            delivered_base(&past_tip, run, Some(Some(merged.as_str()))),
+            moved(&past_tip, run, Some(Some(merged.as_str()))),
             None,
             "a pin that is the branch tip, from the recorded tip"
         );
@@ -4822,7 +4892,7 @@ mod tests {
             ..ctx_for(&clone, &wt, None)
         };
         assert_eq!(
-            delivered_base(&ctx, run, None),
+            moved(&ctx, run, None),
             None,
             "the engine's lift, then a refused re-verify: nothing committed past the tip"
         );
@@ -4830,7 +4900,7 @@ mod tests {
         run_git(&wt, &["add", "-A"]);
         run_git(&wt, &["commit", "-qm", "deliver: the run's work"]);
         assert_eq!(
-            delivered_base(&ctx, run, Some(Some(tip.as_str()))),
+            moved(&ctx, run, Some(Some(tip.as_str()))),
             Some(tip.clone()),
             "the engine's lift, cleared, and the command committed the work"
         );
@@ -4859,8 +4929,8 @@ mod tests {
             base_commit: Some(minted.clone()),
             ..ctx_for(&clone, &wt, None)
         };
-        assert_eq!(delivered_base(&ctx, run, SCRIPT), None, "mid-rebase");
-        assert_eq!(delivered_base(&ctx, run, None), None, "mid-rebase, refused");
+        assert_eq!(moved(&ctx, run, SCRIPT), None, "mid-rebase");
+        assert_eq!(moved(&ctx, run, None), None, "mid-rebase, refused");
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
 
         // (D) Revisions: the base is the pull request's head, or the engine's merge of main into
@@ -4882,9 +4952,9 @@ mod tests {
             base_commit: Some(pr_head.clone()),
             ..ctx_for(&clone, &wt, None)
         };
-        assert_eq!(delivered_base(&revision, run, SCRIPT), None, "PR head");
+        assert_eq!(moved(&revision, run, SCRIPT), None, "PR head");
         assert_eq!(
-            delivered_base(&revision, run, Some(Some(tip.as_str()))),
+            moved(&revision, run, Some(Some(tip.as_str()))),
             None,
             "PR head, pinned"
         );
@@ -4901,9 +4971,9 @@ mod tests {
             base_commit: Some(engine_merge),
             ..ctx_for(&clone, &wt, None)
         };
-        assert_eq!(delivered_base(&merged, run, SCRIPT), None, "engine merge");
+        assert_eq!(moved(&merged, run, SCRIPT), None, "engine merge");
         assert_eq!(
-            delivered_base(&merged, run, Some(Some(tip.as_str()))),
+            moved(&merged, run, Some(Some(tip.as_str()))),
             None,
             "engine merge, pinned"
         );
@@ -4916,17 +4986,374 @@ mod tests {
             ..ctx_for(&clone, &wt, None)
         };
         assert!(!wt.exists(), "premise: the worktree is gone");
-        assert_eq!(delivered_base(&gone, run, SCRIPT), None, "no worktree");
+        assert_eq!(moved(&gone, run, SCRIPT), None, "no worktree");
+        assert_eq!(moved(&gone, run, None), None, "no worktree, refused");
         assert_eq!(
-            delivered_base(&gone, run, None),
-            None,
-            "no worktree, refused"
-        );
-        assert_eq!(
-            delivered_base(&gone, run, Some(Some(tip.as_str()))),
+            moved(&gone, run, Some(Some(tip.as_str()))),
             None,
             "no worktree, pinned"
         );
+    }
+
+    /// A fixture step run in one checkout (the worktree, or the clone that merges).
+    type GitStep<'a> = &'a dyn Fn(&Path);
+
+    /// The core#2131 setup, up to the retry: the run commits its work on the minted base (and
+    /// `prepare` adds any more of its own commits), its first deliver records the branch's tree
+    /// (nothing moved: main did not move), and it pushes the branch as `pr`. `merge` then lands
+    /// the pull request on origin's main from another clone (where `origin/pr` is the run's
+    /// branch), `local` runs in the worktree, and a send-back commits `src/b.ts`. Answers the
+    /// clone, the worktree, the minted base and the first deliver's tree.
+    fn follow_up_2131(
+        run: &str,
+        prepare: GitStep,
+        merge: GitStep,
+        local: GitStep,
+    ) -> (PathBuf, PathBuf, String, String) {
+        let giphy = [("servers/giphy/config.json", "{\"version\": 1}\n")];
+        let (clone, wt) = stale_base_layout_seeded(run, &giphy);
+        identity(&wt);
+        let minted = run_git(&wt, &["rev-parse", "HEAD"]);
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the run's own change"]);
+        prepare(&wt);
+        let ctx = LiftContext {
+            base_commit: Some(minted.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        let first = delivered_base(&ctx, run, Some(None));
+        let tree = run_git(&wt, &["rev-parse", "HEAD^{tree}"]);
+        assert_eq!(
+            first,
+            DeliveredBase {
+                moved_to: None,
+                head_tree: Some(tree.clone()),
+            },
+            "the first deliver moves nothing and records the run's tree"
+        );
+        run_git(&wt, &["push", "-q", "origin", "HEAD:refs/heads/pr"]);
+        let other = clone.parent().unwrap().join("merger");
+        run_git(
+            clone.parent().unwrap(),
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "clone",
+                "-q",
+                clone.parent().unwrap().join("origin.git").to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        identity(&other);
+        run_git(&other, &["config", "user.name", "merger"]);
+        merge(&other);
+        run_git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        local(&wt);
+        std::fs::write(wt.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-qm", "the follow-up"]);
+        (clone, wt, minted, tree)
+    }
+
+    fn ff(o: &Path) {
+        run_git(o, &["merge", "-q", "--ff-only", "origin/pr"]);
+    }
+    fn merge_commit(o: &Path) {
+        run_git(
+            o,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "Merge pull request",
+                "origin/pr",
+            ],
+        );
+    }
+    fn squash(o: &Path) {
+        run_git(o, &["merge", "-q", "--squash", "origin/pr"]);
+        run_git(o, &["commit", "-qm", "The pull request (#1)"]);
+    }
+    fn rebase_merge(o: &Path) {
+        let fork = run_git(o, &["merge-base", "HEAD", "origin/pr"]);
+        run_git(o, &["cherry-pick", &format!("{fork}..origin/pr")]);
+    }
+    fn bump_giphy(o: &Path) {
+        std::fs::write(o.join("servers/giphy/config.json"), "{\"version\": 2}\n").unwrap();
+        run_git(o, &["commit", "-qam", "another pull request: bump giphy"]);
+    }
+    fn nothing(_: &Path) {}
+
+    /// The retry's script: fetch and rebase onto origin's main (`deliver.ts`).
+    fn rebase_onto_main(wt: &Path) {
+        run_git(wt, &["fetch", "-q", "origin"]);
+        run_git(wt, &["rebase", "-q", "origin/main"]);
+    }
+
+    /// core#2131 keep rows: the run's pull request merged (each of the four ways, and the
+    /// multi-commit, reworded and identical-content shapes), nothing else landed, and a follow-up
+    /// was committed on top. Main's tip carries the tree the run delivered with its base, so the
+    /// base stays: `base..HEAD` is the run's merged work plus the follow-up, and the follow-up's
+    /// tree is recorded against the same base. Before core#2131 the base moved onto main's tip
+    /// and `base..HEAD` was the follow-up alone.
+    #[test]
+    fn a_follow_up_after_the_merge_keeps_the_base_when_main_carries_a_delivered_tree_2131() {
+        let names = |wt: &Path, range: &str| run_git(wt, &["diff", "--name-only", range]);
+        // Another pull request with exactly the run's content: what it adds is the run's own.
+        let identical = |o: &Path| {
+            std::fs::write(o.join("src/a.ts"), "export const a = 2; // fixed\n").unwrap();
+            std::fs::write(o.join("src/fix.ts"), "export const fix = true;\n").unwrap();
+            run_git(o, &["add", "-A"]);
+            run_git(
+                o,
+                &["commit", "-qm", "another pull request, the same content"],
+            );
+        };
+        let second_commit = |wt: &Path| {
+            std::fs::write(wt.join("src/c.ts"), "export const c = 1;\n").unwrap();
+            run_git(wt, &["add", "-A"]);
+            run_git(wt, &["commit", "-qm", "the run's second commit"]);
+        };
+        // The run's pushed commit reworded locally after the push (same tree).
+        let reword = |wt: &Path| {
+            run_git(wt, &["commit", "-q", "--amend", "-m", "reworded"]);
+        };
+        let rows: [(&str, GitStep, GitStep, GitStep, &str); 7] = [
+            (
+                "keep2131ff",
+                &nothing,
+                &ff,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131mc",
+                &nothing,
+                &merge_commit,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131sq",
+                &nothing,
+                &squash,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131rb",
+                &nothing,
+                &rebase_merge,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131sq2",
+                &second_commit,
+                &squash,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/c.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131rw",
+                &nothing,
+                &ff,
+                &reword,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+            (
+                "keep2131id",
+                &nothing,
+                &identical,
+                &nothing,
+                "src/a.ts\nsrc/b.ts\nsrc/fix.ts",
+            ),
+        ];
+        for (run, prepare, merge, local, want) in rows {
+            let (clone, wt, minted, tree) = follow_up_2131(run, prepare, merge, local);
+            rebase_onto_main(&wt);
+            let tip = run_git(&wt, &["rev-parse", "origin/main"]);
+            assert_ne!(tip, minted, "{run}: premise: main moved");
+            assert_eq!(
+                names(&wt, &format!("{tip}..HEAD")),
+                "src/b.ts",
+                "{run}: premise: from main's tip the branch adds only the follow-up"
+            );
+            let ctx = LiftContext {
+                base_commit: Some(minted.clone()),
+                delivered_trees: vec![tree],
+                ..ctx_for(&clone, &wt, None)
+            };
+            let head_tree = run_git(&wt, &["rev-parse", "HEAD^{tree}"]);
+            for cleared in [Some(None), Some(Some(tip.as_str()))] {
+                assert_eq!(
+                    delivered_base(&ctx, run, cleared),
+                    DeliveredBase {
+                        moved_to: None,
+                        head_tree: Some(head_tree.clone()),
+                    },
+                    "{run} ({cleared:?}): the base stays and the follow-up's tree is recorded"
+                );
+            }
+            assert_eq!(
+                names(&wt, &format!("{minted}..HEAD")),
+                want,
+                "{run}: the run diff is its own content"
+            );
+            // Refused before its command ran: no move, nothing recorded.
+            assert_eq!(delivered_base(&ctx, run, None), DeliveredBase::default());
+            let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+        }
+    }
+
+    /// core#2131 must-move rows: main's tip carries no tree the run delivered with its base (a
+    /// revert after the merge, another pull request merged beside the run's or after it, main
+    /// taken into the pull request's branch), or the session recorded none (a session from before
+    /// core#2131, or one whose base moved since). The base moves onto main's tip, core#2124's
+    /// behaviour: `base..HEAD` is the follow-up alone and never holds another pull request's
+    /// change. The follow-up's tree is recorded against the new base.
+    #[test]
+    fn a_follow_up_moves_the_base_when_main_carries_no_delivered_tree_2131() {
+        let names = |wt: &Path, range: &str| run_git(wt, &["diff", "--name-only", range]);
+        let revert = |o: &Path| {
+            ff(o);
+            run_git(o, &["revert", "--no-edit", "HEAD"]);
+        };
+        let beside = |o: &Path| {
+            bump_giphy(o);
+            merge_commit(o);
+        };
+        let after = |o: &Path| {
+            ff(o);
+            bump_giphy(o);
+        };
+        // Main merged into the pull request's branch (a revision, "Update branch"), which then
+        // merges by fast-forward.
+        let absorbed = |o: &Path| {
+            bump_giphy(o);
+            run_git(o, &["checkout", "-q", "-b", "pr", "origin/pr"]);
+            run_git(o, &["merge", "-q", "--no-edit", "main"]);
+            run_git(o, &["checkout", "-q", "main"]);
+            run_git(o, &["merge", "-q", "--ff-only", "pr"]);
+        };
+        let rows: [(&str, GitStep, bool); 6] = [
+            ("move2131rv", &revert, true),
+            ("move2131bs", &beside, true),
+            ("move2131af", &after, true),
+            ("move2131ab", &absorbed, true),
+            // No tree recorded: a session from before core#2131, or a base set since.
+            ("move2131no", &ff, false),
+            ("move2131nm", &merge_commit, false),
+        ];
+        for (run, merge, recorded) in rows {
+            let (clone, wt, minted, tree) = follow_up_2131(run, &nothing, merge, &nothing);
+            rebase_onto_main(&wt);
+            let tip = run_git(&wt, &["rev-parse", "origin/main"]);
+            let ctx = LiftContext {
+                base_commit: Some(minted.clone()),
+                delivered_trees: if recorded { vec![tree] } else { Vec::new() },
+                ..ctx_for(&clone, &wt, None)
+            };
+            let head_tree = run_git(&wt, &["rev-parse", "HEAD^{tree}"]);
+            for cleared in [Some(None), Some(Some(tip.as_str()))] {
+                assert_eq!(
+                    delivered_base(&ctx, run, cleared),
+                    DeliveredBase {
+                        moved_to: Some(tip.clone()),
+                        head_tree: Some(head_tree.clone()),
+                    },
+                    "{run} ({cleared:?}): the base moves onto main's tip"
+                );
+            }
+            assert_eq!(
+                names(&wt, &format!("{tip}..HEAD")),
+                "src/b.ts",
+                "{run}: the run diff from the moved base is the follow-up alone"
+            );
+            let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+        }
+
+        // An older script that ignores the pin and rebases past it: the lift pinned main's tip
+        // (which carries the delivered tree), then another pull request landed and the script
+        // rebased onto that. The base moves onto the pin (core#2124's answer), and nothing is
+        // recorded: the branch does not fork from main there.
+        let run = "move2131pp";
+        let (clone, wt, minted, tree) = follow_up_2131(run, &nothing, &ff, &nothing);
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        let pin = run_git(&wt, &["rev-parse", "origin/main"]);
+        land_on_origin(run, &clone, |o| {
+            std::fs::write(o.join("servers/giphy/config.json"), "{\"version\": 2}\n").unwrap();
+        });
+        rebase_onto_main(&wt);
+        assert_ne!(run_git(&wt, &["rev-parse", "origin/main"]), pin, "premise");
+        let ctx = LiftContext {
+            base_commit: Some(minted.clone()),
+            delivered_trees: vec![tree.clone()],
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(
+            delivered_base(&ctx, run, Some(Some(pin.as_str()))),
+            DeliveredBase {
+                moved_to: Some(pin.clone()),
+                head_tree: None,
+            },
+            "rebased past the pin: main's move, nothing recorded"
+        );
+        // core#2124's pin answer, unchanged: what landed past the pin stays in the diff.
+        assert_eq!(
+            names(&wt, &format!("{pin}..HEAD")),
+            "servers/giphy/config.json\nsrc/b.ts"
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+
+        // An attempt whose command ran but committed nothing (the work is still uncommitted on
+        // the base): the branch's tree is the base's own, so nothing is recorded. A main that
+        // later returns to that tree (merged, then reverted) is no tree the run delivered.
+        let run = "move2131nc";
+        let giphy = [("servers/giphy/config.json", "{\"version\": 1}\n")];
+        let (clone, wt) = stale_base_layout_seeded(run, &giphy);
+        let minted = run_git(&wt, &["rev-parse", "HEAD"]);
+        let ctx = LiftContext {
+            base_commit: Some(minted.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(
+            delivered_base(&ctx, run, Some(Some(minted.as_str()))),
+            DeliveredBase::default(),
+            "nothing committed past the base: nothing recorded"
+        );
+        assert_eq!(
+            delivered_base(&ctx, run, Some(None)),
+            DeliveredBase::default()
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+
+        // A rebase that stopped part-way (main's later commit conflicts with the follow-up):
+        // `HEAD` is detached, so nothing moves and nothing is recorded.
+        let run = "move2131dt";
+        let (clone, wt, minted, tree) = follow_up_2131(run, &nothing, &ff, &nothing);
+        land_on_origin(run, &clone, |o| {
+            std::fs::write(o.join("src/b.ts"), "export const b = 2;\n").unwrap();
+        });
+        run_git(&wt, &["fetch", "-q", "origin"]);
+        // spawn-audit: test-only — a git fixture whose rebase is expected to stop on a conflict.
+        let stopped = Command::new("git")
+            .args(["rebase", "-q", "origin/main"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success(), "premise: the rebase conflicts");
+        let ctx = LiftContext {
+            base_commit: Some(minted),
+            delivered_trees: vec![tree],
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(
+            delivered_base(&ctx, run, Some(None)),
+            DeliveredBase::default()
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
     }
 
     /// Copilot on #433: `origin/HEAD` pointing at a tracking ref that no longer exists (the remote
@@ -5041,6 +5468,7 @@ mod tests {
             verified_tree,
             base_commit: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
             assurance: Default::default(),
             gateway_dir: None,
             floor_overrides: Vec::new(),
@@ -7800,6 +8228,7 @@ mod tests {
         LiftContext {
             base_commit: Some(base.to_string()),
             revision_of: Some("wicked/prior-run".into()),
+            delivered_trees: Vec::new(),
             ..ctx_for(clone, wt, Some(now.tree))
         }
     }
@@ -7835,6 +8264,7 @@ mod tests {
         }
         let ordinary = LiftContext {
             revision_of: None,
+            delivered_trees: Vec::new(),
             ..revision_ctx(&clone, &wt, &base)
         };
         let now = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
@@ -7865,6 +8295,7 @@ mod tests {
         }
         let ordinary = LiftContext {
             revision_of: None,
+            delivered_trees: Vec::new(),
             ..revision_ctx(&clone, &wt, &base)
         };
         match refuse_unresolved_revision(&ordinary, "rev2100d", &now, &failed) {

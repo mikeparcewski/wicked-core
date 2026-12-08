@@ -2625,6 +2625,7 @@ mod tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         put_node(
@@ -2800,6 +2801,7 @@ mod tests {
                 power: None,
                 run_context: None,
                 revision_of: None,
+                delivered_trees: Vec::new(),
             };
             put_node(&mut store, session.to_node()).unwrap();
             put_node(
