@@ -946,6 +946,24 @@ pub(crate) struct FloorPod {
     /// `node_modules`), which the runtime would otherwise make as root, unwritable to the checks.
     pub(crate) mkdirs: Vec<String>,
     pub(crate) deadline_secs: u64,
+    /// (core#2109) An acceptance pod's second container, where the engine runs the QE cases.
+    pub(crate) cases: Option<CasesContainer>,
+}
+
+/// (core#2109) The uid:gid the `cases` container runs as: not the tree container's [`POD_UID`].
+pub(crate) const CASE_UID: i64 = 10002;
+/// (core#2109) Where the case files are mounted (read-only, from the engine's ConfigMap) in the
+/// `cases` container. No other container mounts them.
+pub(crate) const ACCEPT_DIR: &str = "/wicked-accept";
+
+/// (core#2109) The `cases` container of an acceptance pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CasesContainer {
+    /// The engine's ConfigMap of case files, mounted read-only at [`ACCEPT_DIR`] here only.
+    pub(crate) config_map: String,
+    /// The container's own `HOME` (an in-memory dir of its own).
+    pub(crate) home: String,
+    pub(crate) env: Vec<(String, String)>,
 }
 
 /// A checks-floor pod (PARITY B13): the checks image idling under the engine's PID 1 loop, no
@@ -1042,6 +1060,22 @@ pub(crate) fn floor_pod(f: &FloorPod) -> Result<Value, String> {
             "volumeMounts": scratch,
         }));
     }
+    let mut containers = vec![json!({
+        "name": super::floor::CONTAINER,
+        "image": f.image,
+        "imagePullPolicy": "Never",
+        "command": IDLE_COMMAND,
+        "env": env,
+        "securityContext": hardened_context(),
+        "resources": {
+            "requests": {"memory": f.memory_request, "cpu": "100m"},
+            "limits": {"memory": f.memory_limit},
+        },
+        "volumeMounts": mounts,
+    })];
+    if let Some(c) = &f.cases {
+        containers.push(cases_container(f, c, &mut volumes)?);
+    }
     Ok(json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -1054,27 +1088,96 @@ pub(crate) fn floor_pod(f: &FloorPod) -> Result<Value, String> {
             "hostNetwork": false,
             "hostPID": false,
             "hostIPC": false,
+            // (core#2109) Explicit: a process of one container can never see, signal or trace one
+            // of another (the `cases` runner is out of the served code's reach).
+            "shareProcessNamespace": false,
             "restartPolicy": "Never",
             "terminationGracePeriodSeconds": 1,
             "activeDeadlineSeconds": f.deadline_secs,
             "securityContext": pod_context(POD_UID),
             "initContainers": init,
-            "containers": [{
-                "name": super::floor::CONTAINER,
-                "image": f.image,
-                "imagePullPolicy": "Never",
-                "command": IDLE_COMMAND,
-                "env": env,
-                "securityContext": hardened_context(),
-                "resources": {
-                    "requests": {"memory": f.memory_request, "cpu": "100m"},
-                    "limits": {"memory": f.memory_limit},
-                },
-                "volumeMounts": mounts,
-            }],
+            "containers": containers,
             "volumes": volumes,
         }
     }))
+}
+
+/// (core#2109) The `cases` container: the checks image under the PID 1 loop as [`CASE_UID`], with
+/// a read-only root and exactly these mounts: `/floor` read-only (as in `checks`), its own
+/// in-memory rc dir, `HOME` and `/tmp`, and the case ConfigMap read-only at [`ACCEPT_DIR`]. No
+/// tree, dependency or cargo volume, and nothing `checks` can write.
+fn cases_container(
+    f: &FloorPod,
+    c: &CasesContainer,
+    volumes: &mut Vec<Value>,
+) -> Result<Value, String> {
+    let fixed = [FLOOR_DIR, super::floor::RC_DIR, "/tmp", ACCEPT_DIR];
+    // An absolute, normalized path that neither is, sits under, nor holds a fixed mount.
+    if !c.home.starts_with('/')
+        || c.home
+            .split('/')
+            .skip(1)
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        || fixed.iter().any(|p| {
+            c.home == *p
+                || c.home.starts_with(&format!("{p}/"))
+                || p.starts_with(&format!("{}/", c.home))
+        })
+    {
+        return Err(format!("`{}` cannot be the cases container's HOME", c.home));
+    }
+    volumes.extend([
+        json!({"name": "cases-rc", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}),
+        json!({"name": "cases-home", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}),
+        json!({"name": "cases-tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}),
+        json!({"name": "cases-accept", "configMap": {"name": c.config_map, "defaultMode": 0o444}}),
+    ]);
+    let mut context = hardened_context();
+    context["runAsNonRoot"] = json!(true);
+    context["runAsUser"] = json!(CASE_UID);
+    context["runAsGroup"] = json!(CASE_UID);
+    let env: Vec<Value> = c
+        .env
+        .iter()
+        .map(|(k, v)| json!({"name": k, "value": v}))
+        .collect();
+    Ok(json!({
+        "name": super::floor::CASES,
+        "image": f.image,
+        "imagePullPolicy": "Never",
+        "command": IDLE_COMMAND,
+        "env": env,
+        "securityContext": context,
+        "resources": {
+            "requests": {"memory": "256Mi", "cpu": "100m"},
+            "limits": {"memory": "1Gi"},
+        },
+        "volumeMounts": [
+            {"name": "floor", "mountPath": FLOOR_DIR, "readOnly": true},
+            {"name": "cases-rc", "mountPath": super::floor::RC_DIR},
+            {"name": "cases-home", "mountPath": c.home},
+            {"name": "cases-tmp", "mountPath": "/tmp"},
+            {"name": "cases-accept", "mountPath": ACCEPT_DIR, "readOnly": true},
+        ],
+    }))
+}
+
+/// (core#2109) The engine's ConfigMap of one acceptance pass's case files (name to text): made
+/// before its pod, never patched (`immutable`), deleted after it.
+pub(crate) fn accept_config_map(
+    ns: &str,
+    owner: &str,
+    run_label: &str,
+    name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": meta(name, Some(ns), owner, &[(RUN_LABEL, run_label), (ROLE_LABEL, "accept")]),
+        "immutable": true,
+        "data": files,
+    })
 }
 
 /// Every object of a run namespace, in apply order (the namespace first).

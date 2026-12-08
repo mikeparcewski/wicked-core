@@ -26,6 +26,8 @@ use super::{cluster, label_value, Kube};
 
 /// The container every floor, fill and probe pod runs its work in.
 pub(crate) const CONTAINER: &str = "checks";
+/// (core#2109) An acceptance pod's second container: the QE cases run here, never in [`CONTAINER`].
+pub(crate) const CASES: &str = "cases";
 /// The in-memory dir the check wrapper writes its exit code to.
 pub(crate) const RC_DIR: &str = "/wicked-rc";
 /// How long a floor or fill pod may take to be admitted and start.
@@ -86,18 +88,35 @@ impl Place {
 
     /// `kubectl exec [-i] -c checks <pod> --` (the caller appends the argv).
     pub(crate) fn exec(&self, pod: &str, stdin: bool) -> Command {
+        self.exec_in(pod, CONTAINER, stdin)
+    }
+
+    /// `kubectl exec [-i] -c <container> <pod> --` (the caller appends the argv).
+    pub(crate) fn exec_in(&self, pod: &str, container: &str, stdin: bool) -> Command {
         let mut c = self.cmd();
         c.arg("exec");
         if stdin {
             c.arg("-i");
         }
-        c.args(["-c", CONTAINER, pod, "--"]);
+        c.args(["-c", container, pod, "--"]);
         c
     }
 
     /// Run `argv` in `pod`, bounded: its stdout on success, else the reason.
     pub(crate) fn run(&self, pod: &str, argv: &[&str], limit: Duration) -> Result<String, String> {
-        self.run_coded(pod, argv, limit).map_err(|(_, e)| e)
+        self.run_in(pod, CONTAINER, argv, limit)
+    }
+
+    /// [`Place::run`] in `container`.
+    pub(crate) fn run_in(
+        &self,
+        pod: &str,
+        container: &str,
+        argv: &[&str],
+        limit: Duration,
+    ) -> Result<String, String> {
+        self.run_coded_in(pod, container, argv, limit)
+            .map_err(|(_, e)| e)
     }
 
     /// [`Place::run`], its failure with kubectl's own exit code: `None` when the call was cut at
@@ -109,13 +128,54 @@ impl Place {
         argv: &[&str],
         limit: Duration,
     ) -> Result<String, (Option<i32>, String)> {
-        let mut a: Vec<&str> = vec!["exec", "-c", CONTAINER, pod, "--"];
+        self.run_coded_in(pod, CONTAINER, argv, limit)
+    }
+
+    /// [`Place::run_coded`] in `container`.
+    pub(crate) fn run_coded_in(
+        &self,
+        pod: &str,
+        container: &str,
+        argv: &[&str],
+        limit: Duration,
+    ) -> Result<String, (Option<i32>, String)> {
+        let mut a: Vec<&str> = vec!["exec", "-c", container, pod, "--"];
         a.extend(argv);
         let r = self.kube.call(Some(&self.ns), &a, None, limit);
         if r.ok() {
             Ok(String::from_utf8_lossy(&r.stdout).into_owned())
         } else {
             Err((r.code, r.err_text()))
+        }
+    }
+
+    /// (core#2109) Create the ConfigMap `name` of `files` (case file name to text) in this place,
+    /// owner- and run-labelled. `Err` is kubectl's own text (an admission refusal names its quota).
+    pub(crate) fn config_map(
+        &self,
+        name: &str,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.kube.apply(&[render::accept_config_map(
+            &self.ns,
+            &self.kube.owner,
+            &label_value(&self.run),
+            name,
+            files,
+        )])
+    }
+
+    /// (core#2109) Delete the ConfigMap `name` (this daemon's only). One not confirmed gone goes
+    /// with the run's namespace.
+    pub(crate) fn delete_config_map(&self, name: &str) {
+        if let Err(e) = self
+            .kube
+            .delete_owned(Some(&self.ns), "configmap", name, false)
+        {
+            eprintln!(
+                "wicked-core: acceptance ConfigMap {name} in {} not confirmed gone: {e}",
+                self.ns
+            );
         }
     }
 
@@ -136,6 +196,7 @@ impl Place {
             claims: Vec::new(),
             mkdirs: Vec::new(),
             deadline_secs: 6 * 60 * 60,
+            cases: None,
         }
     }
 
@@ -192,9 +253,11 @@ impl Place {
     /// Create `spec`'s pod and wait until it runs. A pod that does not start is deleted, and
     /// the reason names what held it (an image, a policy, the quota).
     pub(crate) fn start(&self, spec: &FloorPod) -> Result<(), String> {
-        let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
-        super::images::ensure_for(&self.kube, &rt, &[&spec.image, &spec.floor_image])
-            .map_err(|(why, e)| format!("{}: {e}", why.as_str()))?;
+        if !test_seam::images_ready() {
+            let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
+            super::images::ensure_for(&self.kube, &rt, &[&spec.image, &spec.floor_image])
+                .map_err(|(why, e)| format!("{}: {e}", why.as_str()))?;
+        }
         self.reap_earlier()?;
         let doc = render::floor_pod(spec)?;
         let dependencies = crate::checks_container::dependency_mounts(
@@ -459,6 +522,29 @@ pub(crate) fn rc_verdict(seen: Option<i32>, rc: Option<&str>) -> Option<String> 
             "floor infrastructure: the exec stream was lost before the check finished (kubectl \
              said {seen}, the check left no exit code) — not a failure of the change"
         )),
+    }
+}
+
+/// (core#2109) A fake-kubectl test's stand-in for the node's image store: the images are there.
+pub(crate) mod test_seam {
+    #[cfg(test)]
+    thread_local! {
+        static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether this thread's pods skip the image load (never outside a test).
+    pub(crate) fn images_ready() -> bool {
+        #[cfg(test)]
+        return READY.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Skip the image load for this thread's pods.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn set_images_ready(on: bool) {
+        READY.with(|c| c.set(on));
     }
 }
 

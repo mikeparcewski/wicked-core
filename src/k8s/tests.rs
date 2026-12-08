@@ -753,6 +753,7 @@ fn floor_pod_spec(role: &str) -> render::FloorPod {
         ],
         mkdirs: vec!["/work/head/pkg".into()],
         deadline_secs: 60,
+        cases: None,
     }
 }
 
@@ -804,6 +805,138 @@ fn k8s_only_a_fill_pod_has_the_network_and_the_policy_names_it() {
     );
     let p = render::floor_pod(&floor_pod_spec(render::FILL_ROLE)).unwrap();
     assert_eq!(p["metadata"]["labels"][ROLE_LABEL], render::FILL_ROLE);
+}
+
+/// (core#2109, option E, T4) The acceptance pod's `cases` container shares no process namespace
+/// and no writable volume with `checks`: its own uid and a read-only root; exactly `/floor`
+/// read-only, its own rc, HOME and tmp, and the case ConfigMap read-only, which `checks` does not
+/// mount; no claim. The rendered pod is printed for the PR body.
+#[test]
+fn the_case_container_shares_nothing_writable_and_no_pid_namespace_2109() {
+    let plain = render::floor_pod(&floor_pod_spec("floor")).unwrap();
+    assert_eq!(plain["spec"]["shareProcessNamespace"], false);
+    assert_eq!(plain["spec"]["containers"].as_array().unwrap().len(), 1);
+    let mut s = floor_pod_spec("floor");
+    s.cases = Some(render::CasesContainer {
+        config_map: "acc-wfloor-run-head-abc-0".into(),
+        home: "/home/floor".into(),
+        env: vec![("HOME".into(), "/home/floor".into())],
+    });
+    let p = render::floor_pod(&s).unwrap();
+    eprintln!(
+        "T4 rendered acceptance pod:\n{}",
+        serde_json::to_string_pretty(&p).unwrap()
+    );
+    let spec = &p["spec"];
+    assert_eq!(
+        spec["shareProcessNamespace"], false,
+        "explicit, never defaulted"
+    );
+    assert_eq!(spec["hostPID"], false);
+    assert_eq!(spec["hostIPC"], false);
+    let containers = spec["containers"].as_array().unwrap();
+    assert_eq!(containers.len(), 2);
+    let checks = containers
+        .iter()
+        .find(|c| c["name"] == floor::CONTAINER)
+        .unwrap();
+    let cases = containers
+        .iter()
+        .find(|c| c["name"] == floor::CASES)
+        .expect("the cases container");
+    let sc = &cases["securityContext"];
+    assert_eq!(sc["runAsUser"], render::CASE_UID);
+    assert_eq!(sc["runAsGroup"], render::CASE_UID);
+    assert_ne!(render::CASE_UID, render::POD_UID);
+    assert_eq!(sc["runAsNonRoot"], true);
+    assert_eq!(sc["readOnlyRootFilesystem"], true);
+    assert_eq!(sc["allowPrivilegeEscalation"], false);
+    assert_eq!(sc["capabilities"]["drop"], json!(["ALL"]));
+    assert_eq!(sc["seccompProfile"]["type"], "RuntimeDefault");
+    assert_eq!(cases["image"], checks["image"]);
+    assert_eq!(cases["imagePullPolicy"], "Never");
+    assert_eq!(cases["command"], json!(render::IDLE_COMMAND));
+    assert_eq!(cases["resources"]["requests"]["memory"], "256Mi");
+    assert_eq!(cases["resources"]["limits"]["memory"], "1Gi");
+    let vols = spec["volumes"].as_array().unwrap();
+    let vol = |name: &Value| vols.iter().find(|v| v["name"] == *name).unwrap().clone();
+    let mounts = |c: &Value| c["volumeMounts"].as_array().unwrap().clone();
+    let mut paths: Vec<String> = mounts(cases)
+        .iter()
+        .map(|m| m["mountPath"].as_str().unwrap().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/floor",
+            "/home/floor",
+            "/tmp",
+            "/wicked-accept",
+            "/wicked-rc"
+        ],
+        "exactly these mounts, and no tree, node_modules or cargo volume"
+    );
+    let checks_names: Vec<Value> = mounts(checks).iter().map(|m| m["name"].clone()).collect();
+    for m in mounts(cases) {
+        let v = vol(&m["name"]);
+        assert!(
+            v.get("persistentVolumeClaim").is_none(),
+            "no claim in cases: {m}"
+        );
+        match m["mountPath"].as_str().unwrap() {
+            "/floor" => {
+                assert_eq!(m["readOnly"], true);
+                let theirs = mounts(checks)
+                    .into_iter()
+                    .find(|c| c["name"] == m["name"])
+                    .unwrap();
+                assert_eq!(theirs["readOnly"], true, "read-only in both containers");
+            }
+            "/wicked-accept" => {
+                assert_eq!(m["readOnly"], true);
+                assert_eq!(v["configMap"]["name"], "acc-wfloor-run-head-abc-0");
+                assert!(
+                    !checks_names.contains(&m["name"]),
+                    "checks never mounts the cases"
+                );
+            }
+            _ => {
+                assert_eq!(v["emptyDir"]["medium"], "Memory", "{m}");
+                assert!(!checks_names.contains(&m["name"]), "its own: {m}");
+            }
+        }
+    }
+    assert!(
+        mounts(checks)
+            .iter()
+            .all(|m| m["mountPath"] != render::ACCEPT_DIR
+                && vol(&m["name"]).get("configMap").is_none()),
+        "checks has no path to the case files"
+    );
+    assert_eq!(
+        checks["securityContext"]["runAsUser"],
+        Value::Null,
+        "checks keeps the pod's uid"
+    );
+    // A HOME that would shadow or hold a fixed mount, or is not a normalized absolute path, is
+    // refused before anything renders.
+    for home in [
+        "/",
+        "home",
+        "/tmp",
+        "/tmp/x",
+        "/floor",
+        "/wicked-accept/x",
+        "//tmp",
+        "/./tmp",
+        "/a/../tmp",
+        "/home/floor/",
+    ] {
+        let mut s = s.clone();
+        s.cases.as_mut().unwrap().home = home.into();
+        assert!(render::floor_pod(&s).is_err(), "{home}");
+    }
 }
 
 #[test]
