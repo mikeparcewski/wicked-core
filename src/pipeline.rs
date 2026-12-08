@@ -2972,7 +2972,7 @@ fn denial_for_outcome(
 /// before the history merge: the gate's outcome denial (output governance can replace the ranked
 /// winner there), the ranked winner itself, and every layer behind it — never the repo-checks
 /// floor, each once (the phase `apply_unit` stamps is not part of a layer's identity).
-fn fold_record(
+pub(crate) fn fold_record(
     outcome: Option<crate::domain::UnitDenial>,
     ranked_winner: Option<crate::domain::UnitDenial>,
     behind: Vec<crate::domain::UnitDenial>,

@@ -1156,7 +1156,8 @@ const MAP_FINDING: &str = "The map says mean is wrong for every non-empty input.
 /// (`plan_from_def` over the composed built-in), every earlier step Done, the last step Rejected
 /// with the evaluator's verdict exactly as the fold writes it (pipeline.rs:1805-1808:
 /// `UnitDenial::new("evaluator_verdict", parse_evaluator_verdict(output).denial_reason())`) and
-/// `behind` the layers the fold ranked after it (pipeline.rs:2190-2200). Power on with no build
+/// its `denials_behind` record built by the fold's own writer (`pipeline::fold_record`: the winner,
+/// phase cleared, then `behind`, the layers the fold ranked after it). Power on with no build
 /// step: J1's `orchestrator.ord` is null.
 fn parked_on_review(
     store: &mut dyn wicked_apps_core::GraphStore,
@@ -1188,10 +1189,17 @@ fn parked_on_review(
     review.assigned_cli = Some("b".into());
     review.status = crate::domain::UnitStatus::Rejected;
     review.last_attempt = Some(0);
-    let denial = crate::domain::UnitDenial::new("evaluator_verdict", verdict.denial_reason());
+    let mut denial = crate::domain::UnitDenial::new("evaluator_verdict", verdict.denial_reason());
+    // `apply_unit` names the phase on the outcome's denial (J1: `"phase": "unit-2"`).
+    denial.phase = Some(format!("unit-{}", review.ord));
     review.denial_reason = Some(denial.reason.clone());
+    // The record as the fold writes it: the winner too, then the layers ranked behind it.
+    review.denials_behind = Some(crate::pipeline::fold_record(
+        Some(denial.clone()),
+        Some(denial.clone()),
+        behind,
+    ));
     review.denial = Some(denial);
-    review.denials_behind = Some(behind);
     let session: crate::domain::AgentSession = serde_json::from_value(json!({
         "id": run, "workflow_id": preset, "problem": "explain how mean works",
         "entity_mode": crate::EntityMode::Shared, "clis": ["a", "b"],
@@ -1474,6 +1482,11 @@ fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
                 let review = units.last_mut().unwrap();
                 let d = crate::domain::UnitDenial::new(source, "the layer's reason");
                 review.denial_reason = Some(d.reason.clone());
+                review.denials_behind = Some(crate::pipeline::fold_record(
+                    Some(d.clone()),
+                    Some(d.clone()),
+                    vec![],
+                ));
                 review.denial = Some(d);
             }
             // A lone review: the earlier steps are not part of the run.
@@ -1521,4 +1534,108 @@ fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
             }
         }
     }
+}
+
+/// (core#2145, R-B r1 on #2146) J1 run 773886a0 through the REAL engine: a power launch of
+/// analyze-codebase (no build step), its map runs, its check says an explicit `VERDICT: FAIL` with
+/// a true finding, the judge passes. The fold records the winning evaluator FAIL in
+/// `denials_behind` too (pipeline.rs `fold_record`, as J1's saved record shows), and that alone
+/// must not keep the automatic round from sending the findings back to the map.
+#[test]
+fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
+    let maps = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let (m, c) = (maps.clone(), checks.clone());
+    let w = Worker::scripted(move |i, _| {
+        let phase = i.unit.id.rsplit(':').next().unwrap_or("").to_string();
+        match phase.as_str() {
+            "pa-scope" => turn(&pa_output("SCOPE {\"touch\":[]}"), None),
+            "map" => {
+                m.fetch_add(1, AtomicOrdering::SeqCst);
+                turn(
+                    "mean is wrong for every non-empty input (src/math.js:11)",
+                    None,
+                )
+            }
+            "check" => match c.fetch_add(1, AtomicOrdering::SeqCst) {
+                0 => turn(&format!("{MAP_FINDING}\nVERDICT: FAIL"), None),
+                _ => hold(),
+            },
+            "validator-agent" => match crate::rule_check::stub_rule_verdicts(&i.unit.description) {
+                Some(v) => turn(&v, None),
+                None => turn("PASS", None),
+            },
+            _ => hold(),
+        }
+    });
+    let e = engine("pw2145", w.clone());
+    let (path, _head) = git_repo(&e.rig.dir);
+    let repo = e
+        .core
+        .register_repo(crate::RepoSpec {
+            name: "pw2145".into(),
+            root_path: path.to_string_lossy().into_owned(),
+            registered_at: 0,
+        })
+        .unwrap();
+    launch_power_workflow(&e, "pj1", &repo.id, "analyze-codebase", None);
+    // Settled either way: the map dispatched again, or the run waits for a person with no
+    // hand-off round recorded (the automatic round, when it fires, records its row in the same
+    // write as the pause).
+    let settled = || {
+        let v = view(&e, "pj1");
+        maps.load(AtomicOrdering::SeqCst) >= 2
+            || (v.session.status == SessionStatus::AwaitingHuman
+                && v.session
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.handoff.is_none()))
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !settled() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !settled() {
+        let v = view(&e, "pj1");
+        let units: Vec<_> = v
+            .units
+            .iter()
+            .map(|u| {
+                (
+                    u.id.clone(),
+                    u.status,
+                    u.denial.clone(),
+                    u.denials_behind.clone(),
+                )
+            })
+            .collect();
+        let events: Vec<String> = e
+            .events
+            .try_iter()
+            .map(|ev| format!("{ev:?}").chars().take(600).collect())
+            .collect();
+        panic!(
+            "unsettled: status {:?}, calls {:?}, units {units:?}, events {events:#?}",
+            v.session.status,
+            e.worker.calls()
+        );
+    }
+    let v = view(&e, "pj1");
+    let check = v
+        .units
+        .iter()
+        .find(|u| u.id.ends_with(":check"))
+        .expect("the check unit");
+    assert_eq!(
+        maps.load(AtomicOrdering::SeqCst),
+        2,
+        "the map re-runs with the findings; run {:?}, check denial {:?}, behind {:?}",
+        v.session.status,
+        check.denial,
+        check.denials_behind
+    );
+    let p = v.session.power.expect("power");
+    assert_eq!(p.handoff.as_ref().map(|h| h.round), Some(2));
+    assert_eq!(p.operator_gates, 0, "no person answered anything");
+    release_all(&w);
 }
