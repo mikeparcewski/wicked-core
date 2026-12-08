@@ -28,6 +28,626 @@ fn live() -> Option<(String, String)> {
     Some((ctx, image))
 }
 
+/// Option E live proof (core#2109). Authoring these ignored rows does not certify a cluster.
+/// Run L1/L3 only after the acceptance pass and record implementation are on the tested tree.
+/// L2 is L1 on Linux, with WICKED_FLOOR_RUNNER absent (the real auto path).
+#[cfg(unix)]
+mod acceptance_live {
+    use super::*;
+    use crate::checks_container::ChecksFloor;
+    use crate::qe_acceptance::cases::{
+        AcceptanceSpec, CaseOutcome, CaseSpec, NotRunClass, RawRun, Serve,
+    };
+    use crate::repo_checks::{FloorContext, FloorStop, RepoCheck, Tree};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    const CASE_FILE: &str = "loopback-2109.test.mjs";
+    const CASE_TITLE: &str = "wicked-case-2109";
+    const SERVER: &str = r#"import http from 'node:http';
+const server = http.createServer(async (req, res) => {
+  if (req.url !== '/roundtrip') { res.writeHead(404).end(); return; }
+  try {
+    const upstream = await fetch('http://127.0.0.1:18081/value');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({fromServer: 'engine-started-2109', upstream: await upstream.json()}));
+  } catch (error) { res.writeHead(502).end(String(error)); }
+});
+server.listen(18080, '127.0.0.1');
+"#;
+    // The case is delivered only through AcceptanceSpec.texts, never committed into the server
+    // tree. The markers are a live-test handshake in cases' own /tmp, not a shared writable mount.
+    const CASE: &str = r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
+process.title = 'wicked-case-2109';
+test('case reaches the engine server, which reaches the case stub', async t => {
+  const nonce = randomUUID();
+  let hits = 0;
+  const stub = http.createServer((req, res) => {
+    assert.equal(req.url, '/value');
+    hits++;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({nonce}));
+  });
+  await new Promise((resolve, reject) => {
+    stub.once('error', reject);
+    stub.listen(18081, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => { stub.close(resolve); stub.closeAllConnections(); }));
+  const response = await fetch(new URL('/roundtrip', process.env.ACCEPT_URL));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {fromServer: 'engine-started-2109', upstream: {nonce}});
+  assert.equal(hits, 1);
+  const end = Date.now() + 180000;
+  let beat = 0;
+  while (!fs.existsSync('/tmp/release-2109')) {
+    assert.ok(Date.now() < end, 'host did not finish the isolation observations');
+    fs.writeFileSync('/tmp/ready-new-2109', JSON.stringify({pid: process.pid, nonce, beat: ++beat}));
+    fs.renameSync('/tmp/ready-new-2109', '/tmp/ready-2109');
+    await sleep(100);
+  }
+  assert.equal(process.title, 'wicked-case-2109');
+  console.log('LOOPBACK-AND-ISOLATION-2109');
+});
+"#;
+
+    struct Environment {
+        values: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        engine_home: Option<PathBuf>,
+    }
+    impl Environment {
+        fn enter(home: &Path) -> Self {
+            let keys = [
+                "WICKED_HOME",
+                "WICKED_FLOOR_RUNNER",
+                "WICKED_K8S_KUBECONFIG",
+                "WICKED_K8S_CONTEXT",
+                "WICKED_FLOOR_MEMORY",
+            ];
+            let values = keys
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            let engine_home = swap_engine_home_for_test(Some(home.to_path_buf()));
+            std::env::set_var("WICKED_HOME", home);
+            std::env::remove_var("WICKED_FLOOR_RUNNER");
+            std::env::remove_var("WICKED_K8S_KUBECONFIG");
+            std::env::remove_var("WICKED_K8S_CONTEXT");
+            std::env::set_var("WICKED_FLOOR_MEMORY", "2g");
+            Self {
+                values,
+                engine_home,
+            }
+        }
+    }
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            swap_engine_home_for_test(self.engine_home.take());
+            for (key, value) in self.values.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    struct Harness {
+        kube: Kube,
+        admin: Kube,
+        home: PathBuf,
+        root: PathBuf,
+        ctx: FloorContext,
+        _environment: Environment,
+        cleaned: bool,
+    }
+    impl Harness {
+        fn install() -> Self {
+            let (admin_ctx, _) = live().expect("ignored live proof requires WICKED_K8S_LIVE=1");
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    admin_ctx, "rancher-desktop",
+                    "use the approved live context"
+                );
+            }
+            let temp = std::env::temp_dir();
+            // Use the real statvfs probe: free_bytes() deliberately returns fake space in tests.
+            let free = crate::repo_checks::volume_space(&temp)
+                .expect("free disk is readable")
+                .free;
+            assert!(
+                free >= 24 * 1024_u64.pow(3),
+                "live proof needs at least 24 GiB free, saw {free} bytes"
+            );
+            let home = temp.join(format!(
+                "wicked-accept-live-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&home).unwrap();
+            let home = home.canonicalize().unwrap();
+            let mut admin = resolve_settings(
+                &home,
+                None,
+                None,
+                Some(&admin_ctx),
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                crate::validator::find_on_path,
+            )
+            .expect("kubectl and the requested context");
+            admin.owner = owner_id(&home);
+            let environment = Environment::enter(&home);
+            let root = home.join("server");
+            std::fs::create_dir(&root).unwrap();
+            let run = format!("accept-live-{}", uuid::Uuid::new_v4().simple());
+            let mut harness = Self {
+                kube: admin.clone(),
+                admin,
+                home,
+                root,
+                ctx: FloorContext {
+                    run_id: Some(run),
+                    ..Default::default()
+                },
+                _environment: environment,
+                cleaned: false,
+            };
+            // Install the cleanup guard before any cluster mutation. Missing images are a
+            // precondition failure, never an implicit image download during the live proof.
+            let rt = crate::container_floor::runtime().expect("the image runtime answers");
+            for image in [
+                crate::checks_container::image_tag(),
+                crate::container_floor::floor_image_tag(),
+            ] {
+                assert!(
+                    crate::container_floor::image_present(&rt, &image),
+                    "prebuild required image {image}"
+                );
+            }
+            cluster::install(&harness.admin, &harness.home)
+                .expect("install into this test's own home");
+            harness.kube = resolve_settings(
+                &harness.home,
+                None,
+                None,
+                None,
+                None,
+                crate::validator::find_on_path,
+            )
+            .expect("the test's scoped account");
+            harness.fixture();
+            harness
+        }
+
+        fn fixture(&mut self) {
+            // A dependency-free real npm package: no network dependency is needed by this case.
+            let package =
+                json!({"name":"acceptance-live-fixture", "version":"1.0.0", "private":true});
+            let lock = json!({"name":"acceptance-live-fixture", "version":"1.0.0", "lockfileVersion":3,
+                "requires":true, "packages":{"":{"name":"acceptance-live-fixture", "version":"1.0.0"}}});
+            std::fs::write(self.root.join("package.json"), package.to_string()).unwrap();
+            std::fs::write(self.root.join("package-lock.json"), lock.to_string()).unwrap();
+            std::fs::write(self.root.join("server.mjs"), SERVER).unwrap();
+            let git = |args: &[&str]| {
+                let result = super::super::sync::git(&self.root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "fixture git failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                String::from_utf8(result.stdout).unwrap().trim().to_string()
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "package.json", "package-lock.json", "server.mjs"]);
+            git(&[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "acceptance server fixture",
+            ]);
+            self.ctx.git_dir = Some(self.root.join(".git"));
+            self.ctx.base_head = Some(git(&["rev-parse", "HEAD"]));
+        }
+
+        fn spec(&self) -> AcceptanceSpec {
+            // The merged I interface; the real pass consumes this exact shape. No case file is
+            // in the server's committed tree or mutable checkout.
+            AcceptanceSpec {
+                dir: String::new(),
+                prepare: Vec::new(),
+                serve: Serve {
+                    argv: vec!["node".into(), "server.mjs".into()],
+                    env: BTreeMap::new(),
+                    port: 18080,
+                },
+                cases: vec![CaseSpec {
+                    id: "loopback".into(),
+                    file: CASE_FILE.into(),
+                    timeout_s: 240,
+                }],
+                texts: BTreeMap::from([(CASE_FILE.into(), CASE.into())]),
+            }
+        }
+
+        fn prepare_verify(&self) -> ChecksFloor {
+            let checks = [
+                RepoCheck {
+                    name: "install".into(),
+                    argv: vec!["npm".into(), "ci".into()],
+                    source: "live fixture".into(),
+                    timeout_s: None,
+                    dir: String::new(),
+                },
+                RepoCheck {
+                    name: "serve".into(),
+                    argv: vec!["node".into(), "server.mjs".into()],
+                    source: "live fixture".into(),
+                    timeout_s: None,
+                    dir: String::new(),
+                },
+            ];
+            let leaf = self.home.join("verify");
+            std::fs::create_dir(&leaf).unwrap();
+            ChecksFloor::prepare(&self.root, &self.ctx, None, &leaf, &checks)
+                .unwrap_or_else(|e| panic!("verify floor preparation: {}", e.0))
+        }
+
+        fn ns(&self) -> String {
+            run_namespace_name(&self.kube.owner, self.ctx.run_id.as_deref().unwrap())
+        }
+
+        fn run(&self, pod: &str, container: &str, script: &str) -> Called {
+            exec(&self.kube, &self.ns(), pod, container, script, None)
+        }
+
+        fn pods(&self) -> Vec<Value> {
+            self.kube
+                .list_owned(Some(&self.ns()), "pods", &[])
+                .expect("list test-owned pods")
+        }
+
+        fn finish(&mut self) {
+            cluster::uninstall(&self.admin, false).expect("remove every test-owned cluster object");
+            assert!(
+                self.admin
+                    .get_json(None, "namespace", &self.ns())
+                    .unwrap()
+                    .is_none(),
+                "test run namespace remains"
+            );
+            self.cleaned = true;
+            std::fs::remove_dir_all(&self.home).expect("remove only this test's temporary files");
+        }
+    }
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            if !self.cleaned {
+                match cluster::uninstall(&self.admin, false) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_dir_all(&self.home);
+                    }
+                    Err(error) => eprintln!("acceptance live cleanup failed: {error}"),
+                }
+            }
+        }
+    }
+
+    struct Pass {
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<RawRun>>,
+    }
+    impl Pass {
+        fn start(h: &Harness) -> Self {
+            let root = h.root.clone();
+            let ctx = h.ctx.clone();
+            let spec = h.spec();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let worker = std::thread::spawn(move || {
+                let stop =
+                    FloorStop::new(move || flag.load(Ordering::SeqCst).then_some("cancelled"));
+                crate::acceptance_floor::run(&root, &ctx, &spec, Some(&stop), &|line| {
+                    eprintln!("{line}")
+                })
+            });
+            Self {
+                stop,
+                worker: Some(worker),
+            }
+        }
+        fn finish(mut self) -> RawRun {
+            self.worker
+                .take()
+                .unwrap()
+                .join()
+                .expect("acceptance pass thread")
+        }
+    }
+    impl Drop for Pass {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn output(result: Called) -> String {
+        assert!(result.ok(), "pod observation failed: {}", result.err_text());
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    fn wait_case(h: &Harness, pass: &Pass) -> (String, Value) {
+        let start = Instant::now();
+        loop {
+            for pod in h.pods() {
+                let has_cases = pod
+                    .pointer("/spec/containers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|cs| cs.iter().any(|c| c["name"] == "cases"));
+                if !has_cases {
+                    continue;
+                }
+                let name = pod["metadata"]["name"].as_str().expect("pod name");
+                let ready = h.run(name, "cases", "cat /tmp/ready-2109");
+                if ready.ok() {
+                    if let Ok(value) = serde_json::from_slice(&ready.stdout) {
+                        return (name.into(), value);
+                    }
+                }
+            }
+            assert!(!pass.worker.as_ref().unwrap().is_finished(), "acceptance pass ended before the case handshake; no live pass exists at the interface-only base");
+            assert!(
+                start.elapsed() < Duration::from_secs(300),
+                "case never reached its server/stub handshake"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// L1 (macOS), L2 (Linux): auto must use the container, including on Linux. The offline
+    /// probe is the existing-behavior PIN; the two-container pass is absent at the base.
+    #[test]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
+    fn k8s_live_cases_reach_the_served_server_and_stub_over_loopback_2109() {
+        let _one = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut h = Harness::install();
+        assert!(
+            std::env::var_os("WICKED_FLOOR_RUNNER").is_none(),
+            "L2 exercises auto, not an explicit container override"
+        );
+        let verify = h.prepare_verify();
+        let cmd = verify
+            .command(
+                Tree::Head,
+                &h.root,
+                "verify",
+                "",
+                &["node".into(), "-e".into(), "0".into()],
+                &[],
+            )
+            .expect("start real verify floor");
+        let checked = run_bounded(cmd, None, Duration::from_secs(60));
+        assert!(checked.ok(), "verify failed: {}", checked.err_text());
+        assert_eq!(verify.after(Tree::Head, checked.code), None);
+        let verify_pod = verify
+            .record()
+            .containers
+            .into_iter()
+            .next()
+            .expect("verify pod recorded");
+        let pass = Pass::start(&h);
+        let (pod, before) = wait_case(&h, &pass);
+        let running = h.pods();
+        assert!(
+            running
+                .iter()
+                .any(|p| p["metadata"]["name"] == verify_pod && p["status"]["phase"] == "Running"),
+            "verify floor is not live beside acceptance"
+        );
+        let quota = h
+            .kube
+            .get_json(Some(&h.ns()), "resourcequota", "run-budget")
+            .unwrap()
+            .unwrap();
+        assert!(
+            quota.pointer("/status/used/requests.memory").is_some(),
+            "quota controller did not account for the live floors"
+        );
+        eprintln!(
+            "L1 quota while verify + acceptance are live: {}",
+            quota["status"]
+        );
+        let place =
+            super::super::floor::Place::for_floor(h.kube.clone(), h.ctx.run_id.as_deref()).unwrap();
+        place
+            .prove_offline(&pod)
+            .expect("PIN: deny-all blocks internet and node egress");
+        let checks_ps = output(h.run(&pod, "checks", "/floor/busybox ps -o pid,args"));
+        let cases_ps = output(h.run(&pod, "cases", "/floor/busybox ps -o pid,args"));
+        assert!(
+            cases_ps.contains(CASE_TITLE),
+            "positive control: case process is visible in cases"
+        );
+        assert!(
+            !checks_ps.contains(CASE_TITLE),
+            "checks can see the case process: {checks_ps}"
+        );
+        let checks_ns = output(h.run(&pod, "checks", "/floor/busybox readlink /proc/self/ns/pid"));
+        let cases_ns = output(h.run(&pod, "cases", "/floor/busybox readlink /proc/self/ns/pid"));
+        assert_ne!(checks_ns, cases_ns, "containers share a PID namespace");
+        let absent = output(h.run(&pod, "checks", "test ! -e /wicked-accept && if touch /wicked-accept/probe 2>/dev/null; then exit 1; else echo CASES_PATH_ABSENT; fi"));
+        assert!(absent.contains("CASES_PATH_ABSENT"));
+        output(h.run(&pod, "cases", "node --disable-sigusr1 -e 0"));
+        // The HTTP round trip is already asserted. Now attack every signalable checks process;
+        // killing that server must not kill or change the waiting case in the other namespace.
+        let signal = h.run(
+            &pod,
+            "checks",
+            "trap '' USR1; set -e; kill -USR1 -1; echo SIGNAL_SENT_2109",
+        );
+        assert!(
+            String::from_utf8_lossy(&signal.stdout).contains("SIGNAL_SENT_2109"),
+            "signal probe did not complete: {}",
+            signal.err_text()
+        );
+        let signalled: Value =
+            serde_json::from_str(&output(h.run(&pod, "cases", "cat /tmp/ready-2109"))).unwrap();
+        let start = Instant::now();
+        loop {
+            let after: Value =
+                serde_json::from_str(&output(h.run(&pod, "cases", "cat /tmp/ready-2109"))).unwrap();
+            assert_eq!(after["pid"], before["pid"], "case was replaced");
+            assert_eq!(after["nonce"], before["nonce"], "case restarted");
+            if after["beat"].as_u64().unwrap() > signalled["beat"].as_u64().unwrap() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "case stopped making progress after checks sent the signal"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        output(h.run(&pod, "cases", "touch /tmp/release-2109"));
+        let raw = pass.finish();
+        assert_eq!(raw.not_run, None, "{raw:?}");
+        assert_eq!(
+            raw.runner.as_ref().map(|r| r.runner.as_str()),
+            Some("container"),
+            "auto must select the container floor"
+        );
+        assert!(raw.serve.ready, "engine-started server never became ready");
+        assert_eq!(raw.cases.len(), 1, "{raw:?}");
+        let case = &raw.cases[0];
+        assert_eq!(case.outcome, CaseOutcome::Pass, "{case:?}");
+        assert_eq!(case.exit, Some(0));
+        let tap = case.tap.expect("engine parsed the case TAP summary");
+        assert!(tap.tests >= 1);
+        assert_eq!(tap.pass, tap.tests);
+        assert_eq!(
+            (tap.fail, tap.skipped, tap.todo, tap.cancelled),
+            (0, 0, 0, 0)
+        );
+        eprintln!("L1/L2 live pass record: {raw:?}");
+        assert!(
+            !h.pods().iter().any(|p| p["metadata"]["name"] == pod),
+            "acceptance pod leaked"
+        );
+        assert!(
+            h.kube
+                .list_owned(Some(&h.ns()), "configmaps", &[])
+                .unwrap()
+                .is_empty(),
+            "case ConfigMap leaked"
+        );
+        drop(verify);
+        drop(place);
+        h.finish();
+    }
+
+    /// L3: an additional named quota survives Place::for_floor's default run-budget apply.
+    /// The real pass result (RawRun, consumed by the review record) must retain the API text.
+    #[test]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
+    fn k8s_live_a_quota_refused_acceptance_pass_is_named_2109() {
+        let _one = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut h = Harness::install();
+        // Warm exactly the real pass's npm/node probes and dependency-free npm cache before
+        // tightening quota: the refused creation must be the acceptance pod, not a fill/probe.
+        let warm = h.prepare_verify();
+        drop(warm);
+        assert!(
+            h.pods().is_empty(),
+            "warm-up pod remains before quota proof"
+        );
+        let ns = h.ns();
+        let quota = json!({"apiVersion":"v1", "kind":"ResourceQuota", "metadata":{
+            "name":"acceptance-tight", "namespace":ns, "labels":{OWNER_LABEL:h.kube.owner}},
+            "spec":{"hard":{"pods":"0"}}});
+        h.kube
+            .apply(&[quota])
+            .expect("tight quota in this test's run namespace");
+        let start = Instant::now();
+        loop {
+            let q = h
+                .kube
+                .get_json(Some(&ns), "resourcequota", "acceptance-tight")
+                .unwrap()
+                .unwrap();
+            if q.pointer("/status/hard/pods").and_then(Value::as_str) == Some("0") {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "quota controller did not observe the tight quota"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let lines = Mutex::new(Vec::new());
+        let raw = crate::acceptance_floor::run(&h.root, &h.ctx, &h.spec(), None, &|line| {
+            lines.lock().unwrap().push(line.to_string())
+        });
+        let (class, reason) = raw
+            .not_run
+            .as_ref()
+            .expect("quota refusal cannot be a pass");
+        assert_eq!(*class, NotRunClass::QuotaRefused, "{raw:?}");
+        assert!(
+            reason.contains("exceeded quota")
+                && reason.contains("acceptance-tight")
+                && reason.contains("pods"),
+            "API quota text missing from pass record: {reason}"
+        );
+        assert!(reason.chars().count() <= 300 && !reason.chars().any(char::is_control));
+        assert!(
+            raw.cases
+                .iter()
+                .all(|case| matches!(case.outcome, CaseOutcome::NotRun { .. })),
+            "quota refusal must not give case evidence"
+        );
+        let expected = format!(
+            "QE acceptance did not run: the run's pod quota refused the acceptance pod ({reason})"
+        );
+        assert_eq!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| **line == expected)
+                .count(),
+            1,
+            "quota cause must be visible immediately on the live stream"
+        );
+        assert!(h.pods().is_empty(), "quota-refused pass left a pod");
+        assert!(
+            h.kube
+                .list_owned(Some(&ns), "configmaps", &[])
+                .unwrap()
+                .is_empty(),
+            "quota-refused pass left a case ConfigMap"
+        );
+        eprintln!("L3 quota refusal pass record: {raw:?}");
+        h.finish();
+    }
+}
+
 struct Uninstall(Kube);
 impl Drop for Uninstall {
     fn drop(&mut self) {
