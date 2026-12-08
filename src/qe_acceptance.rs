@@ -605,6 +605,7 @@ pub(crate) fn floor_note(units: &[WorkUnit], ord: u32, tree: &str) -> Option<Str
 /// The most bytes [`floor_note`] spends naming checks.
 const FLOOR_NOTE_CHECKS: usize = 160;
 
+pub(crate) mod cases;
 pub(crate) mod review;
 
 #[cfg(test)]
