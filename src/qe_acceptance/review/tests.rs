@@ -663,13 +663,12 @@ impl StepRunner for Scripted {
                     &input.run_id,
                     "2099-01-01T00:00:05.000Z",
                 );
-                (
-                    StepStatus::Ok,
-                    format!(
-                        "QE-INCONCLUSIVE: case {} defective: it sends no request\nVERDICT: FAIL",
-                        &a["defective-".len()..]
-                    ),
-                )
+                // `defective-c1,c2`: one marker line per named case.
+                let lines: String = a["defective-".len()..]
+                    .split(',')
+                    .map(|id| format!("QE-INCONCLUSIVE: case {id} defective: it sends no request\n"))
+                    .collect();
+                (StepStatus::Ok, format!("{lines}VERDICT: FAIL"))
             }
             "silent" => (StepStatus::Ok, "I looked at it.".to_string()),
             _ => (StepStatus::Failed, "boom".to_string()),
@@ -3034,6 +3033,44 @@ fn a_defective_claim_must_cover_every_failed_case_2109() {
         vec![seat("claude", BASIS_DISTINCT)],
     );
     assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+}
+
+/// (R-A r2, codex) Defective claims are read from every marker line, uncut: two cases named on
+/// two lines, or eight cases with 32-character ids, stay inconclusive; leaving one failed case
+/// unnamed is still a FAIL.
+#[cfg(unix)]
+#[test]
+fn every_defective_line_counts_however_long_2109() {
+    let fake = FakePass::new(both_fail);
+    let (got, _, _l) = accept_review(
+        &["c1", "c2"],
+        false,
+        &fake,
+        "defective-c1,c2",
+        vec![seat("claude", BASIS_DISTINCT)],
+    );
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    let ids: Vec<String> = (0..8).map(|i| format!("{i}{}", "x".repeat(31))).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for (named, outcome) in [(8, OUTCOME_INCONCLUSIVE), (7, OUTCOME_FAIL)] {
+        let answer: &'static str =
+            Box::leak(format!("defective-{}", refs[..named].join(",")).into_boxed_str());
+        let (got, _, _l) = accept_review(
+            &refs,
+            false,
+            &fake,
+            answer,
+            vec![seat("claude", BASIS_DISTINCT)],
+        );
+        assert_eq!(got.outcome, outcome, "{named} named: {got:?}");
+        if named == 7 {
+            assert!(
+                got.reason.contains(&format!("case {} fail", ids[7])),
+                "the unnamed case is the one named: {}",
+                got.reason
+            );
+        }
+    }
 }
 
 /// (R-A r1, codex 11) A declared case the pass never reported is `not_run`: one reported PASS

@@ -799,7 +799,7 @@ depends on the stub in a way that makes the assertion true whatever the server d
 never a PASS. A case the engine marked pass passed its own assertions, and the engine checked that at \
 least one test ran and none was skipped; whether those assertions are enough is your judgment. A case \
 marked fail or timed_out is a FAIL of the work, unless the case itself is defective: then write \
-`QE-INCONCLUSIVE: case <id> defective` naming that case, and say why. A case marked not_run gives no \
+`QE-INCONCLUSIVE: case <id> defective` naming that case, one line per case, and say why. A case marked not_run gives no \
 evidence either way: the engine has already made the outcome inconclusive with its reason.";
 
 /// The line that fences everything below it as data (R7).
@@ -1051,6 +1051,11 @@ fn standing(rec: &AcceptanceRecord) -> Standing<'_> {
 fn defective_ids(what: &str) -> Vec<&str> {
     what.match_indices("case ")
         .filter_map(|(at, m)| {
+            // `case` is a whole word on the left too (`showcase c1 defective` names nothing).
+            let word = !what[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
             let rest = &what[at + m.len()..];
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -1060,7 +1065,7 @@ fn defective_ids(what: &str) -> Vec<&str> {
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-            (bounded && end > 0).then_some(&rest[..end])
+            (word && bounded && end > 0).then_some(&rest[..end])
         })
         .collect()
 }
@@ -1072,22 +1077,22 @@ pub(crate) fn fold(rec: &AcceptanceRecord, review: &mut QeReview, inconclusive_w
     use crate::qe_acceptance::review::{OUTCOME_FAIL, OUTCOME_INCONCLUSIVE, OUTCOME_PASS};
     match standing(rec) {
         Standing::AllPass => {}
-        Standing::Failed(c) => {
+        Standing::Failed(first) => {
+            // Every case that failed or timed out must be named defective: naming one leaves the
+            // others a FAIL of the work. The reason names the first one left unnamed.
+            let ids = inconclusive_what.map(defective_ids).unwrap_or_default();
+            let unnamed = rec.cases.iter().find(|k| {
+                matches!(k.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut)
+                    && !ids.contains(&k.id.as_str())
+            });
+            let named_defective = inconclusive_what.is_some() && unnamed.is_none();
+            let c = unnamed.unwrap_or(first);
             let case = format!(
                 "case {} {}{}",
                 c.id,
                 outcome_wire(&c.outcome),
                 c.exit.map_or(String::new(), |e| format!(" (exit {e})"))
             );
-            // Every case that failed or timed out must be named defective: naming one leaves the
-            // others a FAIL of the work.
-            let named_defective = inconclusive_what.is_some_and(|w| {
-                let ids = defective_ids(w);
-                rec.cases
-                    .iter()
-                    .filter(|k| matches!(k.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut))
-                    .all(|k| ids.contains(&k.id.as_str()))
-            });
             match review.outcome.as_str() {
                 OUTCOME_PASS => {
                     review.outcome = OUTCOME_FAIL.to_string();
@@ -1103,8 +1108,8 @@ pub(crate) fn fold(rec: &AcceptanceRecord, review: &mut QeReview, inconclusive_w
                 OUTCOME_INCONCLUSIVE => {
                     review.outcome = OUTCOME_FAIL.to_string();
                     review.reason = format!(
-                        "the engine refused the reviewer's INCONCLUSIVE, which names no case that \
-                         did not pass as defective: {case}; {}",
+                        "the engine refused the reviewer's INCONCLUSIVE, which does not name every \
+                         failed case defective: {case}; {}",
                         review.reason
                     );
                 }
@@ -1312,10 +1317,7 @@ assert.equal(r.status, 200);\n});\n";
         for i in 0..7 {
             std::fs::write(d.acc().join(format!("h{i}.mjs")), "export const x = 1;\n").unwrap();
         }
-        assert!(
-            !matches!(d.load(), Some(Err(why)) if why.contains("more than 9")),
-            "9 files"
-        );
+        assert!(matches!(d.load(), Some(Ok(_))), "9 files: {:?}", d.load());
         std::fs::write(d.acc().join("h7.mjs"), "export const x = 1;\n").unwrap();
         match d.load() {
             Some(Err(why)) => assert!(why.contains("more than 9 files"), "{why}"),
@@ -1705,5 +1707,6 @@ assert.equal(r.status, 200);\n});\n";
         assert_eq!(defective_ids("case c1 defective"), ["c1"]);
         assert!(defective_ids("case c1 defective_foo").is_empty());
         assert!(defective_ids("case c1 defectives").is_empty());
+        assert!(defective_ids("showcase c1 defective").is_empty());
     }
 }

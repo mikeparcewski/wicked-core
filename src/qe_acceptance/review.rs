@@ -1737,7 +1737,10 @@ pub(crate) fn run(
                 // (core#2109, DES §4) The engine's acceptance record rules over the bound verdict:
                 // `verdict` keeps what the reviewer recorded, the outcome is what the record allows.
                 if let Some(rec) = review.cases.clone() {
-                    crate::qe_acceptance::cases::fold(&rec, &mut review, inconclusive.as_deref());
+                    let claims = inconclusive
+                        .as_deref()
+                        .map(|what| defective_claims(&out.output, what));
+                    crate::qe_acceptance::cases::fold(&rec, &mut review, claims.as_deref());
                 }
                 review.verdict = Some(v);
             }
@@ -1761,6 +1764,21 @@ pub(crate) fn run(
             .join(", ")
     );
     unbound(review)
+}
+
+/// (core#2109) The text the fold reads `case <id> defective` claims from: every
+/// [`INCONCLUSIVE_MARKER`] line of the reply, uncut (the display reason keeps only the last line,
+/// capped, and would drop a claim), else what the reviewer said it could not judge.
+fn defective_claims(output: &str, what: &str) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|l| l.contains(INCONCLUSIVE_MARKER))
+        .collect();
+    if lines.is_empty() {
+        what.to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 /// (core#2109) A review that ends without a bound verdict still carries the engine's acceptance
