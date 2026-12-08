@@ -226,14 +226,14 @@ pub(crate) fn redo_note(unit: &WorkUnit) -> String {
 }
 
 /// (core#2109) The last QE attempt's engine acceptance record, for this attempt's executor: the
-/// unit's own last record, else the record its last redo retired. Labelled so the reviewer filter
+/// unit's own last record, else (no review since) the record its last redo retired. Labelled so the reviewer filter
 /// never takes it for this attempt's record.
 pub(crate) fn prior_record(unit: &WorkUnit) -> Option<crate::workflow::PriorUnitOutput> {
-    let rec = unit
-        .qe_review
-        .as_ref()
-        .and_then(|r| r.cases.as_ref())
-        .or_else(|| unit.qe_redos.last().and_then(|r| r.cases.as_ref()))?;
+    // A later attempt that declared nothing has no record: an older redo's is not its.
+    let rec = match unit.qe_review.as_ref() {
+        Some(r) => r.cases.as_ref(),
+        None => unit.qe_redos.last().and_then(|r| r.cases.as_ref()),
+    }?;
     Some(crate::workflow::PriorUnitOutput {
         label: format!(
             "{} — unit {}]",
@@ -1565,8 +1565,12 @@ pub(crate) fn run(
     }
     // (core#2109) THE ENGINE'S ACCEPTANCE PASS: the cases the executor declared run ONCE for the
     // attempt, on the floor, before any reviewer seat; every seat is handed the same record. A
-    // prior output dressed as the record is never passed through as one.
-    let mut reviewed = std::borrow::Cow::Borrowed(input);
+    // prior output dressed as the record is never passed through as one, declaration or not.
+    let mut reviewed = input.clone();
+    reviewed.prior_outputs.retain(|p| {
+        !p.label
+            .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
+    });
     if let Some(declared) = crate::qe_acceptance::cases::load(ledger, &id, &dir) {
         use crate::qe_acceptance::cases as acc;
         let mut rec = match declared {
@@ -1582,13 +1586,11 @@ pub(crate) fn run(
                 acc::refused(&why, review.tree.clone())
             }
         };
-        let mut i = input.clone();
-        i.prior_outputs
-            .retain(|p| !p.label.starts_with(acc::RECORD_LABEL));
+        let i = &mut reviewed;
         // The share the record gets is set by the most prior outputs any seat's input carries.
         let count = seats
             .iter()
-            .map(|c| reviewer_input(&i, c, &dir_s, "").prior_outputs.len())
+            .map(|c| reviewer_input(i, c, &dir_s, "").prior_outputs.len())
             .max()
             .unwrap_or(0)
             + 1;
@@ -1598,7 +1600,6 @@ pub(crate) fn run(
             output: block,
         });
         review.cases = Some(rec);
-        reviewed = std::borrow::Cow::Owned(i);
     }
     for c in seats {
         let nonce = uuid::Uuid::new_v4().to_string();
@@ -1634,12 +1635,12 @@ pub(crate) fn run(
                  classify",
                 c.seat, out.status
             );
-            return Some(review);
+            return unbound(review);
         }
         let Some(token) = crate::validator::parse_evaluator_verdict(&out.output).token else {
             review.attempts.push(attempt(OUTCOME_INVALID.to_string()));
             review.reason = format!("the reviewer on `{}` ended with no VERDICT line", c.seat);
-            return Some(review);
+            return unbound(review);
         };
         // (core#1162) A reviewer that ended on a verdict but recorded none under its session has
         // its reply recorded by the engine, so the latest attempt's judgment is the newest verdict.
@@ -1673,6 +1674,7 @@ pub(crate) fn run(
                      {id}, and the engine could not record its reply's VERDICT {token}: {why}",
                     c.seat
                 );
+                let review = unbound(review)?;
                 emit(&format!("QE reviewer: {}", review.reason));
                 return Some(review);
             }
@@ -1742,6 +1744,7 @@ pub(crate) fn run(
             Err(why) => {
                 review.attempts.push(attempt(OUTCOME_INVALID.to_string()));
                 review.reason = format!("the reviewer's verdict could not be bound: {why}");
+                review = unbound(review)?;
             }
         }
         emit(&format!("QE reviewer: {}", review.reason));
@@ -1757,6 +1760,16 @@ pub(crate) fn run(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    unbound(review)
+}
+
+/// (core#2109) A review that ends without a bound verdict still carries the engine's acceptance
+/// cause in its reason (a quota refusal's fixed sentence first): the fold changes no outcome but
+/// PASS and INCONCLUSIVE, which these never are.
+fn unbound(mut review: QeReview) -> Option<QeReview> {
+    if let Some(rec) = review.cases.clone() {
+        crate::qe_acceptance::cases::fold(&rec, &mut review, None);
+    }
     Some(review)
 }
 

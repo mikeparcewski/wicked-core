@@ -104,8 +104,9 @@ pub(crate) fn carries_ledger_root(unit: &WorkUnit) -> bool {
 /// the run markers); empty for every other unit.
 /// (DES-QE-EVERY-SEAT) …and the engine's reviewer turn alone also gets its nonce
 /// ([`review::REVIEW_SESSION_ENV`]).
-/// (core#2109) …and the executor attempt whose acceptance pass will run gets
-/// [`ACCEPTANCE_CASES_ENV`].
+/// (core#2109) …and [`ACCEPTANCE_CASES_ENV`]: `1` for the executor attempt whose acceptance pass
+/// will run, `0` for every other unit carrying the root (stamped, so a value the daemon inherited
+/// never reaches a seat).
 pub(crate) fn ledger_env(unit: &WorkUnit) -> Vec<(String, String)> {
     ledger_env_on(unit, acceptance_host)
 }
@@ -119,23 +120,26 @@ pub(crate) fn ledger_env_on(unit: &WorkUnit, host: impl FnOnce() -> bool) -> Vec
     if let Some(nonce) = unit.qe_review_session.as_ref() {
         env.push((review::REVIEW_SESSION_ENV.to_string(), nonce.clone()));
     }
-    // The pass runs in `review::run` (which `applies` gates; the reviewer turn never applies), on
-    // a guarded checkout through the pinned git dir (cli_runner's `floor_acceptance`).
-    if review::applies(unit)
+    // The pass runs in `review::run` (which `applies` gates, the reviewer turn never applies, and
+    // which returns before it with no reviewer seat), on a guarded checkout through the pinned
+    // git dir (cli_runner's `floor_acceptance`).
+    let runs = review::applies(unit)
+        && !unit.qe_reviewer_seats.is_empty()
         && unit
             .worktree_baseline
             .as_ref()
             .is_some_and(|b| b.git_dir.is_some())
-        && host()
-    {
-        env.push((ACCEPTANCE_CASES_ENV.to_string(), "1".to_string()));
-    }
+        && host();
+    env.push((
+        ACCEPTANCE_CASES_ENV.to_string(),
+        if runs { "1" } else { "0" }.to_string(),
+    ));
     env
 }
 
 /// (core#2109, garden#1684) The engine capability marker garden's QE skills gate every
-/// acceptance-case rule on: set to `1` only for the executor attempt whose acceptance pass will
-/// run. Without it the executor declares no cases and QE runs as before.
+/// acceptance-case rule on: `1` only for the executor attempt whose acceptance pass will run.
+/// Otherwise the executor declares no cases and QE runs as before.
 pub(crate) const ACCEPTANCE_CASES_ENV: &str = "WICKED_QE_ACCEPTANCE_CASES";
 
 /// Whether this engine host runs the acceptance pass: a unix host whose floor runner is not the

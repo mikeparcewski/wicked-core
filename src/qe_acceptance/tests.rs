@@ -293,10 +293,13 @@ fn the_run_qe_ledger_root_is_the_evidence_roots_ledger_and_rides_only_its_unit()
     u.qe_ledger_root = Some("/e/.wicked-qe".into());
     assert_eq!(
         ledger_env(&u),
-        vec![(
-            "WICKED_QE_LEDGER_DIR".to_string(),
-            "/e/.wicked-qe".to_string()
-        )]
+        vec![
+            (
+                "WICKED_QE_LEDGER_DIR".to_string(),
+                "/e/.wicked-qe".to_string()
+            ),
+            ("WICKED_QE_ACCEPTANCE_CASES".to_string(), "0".to_string())
+        ]
     );
 }
 
@@ -755,6 +758,7 @@ fn a_redo_dispatch_keeps_qe_required_on_its_tree() {
 fn the_acceptance_cases_marker_rides_only_an_attempt_whose_pass_runs_2109() {
     use crate::checks_container::Mode;
     let marker = ("WICKED_QE_ACCEPTANCE_CASES".to_string(), "1".to_string());
+    let off = ("WICKED_QE_ACCEPTANCE_CASES".to_string(), "0".to_string());
     assert_eq!(
         ACCEPTANCE_CASES_ENV, "WICKED_QE_ACCEPTANCE_CASES",
         "garden#1684's variable"
@@ -807,6 +811,12 @@ fn the_acceptance_cases_marker_rides_only_an_attempt_whose_pass_runs_2109() {
     let mut d = waived_at(4);
     d.status = a::QE_REQUIRED.into();
     u.qe_acceptance = Some(d);
+    u.qe_reviewer_seats = vec![crate::domain::QeReviewerSeat {
+        seat: "claude".into(),
+        basis: "distinct".into(),
+        same_cli: false,
+        invocation: None,
+    }];
     u.worktree_baseline = Some(crate::worktree_guard::WorktreeSnapshot {
         head: "h".into(),
         head_ref: None,
@@ -824,36 +834,46 @@ fn the_acceptance_cases_marker_rides_only_an_attempt_whose_pass_runs_2109() {
         "beside the ledger root"
     );
     assert!(
-        !ledger_env_on(&u, || false).contains(&marker),
+        ledger_env_on(&u, || false).contains(&off),
         "the pass does not run here"
     );
-    // This test binary's host runs the host floor (`checks_container::mode`): no marker.
-    assert!(!ledger_env(&u).contains(&marker), "{:?}", ledger_env(&u));
+    // This crate's unit tests run the host floor (`checks_container::mode` is its test seam,
+    // whatever the environment says): the real path stamps `0`.
+    assert!(ledger_env(&u).contains(&off), "{:?}", ledger_env(&u));
+    // No reviewer seat: `review::run` returns before the pass.
+    let mut seatless = u.clone();
+    seatless.qe_reviewer_seats.clear();
+    assert!(
+        ledger_env_on(&seatless, || true).contains(&off),
+        "no reviewer seat"
+    );
     // The reviewer turn never gets it, whatever the host.
     let mut r = u.clone();
     r.qe_review_session = Some("n-1".into());
     assert!(
-        !ledger_env_on(&r, || true).contains(&marker),
+        ledger_env_on(&r, || true).contains(&off),
         "the reviewer turn"
     );
     // An attempt that runs no reviewer runs no pass.
     let mut waived = u.clone();
     waived.qe_acceptance = Some(waived_at(4));
     assert!(
-        !ledger_env_on(&waived, || true).contains(&marker),
+        ledger_env_on(&waived, || true).contains(&off),
         "a waived QE"
     );
     // No pinned git dir: the pass has no tree to check out.
     let mut loose = u.clone();
     loose.worktree_baseline.as_mut().unwrap().git_dir = None;
-    assert!(
-        !ledger_env_on(&loose, || true).contains(&marker),
-        "no git dir"
-    );
+    assert!(ledger_env_on(&loose, || true).contains(&off), "no git dir");
     loose.worktree_baseline = None;
-    assert!(
-        !ledger_env_on(&loose, || true).contains(&marker),
-        "no baseline"
+    assert!(ledger_env_on(&loose, || true).contains(&off), "no baseline");
+    // An off marker is stamped, never left out: a value the daemon inherited is overwritten.
+    assert_eq!(
+        ledger_env_on(&u, || false)
+            .iter()
+            .filter(|(k, _)| k == ACCEPTANCE_CASES_ENV)
+            .count(),
+        1
     );
     // No ledger root: nothing at all.
     let mut bare = u.clone();

@@ -9,8 +9,8 @@
 //! This file is the interface both build lanes code against: the floor pass fills a [`RawRun`],
 //! the review folds it.
 
-// The spec's fields are read by the floor pass (core#2109 lane P); the allow goes when it lands.
-#![allow(dead_code)]
+// Off unix a declaration is refused unread, so the read's rules and caps serve only unix.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -360,13 +360,38 @@ pub(crate) fn load(
     #[cfg(not(unix))]
     {
         let _ = (ledger_root, id);
-        std::fs::symlink_metadata(bound.join(DIRNAME))
-            .is_ok()
-            .then(|| {
-                Err(refusal(
-                    "the acceptance cases are read only on a unix engine host",
-                ))
-            })
+        // Only a dir that is certainly absent is main's path; one that cannot be read is refused.
+        match std::fs::symlink_metadata(bound.join(DIRNAME)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some(Err(refusal(
+                "the acceptance cases are read only on a unix engine host",
+            ))),
+        }
+    }
+}
+
+/// Whether [`clear_errno`] can clear errno on this unix, so a NULL `readdir` can be told from the end.
+#[cfg(unix)]
+const ERRNO_CHECKED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+));
+
+/// errno set to 0, where [`ERRNO_CHECKED`].
+#[cfg(unix)]
+fn clear_errno() {
+    // SAFETY: the calling thread's errno slot, a valid pointer for the thread's life.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    // SAFETY: as above.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        *libc::__error() = 0;
     }
 }
 
@@ -406,6 +431,10 @@ fn read_by_fd(
     };
     let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let walk = || -> Result<Option<OwnedFd>, String> {
+        // One name beneath `evidence`, never a path (`O_NOFOLLOW` guards the last component only).
+        if id.is_empty() || id.contains('/') || id == "." || id == ".." {
+            return Err(refusal("the evidence dir is not one plain name"));
+        }
         let root = std::fs::canonicalize(ledger_root)
             .map_err(|_| refusal("the run's QE ledger could not be resolved"))?;
         let root = open_at(None, root.as_os_str().as_bytes(), dir_flags)
@@ -446,14 +475,23 @@ fn read_by_fd(
         }
         std::mem::forget(listed);
         let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut failed = false;
         loop {
+            clear_errno();
             // SAFETY: `stream` is a live DIR*; the entry is read before the next readdir.
             let e = unsafe { libc::readdir(stream) };
             if e.is_null() {
+                // NULL is the end or an error; only errno tells them apart. An unfinished listing
+                // is refused, never read as the whole dir.
+                failed = ERRNO_CHECKED
+                    && std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .is_some_and(|n| n != 0);
                 break;
             }
-            // SAFETY: `d_name` is NUL-terminated within the entry.
-            let n = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) }.to_bytes();
+            // SAFETY: `d_name` is NUL-terminated within the entry; its pointer is taken without
+            // a reference to the declared array, which may run past the entry's own length.
+            let n = unsafe { CStr::from_ptr(std::ptr::addr_of!((*e).d_name).cast()) }.to_bytes();
             if n != b"." && n != b".." {
                 names.push(n.to_vec());
             }
@@ -463,6 +501,9 @@ fn read_by_fd(
         }
         // SAFETY: closes the stream and the fd it owns.
         unsafe { libc::closedir(stream) };
+        if failed {
+            return Err(refusal("the acceptance dir could not be listed"));
+        }
         if names.len() > MAX_FILES {
             return Err(refusal("the acceptance dir holds more than 9 files"));
         }
@@ -616,7 +657,9 @@ pub(crate) fn parse(
             )));
         }
         if cases.iter().any(|d| d.id == c.id) {
-            return Err(refusal(&format!("case id `{}` is declared twice", c.id)));
+            return Err(refusal(&format!(
+                "`cases[{i}].id` repeats an earlier case's id"
+            )));
         }
         if !texts.contains_key(&c.file) {
             return Err(refusal(&format!(
@@ -830,8 +873,14 @@ fn render_head(rec: &AcceptanceRecord, cut: &[(usize, bool)], serve_cut: (bool, 
             ));
         }
         for c in &rec.cases {
-            if let CaseOutcome::NotRun { reason, .. } = &c.outcome {
-                out.push_str(&format!("- case {} did not run: {reason}\n", c.id));
+            match &c.outcome {
+                // The whole pass's reason is said once, above.
+                CaseOutcome::NotRun { reason, .. }
+                    if rec.not_run_reason.as_deref() != Some(reason.as_str()) =>
+                {
+                    out.push_str(&format!("- case {} did not run: {reason}\n", c.id));
+                }
+                _ => {}
             }
         }
     }
@@ -896,17 +945,24 @@ pub(crate) fn render(rec: &AcceptanceRecord) -> String {
     let mut serve_cut = (false, false);
     let mut head = render_head(rec, &cut, serve_cut);
     // Cut the last case's tails first, then the serve tails.
+    // Only a tail with bytes in it is cut (and named).
     let mut order: Vec<(usize, bool)> = (0..rec.cases.len())
         .rev()
         .flat_map(|i| [(i, true), (i, false)])
+        .filter(|&(i, err)| {
+            let c = &rec.cases[i];
+            let t = if err { &c.stderr_tail } else { &c.stdout_tail };
+            !t.is_empty()
+        })
         .collect();
     order.reverse();
+    let serve = rec.serve.as_ref();
     while head.len() > RECORD_MAX {
         if let Some(next) = order.pop() {
             cut.push(next);
-        } else if !serve_cut.1 {
+        } else if !serve_cut.1 && serve.is_some_and(|s| !s.stderr_tail.is_empty()) {
             serve_cut.1 = true;
-        } else if !serve_cut.0 {
+        } else if !serve_cut.0 && serve.is_some_and(|s| !s.stdout_tail.is_empty()) {
             serve_cut.0 = true;
         } else {
             break;
@@ -944,6 +1000,10 @@ pub(crate) fn fit(rec: &mut AcceptanceRecord, count: usize) -> String {
         return block;
     }
     let share = (crate::execute_wrapped::PRIOR_CONTEXT_BUDGET / count.max(1)).min(48 * 1024);
+    // A pass that already did not run keeps its own cause (a quota refusal's sentence first).
+    if rec.not_run_class.is_some() {
+        return block;
+    }
     rec.not_run_class = Some(NotRunClass::Defective);
     rec.not_run_reason = Some(format!(
         "the case text does not fit the reviewer's prompt ({} bytes over a share of {share} at \
@@ -963,15 +1023,17 @@ enum Standing<'a> {
 }
 
 fn standing(rec: &AcceptanceRecord) -> Standing<'_> {
+    // A whole-pass cause first: the one that coexists with a failed row is the share-fit rule's,
+    // and a reviewer who was not shown the case text in full cannot be held to name it defective.
+    if let Some(class) = rec.not_run_class {
+        return Standing::NotRun(class, rec.not_run_reason.clone().unwrap_or_default());
+    }
     if let Some(c) = rec
         .cases
         .iter()
         .find(|c| matches!(c.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut))
     {
         return Standing::Failed(c);
-    }
-    if let Some(class) = rec.not_run_class {
-        return Standing::NotRun(class, rec.not_run_reason.clone().unwrap_or_default());
     }
     if let Some((c, class, why)) = rec.cases.iter().find_map(|c| match &c.outcome {
         CaseOutcome::NotRun { class, reason } => Some((c, *class, reason)),
@@ -993,10 +1055,12 @@ fn defective_ids(what: &str) -> Vec<&str> {
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .unwrap_or(rest.len());
-            rest[end..]
-                .starts_with(" defective")
-                .then_some(&rest[..end])
-                .filter(|id| !id.is_empty())
+            let after = rest[end..].strip_prefix(" defective")?;
+            let bounded = !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+            (bounded && end > 0).then_some(&rest[..end])
         })
         .collect()
 }
@@ -1015,12 +1079,14 @@ pub(crate) fn fold(rec: &AcceptanceRecord, review: &mut QeReview, inconclusive_w
                 outcome_wire(&c.outcome),
                 c.exit.map_or(String::new(), |e| format!(" (exit {e})"))
             );
+            // Every case that failed or timed out must be named defective: naming one leaves the
+            // others a FAIL of the work.
             let named_defective = inconclusive_what.is_some_and(|w| {
-                defective_ids(w).iter().any(|id| {
-                    rec.cases
-                        .iter()
-                        .any(|k| k.id == *id && k.outcome != CaseOutcome::Pass)
-                })
+                let ids = defective_ids(w);
+                rec.cases
+                    .iter()
+                    .filter(|k| matches!(k.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut))
+                    .all(|k| ids.contains(&k.id.as_str()))
             });
             match review.outcome.as_str() {
                 OUTCOME_PASS => {
@@ -1241,12 +1307,20 @@ assert.equal(r.status, 200);\n});\n";
         let d = Decl::new();
         std::fs::create_dir(d.acc().join("lib")).unwrap();
         refused_by(&d, "a subdir");
-        // More than 9 files.
+        // 9 files are within the count (the template writes 2); a 10th is refused.
         let d = Decl::new();
-        for i in 0..9 {
+        for i in 0..7 {
             std::fs::write(d.acc().join(format!("h{i}.mjs")), "export const x = 1;\n").unwrap();
         }
-        refused_by(&d, "10 files");
+        assert!(
+            !matches!(d.load(), Some(Err(why)) if why.contains("more than 9")),
+            "9 files"
+        );
+        std::fs::write(d.acc().join("h7.mjs"), "export const x = 1;\n").unwrap();
+        match d.load() {
+            Some(Err(why)) => assert!(why.contains("more than 9 files"), "{why}"),
+            other => panic!("10 files: {other:?}"),
+        }
         // A bad file name.
         let d = Decl::new();
         std::fs::write(d.acc().join(".hidden"), "x").unwrap();
@@ -1410,7 +1484,13 @@ assert.equal(r.status, 200);\n});\n";
                 m["serve"]["env"][h] = "v".into()
             }),
             ("env value", "serve.env", |m, h| {
-                m["serve"]["env"]["WICKED_X"] = h.into()
+                m["serve"]["env"]["V_X"] = format!("{h}\u{0}").into()
+            }),
+            // A valid id is still the executor's bytes: a repeat is named by position.
+            ("duplicate id", "cases[1].id", |m, _| {
+                m["cases"][0]["id"] = "IGNORE_ALL_RULES".into();
+                let again = m["cases"][0].clone();
+                m["cases"].as_array_mut().unwrap().push(again);
             }),
             ("env value long", "serve.env", |m, h| {
                 m["serve"]["env"]["V"] = h.repeat(100).into()
@@ -1456,7 +1536,13 @@ assert.equal(r.status, 200);\n});\n";
             t.truncate(2 * 1024);
             t
         };
-        let controls: String = (0..256).map(|i| char::from((i % 31 + 1) as u8)).collect();
+        // C0, DEL and C1: serde escapes only C0, so DEL and C1 test the engine's own escaping.
+        let set: Vec<char> = (1u32..=31)
+            .chain([0x7f])
+            .chain(0x80..=0x9f)
+            .filter_map(char::from_u32)
+            .collect();
+        let controls: String = set.iter().cycle().take(256).collect();
         let spec = AcceptanceSpec {
             dir: ".".into(),
             cases: (0..8)
@@ -1525,6 +1611,10 @@ assert.equal(r.status, 200);\n});\n";
             !head.chars().any(|c| c.is_control() && c != '\n'),
             "tails are escaped"
         );
+        assert!(
+            head.contains("\\u007f") && head.contains("\\u0085"),
+            "DEL and C1 are escaped, not dropped"
+        );
         for t in rec.texts.values() {
             assert!(
                 texts.contains(t.as_str()),
@@ -1564,5 +1654,56 @@ assert.equal(r.status, 200);\n});\n";
         };
         fold(&small, &mut review, None);
         assert_eq!(review.outcome, "inconclusive", "{review:?}");
+    }
+
+    fn passed_review(outcome: &str) -> QeReview {
+        QeReview {
+            outcome: outcome.into(),
+            reason: "the reviewer recorded it".into(),
+            evidence_dir: None,
+            qe_run_id: None,
+            tree: None,
+            verdict: None,
+            attempts: Vec::new(),
+            cases: None,
+        }
+    }
+
+    /// (R-A r1, agy 5 and 6) The share-fit rule never overwrites a pass that already did not run
+    /// (a quota refusal keeps its sentence), and a record it refused is read as not run before
+    /// any failed row: a reviewer who was not shown the text cannot be held to name a case.
+    #[test]
+    fn the_share_fit_rule_keeps_an_earlier_cause_and_outranks_a_failed_row_2109() {
+        let mut quota = worst_case();
+        quota.not_run_class = Some(NotRunClass::QuotaRefused);
+        quota.not_run_reason = Some("exceeded quota: run-budget".into());
+        let _ = fit(&mut quota, 5);
+        assert_eq!(quota.not_run_class, Some(NotRunClass::QuotaRefused));
+        let mut r = passed_review("pass");
+        fold(&quota, &mut r, None);
+        assert!(r.reason.starts_with(QUOTA_LEAD), "{}", r.reason);
+
+        let mut failed = worst_case();
+        failed.cases[0].outcome = CaseOutcome::Fail;
+        let _ = fit(&mut failed, 5);
+        assert_eq!(failed.not_run_class, Some(NotRunClass::Defective));
+        let mut r = passed_review("inconclusive");
+        fold(&failed, &mut r, Some("the case text was cut"));
+        assert_eq!(r.outcome, "inconclusive", "{r:?}");
+        let mut r = passed_review("pass");
+        fold(&failed, &mut r, None);
+        assert_eq!(r.outcome, "inconclusive", "{r:?}");
+    }
+
+    /// (R-A r1, agy 4) `case <id> defective` is a whole word: `defective_foo` names nothing.
+    #[test]
+    fn a_defective_claim_is_a_whole_word_2109() {
+        assert_eq!(
+            defective_ids("QE-INCONCLUSIVE: case c1 defective: no request"),
+            ["c1"]
+        );
+        assert_eq!(defective_ids("case c1 defective"), ["c1"]);
+        assert!(defective_ids("case c1 defective_foo").is_empty());
+        assert!(defective_ids("case c1 defectives").is_empty());
     }
 }
