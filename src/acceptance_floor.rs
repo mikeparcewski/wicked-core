@@ -26,10 +26,6 @@ use crate::workflow::DeltaSink;
 
 /// The pass's one wall budget, setup and cases together.
 pub(crate) const BUDGET: Duration = Duration::from_secs(30 * 60);
-/// The fixed lead of the live-stream line a quota refusal puts on the unit at once (R1, operator
-/// ruling 2026-12-08); the review's gate reason starts with the same sentence.
-const QUOTA_LEAD: &str =
-    "QE acceptance did not run: the run's pod quota refused the acceptance pod";
 /// The most chars of the API server's own text a refusal keeps.
 const QUOTA_TEXT_MAX: usize = 300;
 /// How long the server has to listen on its port.
@@ -59,8 +55,6 @@ const TAIL: usize = 256;
 /// Run the acceptance pass for `spec` on `root`, the guarded checkout of the unit's tree (the
 /// caller makes it and removes it, as for the verify floor). Never fails: a pass that cannot run
 /// returns [`RawRun::not_run`] with its class and reason.
-// Not called until the review wires it (core#2109 lane Q); the allow goes then.
-#[allow(dead_code)]
 pub(crate) fn run(
     root: &Path,
     ctx: &FloorContext,
@@ -185,7 +179,11 @@ fn refused(err: &str, emit: &DeltaSink) -> RawRun {
     match err.find("exceeded quota") {
         Some(i) => {
             let text = clean(&err[i..], QUOTA_TEXT_MAX);
-            emit(&format!("{QUOTA_LEAD} ({text})"));
+            // The live-stream line leads with the review's own sentence (R1).
+            emit(&format!(
+                "{} ({text})",
+                crate::qe_acceptance::cases::QUOTA_LEAD
+            ));
             whole((NotRunClass::QuotaRefused, text))
         }
         None => whole((NotRunClass::Infra, clean(err, 1000))),
