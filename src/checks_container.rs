@@ -59,6 +59,9 @@ const TARGET_DIR: &str = "/wicked/target";
 const CARGO_HOME_DIR: &str = "/wicked/cargo-home";
 const FILL_DIR: &str = "/wicked/vol";
 const CARGO_HOME_VOLUME: &str = "wfloor-cargo-home";
+/// (core#2109) An acceptance pod's own cargo target (in memory, charged to its cap): never the
+/// run leaf's claim.
+const ACCEPT_TARGET_SIZE: &str = "2Gi";
 /// Admission maxima shared by allocation and the run's ResourceQuota.
 pub(crate) const MAX_TARGET_LEAVES: usize = 16;
 pub(crate) const TARGET_CLAIMS_PER_LEAF: u64 = 2;
@@ -1614,6 +1617,12 @@ struct Live {
     expect: Vec<(String, Expect)>,
     /// The exit-code file id of the check last handed out ([`crate::k8s::floor::check_argv`]).
     rc: Option<String>,
+    /// (core#2109) The acceptance pod's ConfigMap of case files: deleted after the pod.
+    config_map: Option<String>,
+    /// (core#2109) The `cases` container's `oom_kill` count read after its last case.
+    cases_oom_kills: u64,
+    /// (core#2109) The exit-code file id of the case last handed out in `cases`.
+    cases_rc: Option<String>,
 }
 
 /// Why a container floor could not be prepared: `auto` falls back on these only.
@@ -1859,12 +1868,14 @@ impl ChecksFloor {
     /// (core#2109) Make this floor's head pod an acceptance pod for `files` (case file name to
     /// text). Set before the first check.
     pub(crate) fn set_acceptance(&mut self, files: std::collections::BTreeMap<String, String>) {
-        let _ = files;
+        self.accept = Some(files);
     }
 
     /// (core#2109) A floor over a prepared tree with no runtime, image or cluster probe: the fake
     /// kubectl rows of the acceptance pass.
     #[cfg(test)]
+    // Its callers are the Unix-only fake-kubectl rows (Windows clippy).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_test(
         place: crate::k8s::floor::Place,
         git_dir: &Path,
@@ -2211,7 +2222,14 @@ impl ChecksFloor {
                 ));
             }
         }
-        if plan.cargo {
+        if plan.cargo && self.accept.is_some() {
+            // (core#2109) Never the run leaf's target claim, which the verify floor builds into:
+            // this pod's own, cold, and gone with it.
+            pod.empty
+                .push((TARGET_DIR.into(), ACCEPT_TARGET_SIZE.into()));
+            pod.claims
+                .push((CARGO_HOME_VOLUME.into(), CARGO_HOME_DIR.into(), true));
+        } else if plan.cargo {
             // The run's target claim for this leaf and side: warm across the leaf's floors.
             let target = target_volume(&self.leaf, tree);
             admit_target_claim(
@@ -2248,12 +2266,37 @@ impl ChecksFloor {
                 .push((CARGO_HOME_VOLUME.into(), CARGO_HOME_DIR.into(), true));
             pod.claims.push((target, TARGET_DIR.into(), false));
         }
-        self.place
-            .start(&pod)
-            .map_err(|e| format!("the floor pod did not start: {e}"))?;
+        // (core#2109) An acceptance pod: the case files on a ConfigMap made before the pod, and
+        // mounted only in its own `cases` container.
+        let config_map = match &self.accept {
+            Some(files) => {
+                let cm = format!("acc-{name}");
+                self.place.config_map(&cm, files).map_err(|e| {
+                    self.place.delete_config_map(&cm);
+                    format!("the acceptance case files were not admitted: {e}")
+                })?;
+                pod.cases = Some(crate::k8s::render::CasesContainer {
+                    config_map: cm.clone(),
+                    home: HOME.into(),
+                    env: self.env(false),
+                });
+                Some(cm)
+            }
+            None => None,
+        };
+        let drop_config_map = || {
+            if let Some(cm) = &config_map {
+                self.place.delete_config_map(cm);
+            }
+        };
+        if let Err(e) = self.place.start(&pod) {
+            drop_config_map();
+            return Err(format!("the floor pod did not start: {e}"));
+        }
         // No repository code runs in a pod not proven offline, its node included (review r1).
         if let Err(e) = self.place.prove_offline(&name) {
             self.remove(&name);
+            drop_config_map();
             return Err(e);
         }
         // From here on the pod is ours to remove, whatever fails.
@@ -2261,6 +2304,7 @@ impl ChecksFloor {
             Ok(x) => x,
             Err(e) => {
                 self.remove(&name);
+                drop_config_map();
                 return Err(e);
             }
         };
@@ -2275,6 +2319,9 @@ impl ChecksFloor {
             dead: None,
             expect,
             rc: None,
+            config_map,
+            cases_oom_kills: 0,
+            cases_rc: None,
         })
     }
 
@@ -2453,6 +2500,154 @@ print(json.dumps({'dirs':dirs,'files':files}))
         self.place.delete(name);
     }
 
+    /// A side's pod gone, then (core#2109) its ConfigMap of case files.
+    fn retire(&self, l: &Live) {
+        self.remove(&l.name);
+        if let Some(cm) = &l.config_map {
+            self.place.delete_config_map(cm);
+        }
+    }
+
+    /// (core#2109) Start the head pod now, when no check has yet: the acceptance pass orders its
+    /// steps around the pod. Answers its name.
+    pub(crate) fn start_head(&self) -> Result<String, String> {
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| "the container floor's state is poisoned".to_string())?;
+        let slot = &mut live[idx(Tree::Head)];
+        if slot.is_none() {
+            *slot = Some(self.start(Tree::Head, None)?);
+        }
+        Ok(slot.as_ref().expect("started above").name.clone())
+    }
+
+    /// The head pod's name, while it can still give evidence.
+    fn head_alive(live: &[Option<Live>; 2]) -> Result<&Live, String> {
+        let l = live[idx(Tree::Head)]
+            .as_ref()
+            .ok_or("the acceptance pod was not started")?;
+        match &l.dead {
+            Some(why) => Err(why.clone()),
+            None => Ok(l),
+        }
+    }
+
+    /// (core#2109) Run `argv` in the head pod's `cases` container, bounded, outside the check
+    /// wrapper (the self-check and the ready probe): stdout, or kubectl's exit code and text.
+    pub(crate) fn run_in_cases(
+        &self,
+        argv: &[&str],
+        limit: Duration,
+    ) -> Result<String, (Option<i32>, String)> {
+        let name = {
+            let live = self
+                .live
+                .lock()
+                .map_err(|_| (None, "the container floor's state is poisoned".to_string()))?;
+            Self::head_alive(&live).map_err(|e| (None, e))?.name.clone()
+        };
+        self.place
+            .run_coded_in(&name, crate::k8s::floor::CASES, argv, limit)
+    }
+
+    /// (core#2109) The exec of one case in the head pod's `cases` container: `argv` under the fixed
+    /// wrapper in `cwd`, with `extra_env`, writing its exit code to the container's own rc dir.
+    pub(crate) fn case_command(
+        &self,
+        cwd: &str,
+        extra_env: &[(String, String)],
+        argv: &[String],
+    ) -> Result<Command, String> {
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| "the container floor's state is poisoned".to_string())?;
+        Self::head_alive(&live)?;
+        let l = live[idx(Tree::Head)].as_mut().expect("alive above");
+        let rc_id = crate::k8s::floor::rc_id();
+        l.cases_rc = Some(rc_id.clone());
+        let mut c = self.place.exec_in(&l.name, crate::k8s::floor::CASES, false);
+        c.args(crate::k8s::floor::check_argv(&rc_id, cwd, extra_env, argv));
+        Ok(c)
+    }
+
+    /// (core#2109) After a case: end what it left running in `cases` only (the served process in
+    /// `checks` lives on), then say whether its exit can stand: its own rc file agrees with
+    /// kubectl's, and neither container saw an OOM kill. An OOM kill in `checks` may have taken
+    /// the server, so the pod is then dead: no later case stands on it.
+    pub(crate) fn after_case(&self, seen: Option<i32>) -> Option<String> {
+        use crate::k8s::floor::{CASES, CONTAINER};
+        let Ok(mut live) = self.live.lock() else {
+            return Some("floor infrastructure: the container floor's state is poisoned".into());
+        };
+        let l = live[idx(Tree::Head)].as_mut()?;
+        if let Some(why) = &l.dead {
+            return Some(why.clone());
+        }
+        let _ = self.place.run_in(
+            &l.name,
+            CASES,
+            &["sh", "-c", "kill -9 -1 2>/dev/null; exit 0"],
+            REAP,
+        );
+        let rc = match l.cases_rc.take() {
+            Some(id) => self
+                .place
+                .run_in(
+                    &l.name,
+                    CASES,
+                    &[
+                        "sh",
+                        "-c",
+                        "f=/wicked-rc/rc-$1; cat \"$f\" 2>/dev/null; rm -f \"$f\"; exit 0",
+                        "rc",
+                        &id,
+                    ],
+                    REAP,
+                )
+                .ok(),
+            None => None,
+        };
+        let lost =
+            crate::k8s::floor::rc_verdict(seen, rc.as_deref().filter(|r| !r.trim().is_empty()));
+        let mut counts = [0u64; 2];
+        for (i, c) in [CONTAINER, CASES].into_iter().enumerate() {
+            match self.place.run_in(&l.name, c, &["sh", "-c", OOM_READ], REAP) {
+                Ok(e) => counts[i] = oom_kills(&e),
+                Err(e) => {
+                    let why = format!(
+                        "floor infrastructure: the acceptance pod's {c} container stopped \
+                         answering ({e}) — not a failure of the change"
+                    );
+                    l.dead = Some(why.clone());
+                    return Some(why);
+                }
+            }
+        }
+        let server_oom = counts[0] > l.oom_kills;
+        let case_oom = counts[1] > l.cases_oom_kills;
+        l.oom_kills = counts[0];
+        l.cases_oom_kills = counts[1];
+        if server_oom {
+            let why = format!(
+                "floor infrastructure: the served code's container (checks) ran out of memory \
+                 (cap {}, {MEMORY_ENV}) during the case — not a failure of the change",
+                self.memory
+            );
+            l.dead = Some(why.clone());
+            return Some(why);
+        }
+        if case_oom {
+            return Some(
+                "floor infrastructure: the cases container ran out of memory (cap 1Gi) and the \
+                 kernel killed a process of this case — not a failure of the change"
+                    .into(),
+            );
+        }
+        lost
+    }
+
     /// The pod exec for one check: `root` must be the floor's head worktree (a head check) or the
     /// base export (a base check, whose identity picks the base pod: a fresh export is a fresh
     /// pod). `Err` is a reason the check could not run.
@@ -2489,7 +2684,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         let stale = slot.as_ref().is_some_and(|l| l.export != export);
         if stale {
             if let Some(old) = slot.take() {
-                self.remove(&old.name);
+                self.retire(&old);
             }
         }
         if slot.is_none() {
@@ -4024,7 +4219,7 @@ impl Drop for ChecksFloor {
     fn drop(&mut self) {
         if let Ok(mut live) = self.live.lock() {
             for l in live.iter_mut().filter_map(Option::take) {
-                self.remove(&l.name);
+                self.retire(&l);
             }
         }
     }

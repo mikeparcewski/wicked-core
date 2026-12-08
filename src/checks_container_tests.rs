@@ -2888,6 +2888,11 @@ exec)
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
         if [ "$4" = 0 ]; then exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"; fi
+        # The probe answers only once the server's exec has started (as a real port would).
+        i=0
+        until grep -q 'wicked-argv node serve.js$' "$d/calls"; do
+            i=$((i + 1)); [ "$i" -gt 300 ] && exit 3; sleep 0.1
+        done
         exit "$(cat "$d/ready" 2>/dev/null || echo 0)" ;;
     sh)
         case "$3" in
@@ -3206,11 +3211,6 @@ fn an_acceptance_pass_serves_in_checks_and_runs_cases_in_cases_2109() {
             "/work/head/pkg",
             "wicked-argv npm run build",
         ]),
-        f.at(&[
-            "exec checks /bin/sh",
-            "/work/head/pkg",
-            "wicked-argv node serve.js",
-        ]),
         f.at(&["exec cases node --disable-sigusr1 -e ", &format!(" {PORT}")]),
         f.at(&[
             "exec cases /bin/sh",
@@ -3227,9 +3227,17 @@ fn an_acceptance_pass_serves_in_checks_and_runs_cases_in_cases_2109() {
         order.windows(2).all(|w| w[0] < w[1]),
         "{order:?}\n{calls:#?}"
     );
+    // The server is held, so its exec's line may land beside the probe's: it starts after the
+    // last prepare and before the first case, and the probe answers only once it has started.
+    let serve = f.at(&[
+        "exec checks /bin/sh",
+        "/work/head/pkg",
+        "wicked-argv node serve.js",
+    ]);
+    assert!(order[6] < serve && serve < order[8], "{serve} {order:?}");
     // Each case: the cases container's own /tmp, the server's URL, the engine's argv after the
     // wrapper's fixed program, run once.
-    let a = &calls[order[9]];
+    let a = &calls[order[8]];
     assert!(a.contains(" /tmp /usr/bin/env -- "), "{a}");
     assert!(
         a.contains(&format!("ACCEPT_URL=http://127.0.0.1:{PORT} ")),

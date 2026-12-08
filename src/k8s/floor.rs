@@ -88,18 +88,35 @@ impl Place {
 
     /// `kubectl exec [-i] -c checks <pod> --` (the caller appends the argv).
     pub(crate) fn exec(&self, pod: &str, stdin: bool) -> Command {
+        self.exec_in(pod, CONTAINER, stdin)
+    }
+
+    /// `kubectl exec [-i] -c <container> <pod> --` (the caller appends the argv).
+    pub(crate) fn exec_in(&self, pod: &str, container: &str, stdin: bool) -> Command {
         let mut c = self.cmd();
         c.arg("exec");
         if stdin {
             c.arg("-i");
         }
-        c.args(["-c", CONTAINER, pod, "--"]);
+        c.args(["-c", container, pod, "--"]);
         c
     }
 
     /// Run `argv` in `pod`, bounded: its stdout on success, else the reason.
     pub(crate) fn run(&self, pod: &str, argv: &[&str], limit: Duration) -> Result<String, String> {
-        self.run_coded(pod, argv, limit).map_err(|(_, e)| e)
+        self.run_in(pod, CONTAINER, argv, limit)
+    }
+
+    /// [`Place::run`] in `container`.
+    pub(crate) fn run_in(
+        &self,
+        pod: &str,
+        container: &str,
+        argv: &[&str],
+        limit: Duration,
+    ) -> Result<String, String> {
+        self.run_coded_in(pod, container, argv, limit)
+            .map_err(|(_, e)| e)
     }
 
     /// [`Place::run`], its failure with kubectl's own exit code: `None` when the call was cut at
@@ -111,13 +128,54 @@ impl Place {
         argv: &[&str],
         limit: Duration,
     ) -> Result<String, (Option<i32>, String)> {
-        let mut a: Vec<&str> = vec!["exec", "-c", CONTAINER, pod, "--"];
+        self.run_coded_in(pod, CONTAINER, argv, limit)
+    }
+
+    /// [`Place::run_coded`] in `container`.
+    pub(crate) fn run_coded_in(
+        &self,
+        pod: &str,
+        container: &str,
+        argv: &[&str],
+        limit: Duration,
+    ) -> Result<String, (Option<i32>, String)> {
+        let mut a: Vec<&str> = vec!["exec", "-c", container, pod, "--"];
         a.extend(argv);
         let r = self.kube.call(Some(&self.ns), &a, None, limit);
         if r.ok() {
             Ok(String::from_utf8_lossy(&r.stdout).into_owned())
         } else {
             Err((r.code, r.err_text()))
+        }
+    }
+
+    /// (core#2109) Create the ConfigMap `name` of `files` (case file name to text) in this place,
+    /// owner- and run-labelled. `Err` is kubectl's own text (an admission refusal names its quota).
+    pub(crate) fn config_map(
+        &self,
+        name: &str,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.kube.apply(&[render::accept_config_map(
+            &self.ns,
+            &self.kube.owner,
+            &label_value(&self.run),
+            name,
+            files,
+        )])
+    }
+
+    /// (core#2109) Delete the ConfigMap `name` (this daemon's only). One not confirmed gone goes
+    /// with the run's namespace.
+    pub(crate) fn delete_config_map(&self, name: &str) {
+        if let Err(e) = self
+            .kube
+            .delete_owned(Some(&self.ns), "configmap", name, false)
+        {
+            eprintln!(
+                "wicked-core: acceptance ConfigMap {name} in {} not confirmed gone: {e}",
+                self.ns
+            );
         }
     }
 
@@ -484,6 +542,7 @@ pub(crate) mod test_seam {
 
     /// Skip the image load for this thread's pods.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn set_images_ready(on: bool) {
         READY.with(|c| c.set(on));
     }
