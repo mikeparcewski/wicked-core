@@ -1669,17 +1669,28 @@ impl WorkflowDef {
             }
             // (core#2145) The rework marker names the producer a later review grades: a neutral agent
             // phase (a creator is already sent back to; a review's own output is its verdict, and a
-            // Tool re-runs its command, not the findings), with a review after it.
+            // Tool re-runs its command, not the findings) whose own output the next agent review
+            // grades (`pipeline::send_back_target`): no other neutral agent phase between them, and
+            // no creator before that review (a creator takes every send-back).
             if p.rework_on_review_fail {
+                let agent = |q: &PhaseDef| matches!(q.executor, PhaseExecutor::Agent);
+                let review = self.phases[i + 1..]
+                    .iter()
+                    .take_while(|q| !(q.role == PhaseRole::Neutral && agent(q)))
+                    .position(|q| q.role == PhaseRole::Evaluator && agent(q))
+                    .map(|k| i + 1 + k);
                 let why = if p.role != PhaseRole::Neutral {
                     Some("only a neutral step is reworked through it")
-                } else if !matches!(p.executor, PhaseExecutor::Agent) {
+                } else if !agent(p) {
                     Some("a Tool phase re-runs its own command, never with a review's findings")
-                } else if !self.phases[i + 1..]
-                    .iter()
-                    .any(|q| q.role == PhaseRole::Evaluator)
-                {
-                    Some("no review follows it")
+                } else if review.is_none() {
+                    Some("no agent review of its own output follows it")
+                } else if review.is_some_and(|j| {
+                    self.phases[..j]
+                        .iter()
+                        .any(|q| q.role == PhaseRole::Creator)
+                }) {
+                    Some("a creator before its review takes that review's send-back")
                 } else {
                     None
                 };

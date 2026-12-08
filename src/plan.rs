@@ -1076,6 +1076,7 @@ pub const STEP_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("verified_evidence", FieldRule::TightenOnly),
     ("requires_capture_report", FieldRule::TightenOnly),
     ("answer_only", FieldRule::OutputDeclaration),
+    ("rework_on_review_fail", FieldRule::OutputDeclaration),
     ("budget_secs", FieldRule::TightenOnly),
     ("pool", FieldRule::TightenOnly),
     ("required_deliverables", FieldRule::TightenOnly),

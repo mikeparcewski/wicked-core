@@ -3245,9 +3245,45 @@ chmod +x node_modules/.bin/vitest
                     {"catalog": "critique", "id": "check"}
                 ]),
             ),
+            (
+                "where another neutral step sits between it and its review",
+                serde_json::json!([
+                    {"catalog": "understand", "id": "a", "rework_on_review_fail": true},
+                    {"catalog": "understand", "id": "b"},
+                    {"catalog": "critique", "id": "check"}
+                ]),
+            ),
+            (
+                "behind a creator, which takes its review's send-back",
+                serde_json::json!([
+                    {"catalog": "produce", "id": "draft"},
+                    {"catalog": "understand", "id": "map", "rework_on_review_fail": true},
+                    {"catalog": "critique", "id": "check"}
+                ]),
+            ),
         ] {
             let err = crate::plan::compose(catalog(), &plan(steps));
             assert!(err.is_err(), "refused {why}: {:?}", err.map(|d| d.id));
         }
+        // Two review pairs: the later review grades its own unmarked producer, so its FAIL never
+        // reaches the earlier marked one; the first review's does.
+        let two = plan(serde_json::json!([
+            {"catalog": "understand", "id": "map", "rework_on_review_fail": true},
+            {"catalog": "critique", "id": "check-map", "depends_on": ["map"]},
+            {"catalog": "understand", "id": "claims"},
+            {"catalog": "critique", "id": "verify", "depends_on": ["claims"]}
+        ]));
+        let def = crate::plan::compose(catalog(), &two).unwrap();
+        let mut units = crate::plan::plan_from_def(&def, "ask", "r2");
+        for u in &mut units {
+            u.status = crate::domain::UnitStatus::Done;
+        }
+        let target = |i: usize| crate::pipeline::send_back_target(&units, &units[i]).map(|u| u.ord);
+        assert_eq!(target(1), Some(1), "check-map's FAIL goes back to the map");
+        assert_eq!(
+            target(3),
+            None,
+            "verify's FAIL never reaches past claims to the map"
+        );
     }
 }

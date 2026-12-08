@@ -11181,7 +11181,7 @@ fn escalate_denied_unit(
     // (core#2145) Where this gate's request changes sends the work: the prompt offers it only
     // there, and the hand-off takes a producer the review grades only for an explicit, lone FAIL.
     let units = crate::domain::session_units(store, &session.id)?;
-    let back = SendBack::to(send_back_unit(&units, Some(unit), session.unit_ix));
+    let back = send_back(&units, Some(unit), session.unit_ix);
     let producer = match back {
         SendBack::Producer(p) if power_gate::explicit_lone_fail(unit, hook_denied) => Some(p),
         _ => None,
@@ -11280,28 +11280,24 @@ fn denial_gate_prompt(
     prompt
 }
 
-/// (core#2145) Where a denial gate's request changes sends the work, read from the gate's own rule
-/// ([`send_back_unit`]): the prompt offers a send-back only where the gate takes one, and says
-/// where it goes.
+/// (core#2145) Where a gate's request changes sends the work, read from the gate's own rule
+/// ([`send_back`]): the prompt offers a send-back only where the gate takes one, and says where it
+/// goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendBack {
     /// No unit to send the work back to: the gate refuses request changes.
     None,
     /// A creator reworks it.
     Creator,
-    /// The step at this ord, whose own output the review grades, runs again with the findings.
+    /// The marked step at this ord, whose own output the review grades, runs again with the
+    /// findings ([`crate::pipeline::send_back_target`]). The only target the power hand-off takes on
+    /// a run with no build step.
     Producer(u32),
+    /// The conversational step at this ord takes a follow-up ([`conversation_target`]).
+    Conversation(u32),
 }
 
 impl SendBack {
-    fn to(target: Option<&crate::domain::WorkUnit>) -> Self {
-        match target {
-            None => SendBack::None,
-            Some(t) if t.role == crate::workflow::PhaseRole::Creator => SendBack::Creator,
-            Some(t) => SendBack::Producer(t.ord),
-        }
-    }
-
     /// The prompt's "request changes" option, ending in ", " (before "or reject"); empty for none.
     fn rework_clause(self) -> &'static str {
         match self {
@@ -11660,6 +11656,9 @@ fn denial_gate_prompt_body(
                 SendBack::None => String::new(),
                 SendBack::Creator => {
                     " request changes to send the review back to the creator phase,".to_string()
+                }
+                SendBack::Conversation(_) => {
+                    " request changes to send it back for rework,".to_string()
                 }
                 SendBack::Producer(p) => format!(
                     " request changes to send the review back to the step that produced the work \
@@ -19859,6 +19858,8 @@ fn units_are(
                 && u.skill_ref == p.skill_ref
                 && u.tool_cmd == p.tool_cmd
                 && u.rubric == p.rubric
+                // (core#2145) A revision that only turns the rework marker on or off is a new plan.
+                && u.rework_on_review_fail == p.rework_on_review_fail
         }))
 }
 
@@ -22851,7 +22852,7 @@ pub(crate) fn refuse_before_resolving(
             // (F-LEARN-2 live, run 55a1fac3) a follow-up on a conversational step is a send-back
             // too: the pre-check refused it before the rewind could route it.
             // (core#2145) …and a review of a producer that declared `rework_on_review_fail`.
-            let has_creator = send_back_unit(units, reviewed, session.unit_ix).is_some();
+            let has_creator = send_back(units, reviewed, session.unit_ix) != SendBack::None;
             if !has_creator {
                 if cursor.is_none() && reviewed.is_some() {
                     anyhow::bail!(
@@ -24073,20 +24074,29 @@ pub(crate) fn conversation_target(
     .then_some(i)
 }
 
-/// (core#2145) The unit a `request_changes` at a gate over `reviewed` (the cursor's unit, as
-/// [`send_back_cursor_ix`] reads it) sends the work back to: the reviewed unit when it is a creator,
-/// else [`crate::pipeline::send_back_target`] (the creator before it, or the producer its review
-/// grades), else the conversational step ([`conversation_target`]). `None`: no send-back here. The
-/// ONE rule the gate's pre-check, the rewind and the escalation prompt read.
-pub(crate) fn send_back_unit<'a>(
-    units: &'a [crate::domain::WorkUnit],
-    reviewed: Option<&'a crate::domain::WorkUnit>,
+/// (core#2145) Where a `request_changes` at a gate over `reviewed` (the cursor's unit, as
+/// [`send_back_cursor_ix`] reads it) sends the work: the reviewed unit when it is a creator, else
+/// [`crate::pipeline::send_back_target`] (the creator before it, or the marked producer its review
+/// grades), else the conversational step ([`conversation_target`]). [`SendBack::None`]: the gate
+/// takes no send-back. The ONE rule the gate's pre-check and the escalation prompt read; the rewind
+/// ([`rewind_writes`]) picks the same unit through the same two functions.
+pub(crate) fn send_back(
+    units: &[crate::domain::WorkUnit],
+    reviewed: Option<&crate::domain::WorkUnit>,
     cursor_ix: usize,
-) -> Option<&'a crate::domain::WorkUnit> {
-    reviewed
-        .filter(|c| c.role == crate::workflow::PhaseRole::Creator)
-        .or_else(|| reviewed.and_then(|r| crate::pipeline::send_back_target(units, r)))
-        .or_else(|| conversation_target(units, cursor_ix).map(|i| &units[i]))
+) -> SendBack {
+    if reviewed.is_some_and(|c| c.role == crate::workflow::PhaseRole::Creator) {
+        return SendBack::Creator;
+    }
+    if let Some(t) = reviewed.and_then(|r| crate::pipeline::send_back_target(units, r)) {
+        return if t.role == crate::workflow::PhaseRole::Creator {
+            SendBack::Creator
+        } else {
+            SendBack::Producer(t.ord)
+        };
+    }
+    conversation_target(units, cursor_ix)
+        .map_or(SendBack::None, |i| SendBack::Conversation(units[i].ord))
 }
 
 /// The most of a conversation's history a re-run carries (characters; the newest turns win).

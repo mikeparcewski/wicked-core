@@ -2291,9 +2291,10 @@ mod tests {
         // The plan as a launch body names it (crew's `plan.steps`).
         let p = plan(json!({"steps": [
             {"catalog": "build", "pool": 1, "executes_code": true,
-             "required_deliverables": ["docs/api.md"]},
+             "required_deliverables": ["docs/api.md"], "rework_on_review_fail": false},
             {"catalog": "understand", "id": "answer", "answer_only": true,
-             "writes_nothing": true, "validator_pin": "evidence-floor"},
+             "writes_nothing": true, "validator_pin": "evidence-floor",
+             "rework_on_review_fail": true},
             {"catalog": "review"}
         ]}));
         let p = with_default_ids(&p);
@@ -2316,6 +2317,9 @@ mod tests {
         assert_eq!(steps[1]["answer_only"], true);
         assert_eq!(steps[1]["writes_nothing"], true);
         assert_eq!(steps[1]["validator_pin"], "evidence-floor");
+        // (core#2145) The rework marker survives the wire contract, an explicit false included.
+        assert_eq!(steps[1]["rework_on_review_fail"], true);
+        assert_eq!(steps[0]["rework_on_review_fail"], false);
         assert_eq!(
             steps[2],
             json!({"catalog": "review", "id": "review"}),

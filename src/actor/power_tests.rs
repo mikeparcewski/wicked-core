@@ -1211,6 +1211,7 @@ fn escalate_review(
     store: &mut dyn wicked_apps_core::GraphStore,
     session: &mut crate::domain::AgentSession,
     review: &crate::domain::WorkUnit,
+    hook_denied: bool,
 ) -> (
     Option<(HumanDecision, Option<String>)>,
     std::sync::mpsc::Receiver<CoreEvent>,
@@ -1220,7 +1221,16 @@ fn escalate_review(
     sink.push(events);
     let (tx, rx) = std::sync::mpsc::channel();
     crate::actor::escalate_denied_unit(
-        store, &mut sink, &tx, session, review, 0, false, true, true, "",
+        store,
+        &mut sink,
+        &tx,
+        session,
+        review,
+        0,
+        hook_denied,
+        true,
+        true,
+        "",
     )
     .unwrap();
     let answer = rx.try_iter().find_map(|cmd| match cmd {
@@ -1243,7 +1253,7 @@ fn an_explicit_review_fail_on_analyze_codebase_reworks_the_map_on_its_own() {
     let output = format!("{MAP_FINDING}\nVERDICT: FAIL");
     let (mut session, units) =
         parked_on_review(&mut store, run, "analyze-codebase", &output, vec![], true);
-    let (answer, seen) = escalate_review(&mut store, &mut session, &units[1]);
+    let (answer, seen) = escalate_review(&mut store, &mut session, &units[1], false);
     let (decision, actor) = answer.expect("the hand-off answers the review's FAIL");
     assert_eq!(actor.as_deref(), Some(crate::power::HANDOFF_ACTOR));
     let HumanDecision::RequestChanges { note: Some(note) } = &decision else {
@@ -1289,6 +1299,22 @@ fn an_explicit_review_fail_on_analyze_codebase_reworks_the_map_on_its_own() {
         .contains("mean([0,4]) = sum([0,4]) / 2 = 2"));
     let session = crate::domain::get_session(&store, run).unwrap().unwrap();
     assert_eq!(session.power.unwrap().handoff.unwrap().round, 2);
+    // The check's next run is its hand-off round: `running` at dispatch, `passed` once it counts,
+    // so a run whose re-map passes does not keep a failed review as its latest row.
+    let mut sink = crate::event_log::EventSink::default();
+    crate::actor::power_gate::on_dispatch(&mut store, &mut sink, run, &units[1]);
+    let status = |store: &dyn wicked_apps_core::GraphStore| {
+        let s = crate::domain::get_session(store, run).unwrap().unwrap();
+        let h = s.power.unwrap().handoff.unwrap();
+        let row = h.steps.iter().rev().find(|r| r.ord == Some(2)).unwrap();
+        (row.step.clone(), row.status.clone())
+    };
+    assert_eq!(
+        status(&store),
+        ("review".to_string(), "running".to_string())
+    );
+    crate::actor::power_gate::on_counted(&mut store, &mut sink, run, 2);
+    assert_eq!(status(&store), ("review".to_string(), "passed".to_string()));
 }
 
 /// (core#2145) The hand-off's budget is the build's: the third NOT-PASS asks the operator.
@@ -1304,7 +1330,7 @@ fn the_maps_rework_stops_at_the_hand_off_cap() {
         max_rounds: crate::power::MAX_HANDOFF_ROUNDS,
         steps: Vec::new(),
     });
-    let (answer, _) = escalate_review(&mut store, &mut session, &units[1]);
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
     assert!(answer.is_none(), "{answer:?}");
 }
 
@@ -1349,7 +1375,7 @@ fn a_review_denial_that_is_not_an_explicit_lone_fail_on_a_marked_producer_keeps_
     for (run, preset, output, behind) in cases {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         let (mut session, units) = parked_on_review(&mut store, run, preset, &output, behind, true);
-        let (answer, _) = escalate_review(&mut store, &mut session, units.last().unwrap());
+        let (answer, _) = escalate_review(&mut store, &mut session, units.last().unwrap(), false);
         assert!(answer.is_none(), "{run}: {answer:?}");
         let session = crate::domain::get_session(&store, run).unwrap().unwrap();
         assert_eq!(session.status, SessionStatus::AwaitingHuman, "{run}");
@@ -1371,8 +1397,37 @@ fn a_review_denial_that_is_not_an_explicit_lone_fail_on_a_marked_producer_keeps_
         use wicked_apps_core::ToNode;
         crate::domain::put_node(&mut store, units[0].to_node()).unwrap();
     }
-    let (answer, _) = escalate_review(&mut store, &mut session, &units[1]);
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
     assert!(answer.is_none(), "unmarked: {answer:?}");
+    // A hook also denied the attempt: not a lone FAIL.
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let (mut session, units) = parked_on_review(
+        &mut store,
+        "hooked",
+        "analyze-codebase",
+        &fail,
+        vec![],
+        true,
+    );
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], true);
+    assert!(answer.is_none(), "hook-denied: {answer:?}");
+    // The layers behind it are unknown (a unit from before the field): read as not empty.
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let (mut session, mut units) = parked_on_review(
+        &mut store,
+        "unknown-behind",
+        "analyze-codebase",
+        &fail,
+        vec![],
+        true,
+    );
+    units[1].denials_behind = None;
+    {
+        use wicked_apps_core::ToNode;
+        crate::domain::put_node(&mut store, units[1].to_node()).unwrap();
+    }
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
+    assert!(answer.is_none(), "unknown behind: {answer:?}");
 }
 
 /// (core#2145) The escalation prompt offers a send-back exactly when the gate takes one, on every
@@ -1395,41 +1450,49 @@ fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
             crate::qe_acceptance::review::DENIAL_SOURCE_QE_REVIEWER_UNAVAILABLE,
         ),
     ];
-    // (shape, preset, how many units to drop from the front, expect a send-back)
-    let shapes: [(&str, &str, usize, bool); 3] = [
-        ("marked", "analyze-codebase", 0, true),
-        ("lone", "analyze-codebase", 1, false),
-        ("unmarked", "risk-analysis", 0, false),
+    // (shape, preset, how many units to drop from the front, expect a send-back, and what the
+    // generic arm says of it)
+    let shapes: [(&str, &str, usize, bool, &str); 4] = [
+        (
+            "marked",
+            "analyze-codebase",
+            0,
+            true,
+            "back to the step that produced the work (unit 1), which runs again with these findings",
+        ),
+        ("creator", "docs", 0, true, "back to the creator phase"),
+        ("lone", "analyze-codebase", 1, false, ""),
+        ("unmarked", "risk-analysis", 0, false, ""),
     ];
-    for (shape, preset, drop, want) in shapes {
+    for (shape, preset, drop, want, says) in shapes {
         for (arm, source) in arms {
             let run = format!("prompt-{shape}-{arm}");
-            let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            let mut seeded = wicked_apps_core::open_store(Some(":memory:")).unwrap();
             let (mut session, mut units) =
-                parked_on_review(&mut store, &run, preset, &fail, vec![], false);
+                parked_on_review(&mut seeded, &run, preset, &fail, vec![], false);
             if source != "evaluator_verdict" {
                 let review = units.last_mut().unwrap();
                 let d = crate::domain::UnitDenial::new(source, "the layer's reason");
                 review.denial_reason = Some(d.reason.clone());
                 review.denial = Some(d);
             }
-            if drop > 0 {
-                // A lone review: the earlier steps are not part of the run.
-                let mut store2 = wicked_apps_core::open_store(Some(":memory:")).unwrap();
-                units.drain(..drop);
-                for (i, u) in units.iter_mut().enumerate() {
-                    u.ord = i as u32 + 1;
-                }
-                session.unit_ix = units.len() - 1;
+            // A lone review: the earlier steps are not part of the run.
+            units.drain(..drop);
+            for (i, u) in units.iter_mut().enumerate() {
+                u.ord = i as u32 + 1;
+            }
+            session.unit_ix = units.len() - 1;
+            // The gate reads what the store holds: persist the shape exactly as escalated.
+            let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            {
                 use wicked_apps_core::ToNode;
-                crate::domain::put_node(&mut store2, session.to_node()).unwrap();
+                crate::domain::put_node(&mut store, session.to_node()).unwrap();
                 for u in &units {
-                    crate::domain::put_node(&mut store2, u.to_node()).unwrap();
+                    crate::domain::put_node(&mut store, u.to_node()).unwrap();
                 }
-                store = store2;
             }
             let review = units.last().unwrap().clone();
-            let (answer, _) = escalate_review(&mut store, &mut session, &review);
+            let (answer, _) = escalate_review(&mut store, &mut session, &review, false);
             assert!(answer.is_none(), "{run}: power is off");
             let prompt = crate::interaction::list_interactions(
                 &store,
@@ -1453,6 +1516,9 @@ fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
                 (want, want),
                 "{run}: prompt offers {offered}, gate takes {taken}: {prompt}"
             );
+            if arm == "generic" && want {
+                assert!(prompt.contains(says), "{run}: {prompt}");
+            }
         }
     }
 }

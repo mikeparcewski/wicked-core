@@ -931,7 +931,16 @@ pub(super) fn on_dispatch(
             }
         }
     }
-    if handoff_step_of(unit.catalog.as_deref()).is_some() && after_build {
+    // (core#2145) A run with no build step has hand-off rows only for a review that sent its
+    // producer back: its next run is that review's round, so it is `running` (and passes when it
+    // counts) like a review after a build.
+    let reviewed_again = power.orchestrator.ord.is_none()
+        && power
+            .handoff
+            .iter()
+            .flat_map(|h| h.steps.iter())
+            .any(|s| s.ord == Some(unit.ord));
+    if handoff_step_of(unit.catalog.as_deref()).is_some() && (after_build || reviewed_again) {
         handoff_step(store, subscribers, run_id, unit, "running", None);
     }
 }
@@ -2015,5 +2024,59 @@ mod held_pause_tests {
         assert!(a.stop && a.pause.is_none() && pause_of(&store, id).is_none());
         crate::power::forget_run(id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// (core#2145) A power run with no build step: only an evaluator's FAIL goes back, to the producer
+/// the caller named; a floor or PR-checks failure has no build to go back to.
+#[cfg(test)]
+mod no_build_send_back_tests {
+    use super::*;
+
+    fn no_build_session() -> AgentSession {
+        let mut s = crate::actor::sessions_detail_fold_tests::session("pw-nb");
+        s.power = Some(crate::power::PowerState::launched(true, 0));
+        s
+    }
+
+    fn review(ord: u32) -> crate::domain::WorkUnit {
+        let mut u = crate::domain::WorkUnit::pending("pw-nb:check", "pw-nb", ord, "check");
+        u.role = crate::workflow::PhaseRole::Evaluator;
+        u.catalog = Some("critique".into());
+        u
+    }
+
+    #[test]
+    fn only_a_review_fail_goes_back_to_the_named_producer() {
+        let mut sink = crate::event_log::EventSink::default();
+        for class in ["floor_failed", "pr_checks_failed", "boundary_deny"] {
+            let mut s = no_build_session();
+            let note = auto_send_back(&mut sink, &mut s, &review(2), class, "x", Some(1));
+            assert_eq!(note, None, "{class}");
+            assert!(
+                s.power.unwrap().handoff.is_none(),
+                "{class}: no round spent"
+            );
+        }
+        let mut s = no_build_session();
+        assert_eq!(
+            auto_send_back(&mut sink, &mut s, &review(2), "verdict_not_pass", "x", None),
+            None,
+            "no producer named, no send-back"
+        );
+        let note = auto_send_back(
+            &mut sink,
+            &mut s,
+            &review(2),
+            "verdict_not_pass",
+            "x",
+            Some(1),
+        )
+        .expect("the review's FAIL goes back");
+        assert!(
+            note.contains("round 1 of 3") && note.contains("(unit 1)"),
+            "{note}"
+        );
+        assert_eq!(s.power.unwrap().handoff.unwrap().round, 2);
     }
 }
