@@ -14,6 +14,23 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.9** — 2026-12-08. Preserve delivered work in supported same-run follow-ups and clarify report-judge instructions.
+
+  Planned pairing: wicked-crew 0.27.2 or a later compatible patch. Upgrade the running product after both releases are published.
+
+  - Keep the run's earlier delivered work in its diff when its pull request merges and a send-back adds a follow-up. The engine retains the base when main's new tip has exactly a tree the run previously delivered and the branch forks at that tip. This prevents the next tool step from seeing only the follow-up and refusing an MCP install plan with “touched 0” in that supported shape. [#2139](https://github.com/mikeparcewski/wicked-core/pull/2139); [#2131](https://github.com/mikeparcewski/wicked-core/issues/2131), W8.
+  - Give a report judge one copy of the rubric and distinguish the report's `VERDICT: PASS` / `VERDICT: FAIL` format from the judge's own `PASS` / `REJECT` reply. This removes contradictory instructions that could reject a correct report. [#2141](https://github.com/mikeparcewski/wicked-core/pull/2141); [#2140](https://github.com/mikeparcewski/wicked-core/issues/2140), W9.
+
+  - **Known limits:**
+
+    - **Other changes on main, [#2138](https://github.com/mikeparcewski/wicked-core/issues/2138) — W4.** If another pull request lands beside or after the run's merge, the recorded tree may not match. The base then moves and the install plan can still refuse with “touched 0”. Start a new run for the follow-up. The refusal does not install the wrong server.
+    - **Custom delivery scripts, [#2139](https://github.com/mikeparcewski/wicked-core/pull/2139) — W5.** A script that ignores `WICKED_DELIVER_VERIFIED_BASE` and rebases past it can leave unrelated changes between the pinned base and the branch head. Use Crew's delivery script, which refuses or re-verifies a moved base.
+    - **Older sessions and revision runs, [#2139](https://github.com/mikeparcewski/wicked-core/pull/2139) — revision follow-up unverified.** Sessions without recorded delivery trees and revision runs retain their previous behavior. Only the last eight delivered trees are retained. Start a new run if a follow-up cannot establish the required match.
+    - **Delivery proof, [#2139](https://github.com/mikeparcewski/wicked-core/pull/2139) — live journey unverified.** The engine integration tests use a real Git remote, and local Git tests cover merge, fast-forward, squash and rebase shapes. They do not demonstrate GitHub's merge output or a published end-to-end journey.
+    - **Cited evidence, [#2141](https://github.com/mikeparcewski/wicked-core/pull/2141) — W6.** The judge sees at most twelve distinct citation references, with bounded source context and a shared 6 KiB cap. A report with more citations can be rejected for lines the judge was not shown.
+    - **Judge diagnostics, [#2141](https://github.com/mikeparcewski/wicked-core/pull/2141) — W6.** Only 400 characters of the judge reply are retained, limiting diagnosis through the API.
+    - **Confirmation and live proof, [#2141](https://github.com/mikeparcewski/wicked-core/pull/2141).** The confirmation call still carries no criterion, and reply parsing is unchanged. Route-shaped tests with a controlled judge do not prove unattended behavior with a live seat. A published replay remains required.
+
 - **core-ts 0.18.8** — 2026-12-08. Revision delivery, shutdown, graph snapshots, independent review selection, writeback and shell/container corrections.
 
   Use wicked-crew 0.27.1 or later with wicked-core-ts 0.18.8. With Crew 0.27.0, a “Revise this PR” run on a PR that conflicts with main can remove main's files when it delivers. Publish Core first and upgrade the running product after both packages are available.
