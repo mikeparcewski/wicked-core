@@ -3971,8 +3971,24 @@ fn acceptance_pass(
     stop: Option<&crate::repo_checks::FloorStop>,
     pass: impl FnOnce() -> crate::qe_acceptance::cases::RawRun,
 ) -> crate::qe_acceptance::cases::RawRun {
-    let _ = (emit, every, stop);
-    pass()
+    use crate::qe_acceptance::cases::{NotRunClass, RawRun};
+    let stopped = |why: &str| RawRun {
+        not_run: Some((
+            NotRunClass::Cancelled,
+            format!("the run stopped the acceptance pass ({why})"),
+        )),
+        ..RawRun::default()
+    };
+    if let Some(why) = stop.and_then(crate::repo_checks::FloorStop::reason) {
+        return stopped(why);
+    }
+    with_floor_heartbeat(emit, ACCEPTANCE_NOTE, every, || {
+        let raw = pass();
+        match stop.and_then(crate::repo_checks::FloorStop::reason) {
+            Some(why) if !matches!(raw.not_run, Some((NotRunClass::Cancelled, _))) => stopped(why),
+            _ => raw,
+        }
+    })
 }
 
 /// (core#2109) The pass on the floor: a guarded checkout of the tree the unit started on (as the

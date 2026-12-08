@@ -174,7 +174,7 @@ pub(crate) fn redo_record(unit: &WorkUnit, by: &str, at: i64) -> Option<crate::d
         ),
         by: by.to_string(),
         at,
-        cases: None,
+        cases: r.cases.clone(),
     })
 }
 
@@ -229,8 +229,19 @@ pub(crate) fn redo_note(unit: &WorkUnit) -> String {
 /// unit's own last record, else the record its last redo retired. Labelled so the reviewer filter
 /// never takes it for this attempt's record.
 pub(crate) fn prior_record(unit: &WorkUnit) -> Option<crate::workflow::PriorUnitOutput> {
-    let _ = unit;
-    None
+    let rec = unit
+        .qe_review
+        .as_ref()
+        .and_then(|r| r.cases.as_ref())
+        .or_else(|| unit.qe_redos.last().and_then(|r| r.cases.as_ref()))?;
+    Some(crate::workflow::PriorUnitOutput {
+        label: format!(
+            "{} — unit {}]",
+            crate::qe_acceptance::cases::PRIOR_RECORD_LABEL,
+            unit.ord
+        ),
+        output: crate::qe_acceptance::cases::render(rec),
+    })
 }
 
 /// Whether this unit's attempt runs the engine's reviewer: the run's QE unit carrying its ledger
@@ -350,6 +361,8 @@ pub(crate) fn reviewer_input(
         .filter(|p| {
             p.label.starts_with(crate::editor_conformance::RECORD_LABEL)
                 || p.label.starts_with(crate::repo::REQUIREMENTS_RECORD_LABEL)
+                || p.label
+                    .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
         })
         .cloned()
         .collect();
@@ -377,6 +390,18 @@ pub(crate) fn reviewer_input(
              editor conformance cases on this host, not part of the evidence directory: cite it for \
              the conformance cases; never run them yourself (no seat has a headless browser), and \
              their absence from the evidence is not a gap.",
+        );
+    }
+    // (core#2109) The engine's own run of the executor's declared acceptance cases: the record
+    // carries the rules for reading it, so this line stays short (it rides the unit prompt).
+    if engine_records.iter().any(|p| {
+        p.label
+            .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
+    }) {
+        unit.description.push_str(
+            " The [engine acceptance record] beside this brief is the engine's own run of the \
+             acceptance cases the executor declared: read it in full, follow the rules it states, \
+             and cite it for every listener scenario.",
         );
     }
     // (DES-STANDIN-001 §3.4) A stand-in reviewer's turn opens with the stand-in preface. The turn
@@ -1469,7 +1494,6 @@ pub(crate) fn run(
     emit: &DeltaSink,
     pass: &AcceptancePass<'_>,
 ) -> Option<QeReview> {
-    let _ = pass;
     if !applies(&input.unit) || executor.status != StepStatus::Ok {
         return None;
     }
@@ -1539,13 +1563,50 @@ pub(crate) fn run(
             .to_string();
         return Some(review);
     }
+    // (core#2109) THE ENGINE'S ACCEPTANCE PASS: the cases the executor declared run ONCE for the
+    // attempt, on the floor, before any reviewer seat; every seat is handed the same record. A
+    // prior output dressed as the record is never passed through as one.
+    let mut reviewed = std::borrow::Cow::Borrowed(input);
+    if let Some(declared) = crate::qe_acceptance::cases::load(ledger, &id, &dir) {
+        use crate::qe_acceptance::cases as acc;
+        let mut rec = match declared {
+            Ok(spec) => {
+                emit(&format!(
+                    "QE acceptance: the engine runs the {} declared case(s) on the checks floor",
+                    spec.cases.len()
+                ));
+                acc::record(&spec, pass(&spec), review.tree.clone())
+            }
+            Err(why) => {
+                emit(&format!("QE acceptance: {why}"));
+                acc::refused(&why, review.tree.clone())
+            }
+        };
+        let mut i = input.clone();
+        i.prior_outputs
+            .retain(|p| !p.label.starts_with(acc::RECORD_LABEL));
+        // The share the record gets is set by the most prior outputs any seat's input carries.
+        let count = seats
+            .iter()
+            .map(|c| reviewer_input(&i, c, &dir_s, "").prior_outputs.len())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let block = acc::fit(&mut rec, count);
+        i.prior_outputs.push(crate::workflow::PriorUnitOutput {
+            label: format!("{} — unit {}]", acc::RECORD_LABEL, input.unit.ord),
+            output: block,
+        });
+        review.cases = Some(rec);
+        reviewed = std::borrow::Cow::Owned(i);
+    }
     for c in seats {
         let nonce = uuid::Uuid::new_v4().to_string();
         emit(&format!(
             "QE reviewer: seat {} ({}, fresh session) reviews {dir_s}",
             c.seat, c.basis
         ));
-        let out = runner.run_unit_streaming(&reviewer_input(input, c, &dir_s, &nonce), emit);
+        let out = runner.run_unit_streaming(&reviewer_input(&reviewed, c, &dir_s, &nonce), emit);
         let attempt = |status: String| QeReviewAttempt {
             seat: c.seat.clone(),
             basis: c.basis.clone(),
@@ -1670,6 +1731,11 @@ pub(crate) fn run(
                         " (the engine recorded the reviewer's reply: its own record was missing or \
                          outranked)",
                     );
+                }
+                // (core#2109, DES §4) The engine's acceptance record rules over the bound verdict:
+                // `verdict` keeps what the reviewer recorded, the outcome is what the record allows.
+                if let Some(rec) = review.cases.clone() {
+                    crate::qe_acceptance::cases::fold(&rec, &mut review, inconclusive.as_deref());
                 }
                 review.verdict = Some(v);
             }

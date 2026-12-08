@@ -2556,6 +2556,7 @@ fn all_pass(_: &str) -> (CaseOutcome, Option<i32>) {
     (CaseOutcome::Pass, Some(0))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn c1_fails(id: &str) -> (CaseOutcome, Option<i32>) {
     if id == "c1" {
         (CaseOutcome::Fail, Some(1))
@@ -2564,6 +2565,7 @@ fn c1_fails(id: &str) -> (CaseOutcome, Option<i32>) {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn c1_times_out(id: &str) -> (CaseOutcome, Option<i32>) {
     if id == "c1" {
         (CaseOutcome::TimedOut, None)
@@ -2572,6 +2574,7 @@ fn c1_times_out(id: &str) -> (CaseOutcome, Option<i32>) {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn c1_not_run(id: &str) -> (CaseOutcome, Option<i32>) {
     if id == "c1" {
         (
@@ -2638,6 +2641,7 @@ fn accept_review(
 
 /// T12 (core#2109): the pass runs ONCE per attempt, however many reviewer seats are tried; every
 /// seat's input carries the engine's record under its label, and nothing of the executor's context.
+#[cfg(unix)]
 #[test]
 fn the_reviewer_gets_the_engine_acceptance_record_once_per_attempt_2109() {
     let fake = FakePass::new(all_pass);
@@ -2699,6 +2703,7 @@ fn the_reviewer_gets_the_engine_acceptance_record_once_per_attempt_2109() {
 
 /// T13 (core#2109): the DES §4 matrix, row by row, through `run`'s outcome match. No row turns a
 /// case that did not pass into a PASS. Each row prints for the PR.
+#[cfg(unix)]
 #[test]
 fn the_engine_record_maps_every_reviewer_verdict_2109() {
     type Row = (
@@ -2793,6 +2798,7 @@ fn the_engine_record_maps_every_reviewer_verdict_2109() {
 
 /// T14 (core#2109): a redo's executor turn, through the real worker seam, is handed the record of
 /// the attempt the redo retired, under its own label (never the reviewer's).
+#[cfg(unix)]
 #[test]
 fn a_redo_executor_gets_the_prior_acceptance_record_2109() {
     let fake = FakePass::new(c1_not_run);
@@ -2867,6 +2873,7 @@ fn no_manifest_runs_no_floor_and_changes_nothing_2109() {
 /// T18, the gate half (core#2109, R1 operator ruling 2026-12-08): a quota-refused pass is named.
 /// The reason starts with the fixed sentence quoting the API server's text, names the fix, and the
 /// outcome is inconclusive with the redo offered: never a PASS, never a FAIL of the work.
+#[cfg(unix)]
 #[test]
 fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     let api = "exceeded quota: run-budget, requested: requests.memory=1280Mi, used: \
@@ -2902,4 +2909,25 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     let s = acc::quota_sentence(&long);
     assert!(!s.contains('\u{1b}'));
     assert!(s.len() < 600, "{}", s.len());
+}
+
+/// (core#2109) The acceptance cases are read only on a unix engine host: elsewhere a declaration is
+/// refused, nothing runs, and the reviewer's PASS is inconclusive, never a PASS.
+#[cfg(not(unix))]
+#[test]
+fn a_declaration_on_a_non_unix_host_is_refused_2109() {
+    let fake = FakePass::new(all_pass);
+    let (got, _, _l) = accept_review(
+        &["c1"],
+        false,
+        &fake,
+        "pass",
+        vec![seat("claude", BASIS_DISTINCT)],
+    );
+    assert_eq!(fake.ran.load(Ordering::SeqCst), 0);
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    assert_eq!(
+        got.cases.and_then(|r| r.not_run_class),
+        Some(NotRunClass::Refused)
+    );
 }
