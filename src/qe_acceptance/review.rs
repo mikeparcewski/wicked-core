@@ -174,6 +174,7 @@ pub(crate) fn redo_record(unit: &WorkUnit, by: &str, at: i64) -> Option<crate::d
         ),
         by: by.to_string(),
         at,
+        cases: None,
     })
 }
 
@@ -222,6 +223,14 @@ pub(crate) fn redo_note(unit: &WorkUnit) -> String {
         redos_on(unit, tree),
         bounded_line(&last.reason, REDO_REASON_MAX)
     )
+}
+
+/// (core#2109) The last QE attempt's engine acceptance record, for this attempt's executor: the
+/// unit's own last record, else the record its last redo retired. Labelled so the reviewer filter
+/// never takes it for this attempt's record.
+pub(crate) fn prior_record(unit: &WorkUnit) -> Option<crate::workflow::PriorUnitOutput> {
+    let _ = unit;
+    None
 }
 
 /// Whether this unit's attempt runs the engine's reviewer: the run's QE unit carrying its ledger
@@ -1442,6 +1451,12 @@ fn seat_failure(out: &StepOutput) -> Option<&'static str> {
         .map(|r| r.as_str())
 }
 
+/// (core#2109) The engine's acceptance pass over a vetted declaration: the checks floor in
+/// production ([`crate::acceptance_floor::run`] behind cli_runner's checkout), a fake in tests.
+pub(crate) type AcceptancePass<'a> = dyn Fn(&crate::qe_acceptance::cases::AcceptanceSpec) -> crate::qe_acceptance::cases::RawRun
+    + Sync
+    + 'a;
+
 /// (§3.1) Run the reviewer for an executor turn that folded Ok, or `None` when this unit's attempt
 /// runs none. `not_before` is the attempt's dispatch time (unix millis). Each reviewer turn is
 /// recorded with its nonce and governance flags: its own decisions log is folded as its own
@@ -1452,7 +1467,9 @@ pub(crate) fn run(
     executor: &StepOutput,
     not_before: i64,
     emit: &DeltaSink,
+    pass: &AcceptancePass<'_>,
 ) -> Option<QeReview> {
+    let _ = pass;
     if !applies(&input.unit) || executor.status != StepStatus::Ok {
         return None;
     }
@@ -1466,6 +1483,7 @@ pub(crate) fn run(
     // governs it in crew's reader) instead of minting a run beside a FAIL that never retires.
     let lineage = resume_dir(&input.unit).and(input.unit.qe_review.as_ref());
     let mut review = QeReview {
+        cases: None,
         outcome: OUTCOME_INVALID.to_string(),
         reason: String::new(),
         evidence_dir: lineage.and_then(|r| r.evidence_dir.clone()),
@@ -1685,6 +1703,7 @@ pub(crate) fn on_floor_rerun(unit: &WorkUnit, fix: bool) -> Option<QeReview> {
     }
     let tree = unit.worktree_baseline.as_ref().map(|b| b.tree.clone());
     let invalid = |reason: &str| QeReview {
+        cases: None,
         outcome: OUTCOME_INVALID.to_string(),
         reason: reason.to_string(),
         evidence_dir: unit.qe_review.as_ref().and_then(|r| r.evidence_dir.clone()),

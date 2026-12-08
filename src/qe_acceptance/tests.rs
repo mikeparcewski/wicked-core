@@ -732,6 +732,7 @@ fn a_redo_dispatch_keeps_qe_required_on_its_tree() {
         reason: "no sandbox tool".into(),
         by: "mike".into(),
         at: 1,
+        cases: None,
     });
     assert!(matches!(
         on_dispatch(&s, &u, None, None, Some(("t1", git))),

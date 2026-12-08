@@ -6940,6 +6940,7 @@ mod judge_bench_tests {
             units[0].repo_checks = Some(report);
         }
         let review = crate::domain::QeReview {
+            cases: None,
             outcome: outcome.into(),
             reason: format!("the reviewer said {outcome}"),
             evidence_dir: Some("/l/.wicked-qe/evidence/x".into()),
@@ -7049,6 +7050,7 @@ mod judge_bench_tests {
         s.assurance.stand_ins = bindings;
         crate::domain::put_node(&mut store, s.to_node()).unwrap();
         let review = crate::domain::QeReview {
+            cases: None,
             outcome: outcome.into(),
             reason: format!("the reviewer said {outcome}"),
             evidence_dir: Some("/l/.wicked-qe/evidence/x".into()),

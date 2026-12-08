@@ -1132,6 +1132,7 @@ fn reviewed_by(seat: &str, basis: &str) -> crate::domain::QeReviewAttempt {
 /// A bound QE PASS on tree `t1`, reviewed on `codex` (the QE executor runs on `claude`).
 fn pass_review() -> QeReview {
     QeReview {
+        cases: None,
         outcome: crate::qe_acceptance::review::OUTCOME_PASS.into(),
         reason: "PASS".into(),
         evidence_dir: Some("/ev/qe-1".into()),
@@ -1157,6 +1158,7 @@ fn the_publish_consent_needs_a_bound_qe_pass() {
     let why = publish_consent_refusal(&s, &[qe.clone()], t1).unwrap();
     assert!(why.contains("no reviewer record"), "{why}");
     qe.qe_review = Some(QeReview {
+        cases: None,
         outcome: crate::qe_acceptance::review::OUTCOME_INCONCLUSIVE.into(),
         verdict: None,
         ..pass_review()
@@ -1166,6 +1168,7 @@ fn the_publish_consent_needs_a_bound_qe_pass() {
     assert_eq!(publish_consent_refusal(&s, &[qe.clone()], t1), None);
     // pi r1: a PASS its executor's own seat reviewed (the `executor_seat` stand-in) refuses.
     qe.qe_review = Some(QeReview {
+        cases: None,
         attempts: vec![reviewed_by(
             "claude",
             crate::qe_acceptance::review::BASIS_EXECUTOR,
@@ -1970,6 +1973,7 @@ fn a_consented_publish_on_one_seat_launches_and_its_qe_is_reviewed_on_a_stand_in
     );
     // The receipt as the reviewer turn writes it (`review.rs` `attempt`: the seat's key and basis).
     qe.qe_review = Some(QeReview {
+        cases: None,
         attempts: vec![reviewed_by(&seat.seat, &seat.basis)],
         ..pass_review()
     });

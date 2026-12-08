@@ -1265,6 +1265,7 @@ mod qe_binding_tests {
         u.catalog = Some("test".into());
         u.assigned_cli = Some("claude".into());
         let review = crate::domain::QeReview {
+            cases: None,
             outcome: outcome.into(),
             reason: "the QE evidence could not be bound: the evidence dir's run id `run-471` is \
                      not a QE run id (a UUID)"
