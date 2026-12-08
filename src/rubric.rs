@@ -22,6 +22,10 @@ pub const CITED_FINDINGS: &str = "cited-findings";
 /// The fidelity-to-source rubric's id (a `critique` or `review` step).
 pub const FIDELITY_TO_SOURCE: &str = "fidelity-to-source";
 
+/// The output rule that closes every rubric: the shape of the evaluator's report.
+pub(crate) const VERDICT_CONTRACT: &str = "End with one plain-text line VERDICT: PASS or \
+     VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line.";
+
 /// One rubric, as its data file declares it. `deny_unknown_fields`: a misspelled key is refused.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,9 +89,7 @@ mod tests {
             assert!(!r.title.trim().is_empty(), "{}", r.id);
             assert!(!r.instructions.contains('\n'), "{}: single-line", r.id);
             assert!(
-                r.instructions
-                    .trim_end()
-                    .ends_with("never quote another VERDICT line."),
+                r.instructions.ends_with(VERDICT_CONTRACT),
                 "{}: the VERDICT contract closes every rubric",
                 r.id
             );
