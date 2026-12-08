@@ -799,8 +799,9 @@ depends on the stub in a way that makes the assertion true whatever the server d
 never a PASS. A case the engine marked pass passed its own assertions, and the engine checked that at \
 least one test ran and none was skipped; whether those assertions are enough is your judgment. A case \
 marked fail or timed_out is a FAIL of the work, unless the case itself is defective: then write \
-`QE-INCONCLUSIVE: case <id> defective` naming that case, one line per case, and say why. A case marked not_run gives no \
-evidence either way: the engine has already made the outcome inconclusive with its reason.";
+one line, `QE-INCONCLUSIVE: case <id>[, <id>...] defective`, naming every such case, and say \
+why. A case marked not_run gives no evidence either way: the engine has already made the outcome \
+inconclusive with its reason.";
 
 /// The line that fences everything below it as data (R7).
 const DATA_LINE: &str =
@@ -1047,45 +1048,74 @@ fn standing(rec: &AcceptanceRecord) -> Standing<'_> {
     Standing::AllPass
 }
 
-/// The case ids a reviewer's "could not judge" text calls defective (`case <id> defective`).
-fn defective_ids(what: &str) -> Vec<&str> {
-    what.match_indices("case ")
-        .filter_map(|(at, m)| {
-            // `case` is a whole word on the left too (`showcase c1 defective` names nothing).
-            let word = !what[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-            let rest = &what[at + m.len()..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .unwrap_or(rest.len());
-            let after = rest[end..].strip_prefix(" defective")?;
-            let bounded = !after
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-            (word && bounded && end > 0).then_some(&rest[..end])
+/// The case ids the reviewer's one defective claim names (coord ruling 2026-12-08T16:23Z):
+/// `claim` is the text after `QE-INCONCLUSIVE:`, in the format `case <id>[, <id>...] defective`.
+/// The list must start the claim (past decoration) and end in the whole word `defective`;
+/// anything else names nothing. Prose is never read.
+fn defective_ids(claim: &str) -> Vec<&str> {
+    let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let decoration = |c: char| c.is_whitespace() || "*_>#`\"'".contains(c);
+    let Some(mut rest) = claim.trim_start_matches(decoration).strip_prefix("case ") else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    loop {
+        let end = rest.find(|c: char| !id_char(c)).unwrap_or(rest.len());
+        if end == 0 {
+            return Vec::new();
+        }
+        ids.push(&rest[..end]);
+        rest = &rest[end..];
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more.trim_start_matches(' '),
+            None => break,
+        }
+    }
+    let ends = rest.strip_prefix(" defective").is_some_and(|after| {
+        !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    });
+    if ends {
+        ids
+    } else {
+        Vec::new()
+    }
+}
+
+/// The ids the claim names that are not a non-passing case (a case that passed, or no declared
+/// case at all): the fold ignores them, and the review logs them. At most 8, each cut to 32 chars.
+pub(crate) fn ignored_claims(rec: &AcceptanceRecord, claim: &str) -> Vec<String> {
+    defective_ids(claim)
+        .into_iter()
+        .filter(|id| {
+            !rec.cases
+                .iter()
+                .any(|c| c.id == *id && c.outcome != CaseOutcome::Pass)
         })
+        .take(8)
+        .map(|id| id.chars().take(32).collect())
         .collect()
 }
 
 /// The engine's rule over the reviewer's bound verdict (DES §4): `review.outcome` and
-/// `review.reason` as the record allows them. `inconclusive_what` is what the reviewer said it
-/// could not judge, when it said so. No row turns a case that did not pass into a PASS.
-pub(crate) fn fold(rec: &AcceptanceRecord, review: &mut QeReview, inconclusive_what: Option<&str>) {
+/// `review.reason` as the record allows them. `claim` is the reviewer's one defective claim (the
+/// text after `QE-INCONCLUSIVE:`), when it made one. No row turns a case that did not pass into a
+/// PASS.
+pub(crate) fn fold(rec: &AcceptanceRecord, review: &mut QeReview, claim: Option<&str>) {
     use crate::qe_acceptance::review::{OUTCOME_FAIL, OUTCOME_INCONCLUSIVE, OUTCOME_PASS};
     match standing(rec) {
         Standing::AllPass => {}
         Standing::Failed(first) => {
             // Every case that failed or timed out must be named defective: naming one leaves the
             // others a FAIL of the work. The reason names the first one left unnamed.
-            let ids = inconclusive_what.map(defective_ids).unwrap_or_default();
+            let ids = claim.map(defective_ids).unwrap_or_default();
             let unnamed = rec.cases.iter().find(|k| {
                 matches!(k.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut)
                     && !ids.contains(&k.id.as_str())
             });
-            let named_defective = inconclusive_what.is_some() && unnamed.is_none();
+            let named_defective = !ids.is_empty() && unnamed.is_none();
             let c = unnamed.unwrap_or(first);
             let case = format!(
                 "case {} {}{}",

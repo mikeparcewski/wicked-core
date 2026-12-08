@@ -1738,8 +1738,18 @@ pub(crate) fn run(
                 // `verdict` keeps what the reviewer recorded, the outcome is what the record allows.
                 if let Some(rec) = review.cases.clone() {
                     let claims = inconclusive
-                        .as_deref()
-                        .map(|what| defective_claims(&out.output, what));
+                        .as_ref()
+                        .and_then(|_| defective_claims(&out.output));
+                    let ignored = claims.as_deref().map_or_else(Vec::new, |c| {
+                        crate::qe_acceptance::cases::ignored_claims(&rec, c)
+                    });
+                    if !ignored.is_empty() {
+                        emit(&format!(
+                            "QE reviewer: the defective claim names case(s) {} that passed or \
+                             were not declared; ignored",
+                            ignored.join(", ")
+                        ));
+                    }
                     crate::qe_acceptance::cases::fold(&rec, &mut review, claims.as_deref());
                 }
                 review.verdict = Some(v);
@@ -1766,19 +1776,15 @@ pub(crate) fn run(
     unbound(review)
 }
 
-/// (core#2109) The text the fold reads `case <id> defective` claims from: every
-/// [`INCONCLUSIVE_MARKER`] line of the reply, uncut (the display reason keeps only the last line,
-/// capped, and would drop a claim), else what the reviewer said it could not judge.
-fn defective_claims(output: &str, what: &str) -> String {
-    let lines: Vec<&str> = output
-        .lines()
-        .filter(|l| l.contains(INCONCLUSIVE_MARKER))
-        .collect();
-    if lines.is_empty() {
-        what.to_string()
-    } else {
-        lines.join("\n")
-    }
+/// (core#2109, coord ruling 2026-12-08T16:23Z) The text the fold reads the defective claim from:
+/// the reply's ONE [`INCONCLUSIVE_MARKER`] line (the last, as [`parse_inconclusive`] reads it),
+/// past the marker and uncut, since the display reason is capped and would drop ids. Its format is
+/// `QE-INCONCLUSIVE: case <id>[, <id>...] defective`. Prose is never read.
+fn defective_claims(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|l| {
+        let at = l.find(INCONCLUSIVE_MARKER)?;
+        Some(l[at + INCONCLUSIVE_MARKER.len()..].to_string())
+    })
 }
 
 /// (core#2109) A review that ends without a bound verdict still carries the engine's acceptance
