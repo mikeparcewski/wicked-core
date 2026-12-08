@@ -1745,4 +1745,20 @@ assert.equal(r.status, 200);\n});\n";
         assert!(defective_ids("case c1 defectives").is_empty());
         assert!(defective_ids("showcase c1 defective").is_empty());
     }
+
+    /// (core#2143, C4) The reviewer's rules say what a `pass` now means: the engine re-ran the case
+    /// against its stand-in for the server, and every test failed; whether the assertions pin the
+    /// scenario stays the reviewer's judgment.
+    #[test]
+    fn the_brief_names_the_negative_control_2143() {
+        let block = render(&worst_case());
+        assert!(
+            block.contains(
+                "then put a stand-in that answers every request with the same fixed text in place \
+                 of the server and ran the case again, and every one of its tests failed"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("whether those assertions are enough"));
+    }
 }

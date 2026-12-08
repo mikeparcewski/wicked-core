@@ -1,0 +1,36 @@
+TAP version 13
+# node:internal/modules/run_main:111
+#     triggerUncaughtException(
+#     ^
+# [TypeError: fetch failed] {
+#   [cause]: Error: connect ECONNREFUSED 127.0.0.1:18082
+#       at TCPConnectWrap.afterConnect [as oncomplete] (node:net:2083:16) {
+#     errno: -61,
+#     code: 'ECONNREFUSED',
+#     syscall: 'connect',
+#     address: '127.0.0.1',
+#     port: 18082
+#   }
+# }
+# Node.js v26.11.1
+# Subtest: /wicked-accept/toplevel.mjs
+not ok 1 - /wicked-accept/toplevel.mjs
+  ---
+  duration_ms: 79.495833
+  type: 'test'
+  location: '/wicked-accept/toplevel.mjs:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 0
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 83.180041

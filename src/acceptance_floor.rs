@@ -1067,4 +1067,382 @@ mod tests {
         assert!(why.contains("changed tracked files"), "{why}");
         assert_eq!(f.case_runs("a.mjs") + f.case_runs("b.mjs"), 0);
     }
+
+    /// node's TAP output for a real case file (tests/fixtures/acceptance-tap/README.md).
+    #[cfg(unix)]
+    fn node_tap(name: &str) -> String {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/acceptance-tap")
+            .join(format!("node26-{name}.tap"));
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    /// The index of the first call at or after `from` that ran `file` with the server's URL.
+    #[cfg(unix)]
+    fn run_at(calls: &[String], file: &str, from: usize) -> usize {
+        use crate::checks_container::tests::acceptance_fake::*;
+        let end = format!("wicked-argv {}", case_argv(file).join(" "));
+        let url = format!(" /tmp /usr/bin/env -- ACCEPT_URL=http://127.0.0.1:{PORT} /bin/sh ");
+        from + calls[from..]
+            .iter()
+            .position(|c| {
+                c.starts_with("exec cases /bin/sh") && c.contains(&url) && c.ends_with(&end)
+            })
+            .unwrap_or_else(|| panic!("{file} after {from}: {calls:#?}"))
+    }
+
+    /// (core#2143, C1) Once every case has run, the engine stops the server, starts its stand-in
+    /// on the same port, proves it in place, and runs each case that passed once more with the same
+    /// argv and ACCEPT_URL. A test that still passes against the stand-in, or a test that did not
+    /// run, makes the case `not_run` (defective), never `pass`; a case whose every test fails keeps
+    /// its pass. A failing case gets no control. The TAP is node's own for each case file.
+    #[cfg(unix)]
+    #[test]
+    fn a_case_that_passes_against_a_stand_in_is_defective_2143() {
+        use crate::checks_container::tests::acceptance_fake::*;
+        let names = [
+            "strong",
+            "weak",
+            "unchecked",
+            "status",
+            "suite",
+            "toplevel",
+            "asyncdesc",
+            "hook",
+            "crash",
+            "nosuite",
+            "fail",
+        ];
+        let files: Vec<String> = names.iter().map(|n| format!("{n}.mjs")).collect();
+        let spec = spec(&files.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut f = Fake::new(&spec, &[]);
+        // The garden template, filled: its four tests all fail against the stand-in. Its run
+        // against a server is the same output with every test passing.
+        let strong = node_tap("strong-standin");
+        f.set(
+            "tap-strong.mjs",
+            &strong
+                .replace("not ok ", "ok ")
+                .replace("# pass 0\n# fail 4\n", "# pass 4\n# fail 0\n"),
+        );
+        f.set("ctltap-strong.mjs", &strong);
+        for name in [
+            "weak",
+            "unchecked",
+            "suite",
+            "toplevel",
+            "asyncdesc",
+            "hook",
+        ] {
+            f.set(
+                &format!("tap-{name}.mjs"),
+                &node_tap(&format!("{name}-served")),
+            );
+            f.set(
+                &format!("ctltap-{name}.mjs"),
+                &node_tap(&format!("{name}-standin")),
+            );
+        }
+        f.set("tap-status.mjs", &tap(2, 2, 0, 0));
+        f.set("ctltap-status.mjs", &node_tap("status-standin"));
+        // A module, or an async `describe`, that dies before its tests register (node's own
+        // output when its first request fails).
+        f.set(
+            "tap-crash.mjs",
+            &node_tap("toplevel-served").replace("toplevel", "crash"),
+        );
+        f.set(
+            "ctltap-crash.mjs",
+            &node_tap("toplevel-crash").replace("toplevel", "crash"),
+        );
+        f.set("tap-nosuite.mjs", &node_tap("asyncdesc-served"));
+        f.set("ctltap-nosuite.mjs", &node_tap("asyncdesc-crash"));
+        f.set("tap-fail.mjs", "TAP version 13\nnot ok 1 - x\n");
+        f.set("exit-fail.mjs", "1");
+        let raw = f.pass(&spec);
+        let calls = f.calls();
+        assert_eq!(raw.not_run, None, "{raw:?}");
+        let by = |id: &str| raw.cases.iter().find(|c| c.id == id).unwrap().clone();
+
+        assert_eq!(
+            by("strong").outcome,
+            CaseOutcome::Pass,
+            "{:?}",
+            by("strong")
+        );
+        assert_eq!(by("strong").tap.map(|t| (t.tests, t.pass)), Some((4, 4)));
+        for (id, why) in [
+            // A swallowed error and `assert.ok(true)`, and a status-only check.
+            ("weak", "2 of its 2 tests still passed"),
+            // `assert.ok(await fetch(...))` (R-A r2).
+            ("unchecked", "1 of its 1 tests still passed"),
+            // One status-200-only test beside a 401 test.
+            ("status", "1 of its 2 tests still passed"),
+            // A weak `it` inside `describe`.
+            ("suite", "2 of its 2 tests still passed"),
+            // A module-level request, then a weak test.
+            ("toplevel", "1 of its 1 tests still passed"),
+            // An async `describe` that requests first.
+            ("asyncdesc", "1 of its 1 tests still passed"),
+            // A `before` hook that requests the server.
+            ("hook", "2 of its 2 tests still passed"),
+            // The file died before its test registered.
+            ("crash", "only 0 of its 1 top-level tests ran"),
+            // The `describe` died before its test registered.
+            ("nosuite", "only 0 of its 1 tests ran"),
+        ] {
+            let c = by(id);
+            let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Defective, "{c:?}");
+            assert_eq!(
+                reason,
+                format!(
+                    "case defective: against a stand-in that answers every request with the same \
+                     fixed text, {why}"
+                ),
+                "{id}"
+            );
+            // The passing run's own evidence stays on the record.
+            assert_eq!(c.exit, Some(0), "{c:?}");
+            assert!(c.tap.is_some_and(|t| t.pass == t.tests), "{c:?}");
+        }
+        assert_eq!(by("fail").outcome, CaseOutcome::Fail);
+
+        // Every real run; then the stop in `checks` at the tree's root; the stand-in held there on
+        // the server's port; its proof from `cases`; then one control per passing case, in order,
+        // with the same URL and argv.
+        for file in &files {
+            assert_eq!(f.case_runs(file), 1, "{file}");
+            let want = usize::from(file != "fail.mjs");
+            assert_eq!(f.control_runs(file), want, "{file}: {calls:#?}");
+        }
+        let last_real = run_at(&calls, "fail.mjs", 0);
+        let stopped = f.at(&[
+            "exec checks /bin/sh",
+            " /work/head /usr/bin/env",
+            " wicked-argv true",
+        ]);
+        let stand_in = f.at(&[
+            "exec checks /bin/sh",
+            " /work/head /usr/bin/env",
+            "wicked-argv node -e ",
+            &format!(" {PORT}"),
+        ]);
+        let probe = f.at(&[
+            "exec cases node --disable-sigusr1 -e ",
+            "negative control",
+            &format!(" {PORT}"),
+        ]);
+        let first = run_at(&calls, "strong.mjs", stopped);
+        assert!(
+            last_real < stopped && stopped < stand_in && stand_in < probe && probe < first,
+            "{last_real} {stopped} {stand_in} {probe} {first}\n{calls:#?}"
+        );
+        assert!(first < run_at(&calls, "hook.mjs", stopped));
+        // Every control ends what it left running in `cases`, as a case does.
+        let kills = calls
+            .iter()
+            .filter(|c| c.starts_with("exec cases sh") && c.contains("kill -9 -1"))
+            .count();
+        assert_eq!(kills, files.len() + (files.len() - 1), "{calls:#?}");
+        let emitted = f.emitted.lock().unwrap().clone();
+        for line in [
+            "QE acceptance: case weak did not run: case defective: against a stand-in",
+            "QE acceptance: case strong held its negative control",
+        ] {
+            assert!(
+                emitted.iter().any(|l| l.starts_with(line)),
+                "{line}: {emitted:#?}"
+            );
+        }
+    }
+
+    /// (core#2143, C2) A control that cannot show every test failing is never a pass, and never a
+    /// fail: exit 0, a skip, a cancelled test, no summary or its bound passing is the case's
+    /// (defective); an OOM kill, a lost stream or the stand-in ending is the floor's (infra); the
+    /// budget and the run's stop end it as they end a case. The next case's control still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_that_cannot_prove_the_case_is_never_a_pass_2143() {
+        use crate::checks_container::tests::acceptance_fake::*;
+        let _load = crate::repo_checks::test_seam::pin(0.0, 8);
+        let mut short = spec(&["a.mjs", "b.mjs"]);
+        short.cases[0].timeout_s = 3;
+        let summary = |pass: u32, fail: u32, cancelled: u32, skipped: u32| {
+            format!(
+                "TAP version 13\nnot ok 1 - x\n1..1\n# tests 1\n# suites 0\n# pass {pass}\n\
+                 # fail {fail}\n# cancelled {cancelled}\n# skipped {skipped}\n# todo 0\n"
+            )
+        };
+        for (steers, class, rule) in [
+            (
+                vec![
+                    ("ctltap-a.mjs", summary(0, 1, 0, 0)),
+                    ("ctlexit-a.mjs", "0".into()),
+                ],
+                NotRunClass::Defective,
+                "it still exited 0",
+            ),
+            (
+                vec![("ctltap-a.mjs", summary(0, 0, 0, 1))],
+                NotRunClass::Defective,
+                "skipped, todo or cancelled",
+            ),
+            (
+                vec![("ctltap-a.mjs", summary(0, 0, 1, 0))],
+                NotRunClass::Defective,
+                "skipped, todo or cancelled",
+            ),
+            (
+                vec![("ctltap-a.mjs", "TAP version 13\nnot ok 1 - x\n".into())],
+                NotRunClass::Defective,
+                "no complete TAP summary",
+            ),
+            (
+                vec![("ctlsleep-a.mjs", "20".into())],
+                NotRunClass::Defective,
+                "within its bound (3 s)",
+            ),
+            (
+                vec![("ctloomin-a.mjs", "cases".into())],
+                NotRunClass::Infra,
+                "ran out of memory",
+            ),
+            (
+                vec![("ctllose-a.mjs", String::new())],
+                NotRunClass::Infra,
+                "exec stream was lost",
+            ),
+        ] {
+            let mut f = Fake::new(&short, &[]);
+            f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+            f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+            for (k, v) in &steers {
+                f.set(k, v);
+            }
+            let raw = f.pass(&short);
+            assert_eq!(raw.not_run, None, "{steers:?}: {raw:?}");
+            let (got, why) = not_run(&raw.cases[0].outcome)
+                .unwrap_or_else(|| panic!("{steers:?}: {:?}", raw.cases[0]));
+            assert_eq!(got, class, "{steers:?}: {why}");
+            assert!(why.contains(rule), "{steers:?}: {why}");
+            if class == NotRunClass::Infra {
+                assert!(why.starts_with("its negative control: "), "{why}");
+            }
+            assert_eq!(f.control_runs("a.mjs"), 1, "{steers:?}");
+            assert_eq!(f.control_runs("b.mjs"), 1, "{steers:?}");
+            assert_eq!(
+                raw.cases[1].outcome,
+                CaseOutcome::Pass,
+                "{steers:?}: {raw:?}"
+            );
+        }
+
+        // The stand-in ends during the first control: that control and every later one are
+        // infra, and no later control runs.
+        let spec = spec(&["a.mjs", "b.mjs"]);
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("standin-gone", "1");
+        f.set("ctlsleep-a.mjs", "3");
+        let raw = f.pass(&spec);
+        for c in &raw.cases {
+            let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{c:?}");
+            assert!(why.contains("stand-in for the server stopped"), "{why}");
+        }
+        assert_eq!(f.control_runs("b.mjs"), 0);
+
+        // The budget cuts a control: that case and every later one are `not_run` (budget).
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("ctlsleep-a.mjs", "300");
+        let t0 = Instant::now();
+        let raw = f.pass_until(&spec, t0 + Duration::from_secs(15));
+        assert!(t0.elapsed() < Duration::from_secs(40), "{:?}", t0.elapsed());
+        if raw.not_run.is_none() && f.control_runs("a.mjs") == 1 {
+            for c in &raw.cases {
+                let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+                assert_eq!(class, NotRunClass::Budget, "{c:?}");
+                assert!(why.contains("negative control"), "{why}");
+            }
+            assert_eq!(f.control_runs("b.mjs"), 0);
+        } else {
+            // Only a host too loaded to reach the control in 15 s ends the pass before it.
+            assert!(t0.elapsed() >= Duration::from_secs(15), "{raw:?}");
+        }
+
+        // The run's stop ends a control: cancelled, and no later control runs.
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("ctlsleep-a.mjs", "30");
+        let calls = f.dir.join("calls");
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            let log = std::fs::read_to_string(&calls).unwrap_or_default();
+            let stopped = log.find(" wicked-argv true\n")?;
+            log[stopped..]
+                .contains("wicked-argv node --disable-sigusr1 --test")
+                .then_some("cancelled")
+        });
+        let t0 = Instant::now();
+        let raw = f.pass_with(&spec, t0 + Duration::from_secs(1800), Some(&stop));
+        assert!(t0.elapsed() < Duration::from_secs(25), "{:?}", t0.elapsed());
+        for c in &raw.cases {
+            let (class, _) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Cancelled, "{c:?}");
+        }
+        assert_eq!(f.control_runs("b.mjs"), 0);
+    }
+
+    /// (core#2143, C3) A stand-in that is never proven in place (the server survived its stop and
+    /// holds the port, or the probe fails) gives every passing case `not_run` (infra) and runs no
+    /// control; a pass with no passing case stops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_stand_in_must_be_proven_in_place_2143() {
+        use crate::checks_container::tests::acceptance_fake::*;
+        let spec = spec(&["a.mjs", "b.mjs", "c.mjs"]);
+        for (probe, rule) in [
+            ("4", "never answered as the stand-in"),
+            ("5", "its probe exited 5"),
+        ] {
+            let mut f = Fake::new(&spec, &[]);
+            f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+            f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+            f.set("tap-c.mjs", "TAP version 13\nnot ok 1 - x\n");
+            f.set("exit-c.mjs", "1");
+            f.set("standin-probe", probe);
+            let raw = f.pass(&spec);
+            for c in &raw.cases[..2] {
+                let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+                assert_eq!(class, NotRunClass::Infra, "{c:?}");
+                assert!(
+                    why.starts_with(
+                        "the engine could not put its stand-in in place of the server for the \
+                         negative control: "
+                    ) && why.contains(rule),
+                    "{why}"
+                );
+            }
+            assert_eq!(raw.cases[2].outcome, CaseOutcome::Fail);
+            assert_eq!(f.control_runs("a.mjs") + f.control_runs("b.mjs"), 0);
+        }
+
+        let short = crate::checks_container::tests::acceptance_fake::spec(&["a.mjs"]);
+        let mut f = Fake::new(&short, &[]);
+        f.set("tap-a.mjs", "TAP version 13\nnot ok 1 - x\n");
+        f.set("exit-a.mjs", "1");
+        let raw = f.pass(&short);
+        assert_eq!(raw.cases[0].outcome, CaseOutcome::Fail);
+        assert!(
+            f.calls()
+                .iter()
+                .all(|c| !c.ends_with(" wicked-argv true") && !c.contains("negative control")),
+            "{:#?}",
+            f.calls()
+        );
+    }
 }

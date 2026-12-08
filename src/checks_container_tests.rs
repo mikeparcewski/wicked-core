@@ -2889,6 +2889,8 @@ exec)
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
+        # (core#2143) The stand-in's probe, once the server is stopped.
+        case "$4" in *'negative control'*) exit "$(cat "$d/standin-probe" 2>/dev/null || echo 0)" ;; esac
         if [ "$4" = 0 ]; then
             [ -f "$d/selfcheckhang" ] && sleep 30
             exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"
@@ -2911,20 +2913,34 @@ exec)
         echo "unexpected sh $*" >&2; exit 1 ;;
     /bin/sh)
         id=$5
+        # (core#2143) A case run after the engine stopped the server (its no-op check) is a
+        # negative control, against the engine's stand-in: it reads its own `ctl`-prefixed steering
+        # files, and by default prints its passing run's output with every test failed.
+        p=; dcode=0
+        grep -q ' wicked-argv true$' "$d/calls" && { p=ctl; dcode=1; }
         while [ "$#" -gt 0 ] && [ "$1" != wicked-argv ]; do shift; done
         shift
         what="$*"
         case "$c:$what" in
         cases:*)
             f=${what##*/}
-            [ -f "$d/sleep-$f" ] && sleep "$(cat "$d/sleep-$f")"
-            cat "$d/tap-$f" 2>/dev/null
-            code=$(cat "$d/exit-$f" 2>/dev/null || echo 0)
-            [ -f "$d/oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/oomin-$f")"
-            [ -f "$d/oomjunk-$f" ] && echo 'oom_kill' > "$d/oom-$(cat "$d/oomjunk-$f")"
-            if [ -f "$d/rcmismatch-$f" ]; then cat "$d/rcmismatch-$f" > "$d/rc-$c-$id"
-            elif [ ! -f "$d/lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
+            [ -f "$d/${p}sleep-$f" ] && sleep "$(cat "$d/${p}sleep-$f")"
+            if [ -f "$d/${p}tap-$f" ]; then cat "$d/${p}tap-$f"
+            elif [ -n "$p" ] && [ -f "$d/tap-$f" ]; then
+                # The passing run's output with every test failed.
+                n=$(sed -n 's/^# tests //p' "$d/tap-$f" | tail -n 1)
+                sed -e 's/^ok /not ok /' -e 's/^# pass .*/# pass 0/' -e "s/^# fail .*/# fail $n/" "$d/tap-$f"
+            fi
+            code=$(cat "$d/${p}exit-$f" 2>/dev/null || echo "$dcode")
+            [ -f "$d/${p}oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/${p}oomin-$f")"
+            [ -f "$d/${p}oomjunk-$f" ] && echo 'oom_kill' > "$d/oom-$(cat "$d/${p}oomjunk-$f")"
+            if [ -f "$d/${p}rcmismatch-$f" ]; then cat "$d/${p}rcmismatch-$f" > "$d/rc-$c-$id"
+            elif [ ! -f "$d/${p}lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
             exit "$code" ;;
+        "checks:node -e "*)
+            # (core#2143) The engine's stand-in, held until the pass ends (or gone early).
+            if [ -f "$d/standin-gone" ]; then sleep "$(cat "$d/standin-gone")"; exit 1; fi
+            sleep 30; exit 0 ;;
         "checks:node serve.js")
             [ -f "$d/serve-lost" ] && exit 1
             if [ -f "$d/serve-exit" ]; then
@@ -3145,12 +3161,30 @@ esac
                 .unwrap_or_else(|| panic!("no call with {parts:?} in {calls:#?}"))
         }
 
-        /// The calls that ran case `file`.
+        /// The calls that ran case `file` against the server.
         pub(crate) fn case_runs(&self, file: &str) -> usize {
+            self.runs(file, false)
+        }
+
+        /// (core#2143) The calls that ran case `file`'s negative control: after the engine's
+        /// no-op check that stops the server.
+        pub(crate) fn control_runs(&self, file: &str) -> usize {
+            self.runs(file, true)
+        }
+
+        fn runs(&self, file: &str, control: bool) -> usize {
             let end = format!("wicked-argv {}", case_argv(file).join(" "));
-            self.calls()
+            let calls = self.calls();
+            let stopped = calls
                 .iter()
-                .filter(|c| c.starts_with("exec cases ") && c.ends_with(&end))
+                .position(|c| c.ends_with(" wicked-argv true"))
+                .unwrap_or(calls.len());
+            calls
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| {
+                    c.starts_with("exec cases ") && c.ends_with(&end) && (*i > stopped) == control
+                })
                 .count()
         }
 
