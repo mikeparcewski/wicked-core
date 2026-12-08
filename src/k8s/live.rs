@@ -388,24 +388,32 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         }
 
         fn assert_no_case_maps(&self) {
-            let result = self.kube.call(
-                Some(&self.ns()),
-                &["get", "configmaps", "-o", "json"],
-                None,
-                Duration::from_secs(30),
-            );
-            assert!(result.ok(), "list all maps in this test-owned namespace");
-            let maps: Value = serde_json::from_slice(&result.stdout).unwrap();
-            let names: Vec<_> = maps["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| m["metadata"]["name"].as_str().unwrap())
-                .collect();
-            assert!(
-                names.iter().all(|name| *name == "kube-root-ca.crt"),
-                "case ConfigMap leaked: {names:?}"
-            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let result = self.kube.call(
+                    Some(&self.ns()),
+                    &["get", "configmaps", "-o", "json"],
+                    None,
+                    Duration::from_secs(30),
+                );
+                assert!(result.ok(), "list all maps in this test-owned namespace");
+                let maps: Value = serde_json::from_slice(&result.stdout).unwrap();
+                let names: Vec<_> = maps["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["metadata"]["name"].as_str().unwrap())
+                    .collect();
+                if names.iter().all(|name| *name == "kube-root-ca.crt") {
+                    return;
+                }
+                // P waits for pod deletion but requests ConfigMap deletion without waiting.
+                assert!(
+                    Instant::now() < deadline,
+                    "case ConfigMap leaked: {names:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
 
         fn finish(&mut self) {
@@ -425,10 +433,11 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         fn drop(&mut self) {
             if !self.cleaned && self.owns_cluster_objects {
                 match cluster::uninstall(&self.admin, false) {
-                    Ok(_) => {
-                        let _ = std::fs::remove_dir_all(&self.home);
-                    }
-                    Err(error) => eprintln!("acceptance live cleanup failed: {error}"),
+                    Ok(_) => {}
+                    Err(error) => eprintln!(
+                        "acceptance live cleanup failed for owner {}: {error}",
+                        self.admin.owner
+                    ),
                 }
             }
         }
@@ -466,13 +475,13 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             if let Some(number) = quantity.strip_suffix(suffix) {
                 return number
                     .parse::<u64>()
-                    .expect("integer canonical memory quantity")
+                    .unwrap_or_else(|_| panic!("unsupported memory quantity {quantity:?}"))
                     * unit;
             }
         }
         quantity
             .parse()
-            .expect("canonical memory quantity in bytes")
+            .unwrap_or_else(|_| panic!("unsupported memory quantity {quantity:?}"))
     }
 
     fn requested_memory(pod: &Value) -> u64 {
@@ -558,8 +567,15 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 installed.err_text()
             );
             assert_eq!(warm.after(Tree::Head, installed.code), None);
+            let caches = warm.record().caches;
             assert!(
-                warm.record().caches.iter().all(|c| c.state != "failed"),
+                caches
+                    .iter()
+                    .any(|c| c.kind == "node_modules" && c.state != "failed"),
+                "warm install did not record a successful node_modules cache"
+            );
+            assert!(
+                caches.iter().all(|c| c.state != "failed"),
                 "warm cache fill failed"
             );
             drop(warm);
@@ -627,6 +643,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .stdin(Stdio::null())
                 .stdout(stdout)
                 .stderr(stderr);
+            private_session(&mut command);
             let child = command.spawn().expect("supervised acceptance test child");
             Self {
                 child,
@@ -678,13 +695,208 @@ test('case reaches the engine server, which reaches the case stub', async t => {
     }
     impl Drop for Pass {
         fn drop(&mut self) {
-            if self.child.try_wait().ok().flatten().is_none() {
-                // Exact Child handle created here; reap it before owner-scoped cluster teardown
-                // and before restoring process-global environment/engine-home state.
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+            if std::thread::panicking() || !self.result.exists() {
+                // Includes completion, warm-up and observation timeouts; preserve diagnostics
+                // before Harness removes the temporary home, even if the child is still alive.
+                if let Ok(log) = std::fs::read_to_string(&self.log) {
+                    eprintln!("acceptance worker log before cleanup:\n{log}");
+                }
+            }
+            let stopped = stop_session(self.child.id() as i32);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Err(error) = stopped {
+                eprintln!("owned acceptance worker session cleanup failed: {error}");
+                if !std::thread::panicking() {
+                    panic!("owned acceptance worker session cleanup failed: {error}");
+                }
             }
         }
+    }
+
+    fn stop_session(session: i32) -> Result<(), String> {
+        // The worker called setsid before exec. Its git/kubectl children may create their own
+        // process groups, but stay in this private session. Never signal a process by name.
+        // SAFETY: getsid is a read-only query for this process.
+        assert!(session > 1 && session != unsafe { libc::getsid(0) });
+        let signal = |pid: i32, sig| -> Result<(), String> {
+            // SAFETY: revalidate ownership immediately before signalling the exact pid.
+            unsafe {
+                if libc::getsid(pid) != session || libc::kill(pid, sig) == 0 {
+                    return Ok(());
+                }
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(format!("owned pid {pid}: {error}"))
+            }
+        };
+        signal(session, libc::SIGSTOP)?;
+        let mut owned = std::collections::BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frozen = loop {
+            // spawn-audit: test-only — read pid/state/name inventory, never process environments.
+            let mut command = Command::new("/bin/ps");
+            command.hardened().args(["-A", "-o", "pid=,stat=,comm="]);
+            let listed = run_bounded(command, None, Duration::from_secs(2));
+            if !listed.ok() {
+                break Err("cannot inventory the owned worker session".into());
+            }
+            let mut all_stopped = true;
+            for line in String::from_utf8_lossy(&listed.stdout).lines() {
+                let mut fields = line.split_whitespace();
+                let Some(pid) = fields.next().and_then(|p| p.parse::<i32>().ok()) else {
+                    continue;
+                };
+                let state = fields.next().unwrap_or("");
+                let name = fields.next().unwrap_or("");
+                // SAFETY: read-only membership query. Names are observed for diagnostics, not
+                // selectors; only descendants in the private session can be signalled.
+                if unsafe { libc::getsid(pid) } != session {
+                    continue;
+                }
+                owned.insert(pid);
+                if !state.starts_with('T') && !state.starts_with('Z') {
+                    all_stopped = false;
+                    if let Err(error) = signal(pid, libc::SIGSTOP) {
+                        return Err(format!("{name}: {error}"));
+                    }
+                }
+            }
+            if all_stopped {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err("owned worker session did not stop within five seconds".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // After every member is stopped, none can fork between this snapshot and termination.
+        // Kill descendants before the session leader; collect all errors without abandoning the
+        // remaining known members if one disappeared or a signal failed.
+        let mut result = frozen;
+        for pid in owned.into_iter().rev() {
+            if let Err(error) = signal(pid, libc::SIGKILL) {
+                result = Err(error);
+            }
+        }
+        signal(session, libc::SIGKILL)?;
+        result
+    }
+
+    fn private_session(command: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe; no allocation or lock is used after fork.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn acceptance_worker_cleanup_stops_separately_grouped_descendants() {
+        const NAME: &str = "k8s::live::acceptance_live::acceptance_worker_cleanup_stops_separately_grouped_descendants";
+        const ROLE: &str = "WICKED_ACCEPT_CLEANUP_ROLE";
+        const PID_FILE: &str = "WICKED_ACCEPT_CLEANUP_PID_FILE";
+        if let Ok(role) = std::env::var(ROLE) {
+            if role == "descendant" {
+                std::fs::write(
+                    std::env::var_os(PID_FILE).unwrap(),
+                    std::process::id().to_string(),
+                )
+                .unwrap();
+                // Fail-safe lifetime if the parent regression itself panics.
+                std::thread::sleep(Duration::from_secs(15));
+                return;
+            }
+            use std::os::unix::process::CommandExt;
+            // spawn-audit: test-only — exact self-test child, deliberately a separate group.
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .hardened()
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ROLE, "descendant")
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = command.spawn().unwrap();
+            child.wait().unwrap();
+            return;
+        }
+        let home = std::env::temp_dir().join(format!(
+            "wicked-worker-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let _directory = Directory(home.clone());
+        let pid_file = home.join("descendant.pid");
+        // spawn-audit: test-only — exact self-test worker in an owned session, no cluster use.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .hardened()
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(ROLE, "worker")
+            .env(PID_FILE, &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        private_session(&mut command);
+        let child = command.spawn().unwrap();
+        let session = child.id() as i32;
+        let pass = Pass {
+            child,
+            result: home.join("result.json"),
+            log: home.join("worker.log"),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let descendant = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "owned descendant did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // SAFETY: read-only process queries for the exact pid written by our self-test child.
+        unsafe {
+            assert_eq!(libc::getsid(descendant), session);
+            assert_ne!(libc::getpgid(descendant), session);
+        }
+        drop(pass);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let gone = loop {
+            // SAFETY: signal 0 only checks existence of our recorded child pid.
+            if unsafe { libc::kill(descendant, 0) } == -1 {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if !gone {
+            // SAFETY: the pid is from our self-test child; recheck its private session before
+            // exact-pid cleanup so the expected red run itself cannot leak its descendant.
+            unsafe {
+                if libc::getsid(descendant) == session {
+                    libc::kill(descendant, libc::SIGKILL);
+                }
+            }
+        }
+        assert!(
+            gone,
+            "worker cleanup left its separately grouped descendant alive"
+        );
     }
 
     fn output(result: Called) -> String {
@@ -731,11 +943,11 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         let _one = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let mut h = Harness::install();
         assert!(
             std::env::var_os("WICKED_FLOOR_RUNNER").is_none(),
             "L2 exercises auto, not an explicit container override"
         );
+        let mut h = Harness::install();
         let verify = h.prepare_verify();
         let cmd = verify
             .command(
@@ -876,7 +1088,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         output(h.run(
             &pod,
             "checks",
-            &format!("test ! -e /work/head/{CASE_FILE} && test ! -L /work/head/{CASE_FILE}"),
+            &format!("test -f /work/head/server.mjs && test ! -e /work/head/{CASE_FILE} && test ! -L /work/head/{CASE_FILE}"),
         ));
         output(h.run(&pod, "cases", &format!("test -r /wicked-accept/{CASE_FILE} && if touch /wicked-accept/probe 2>/dev/null; then exit 1; else echo CASES_READ_ONLY; fi")));
         output(h.run(&pod, "cases", "node --disable-sigusr1 -e 0"));
