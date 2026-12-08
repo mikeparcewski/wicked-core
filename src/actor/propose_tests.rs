@@ -78,6 +78,7 @@ fn fixture(
         assurance: Default::default(),
         power: None,
         run_context: None,
+        revision_of: None,
     };
     put_node(store, session.to_node()).unwrap();
     for (i, (phase, st, last)) in units.iter().enumerate() {

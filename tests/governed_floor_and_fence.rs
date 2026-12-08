@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 use wicked_council::types::{Category, Confidence, Dispatcher, InputMode, Vote};
 use wicked_council::{AgenticCli, CouncilTask};
 
+#[cfg(unix)]
+use wicked_core::{AmendScope, HumanDecision};
 use wicked_core::{
     Core, CoreEvent, HumanConfirm, LaunchSpec, RepoSpec, SessionStatus, StepInput, StepOutput,
     StepRunner, StepStatus,
@@ -811,6 +813,476 @@ fn deliver_reverify_runs_the_baseline_diff_floor_against_the_run_base_2e() {
     );
     drop(core);
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A seat that, on the first agent unit, commits the run's own change AND lands another pull
+/// request's bump to `servers/giphy/config.json` on `origin` (the garden#1680 giphy shape: main
+/// moves while the run is open). Judge sessions get a PASS.
+#[cfg(unix)]
+struct CommitAndLandSeat {
+    origin: PathBuf,
+    done: Arc<Mutex<bool>>,
+}
+#[cfg(unix)]
+impl StepRunner for CommitAndLandSeat {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let mut output = format!("did unit {}", input.unit.ord);
+        if input.unit.session_id == "validator" {
+            output = "PASS\nthe work meets the criterion\nPASS".to_string();
+        } else if let Some(wd) = &input.workdir {
+            let mut done = self.done.lock().unwrap();
+            if !*done {
+                std::fs::create_dir_all(wd.join("src")).unwrap();
+                std::fs::write(wd.join("src/fix.txt"), "the fix\n").unwrap();
+                git(wd, &["add", "-A"]);
+                git(wd, &["commit", "-qm", "fix: the run's work"]);
+                land_giphy_bump(&self.origin);
+                *done = true;
+            }
+        }
+        StepOutput {
+            run_id: input.run_id.clone(),
+            unit_ix: input.unit_ix,
+            attempt: input.attempt,
+            output,
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: false,
+        }
+    }
+}
+
+/// Another pull request lands on `origin`'s default branch: giphy's config is bumped.
+#[cfg(unix)]
+fn land_giphy_bump(origin: &Path) {
+    let other = origin.with_extension("other");
+    let _ = std::fs::remove_dir_all(&other);
+    let out = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(origin)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(&other, &["config", "user.email", "t@example.invalid"]);
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        other.join("servers/giphy/config.json"),
+        "{\"version\": 2}\n",
+    )
+    .unwrap();
+    git(&other, &["commit", "-qam", "bump giphy"]);
+    // A fixture push to the bare remote it made (the same hermetic shape as `deliver_lift`'s
+    // `run_git`: a fenced seat's push kill rides `GIT_CONFIG_*`).
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&other)
+        .args(["push", "-q", "origin", "HEAD"])
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// A launched core#2124 run (test helper): `origin` is a bare clone of a repo holding giphy's
+/// config, the seat commits `src/fix.txt` and lands a giphy bump on `origin` while the run is open,
+/// and the deliver TOOL unit runs `deliver` (the deliver script's stand-in). Returns at the run's
+/// first stop (terminal, or parked at a gate), or `None` when this host has no OS sandbox for the
+/// deliver floor (skipped, said on stderr).
+#[cfg(unix)]
+struct Run2124 {
+    core: Core,
+    events: std::sync::mpsc::Receiver<CoreEvent>,
+    repo: PathBuf,
+    origin: PathBuf,
+    run_id: String,
+    status: Option<SessionStatus>,
+}
+
+#[cfg(unix)]
+impl Run2124 {
+    fn launch(name: &str, deliver: &str) -> Option<Run2124> {
+        let repo = make_git_repo(name);
+        std::fs::create_dir_all(repo.join("servers/giphy")).unwrap();
+        std::fs::write(repo.join("servers/giphy/config.json"), "{\"version\": 1}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "giphy"]);
+        let origin = repo.with_extension("origin.git");
+        let _ = std::fs::remove_dir_all(&origin);
+        let out = Command::new("git")
+            .args(["clone", "-q", "--bare"])
+            .arg(&repo)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["fetch", "-q", "origin"]);
+        git(&repo, &["remote", "set-head", "origin", "-a"]);
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-core-w6floor-db-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("estate.db").to_str().unwrap().to_string();
+        let core = Core::spawn_with_engine(
+            db,
+            Arc::new(StubDispatcher),
+            Arc::new(CommitAndLandSeat {
+                origin: origin.clone(),
+                done: Arc::new(Mutex::new(false)),
+            }),
+        );
+        let entry = core
+            .register_repo(RepoSpec {
+                name: name.into(),
+                root_path: repo.to_str().unwrap().into(),
+                registered_at: 1,
+            })
+            .expect("register");
+        core.register_workflow(
+            serde_json::json!({
+                "id": name,
+                "phases": [
+                    {"id": "fix", "executes_code": true, "role": "creator",
+                     "validator_pin": "e2e7af1db9e48454"},
+                    {"id": "verify", "depends_on": ["fix"],
+                     "executor": {"type": "tool", "cmd": ["true"]}},
+                    {"id": "deliver", "depends_on": ["verify"],
+                     "executor": {"type": "tool", "cmd": ["sh", "-c", deliver]}}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("register the def");
+        let events = core.subscribe();
+        let run_id = format!("r-{name}");
+        core.launch_run(LaunchSpec {
+            scope: None,
+            base_ref: None,
+            project_id: None,
+            problem: "Fix the bug.".into(),
+            clis: vec![cli("a"), cli("b")],
+            entity_mode: wicked_core::EntityMode::Shared,
+            session_id: run_id.clone(),
+            human_confirm: HumanConfirm::None,
+            auto_deliver: true,
+            repo_ref: Some(entry.id.clone()),
+            workflow: Some(name.into()),
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            optional_read_roots: Vec::new(),
+            project_graph: None,
+            plan: None,
+            deliver_step: None,
+            exclude_seats: Vec::new(),
+            evidence_root: None,
+            primary: None,
+            reduced_assurance: false,
+            stand_in: Default::default(),
+            power: false,
+            voice: None,
+            deliverables: Vec::new(),
+            qe_acceptance: Default::default(),
+        })
+        .expect("launch");
+        let status = wait_terminal(&core, &run_id);
+        let evs = drain(&events);
+        if evs.iter().any(|ev| {
+            matches!(
+                ev,
+                CoreEvent::RepoChecksEvaluated {
+                    sandbox_error: Some(_),
+                    ..
+                }
+            )
+        }) {
+            eprintln!(
+                "governed_floor_and_fence: no OS-sandbox tool on this host — the deliver floor \
+                 cannot run; skipped"
+            );
+            drop(core);
+            let _ = std::fs::remove_dir_all(&repo);
+            let _ = std::fs::remove_dir_all(&origin);
+            return None;
+        }
+        Some(Run2124 {
+            core,
+            events,
+            repo,
+            origin,
+            run_id,
+            status,
+        })
+    }
+
+    fn rev(&self, r: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["rev-parse", r])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The run's recorded base and its run branch, as the session stores them.
+    fn base_and_branch(&self) -> (String, String) {
+        let session = self
+            .core
+            .sessions_detail()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.session.id == self.run_id)
+            .map(|v| v.session)
+            .expect("the run");
+        (
+            session.base_commit.expect("the run's base"),
+            session.run_branch.expect("the run branch"),
+        )
+    }
+
+    /// `git diff --name-only base..run_branch`: what the run diff names.
+    fn diff(&self) -> String {
+        let (base, branch) = self.base_and_branch();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["diff", "--name-only", &format!("{base}..{branch}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The deliver unit is parked at a gate; the operator approves the retry and the run stops
+    /// again (terminal, or parked). Answers the events seen meanwhile.
+    fn approve_retry(&self) -> Vec<CoreEvent> {
+        self.core
+            .confirm_gate(
+                &self.run_id,
+                HumanDecision::Approve {
+                    amend: None,
+                    amend_scope: AmendScope::default(),
+                },
+            )
+            .expect("approve the retry");
+        // Only a stop after the unit was dispatched again counts: an event left from the first
+        // stop must not end the wait before the retry ran.
+        let mut redispatched = false;
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < WAIT_BUDGET {
+            match self.events.recv_timeout(Duration::from_millis(400)) {
+                Ok(ev) => {
+                    match &ev {
+                        CoreEvent::UnitDispatched {
+                            session, attempt, ..
+                        } if *session == self.run_id && *attempt >= 1 => redispatched = true,
+                        CoreEvent::AwaitingHuman { session, .. }
+                            if *session == self.run_id && redispatched =>
+                        {
+                            seen.push(ev);
+                            return seen;
+                        }
+                        _ => {}
+                    }
+                    seen.push(ev);
+                }
+                Err(_) => {
+                    let ended = self.core.sessions_detail().ok().and_then(|views| {
+                        views
+                            .into_iter()
+                            .find(|v| v.session.id == self.run_id)
+                            .map(|v| v.session.status)
+                    });
+                    if redispatched
+                        && matches!(
+                            ended,
+                            Some(
+                                SessionStatus::Completed
+                                    | SessionStatus::Failed
+                                    | SessionStatus::Cancelled
+                            )
+                        )
+                    {
+                        return seen;
+                    }
+                }
+            }
+        }
+        panic!("the retried deliver never stopped again: {seen:?}");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Run2124 {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.repo);
+        let _ = std::fs::remove_dir_all(&self.origin);
+        let _ = std::fs::remove_dir_all(self.origin.with_extension("other"));
+    }
+}
+
+/// core#2124, through the real entry point (a launched run whose deliver TOOL unit rebases onto
+/// `origin`'s moved default branch, as crew's `deliver.ts` does): the run's base follows deliver.
+/// After the run, the session's `base_commit` is `origin`'s new tip, and `base..run_branch` names
+/// only the run's own file. Before core#2124 the base stayed at the mint commit and the diff also
+/// named giphy's config (main's commit), which is what install-plan read.
+#[cfg(unix)]
+#[test]
+fn a_delivered_runs_base_is_the_tip_deliver_rebased_it_onto_2124() {
+    // The deliver script's own fetch and rebase (crew `deliver.ts`), nothing pushed.
+    let Some(run) = Run2124::launch(
+        "deliver-2124",
+        "git fetch -q origin && git rebase -q origin/HEAD",
+    ) else {
+        return;
+    };
+    assert_eq!(run.status, Some(SessionStatus::Completed));
+    let (base, _) = run.base_and_branch();
+    assert_eq!(
+        base,
+        run.rev("origin/HEAD"),
+        "the base is the tip deliver rebased the run onto"
+    );
+    assert_eq!(
+        run.diff(),
+        "src/fix.txt",
+        "the run's diff holds only its own change, not main's giphy bump"
+    );
+}
+
+/// The deliver script's stand-in for the retry rows: fetch and rebase onto `origin`'s default
+/// branch, then refuse, as `deliver.ts` does, with "nothing to deliver" once the branch holds
+/// nothing `origin` lacks, else as a push that failed. Both park the run at the deliver gate.
+#[cfg(unix)]
+const REFUSING_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEAD && \
+    if [ -z \"$(git rev-list origin/HEAD..HEAD)\" ]; then echo 'deliver: nothing to deliver'; \
+    else echo 'deliver: the push was refused'; fi; exit 1";
+
+/// core#2124 R-B: a deliver retried after the run's pull request merged. The first attempt moves
+/// the run onto main's tip and fails (its base is that tip: the branch moved and holds the run's
+/// commit). The pull request then merges (`merge`), and the operator retries: the lift pins main's
+/// new tip, which now holds the run's commit, and the script says there is nothing to deliver.
+/// The run's diff still names only its own file; before the R-B fold the retry recorded main's
+/// tip as the base and the diff went empty.
+#[cfg(unix)]
+fn a_retry_after_the_merge_keeps_the_run_diff(name: &str, merge: impl Fn(&Run2124, &str)) {
+    let Some(run) = Run2124::launch(name, REFUSING_DELIVER) else {
+        return;
+    };
+    assert_eq!(
+        run.status,
+        Some(SessionStatus::AwaitingHuman),
+        "the push refusal parks"
+    );
+    let tip = run.rev("origin/HEAD");
+    let (base, branch) = run.base_and_branch();
+    assert_eq!(
+        base, tip,
+        "the failed first attempt moved the branch: its base followed"
+    );
+    assert_eq!(run.diff(), "src/fix.txt");
+    merge(&run, &branch);
+    let evs = format!("{:?}", run.approve_retry());
+    let tail: String = evs
+        .chars()
+        .skip(evs.chars().count().saturating_sub(6000))
+        .collect();
+    assert!(
+        evs.contains("nothing to deliver"),
+        "the retry ran the deliver script and it found nothing to deliver: {tail}"
+    );
+    assert_eq!(
+        run.diff(),
+        "src/fix.txt",
+        "a retry after the merge keeps the run's own diff"
+    );
+    let (after, _) = run.base_and_branch();
+    assert_eq!(after, tip, "the retry moved nothing");
+}
+
+/// A fixture push to the bare remote (`land_giphy_bump`'s hermetic shape).
+#[cfg(unix)]
+fn push_to_origin(repo: &Path, refspec: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["push", "-q", "origin", refspec])
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deliver_retried_after_a_fast_forward_merge_keeps_the_run_diff_2124() {
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-ff", |run, branch| {
+        // The pull request merges by fast-forward: the default branch IS the run branch's tip.
+        // (Its name is whatever `git init` gave the fixture: `master` or `main`.)
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&run.repo)
+            .args(["rev-parse", "--abbrev-ref", "origin/HEAD"])
+            .output()
+            .unwrap();
+        let default = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let default = default
+            .strip_prefix("origin/")
+            .expect("origin/HEAD names a branch");
+        push_to_origin(&run.repo, &format!("{branch}:refs/heads/{default}"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deliver_retried_after_a_merge_commit_keeps_the_run_diff_2124() {
+    a_retry_after_the_merge_keeps_the_run_diff("deliver-2124-mc", |run, branch| {
+        // The pull request merges with a merge commit on main (the retry's rebase then moves the
+        // branch onto it).
+        let other = run.origin.with_extension("other");
+        let _ = std::fs::remove_dir_all(&other);
+        let out = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&run.origin)
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(&other, &["config", "user.email", "t@example.invalid"]);
+        git(&other, &["config", "user.name", "t"]);
+        git(&other, &["config", "commit.gpgsign", "false"]);
+        git(
+            &other,
+            &[
+                "fetch",
+                "-q",
+                run.repo.to_str().unwrap(),
+                &format!("{branch}:pr"),
+            ],
+        );
+        git(
+            &other,
+            &["merge", "-q", "--no-ff", "-m", "Merge pull request", "pr"],
+        );
+        // The clone's checked-out branch is origin's default: the merge lands there.
+        push_to_origin(&other, "HEAD");
+    });
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the

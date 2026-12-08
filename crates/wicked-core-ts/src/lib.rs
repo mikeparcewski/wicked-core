@@ -570,6 +570,25 @@ impl Task for CloseAskTask {
     }
 }
 
+/// `Core.shutdown()`'s wait off the JS thread → a JS `Promise<boolean>` (core#2101).
+pub struct ShutdownTask {
+    core: wicked_core::Core,
+    deadline: std::time::Instant,
+}
+impl Task for ShutdownTask {
+    type Output = bool;
+    type JsValue = bool;
+    fn compute(&mut self) -> napi::Result<bool> {
+        let left = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        Ok(self.core.shutdown(left))
+    }
+    fn resolve(&mut self, _env: Env, output: bool) -> napi::Result<bool> {
+        Ok(output)
+    }
+}
+
 /// `Core.busRead()`'s JSON `{ next, rows }`.
 fn bus_read_json(
     core: &wicked_core::Core,
@@ -1433,6 +1452,25 @@ impl Core {
     #[napi]
     pub fn actor_stats(&self) -> napi::Result<String> {
         serde_json::to_string(&self.inner.actor_stats()).map_err(err)
+    }
+
+    /// (core#2101) Stop the engine. The stop is sent at once, on the calling thread, so the actor
+    /// starts draining even when the worker pool is busy. Its wait ends 4 s after the call at the
+    /// latest (a pool busy past that only delays the answer). It resolves `true` once the actor has
+    /// returned and the event log's writer has written what it drained; `false` when not in time,
+    /// when the actor panicked, or when the writer lost output: the last output may not be on disk. A
+    /// host that ends its own process (`process.exit`, where no handle is dropped) awaits it before
+    /// exiting. Once the actor has returned, its commands fail as stopped; reads served off the actor
+    /// still answer.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn shutdown(&self) -> AsyncTask<ShutdownTask> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        // A zero wait only sends the stop; the task waits out the rest of the bound.
+        let _ = self.inner.shutdown(std::time::Duration::ZERO);
+        AsyncTask::new(ShutdownTask {
+            core: self.inner.clone(),
+            deadline,
+        })
     }
 
     /// Liveness probe — emits a `Heartbeat` to subscribers and resolves once the actor acks (`"ok"`).

@@ -296,7 +296,7 @@ static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<LogMsg>> = std::sync:
 /// How many per-run file handles the writer keeps open before dropping the cache. Bounded because a
 /// daemon outlives thousands of runs; dropped wholesale rather than LRU-evicted because reopening is
 /// cheap and the access pattern (a handful of concurrent runs) makes a precise policy pointless.
-const HANDLE_CACHE_CAP: usize = 64;
+pub(crate) const HANDLE_CACHE_CAP: usize = 64;
 
 /// The writer thread's sender, starting it on first use.
 ///
@@ -387,8 +387,20 @@ fn lost_records() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Lost>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// (core#2101) Records ever lost per log path. Only ever grows: the gap a later write puts in the
+/// file marks a loss, it does not undo it.
+static LOST_EVER: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn lost_ever() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+    LOST_EVER
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Count one lost record for `path`.
 fn note_lost(path: &Path, seq: u64, ts: u64) {
+    *lost_ever().entry(path.to_path_buf()).or_insert(0) += 1;
     let mut lost = lost_records();
     let entry = lost
         .entry(path.to_path_buf())
@@ -463,8 +475,24 @@ fn now_ms() -> u64 {
 /// (`false`: it timed out, or the writer is gone).
 #[must_use = "a barrier that was not reached means records may still be queued"]
 pub fn flush() -> bool {
+    flush_within(FLUSH_BOUND)
+}
+
+/// [`flush`], waiting at most `within`.
+#[must_use = "a barrier that was not reached means records may still be queued"]
+pub(crate) fn flush_within(within: std::time::Duration) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, FLUSH_BOUND)
+    writer().send(LogMsg::Flush(tx)).is_ok() && await_barrier(&rx, within)
+}
+
+/// (core#2101) How many records the writer has lost under `root` in this process (a log it could
+/// not open or write), including those a later gap in the file marks: that output is not on disk.
+pub(crate) fn losses_under(root: &Path) -> u64 {
+    lost_ever()
+        .iter()
+        .filter(|(path, _)| path.starts_with(root))
+        .map(|(_, n)| n)
+        .sum()
 }
 
 /// How long a read waits for the writer to drain.

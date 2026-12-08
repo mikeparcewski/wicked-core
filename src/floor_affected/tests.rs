@@ -697,6 +697,13 @@ fn a_real_tree_is_read_against_its_base_and_a_graph_at_another_commit_runs_the_f
         "{:?}",
         p.selection
     );
+    // core#2093: a graph moved off the base after the engine's writer took its snapshot there is
+    // read from that snapshot: the affected set again.
+    stamp(&mut g, &base);
+    crate::code_graph::snapshot_graph_at(&db, &base).expect("the snapshot writer");
+    stamp(&mut g, &widened);
+    let p = plan_now(&["src/core.rs"]);
+    assert_eq!(p.selection.mode, MODE_AFFECTED, "{:?}", p.selection);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

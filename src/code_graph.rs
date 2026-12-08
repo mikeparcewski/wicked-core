@@ -1016,6 +1016,15 @@ fn install_completed_temp(tmp: &Path, to: &Path) -> Result<Install, String> {
     }
 }
 
+/// The temp sibling [`copy_sqlite_db`] writes before it installs `to`: `<to>.migrating-<pid>`. For
+/// the boot migration that is `estate.db.migrating-<pid>`, which [`sweep_stray_migrations`] owns;
+/// for a base snapshot it is `estate.db.at-<commit>.db.migrating-<pid>`, which the snapshot sweep
+/// owns (core#2093: under the migration's name, a dead copy was collected by neither).
+fn copy_temp(to: &Path) -> Option<PathBuf> {
+    let name = to.file_name()?.to_str()?;
+    Some(to.with_file_name(format!("{name}{MIGRATING_INFIX}{}", std::process::id())))
+}
+
 /// Copy one SQLite database `from` → `to` with the online-backup API: a page-consistent snapshot
 /// even of a WAL-mode db another process still has open, which a byte copy of `estate.db` +
 /// `-wal` + `-shm` is not. CRASH-SAFE: the backup is written to a temp sibling
@@ -1028,10 +1037,7 @@ fn copy_sqlite_db(from: &Path, to: &Path, budget: &StepBudget) -> Result<Install
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", to.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(
-        "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
-        std::process::id()
-    ));
+    let tmp = copy_temp(to).ok_or_else(|| format!("{} has no file name", to.display()))?;
     let _ = std::fs::remove_file(&tmp);
     let result = (|| -> Result<Install, String> {
         let src = Connection::open_with_flags(
@@ -1130,8 +1136,17 @@ pub(crate) fn graph_lease_holders(db: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The run has ended (or its launch failed): its mapping lease and its base pin
+/// ([`pin_run_base`]) go.
 pub(crate) fn release_graph_lease(run_id: &str) {
     GRAPH_LEASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, runs| {
+            runs.remove(run_id);
+            !runs.is_empty()
+        });
+    BASE_PINS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, runs| {
@@ -1155,6 +1170,302 @@ fn other_graph_leases(db: &Path, run_id: &str, base: &str) -> Vec<(String, Optio
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// core#2093: the base commit of every live run on a graph. A writer about to move the graph off a
+/// commit one of them is based at copies it there first ([`snapshot_before_move`]), so that run's
+/// later scores and floor still read its base ([`graph_at_base`]); parked runs hold nothing. Set by
+/// D8 for every run ([`index_at_base`]) and by the actor for every non-terminal run with a base (at
+/// boot and when its worktree is ready); cleared by [`release_graph_lease`].
+type BasePins = HashMap<PathBuf, BTreeMap<String, String>>;
+static BASE_PINS: LazyLock<Mutex<BasePins>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn pin_run_base(db: &Path, run_id: &str, base: &str) {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(db.to_path_buf())
+        .or_default()
+        .insert(run_id.to_string(), base.to_string());
+}
+
+/// The runs pinned on `db` (tests).
+#[cfg(test)]
+pub(crate) fn base_pin_holders(db: &Path) -> Vec<String> {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(db)
+        .map(|runs| runs.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn pinned_bases(db: &Path) -> HashSet<String> {
+    BASE_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(db)
+        .map(|runs| runs.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A snapshot's infix: `estate.db.at-<commit>.db`, beside the graph in its key dir (so the seat's
+/// per-key read grant covers it). Not `-wal`/`-shm`, and not `estate.db` itself.
+const SNAPSHOT_INFIX: &str = ".at-";
+
+/// The largest graph one snapshot copies: 4 GiB. Graphs measured on a proof daemon are about 40 MB
+/// per repo; a larger one fails its run's later reads closed rather than fill the disk.
+const SNAPSHOT_MAX_BYTES: u64 = 4 << 30;
+
+/// Why a graph has no snapshot at a pinned base (skipped for disk, or the copy failed), so the
+/// run's later score fails closed with that reason. Swept with the snapshots.
+type SnapshotMisses = HashMap<(PathBuf, String), String>;
+static SNAPSHOT_MISSES: LazyLock<Mutex<SnapshotMisses>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// What bounds one snapshot's copy: a cap on its size, the free space it must leave on the graph's
+/// volume, and the copy's own budget.
+struct SnapshotDisk {
+    max_bytes: u64,
+    /// Bytes free on the volume now; `None` when it cannot be read (the copy runs, and a full disk
+    /// fails it).
+    free: Option<u64>,
+    min_free: u64,
+    budget: StepBudget,
+}
+
+/// A test's stand-in for the disk a snapshot sees: the cap, the free-space minimum, a reading of
+/// the graph's directory, and the copy's step cap.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotDiskForTest {
+    pub(crate) max_bytes: u64,
+    pub(crate) min_free: u64,
+    pub(crate) free: fn(&Path) -> Option<u64>,
+    pub(crate) max_steps: u32,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// The disk a snapshot on this thread sees. Unset, a test build reads no host disk: a nearly
+    /// full CI runner must never decide a fixture.
+    pub(crate) static SNAPSHOT_DISK_FOR_TEST: std::cell::Cell<Option<SnapshotDiskForTest>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The cap ([`SNAPSHOT_MAX_BYTES`]); the floor's own admission minimum as the free space a copy
+/// must leave (`WICKED_FLOOR_MIN_FREE_GB`, default 15 GiB), so a snapshot never takes the host below
+/// the line where every floor refuses to start; and the boot migration's copy budget (a 60 s wall
+/// clock), so a copy never holds [`BASE_INDEX_LOCK`] past it. Read after the sweep, so an ended
+/// run's copy is already gone.
+fn snapshot_disk(dir: &Path) -> SnapshotDisk {
+    #[cfg(all(test, unix))]
+    {
+        if let Some(t) = SNAPSHOT_DISK_FOR_TEST.with(std::cell::Cell::get) {
+            return SnapshotDisk {
+                max_bytes: t.max_bytes,
+                free: (t.free)(dir),
+                min_free: t.min_free,
+                budget: StepBudget {
+                    max_steps: t.max_steps,
+                    ..StepBudget::BOOT
+                },
+            };
+        }
+    }
+    SnapshotDisk {
+        max_bytes: SNAPSHOT_MAX_BYTES,
+        free: if cfg!(test) {
+            None
+        } else {
+            crate::repo_checks::volume_space(dir).map(|s| s.free)
+        },
+        min_free: crate::repo_checks::floor_min_free_gib().saturating_mul(1 << 30),
+        budget: StepBudget::BOOT,
+    }
+}
+
+/// A full commit id (SHA-1 or SHA-256 hex), the only spelling a snapshot name takes.
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `<db>.at-<commit>.db`, or `None` when `commit` is not a full commit id.
+pub(crate) fn base_snapshot_path(db: &Path, commit: &str) -> Option<PathBuf> {
+    if !is_commit_id(commit) {
+        return None;
+    }
+    let name = db.file_name()?.to_str()?;
+    Some(db.with_file_name(format!("{name}{SNAPSHOT_INFIX}{commit}.db")))
+}
+
+/// Whether the graph at `db` is a file indexed exactly at `base`
+/// ([`crate::review_scale::graph_age`]).
+fn current_at(db: &Path, base: &str) -> bool {
+    db.is_file()
+        && wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())).is_ok_and(|s| {
+            crate::review_scale::graph_age(&s, base) == crate::review_scale::GraphAge::Current
+        })
+}
+
+/// Copy `db` to its snapshot at `commit` ([`base_snapshot_path`]) within the disk bound
+/// ([`snapshot_disk`]), through [`copy_sqlite_db`]: SQLite's online backup into a temp sibling under
+/// a step and wall-clock budget, installed at the final name only once complete (a reader only ever
+/// opens a finished copy), then settled into DELETE journal mode so a seat can read it. A stale copy
+/// at that name is removed first. `Err` says why there is none: skipped for disk, or the copy failed.
+pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, String> {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let to = base_snapshot_path(db, commit)
+        .ok_or_else(|| format!("`{commit}` is not a full commit id"))?;
+    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let size = len(db) + len(Path::new(&wal));
+    let disk = snapshot_disk(db.parent().unwrap_or(db));
+    let mib = |b: u64| b.div_ceil(1 << 20);
+    if size > disk.max_bytes {
+        return Err(format!(
+            "skipped for disk: the graph is {} MiB, over the {} MiB cap on one snapshot",
+            mib(size),
+            disk.max_bytes >> 20
+        ));
+    }
+    if let Some(free) = disk.free {
+        if free < size.saturating_add(disk.min_free) {
+            return Err(format!(
+                "skipped for disk: copying {} MiB with {:.1} GiB free would leave less than the \
+                 {:.1} GiB the floor needs to start (WICKED_FLOOR_MIN_FREE_GB)",
+                mib(size),
+                free as f64 / GIB,
+                disk.min_free as f64 / GIB
+            ));
+        }
+    }
+    match std::fs::remove_file(&to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "the stale copy {} could not be removed: {e}",
+                to.display()
+            ))
+        }
+        _ => {}
+    }
+    copy_sqlite_db(db, &to, &disk.budget).map_err(|e| format!("the copy failed: {e}"))?;
+    if let Err(e) = settle_graph_journal(&to) {
+        let _ = std::fs::remove_file(&to);
+        return Err(format!("the copy failed: journal mode: {e}"));
+    }
+    Ok(to)
+}
+
+/// Under [`BASE_INDEX_LOCK`], right before a writer moves `db` (core#2093): first sweep the
+/// snapshots no live run needs (their space counts toward the next copy), then, when the graph is
+/// at a commit a live run is based at, keep a copy there for that run (once per commit; a skip or
+/// a failed copy is remembered for the run's reads). `staying_at` is the commit the writer is
+/// proved to leave the graph at (a clean checkout at the graph's own commit): no copy then.
+fn snapshot_before_move(db: &Path, staying_at: Option<&str>) {
+    sweep_base_snapshots(db);
+    let pinned = pinned_bases(db);
+    let at = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
+        .ok()
+        .and_then(|s| s.repo_info().ok().flatten())
+        .and_then(|info| info.commit)
+        .filter(|commit| pinned.contains(commit) && staying_at != Some(commit.as_str()))
+        .filter(|commit| current_at(db, commit));
+    let Some(commit) = at else {
+        return;
+    };
+    if base_snapshot_path(db, &commit).is_some_and(|p| current_at(&p, &commit)) {
+        return;
+    }
+    let taken = snapshot_graph_at(db, &commit);
+    let mut misses = SNAPSHOT_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    match taken {
+        Ok(_) => {
+            misses.remove(&(db.to_path_buf(), commit));
+        }
+        Err(why) => {
+            tracing::warn!(
+                db = %db.display(), %commit,
+                "no snapshot of the repo graph at a live run's base: {why}"
+            );
+            misses.insert((db.to_path_buf(), commit), why);
+        }
+    }
+}
+
+/// Remove every `<db>.at-*` that is not the snapshot of a base pinned now: a run's that ended, any
+/// sidecar or stray name. Its remembered misses go too. A removal that fails (a reader holding the
+/// file on Windows) is logged; the next sweep tries again.
+fn sweep_base_snapshots(db: &Path) {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let pinned = pinned_bases(db);
+    let prefix = format!("{name}{SNAPSHOT_INFIX}");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else {
+                continue;
+            };
+            if rest
+                .strip_suffix(".db")
+                .is_some_and(|commit| pinned.contains(commit))
+            {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                    path = %entry.path().display(),
+                    "a graph snapshot no live run needs could not be removed: {e}"
+                ),
+                _ => {}
+            }
+        }
+    }
+    SNAPSHOT_MISSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(graph, commit), _| graph != db || pinned.contains(commit));
+}
+
+/// At boot, once the actor has pinned every non-terminal run's base from the store: sweep `db`'s
+/// snapshots, so one whose run ended while no daemon ran, or a dead daemon's half-written copy,
+/// goes.
+pub(crate) fn gc_base_snapshots(db: &Path) {
+    let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sweep_base_snapshots(db);
+}
+
+/// The graph a run based at `base` reads (core#2093): `db` when it is at `base`, else its snapshot
+/// at `base` when that is (`graph_age` re-checked on it). `Err` gives `db`'s own reason, and why no
+/// snapshot was taken when one was skipped or failed. A `db` that cannot be opened, with no
+/// snapshot, comes back as it is, so the caller reports its own open error.
+pub(crate) fn graph_at_base(db: &Path, base: &str) -> Result<PathBuf, String> {
+    let reason = match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+        Ok(store) => match crate::review_scale::graph_age(&store, base).reason() {
+            None => return Ok(db.to_path_buf()),
+            Some(why) => Some(why),
+        },
+        Err(_) => None,
+    };
+    if let Some(snapshot) = base_snapshot_path(db, base).filter(|p| current_at(p, base)) {
+        return Ok(snapshot);
+    }
+    let Some(reason) = reason else {
+        return Ok(db.to_path_buf());
+    };
+    match SNAPSHOT_MISSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(db.to_path_buf(), base.to_string()))
+    {
+        Some(miss) => Err(format!(
+            "{reason}; its snapshot at the run base was not taken: {miss}"
+        )),
+        None => Err(reason),
+    }
 }
 
 static CHECKOUT_INDEXING: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -1239,7 +1550,8 @@ pub(crate) enum BaseIndex {
 /// Runs on the launch's worktree thread, off the actor, bounded by the worktree's index budget. `root` is
 /// the repo-graph root the actor resolved (the thread has no state-home binding). `Err` says why
 /// it did not happen, including a linked graph path; the run then scores as before (a stale graph
-/// fails closed).
+/// fails closed). The run's base is pinned, and a graph it moves off another live run's base is
+/// snapshotted there first (core#2093, [`snapshot_before_move`]).
 pub(crate) fn index_at_base(
     repo: &Path,
     key: &str,
@@ -1281,6 +1593,8 @@ fn index_at_base_with(
     let Some(db) = existing_code_graph_at(key, root) else {
         return Ok(BaseIndex::NoGraph);
     };
+    // core#2093: a later writer moving the graph off this run's base snapshots it there first.
+    pin_run_base(&db, run_id, base_commit);
     let current = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
         .map(|s| crate::review_scale::graph_age(&s, base_commit))
         .is_ok_and(|age| age == crate::review_scale::GraphAge::Current);
@@ -1294,6 +1608,7 @@ fn index_at_base_with(
     if !held.is_empty() {
         return Ok(BaseIndex::Held(held));
     }
+    snapshot_before_move(&db, None);
     if let Err(e) = run_indexer(bin, worktree, &db, &budget_for(worktree, bound)) {
         mark_not_a_base(&db, "a launch's base index did not finish");
         return Err(e);
@@ -1395,7 +1710,8 @@ pub enum CheckoutIndex {
 /// watcher, wicked-core#1230). wicked-core#1681: a checkout proved clean at the same HEAD before and
 /// after a successful index keeps estate's provenance for the run-base checkpoint; otherwise the
 /// graph is marked not-a-base ([`mark_not_a_base`]) so later checks fail closed. A repo with no graph
-/// yet is left to onboarding (`NoGraph`); linked graph paths return an error.
+/// yet is left to onboarding (`NoGraph`); linked graph paths return an error. A graph it moves off a
+/// live run's base is snapshotted there first (core#2093, `snapshot_before_move`).
 pub fn index_checkout(
     repo: &Path,
     key: &str,
@@ -1434,6 +1750,8 @@ fn index_checkout_with(
         return Ok(CheckoutIndex::Held(held));
     }
     let before = clean_head(repo);
+    // A clean checkout at the graph's own commit leaves it there (proved again below): no copy.
+    snapshot_before_move(&db, before.as_deref());
     indexing.started = true;
     run_indexer(bin, repo, &db, &budget_for(repo, bound))?;
     let after = clean_head(repo);
@@ -1715,7 +2033,6 @@ mod tests {
     }
 
     /// A repo graph at `db` recording `commit` as the indexed commit.
-    #[cfg(unix)]
     fn graph_at(db: &Path, commit: &str) {
         use wicked_apps_core::GraphWrite;
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -1812,6 +2129,628 @@ mod tests {
         let ages = (age(&db, &head), age(&db, &after));
         let _ = std::fs::remove_dir_all(dir);
         (head, after, ages.0, ages.1)
+    }
+
+    /// core#2093: an indexer stub that writes a graph at `commit` over `--db` (what a real index
+    /// of a tree at that commit records).
+    #[cfg(unix)]
+    fn indexer_writing(dir: &Path, name: &str, commit: &str) -> PathBuf {
+        let graph = dir.join(format!("{name}.db"));
+        graph_at(&graph, commit);
+        let bin = dir.join(format!("index-{name}"));
+        crate::test_env::install_stub(
+            &bin,
+            &format!("#!/bin/sh\ncp '{}' \"$4\"\n", graph.display()),
+        );
+        bin
+    }
+
+    #[cfg(unix)]
+    fn registered(id: &str, key: &str, root: &Path) -> crate::repo::RepoEntry {
+        crate::repo::RepoEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            graph_key: key.to_string(),
+            root_path: root.to_string_lossy().into_owned(),
+            default_branch: "main".to_string(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+        }
+    }
+
+    /// A code-changing run parked at its plan gate, as its row is stored.
+    #[cfg(unix)]
+    fn parked(id: &str, repo: &str, base: &str) -> crate::domain::AgentSession {
+        crate::domain::AgentSession {
+            repo_ref: Some(repo.to_string()),
+            status: crate::domain::SessionStatus::AwaitingHuman,
+            base_commit: Some(base.to_string()),
+            team_plan: Some(crate::plan_gate::launched_state("bug")),
+            ..crate::actor::sessions_detail_fold_tests::session(id)
+        }
+    }
+
+    /// A launch's D8 for `run` at `base` (the stub ignores the tree it is handed).
+    #[cfg(unix)]
+    fn d8(
+        bin: &Path,
+        repo: &Path,
+        key: &str,
+        root: &Path,
+        base: &str,
+        run: &str,
+    ) -> Result<BaseIndex, String> {
+        index_at_base_with(
+            &bin.to_string_lossy(),
+            repo,
+            key,
+            repo,
+            base,
+            Some(root),
+            Some(crate::test_env::PATIENT),
+            run,
+            false,
+        )
+    }
+
+    /// Crew's repo watcher: the engine's checkout re-index with the real hold rule.
+    #[cfg(unix)]
+    fn watcher_index(
+        bin: &Path,
+        repo: &Path,
+        key: &str,
+        root: &Path,
+        daemon: &dyn GraphRead,
+        repo_id: &str,
+    ) -> Result<CheckoutIndex, String> {
+        index_checkout_with(
+            &bin.to_string_lossy(),
+            repo,
+            key,
+            Some(root),
+            Some(crate::test_env::PATIENT),
+            || crate::repo::active_runs_on_repo(daemon, repo_id).map_err(|e| e.to_string()),
+        )
+    }
+
+    /// The run's settled-diff re-score at its base, as the engine runs it while the run is parked.
+    #[cfg(unix)]
+    fn settled_score(key: &str, base: &str) -> crate::review_scale::Assessment {
+        crate::plan_gate::diff_score_for_run(&["tracked.rs".to_string()], Some(key), Some(base))
+            .assessment
+    }
+
+    #[cfg(unix)]
+    fn fails_closed(a: &crate::review_scale::Assessment) -> bool {
+        a.reasons.iter().any(|r| r.starts_with("fail closed"))
+    }
+
+    /// A checkout at main with a PR commit beside it, its graph indexed at main (onboarding).
+    #[cfg(unix)]
+    fn pr_fixture(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        test_support::GraphRootPin,
+        PathBuf,
+        String,
+        String,
+        String,
+        PathBuf,
+    ) {
+        let dir = scratch(tag);
+        let pin = test_support::GraphRootPin::at(&dir);
+        let repo = dir.join("repo");
+        let main = committed_checkout(&repo);
+        checkout_git(&repo, &["switch", "--quiet", "-c", "pr"]);
+        std::fs::write(repo.join("tracked.rs"), "fn original() {}\nfn fixed() {}\n").unwrap();
+        checkout_git(&repo, &["commit", "--quiet", "-am", "the PR"]);
+        let pr_head = checkout_git(&repo, &["rev-parse", "HEAD"]);
+        checkout_git(&repo, &["switch", "--quiet", "-"]);
+        assert_eq!(checkout_git(&repo, &["rev-parse", "HEAD"]), main);
+        let key = mint_repo_graph_key(tag);
+        let db = repo_graph_db_at(&pin.root, &key);
+        graph_at(&db, &main);
+        (dir, pin, repo, main, pr_head, key, db)
+    }
+
+    /// core#2093 (a): a "Revise this PR" run starts at the PR head, and its launch (D8) indexes the
+    /// repo graph there. Parked at its plan gate it holds nothing, so crew's watcher re-indexes the
+    /// checkout (main); the run is still scored after (its settled diff, while parked and after),
+    /// and reads its base from the snapshot that re-index took first. Once the run ends, the next
+    /// re-index sweeps the snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_revise_run_reads_its_pr_head_from_a_snapshot_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-revise");
+        let index_pr = indexer_writing(&dir, "pr", &pr_head);
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "revise-2093a";
+        assert_eq!(
+            d8(&index_pr, &repo, &key, &pin.root, &pr_head, run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-revise", &key, &repo).to_node(),
+                parked(run, "snap-revise", &pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        let watch = || watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-revise");
+        assert_eq!(
+            watch(),
+            Ok(CheckoutIndex::Indexed),
+            "a parked run holds nothing"
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        let snapshot = base_snapshot_path(&db, &pr_head).unwrap();
+        assert!(snapshot.is_file(), "no snapshot at the PR head");
+        assert_eq!(
+            age(&snapshot, &pr_head),
+            crate::review_scale::GraphAge::Current
+        );
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        // The run ends: the next re-index sweeps its snapshot.
+        release_graph_lease(run);
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(!snapshot.exists(), "an ended run's snapshot was kept");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 (b), (c): a registered clone behind `origin` lifts an ordinary run's base to the
+    /// remote tip (`resolve_run_base`), so its base is not the checkout's HEAD from launch. Parked at
+    /// its plan gate, it does not hold the graph (the watcher's index runs), and its later scores
+    /// read the tip from the snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn a_lifted_run_on_a_behind_clone_reads_its_base_from_a_snapshot_2093() {
+        use wicked_apps_core::ToNode;
+        let dir = scratch("snap-lifted");
+        let pin = test_support::GraphRootPin::at(&dir);
+        let origin = dir.join("origin");
+        let first = committed_checkout(&origin);
+        let clone = dir.join("clone");
+        checkout_git(
+            &dir,
+            &[
+                "clone",
+                "--quiet",
+                &origin.to_string_lossy(),
+                &clone.to_string_lossy(),
+            ],
+        );
+        std::fs::write(
+            origin.join("tracked.rs"),
+            "fn original() {}\nfn landed() {}\n",
+        )
+        .unwrap();
+        checkout_git(&origin, &["commit", "--quiet", "-am", "landed upstream"]);
+        let tip = checkout_git(&origin, &["rev-parse", "HEAD"]);
+        let run = "ordinary-2093b";
+        let base = crate::repo::resolve_run_base(&clone.to_string_lossy(), None, run).unwrap();
+        assert!(
+            base.lifted && base.commit == tip && base.local_head == first,
+            "{base:?}"
+        );
+        let key = mint_repo_graph_key("snap-lifted");
+        let db = repo_graph_db_at(&pin.root, &key);
+        graph_at(&db, &first);
+        let index_tip = indexer_writing(&dir, "tip", &tip);
+        let index_clone = indexer_writing(&dir, "clone", &first);
+        assert_eq!(
+            d8(&index_tip, &clone, &key, &pin.root, &base.commit, run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-lifted", &key, &clone).to_node(),
+                parked(run, "snap-lifted", &tip).to_node(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            watcher_index(
+                &index_clone,
+                &clone,
+                &key,
+                &pin.root,
+                &daemon,
+                "snap-lifted"
+            ),
+            Ok(CheckoutIndex::Indexed),
+            "a parked ordinary run off the checkout's HEAD holds nothing"
+        );
+        assert_eq!(age(&db, &first), crate::review_scale::GraphAge::Current);
+        let scored = settled_score(&key, &tip);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 (e): a run whose base the graph never had (its D8 failed, so the graph was marked
+    /// not-a-base) gets no snapshot, and its later score fails closed with the graph's reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_base_index_failed_gets_no_snapshot_and_fails_closed_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-never");
+        let failing = dir.join("index-fails");
+        crate::test_env::install_stub(&failing, "#!/bin/sh\nexit 1\n");
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "never-2093e";
+        assert!(d8(&failing, &repo, &key, &pin.root, &pr_head, run).is_err());
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-never", &key, &repo).to_node(),
+                parked(run, "snap-never", &pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-never"),
+            Ok(CheckoutIndex::Indexed)
+        );
+        assert!(!base_snapshot_path(&db, &pr_head).unwrap().exists());
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            fails_closed(&scored)
+                && scored
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("is not the run base")),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A parked revise run at the PR head with its D8 done, and the watcher's re-index under `disk`.
+    /// Returns the fixture, the run id and what the watcher answered.
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    fn revise_watched_under(
+        tag: &str,
+        disk: Option<SnapshotDiskForTest>,
+        before_watch: impl FnOnce(&Path),
+    ) -> (
+        (
+            PathBuf,
+            test_support::GraphRootPin,
+            PathBuf,
+            String,
+            String,
+            String,
+            PathBuf,
+        ),
+        String,
+        Result<CheckoutIndex, String>,
+    ) {
+        use wicked_apps_core::ToNode;
+        let fixture = pr_fixture(tag);
+        let (dir, pin, repo, main, pr_head, key, db) = &fixture;
+        let index_pr = indexer_writing(dir, "pr", pr_head);
+        let index_main = indexer_writing(dir, "main", main);
+        let run = format!("{tag}-2093");
+        assert_eq!(
+            d8(&index_pr, repo, key, &pin.root, pr_head, &run),
+            Ok(BaseIndex::Indexed)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered(tag, key, repo).to_node(),
+                parked(&run, tag, pr_head).to_node(),
+            ],
+        )
+        .unwrap();
+        before_watch(db.parent().unwrap());
+        SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(disk));
+        let watched = watcher_index(&index_main, repo, key, &pin.root, &daemon, tag);
+        SNAPSHOT_DISK_FOR_TEST.with(|d| d.set(None));
+        (fixture, run, watched)
+    }
+
+    /// The free bytes of a 64 MiB test volume holding the snapshot files in `dir`.
+    #[cfg(unix)]
+    fn free_beside_snapshots(dir: &Path) -> Option<u64> {
+        let used: u64 = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(SNAPSHOT_INFIX))
+            .map(|e| e.metadata().map_or(0, |m| m.len()))
+            .sum();
+        Some((64u64 << 20).saturating_sub(used))
+    }
+
+    /// core#2093: a snapshot over the size cap, one that would take the volume under the floor's
+    /// free-space minimum (also with a minimum of 0 on a volume smaller than the graph), and a copy
+    /// past its budget are not taken; the run's later score fails closed and says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_skipped_for_disk_fails_the_score_closed_with_why_2093() {
+        let steps = StepBudget::BOOT.max_steps;
+        let cases = [
+            (
+                "snap-cap",
+                SnapshotDiskForTest {
+                    max_bytes: 0,
+                    min_free: 0,
+                    free: |_| None,
+                    max_steps: steps,
+                },
+                "skipped for disk: the graph is",
+            ),
+            (
+                "snap-floor",
+                SnapshotDiskForTest {
+                    max_bytes: u64::MAX,
+                    min_free: 15 << 30,
+                    free: |_| Some(1 << 30),
+                    max_steps: steps,
+                },
+                "WICKED_FLOOR_MIN_FREE_GB",
+            ),
+            (
+                "snap-full",
+                SnapshotDiskForTest {
+                    max_bytes: u64::MAX,
+                    min_free: 0,
+                    free: |_| Some(0),
+                    max_steps: steps,
+                },
+                "skipped for disk: copying",
+            ),
+            (
+                "snap-budget",
+                SnapshotDiskForTest {
+                    max_bytes: u64::MAX,
+                    min_free: 0,
+                    free: |_| None,
+                    max_steps: 0,
+                },
+                "the copy failed: backup exceeded its step budget",
+            ),
+        ];
+        for (tag, disk, says) in cases {
+            let ((dir, pin, _, _, pr_head, key, db), run, watched) =
+                revise_watched_under(tag, Some(disk), |_| {});
+            assert_eq!(watched, Ok(CheckoutIndex::Indexed));
+            assert!(
+                !base_snapshot_path(&db, &pr_head).unwrap().exists(),
+                "{tag}"
+            );
+            let scored = settled_score(&key, &pr_head);
+            assert!(
+                fails_closed(&scored)
+                    && scored.reasons.iter().any(|r| {
+                        r.contains("its snapshot at the run base was not taken: ")
+                            && r.contains(says)
+                    }),
+                "{tag}: {:?}",
+                scored.reasons
+            );
+            release_graph_lease(&run);
+            drop(pin);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// core#2093 R-A: an ended run's snapshot is swept BEFORE the free space is read, so its space
+    /// counts toward the copy a live run needs.
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_runs_snapshot_is_swept_before_the_free_space_is_read_2093() {
+        let dead = "f".repeat(40);
+        let disk = SnapshotDiskForTest {
+            max_bytes: u64::MAX,
+            min_free: 60 << 20,
+            free: free_beside_snapshots,
+            max_steps: StepBudget::BOOT.max_steps,
+        };
+        let ((dir, pin, _, _, pr_head, key, db), run, watched) =
+            revise_watched_under("snap-reclaim", Some(disk), |key_dir| {
+                // 8 MiB of an ended run's copy: with it, 64 - 8 < 60 MiB minimum.
+                std::fs::write(
+                    key_dir.join(format!("{CODE_GRAPH_DB_FILE}{SNAPSHOT_INFIX}{dead}.db")),
+                    vec![0u8; 8 << 20],
+                )
+                .unwrap();
+            });
+        assert_eq!(watched, Ok(CheckoutIndex::Indexed));
+        assert!(!base_snapshot_path(&db, &dead).unwrap().exists());
+        assert!(
+            base_snapshot_path(&db, &pr_head).unwrap().is_file(),
+            "the live run's copy was skipped though the ended run's space was free to take"
+        );
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(&run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 R-A: an ordinary run at the checkout's HEAD needs no copy while the checkout stays
+    /// clean (the re-index proves the graph still at its base), and gets one once the checkout has
+    /// edits (that re-index marks the graph not-a-base); its score stays real either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_at_a_clean_checkouts_head_takes_a_copy_only_once_the_checkout_is_dirty_2093() {
+        use wicked_apps_core::ToNode;
+        let (dir, pin, repo, main, _, key, db) = pr_fixture("snap-head");
+        let index_main = indexer_writing(&dir, "main", &main);
+        let run = "at-head-2093";
+        assert_eq!(
+            d8(&index_main, &repo, &key, &pin.root, &main, run),
+            Ok(BaseIndex::Current)
+        );
+        let mut daemon = open_store(Some(":memory:")).unwrap();
+        crate::domain::put_nodes(
+            &mut daemon,
+            &[
+                registered("snap-head", &key, &repo).to_node(),
+                parked(run, "snap-head", &main).to_node(),
+            ],
+        )
+        .unwrap();
+        let watch = || watcher_index(&index_main, &repo, &key, &pin.root, &daemon, "snap-head");
+        let snapshot = base_snapshot_path(&db, &main).unwrap();
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(
+            !snapshot.exists(),
+            "a clean checkout at the base took a copy"
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        std::fs::write(repo.join("tracked.rs"), "fn edited() {}\n").unwrap();
+        assert_eq!(watch(), Ok(CheckoutIndex::Indexed));
+        assert!(
+            snapshot.is_file(),
+            "a dirty checkout's re-index took no copy"
+        );
+        assert!(matches!(
+            age(&db, &main),
+            crate::review_scale::GraphAge::Dirty { .. }
+        ));
+        let scored = settled_score(&key, &main);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease(run);
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093: while run A is parked at its base, a later launch's D8 at another base moves the
+    /// graph; it snapshots A's base first, so A's later score is still read at its base.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_launch_at_another_base_keeps_an_earlier_runs_base_2093() {
+        let (dir, pin, repo, main, pr_head, key, db) = pr_fixture("snap-launch");
+        let index_pr = indexer_writing(&dir, "pr", &pr_head);
+        let index_main = indexer_writing(&dir, "main", &main);
+        assert_eq!(
+            d8(&index_pr, &repo, &key, &pin.root, &pr_head, "earlier-2093"),
+            Ok(BaseIndex::Indexed)
+        );
+        assert_eq!(
+            d8(&index_main, &repo, &key, &pin.root, &main, "later-2093"),
+            Ok(BaseIndex::Indexed)
+        );
+        assert_eq!(age(&db, &main), crate::review_scale::GraphAge::Current);
+        let scored = settled_score(&key, &pr_head);
+        assert!(
+            scored.score < 70 && !fails_closed(&scored),
+            "{:?}",
+            scored.reasons
+        );
+        release_graph_lease("earlier-2093");
+        release_graph_lease("later-2093");
+        drop(pin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 R-B: a snapshot copy a dead daemon left half-written, at the temp name the writer
+    /// itself uses, is swept like any other copy no run needs, even at a pinned base. The boot
+    /// migration's temp keeps its own name, which its own sweep owns.
+    #[test]
+    fn a_dead_copys_temp_at_the_writers_own_name_is_swept_2093() {
+        let dir = scratch("snap-temp");
+        let db = dir.join("key").join(CODE_GRAPH_DB_FILE);
+        let base = "c".repeat(40);
+        graph_at(&db, &base);
+        pin_run_base(&db, "temp-2093", &base);
+        let tmp = copy_temp(&base_snapshot_path(&db, &base).unwrap()).unwrap();
+        std::fs::write(&tmp, b"half-written").unwrap();
+        gc_base_snapshots(&db);
+        assert!(
+            !tmp.exists(),
+            "a half-written snapshot copy was kept: {}",
+            tmp.display()
+        );
+        assert!(db.is_file());
+        assert_eq!(
+            copy_temp(&db),
+            Some(dir.join("key").join(format!(
+                "{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}{}",
+                std::process::id()
+            )))
+        );
+        release_graph_lease("temp-2093");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// core#2093 GC: a sweep keeps the snapshot of a pinned base only, while any run pins it; an
+    /// ended run's snapshot, a stray copy and its remembered miss go, and the graph itself is never
+    /// touched. A reader at a base finds the snapshot even with the graph gone.
+    #[test]
+    fn a_sweep_keeps_only_the_snapshots_of_live_bases_2093() {
+        let dir = scratch("snap-gc");
+        let db = dir.join("key").join(CODE_GRAPH_DB_FILE);
+        let (live, ended) = ("a".repeat(40), "b".repeat(40));
+        graph_at(&db, &ended);
+        let stale = snapshot_graph_at(&db, &ended).expect("the writer copies the graph");
+        graph_at(&db, &live);
+        let kept = snapshot_graph_at(&db, &live).expect("the writer copies the graph");
+        // A dead daemon's copy, at the writer's temp name with another pid.
+        let half = PathBuf::from(format!("{}{MIGRATING_INFIX}1", kept.display()));
+        std::fs::write(&half, b"half-written").unwrap();
+        SNAPSHOT_MISSES
+            .lock()
+            .unwrap()
+            .insert((db.clone(), ended.clone()), "skipped".into());
+        pin_run_base(&db, "live-2093gc", &live);
+        pin_run_base(&db, "twin-2093gc", &live);
+        gc_base_snapshots(&db);
+        assert!(db.is_file() && kept.is_file());
+        assert!(
+            !stale.exists() && !half.exists(),
+            "an unpinned snapshot or a stray copy was kept"
+        );
+        assert!(!SNAPSHOT_MISSES
+            .lock()
+            .unwrap()
+            .contains_key(&(db.clone(), ended.clone())));
+        release_graph_lease("live-2093gc");
+        gc_base_snapshots(&db);
+        assert!(kept.is_file(), "a run still based there lost its snapshot");
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(graph_at_base(&db, &live), Ok(kept.clone()));
+        release_graph_lease("twin-2093gc");
+        gc_base_snapshots(&db);
+        assert!(!kept.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
