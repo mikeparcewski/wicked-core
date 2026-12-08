@@ -29,8 +29,8 @@ fn live() -> Option<(String, String)> {
 }
 
 /// Option E live proof (core#2109). Authoring these ignored rows does not certify a cluster.
-/// Run L1/L3 only after the acceptance pass and record implementation are on the tested tree.
-/// L2 is L1 on Linux, with WICKED_FLOOR_RUNNER absent (the real auto path).
+/// Run L1/L2/L3 only after the acceptance pass and record implementation are on the tested tree.
+/// L2 is L1 on Linux, with WICKED_FLOOR_RUNNER absent (Auto derived from the absent setting through the unit-test mode seam).
 #[cfg(unix)]
 mod acceptance_live {
     use super::*;
@@ -38,11 +38,13 @@ mod acceptance_live {
     use crate::qe_acceptance::cases::{
         AcceptanceSpec, CaseOutcome, CaseSpec, NotRunClass, RawRun, Serve,
     };
-    use crate::repo_checks::{FloorContext, FloorStop, RepoCheck, Tree};
+    use crate::repo_checks::{FloorContext, RepoCheck, Tree};
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -111,6 +113,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 "WICKED_K8S_KUBECONFIG",
                 "WICKED_K8S_CONTEXT",
                 "WICKED_FLOOR_MEMORY",
+                "TMPDIR",
             ];
             let values = keys
                 .iter()
@@ -118,6 +121,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .collect();
             let engine_home = swap_engine_home_for_test(Some(home.to_path_buf()));
             std::env::set_var("WICKED_HOME", home);
+            std::env::set_var("TMPDIR", home.join("tmp"));
             std::env::remove_var("WICKED_FLOOR_RUNNER");
             std::env::remove_var("WICKED_K8S_KUBECONFIG");
             std::env::remove_var("WICKED_K8S_CONTEXT");
@@ -140,6 +144,17 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         }
     }
 
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("temporary live-proof directory cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
     struct Harness {
         kube: Kube,
         admin: Kube,
@@ -148,6 +163,8 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         ctx: FloorContext,
         _environment: Environment,
         cleaned: bool,
+        owns_cluster_objects: bool,
+        _directory: Directory,
     }
     impl Harness {
         fn install() -> Self {
@@ -155,7 +172,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             if cfg!(target_os = "macos") {
                 assert_eq!(
                     admin_ctx, "rancher-desktop",
-                    "use the approved live context"
+                    "the operator brief restricts this macOS live proof to rancher-desktop"
                 );
             }
             let temp = std::env::temp_dir();
@@ -171,8 +188,13 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 "wicked-accept-live-{}",
                 uuid::Uuid::new_v4().simple()
             ));
-            std::fs::create_dir_all(&home).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&home)
+                .unwrap();
+            let directory = Directory(home.clone());
             let home = home.canonicalize().unwrap();
+            std::fs::create_dir(home.join("tmp")).unwrap();
             let mut admin = resolve_settings(
                 &home,
                 None,
@@ -198,6 +220,8 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 },
                 _environment: environment,
                 cleaned: false,
+                owns_cluster_objects: false,
+                _directory: directory,
             };
             // Install the cleanup guard before any cluster mutation. Missing images are a
             // precondition failure, never an implicit image download during the live proof.
@@ -211,19 +235,81 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                     "prebuild required image {image}"
                 );
             }
-            cluster::install(&harness.admin, &harness.home)
-                .expect("install into this test's own home");
-            harness.kube = resolve_settings(
-                &harness.home,
+            harness.install_account();
+            harness.fixture();
+            harness
+        }
+
+        fn install_account(&mut self) {
+            // Reuse the owner-scoped half of cluster::install, never its force-apply of shared
+            // controller/CRD resources. The pinned shared installation is a read-only prerequisite.
+            cluster::controller_ready(&self.admin)
+                .expect("preinstall the pinned shared controller");
+            self.owns_cluster_objects = true;
+            self.admin
+                .apply(&cluster::install_docs(&self.admin.owner))
+                .expect("owner-scoped account documents");
+            let issued = self.admin.call(
+                Some(&daemon_namespace_name(&self.admin.owner)),
+                &["create", "token", cluster::ENGINE_SA, "--duration=1h"],
+                None,
+                Duration::from_secs(30),
+            );
+            assert!(issued.ok(), "temporary account token was not issued");
+            let token = String::from_utf8(issued.stdout)
+                .unwrap_or_else(|_| panic!("temporary token encoding"));
+            assert!(!token.trim().is_empty(), "temporary token is empty");
+            // Request only cluster connection data, never the admin user's credential entry.
+            let viewed = self.admin.call(
+                None,
+                &[
+                    "config",
+                    "view",
+                    "--raw",
+                    "--minify",
+                    "--flatten",
+                    "-o",
+                    "jsonpath={.clusters[0].cluster}",
+                ],
+                None,
+                Duration::from_secs(30),
+            );
+            assert!(viewed.ok(), "cluster connection data was not returned");
+            let connection: Value =
+                serde_json::from_slice(&viewed.stdout).expect("cluster connection shape");
+            assert!(connection["server"].is_string(), "cluster server is absent");
+            let config = cluster::engine_kubeconfig(connection, token.trim());
+            let path = own_kubeconfig(&self.home);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(&serde_json::to_vec(&config).unwrap())
+                .unwrap();
+            drop(file);
+            self.kube = resolve_settings(
+                &self.home,
                 None,
                 None,
                 None,
                 None,
                 crate::validator::find_on_path,
             )
-            .expect("the test's scoped account");
-            harness.fixture();
-            harness
+            .expect("temporary scoped account");
+            let start = Instant::now();
+            loop {
+                if cluster::admission_enforced(&self.kube).is_ok() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "temporary account admission policy did not become active"
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
 
         fn fixture(&mut self) {
@@ -255,6 +341,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 "-c",
                 "user.email=fixture@example.invalid",
                 "commit",
+                "--no-gpg-sign",
                 "-qm",
                 "acceptance server fixture",
             ]);
@@ -262,7 +349,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             self.ctx.base_head = Some(git(&["rev-parse", "HEAD"]));
         }
 
-        fn spec(&self) -> AcceptanceSpec {
+        fn spec() -> AcceptanceSpec {
             // The merged I interface; the real pass consumes this exact shape. No case file is
             // in the server's committed tree or mutable checkout.
             AcceptanceSpec {
@@ -283,26 +370,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         }
 
         fn prepare_verify(&self) -> ChecksFloor {
-            let checks = [
-                RepoCheck {
-                    name: "install".into(),
-                    argv: vec!["npm".into(), "ci".into()],
-                    source: "live fixture".into(),
-                    timeout_s: None,
-                    dir: String::new(),
-                },
-                RepoCheck {
-                    name: "serve".into(),
-                    argv: vec!["node".into(), "server.mjs".into()],
-                    source: "live fixture".into(),
-                    timeout_s: None,
-                    dir: String::new(),
-                },
-            ];
-            let leaf = self.home.join("verify");
-            std::fs::create_dir(&leaf).unwrap();
-            ChecksFloor::prepare(&self.root, &self.ctx, None, &leaf, &checks)
-                .unwrap_or_else(|e| panic!("verify floor preparation: {}", e.0))
+            prepare_floor(&self.root, &self.ctx, &self.home.join("verify"))
         }
 
         fn ns(&self) -> String {
@@ -319,6 +387,27 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .expect("list test-owned pods")
         }
 
+        fn assert_no_case_maps(&self) {
+            let result = self.kube.call(
+                Some(&self.ns()),
+                &["get", "configmaps", "-o", "json"],
+                None,
+                Duration::from_secs(30),
+            );
+            assert!(result.ok(), "list all maps in this test-owned namespace");
+            let maps: Value = serde_json::from_slice(&result.stdout).unwrap();
+            let names: Vec<_> = maps["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["metadata"]["name"].as_str().unwrap())
+                .collect();
+            assert!(
+                names.iter().all(|name| *name == "kube-root-ca.crt"),
+                "case ConfigMap leaked: {names:?}"
+            );
+        }
+
         fn finish(&mut self) {
             cluster::uninstall(&self.admin, false).expect("remove every test-owned cluster object");
             assert!(
@@ -328,13 +417,13 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                     .is_none(),
                 "test run namespace remains"
             );
-            self.cleaned = true;
             std::fs::remove_dir_all(&self.home).expect("remove only this test's temporary files");
+            self.cleaned = true;
         }
     }
     impl Drop for Harness {
         fn drop(&mut self) {
-            if !self.cleaned {
+            if !self.cleaned && self.owns_cluster_objects {
                 match cluster::uninstall(&self.admin, false) {
                     Ok(_) => {
                         let _ = std::fs::remove_dir_all(&self.home);
@@ -345,42 +434,255 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         }
     }
 
-    struct Pass {
-        stop: Arc<AtomicBool>,
-        worker: Option<std::thread::JoinHandle<RawRun>>,
+    fn prepare_floor(root: &Path, ctx: &FloorContext, leaf: &Path) -> ChecksFloor {
+        let checks = [
+            RepoCheck {
+                name: "install".into(),
+                argv: vec!["npm".into(), "ci".into()],
+                source: "live fixture".into(),
+                timeout_s: None,
+                dir: String::new(),
+            },
+            RepoCheck {
+                name: "serve".into(),
+                argv: vec!["node".into(), "server.mjs".into()],
+                source: "live fixture".into(),
+                timeout_s: None,
+                dir: String::new(),
+            },
+        ];
+        std::fs::create_dir(leaf).unwrap();
+        ChecksFloor::prepare(root, ctx, None, leaf, &checks)
+            .unwrap_or_else(|e| panic!("floor preparation: {}", e.0))
     }
-    impl Pass {
-        fn start(h: &Harness) -> Self {
-            let root = h.root.clone();
-            let ctx = h.ctx.clone();
-            let spec = h.spec();
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = stop.clone();
-            let worker = std::thread::spawn(move || {
-                let stop =
-                    FloorStop::new(move || flag.load(Ordering::SeqCst).then_some("cancelled"));
-                crate::acceptance_floor::run(&root, &ctx, &spec, Some(&stop), &|line| {
-                    eprintln!("{line}")
-                })
-            });
-            Self {
-                stop,
-                worker: Some(worker),
+
+    fn memory_bytes(value: &Value) -> u64 {
+        let quantity = value.as_str().expect("Kubernetes memory quantity");
+        for (suffix, unit) in [
+            ("Ki", 1024_u64),
+            ("Mi", 1024_u64.pow(2)),
+            ("Gi", 1024_u64.pow(3)),
+        ] {
+            if let Some(number) = quantity.strip_suffix(suffix) {
+                return number
+                    .parse::<u64>()
+                    .expect("integer canonical memory quantity")
+                    * unit;
             }
         }
-        fn finish(mut self) -> RawRun {
-            self.worker
-                .take()
-                .unwrap()
-                .join()
-                .expect("acceptance pass thread")
+        quantity
+            .parse()
+            .expect("canonical memory quantity in bytes")
+    }
+
+    fn requested_memory(pod: &Value) -> u64 {
+        let regular: u64 = pod["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| memory_bytes(&c["resources"]["requests"]["memory"]))
+            .sum();
+        let init = pod["spec"]["initContainers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| memory_bytes(&c["resources"]["requests"]["memory"]))
+            .max()
+            .unwrap_or(0);
+        // These floor specs have ordinary init containers, no restartable init sidecars.
+        assert!(pod["spec"]["initContainers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|c| c["restartPolicy"] != "Always"));
+        let overhead = pod
+            .pointer("/spec/overhead/memory")
+            .map(memory_bytes)
+            .unwrap_or(0);
+        regular.max(init) + overhead
+    }
+
+    // A unit-test binary normally forces the host sandbox. Derive Auto from the real absent
+    // environment setting, then supply that same value through its existing test-only seam.
+    struct ModeGuard(Option<crate::checks_container::Mode>);
+    impl ModeGuard {
+        fn auto() -> Self {
+            assert!(std::env::var_os(crate::checks_container::RUNNER_ENV).is_none());
+            let mode = crate::checks_container::mode_from(None).unwrap();
+            assert!(matches!(mode, crate::checks_container::Mode::Auto));
+            let previous = crate::checks_container::test_seam::mode();
+            crate::checks_container::test_seam::set_mode(Some(mode));
+            Self(previous)
+        }
+    }
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            crate::checks_container::test_seam::set_mode(self.0);
+        }
+    }
+
+    fn worker_requested(row: &str) -> bool {
+        let Some(path) = std::env::var_os("WICKED_ACCEPT_LIVE_WORKER") else {
+            return false;
+        };
+        let job: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(job["row"], row);
+        let home = PathBuf::from(job["home"].as_str().unwrap());
+        let _environment = Environment::enter(&home);
+        let _mode = ModeGuard::auto();
+        let root = home.join("server");
+        let ctx = FloorContext {
+            run_id: Some(job["run"].as_str().unwrap().into()),
+            base_head: Some(job["base"].as_str().unwrap().into()),
+            git_dir: Some(root.join(".git")),
+            ..Default::default()
+        };
+        if row == "L3" {
+            // The probe cache is process-local. Warm inside this same supervised process,
+            // and prove npm installation succeeded before the parent tightens pod quota.
+            let warm = prepare_floor(&root, &ctx, &home.join("warm"));
+            let command = warm
+                .command(
+                    Tree::Head,
+                    &root,
+                    "install",
+                    "",
+                    &["npm".into(), "ci".into()],
+                    &[],
+                )
+                .expect("warm installation command");
+            let installed = run_bounded(command, None, Duration::from_secs(120));
+            assert!(
+                installed.ok(),
+                "warm npm install failed: {}",
+                installed.err_text()
+            );
+            assert_eq!(warm.after(Tree::Head, installed.code), None);
+            assert!(
+                warm.record().caches.iter().all(|c| c.state != "failed"),
+                "warm cache fill failed"
+            );
+            drop(warm);
+            std::fs::write(home.join("L3-ready"), "warm install succeeded").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !home.join("L3-go").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "parent never installed the tight quota"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let captured = lines.clone();
+        let raw = crate::acceptance_floor::run(&root, &ctx, &Harness::spec(), None, &move |line| {
+            captured.lock().unwrap().push(line.to_string())
+        });
+        let result = json!({"runner":raw.runner, "notRun":raw.not_run, "serve":raw.serve,
+            "cases":raw.cases, "lines":*lines.lock().unwrap()});
+        std::fs::write(home.join(format!("{row}-result.json")), result.to_string()).unwrap();
+        true
+    }
+
+    struct Pass {
+        child: Child,
+        result: PathBuf,
+        log: PathBuf,
+        deadline: Instant,
+    }
+    impl Pass {
+        fn start(h: &Harness, row: &str) -> Self {
+            let test = match row {
+                "L1" => "k8s::live::acceptance_live::k8s_live_cases_reach_the_served_server_and_stub_over_loopback_2109",
+                "L3" => "k8s::live::acceptance_live::k8s_live_a_quota_refused_acceptance_pass_is_named_2109",
+                _ => panic!("unknown live row"),
+            };
+            let job = h.home.join(format!("{row}-job.json"));
+            std::fs::write(
+                &job,
+                json!({"row":row, "home":h.home,
+                "run":h.ctx.run_id, "base":h.ctx.base_head})
+                .to_string(),
+            )
+            .unwrap();
+            let log = h.home.join(format!("{row}-worker.log"));
+            let stdout = std::fs::File::create(&log).unwrap();
+            let stderr = stdout.try_clone().unwrap();
+            // spawn-audit: test-only — this exact test binary runs the real acceptance entry in
+            // a supervised child. No uninterruptible worker thread can hold ENV_LOCK on panic.
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .hardened()
+                .args([
+                    "--exact",
+                    test,
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("WICKED_ACCEPT_LIVE_WORKER", &job)
+                .env("WICKED_HOME", &h.home)
+                .env("TMPDIR", h.home.join("tmp"))
+                .env_remove(crate::checks_container::RUNNER_ENV)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr);
+            let child = command.spawn().expect("supervised acceptance test child");
+            Self {
+                child,
+                result: h.home.join(format!("{row}-result.json")),
+                log,
+                deadline: Instant::now() + Duration::from_secs(600),
+            }
+        }
+        fn running(&mut self) -> bool {
+            if let Some(status) = self.child.try_wait().expect("poll acceptance child") {
+                eprintln!(
+                    "acceptance worker ended ({status}): {}\nrecord: {}",
+                    std::fs::read_to_string(&self.log).unwrap_or_default(),
+                    std::fs::read_to_string(&self.result).unwrap_or_default()
+                );
+                false
+            } else {
+                true
+            }
+        }
+        fn finish(mut self) -> (RawRun, Vec<String>) {
+            let status = loop {
+                if let Some(status) = self.child.try_wait().expect("poll acceptance child") {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < self.deadline,
+                    "acceptance worker exceeded its 10-minute live-proof bound"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(
+                status.success(),
+                "acceptance child failed ({status}): {}",
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            );
+            let mut result: Value = serde_json::from_slice(
+                &std::fs::read(&self.result).expect("child produced pass evidence"),
+            )
+            .unwrap();
+            let raw = RawRun {
+                runner: serde_json::from_value(result["runner"].take()).unwrap(),
+                not_run: serde_json::from_value(result["notRun"].take()).unwrap(),
+                serve: serde_json::from_value(result["serve"].take()).unwrap(),
+                cases: serde_json::from_value(result["cases"].take()).unwrap(),
+            };
+            (raw, serde_json::from_value(result["lines"].take()).unwrap())
         }
     }
     impl Drop for Pass {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+            if self.child.try_wait().ok().flatten().is_none() {
+                // Exact Child handle created here; reap it before owner-scoped cluster teardown
+                // and before restoring process-global environment/engine-home state.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
             }
         }
     }
@@ -390,7 +692,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         String::from_utf8(result.stdout).unwrap()
     }
 
-    fn wait_case(h: &Harness, pass: &Pass) -> (String, Value) {
+    fn wait_case(h: &Harness, pass: &mut Pass) -> (String, Value) {
         let start = Instant::now();
         loop {
             for pod in h.pods() {
@@ -409,7 +711,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                     }
                 }
             }
-            assert!(!pass.worker.as_ref().unwrap().is_finished(), "acceptance pass ended before the case handshake; no live pass exists at the interface-only base");
+            assert!(pass.running(), "acceptance pass ended before the case handshake; no live pass exists at the interface-only base");
             assert!(
                 start.elapsed() < Duration::from_secs(300),
                 "case never reached its server/stub handshake"
@@ -423,6 +725,9 @@ test('case reaches the engine server, which reaches the case stub', async t => {
     #[test]
     #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
     fn k8s_live_cases_reach_the_served_server_and_stub_over_loopback_2109() {
+        if worker_requested("L1") {
+            return;
+        }
         let _one = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -451,8 +756,8 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             .into_iter()
             .next()
             .expect("verify pod recorded");
-        let pass = Pass::start(&h);
-        let (pod, before) = wait_case(&h, &pass);
+        let mut pass = Pass::start(&h, "L1");
+        let (pod, before) = wait_case(&h, &mut pass);
         let running = h.pods();
         assert!(
             running
@@ -460,17 +765,59 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .any(|p| p["metadata"]["name"] == verify_pod && p["status"]["phase"] == "Running"),
             "verify floor is not live beside acceptance"
         );
-        let quota = h
-            .kube
-            .get_json(Some(&h.ns()), "resourcequota", "run-budget")
-            .unwrap()
+        let verify_actual = running
+            .iter()
+            .find(|p| p["metadata"]["name"] == verify_pod)
             .unwrap();
-        assert!(
-            quota.pointer("/status/used/requests.memory").is_some(),
-            "quota controller did not account for the live floors"
-        );
+        let accept_actual = running
+            .iter()
+            .find(|p| p["metadata"]["name"] == pod)
+            .unwrap();
+        let acceptance_containers = accept_actual["spec"]["containers"].as_array().unwrap();
+        for (name, bytes) in [
+            ("checks", 1024_u64.pow(3)),
+            ("cases", 256 * 1024_u64.pow(2)),
+        ] {
+            let container = acceptance_containers
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap();
+            assert_eq!(
+                memory_bytes(&container["resources"]["requests"]["memory"]),
+                bytes,
+                "admitted {name} memory request"
+            );
+        }
+        let expected = requested_memory(verify_actual) + requested_memory(accept_actual);
+        assert!(expected >= 2 * 1024_u64.pow(3) + 256 * 1024_u64.pow(2));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let quota = loop {
+            let quota = h
+                .kube
+                .get_json(Some(&h.ns()), "resourcequota", "run-budget")
+                .unwrap()
+                .unwrap();
+            if quota
+                .pointer("/status/used/requests.memory")
+                .is_some_and(|m| memory_bytes(m) >= expected)
+                && quota
+                    .pointer("/status/used/pods")
+                    .and_then(Value::as_str)
+                    .and_then(|p| p.parse::<u64>().ok())
+                    .is_some_and(|p| p >= 2)
+            {
+                break quota;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "quota accounting never reflected admitted requests"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
         eprintln!(
-            "L1 quota while verify + acceptance are live: {}",
+            "L1 admitted requests: verify={} acceptance={} total={expected}; run quota={}",
+            requested_memory(verify_actual),
+            requested_memory(accept_actual),
             quota["status"]
         );
         let place =
@@ -491,11 +838,50 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         let checks_ns = output(h.run(&pod, "checks", "/floor/busybox readlink /proc/self/ns/pid"));
         let cases_ns = output(h.run(&pod, "cases", "/floor/busybox readlink /proc/self/ns/pid"));
         assert_ne!(checks_ns, cases_ns, "containers share a PID namespace");
-        let absent = output(h.run(&pod, "checks", "test ! -e /wicked-accept && if touch /wicked-accept/probe 2>/dev/null; then exit 1; else echo CASES_PATH_ABSENT; fi"));
+        let case_container = acceptance_containers
+            .iter()
+            .find(|c| c["name"] == "cases")
+            .unwrap();
+        let case_mount = case_container["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mountPath"] == "/wicked-accept")
+            .unwrap();
+        assert_eq!(case_mount["readOnly"], true);
+        let case_volume = accept_actual["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == case_mount["name"])
+            .unwrap();
+        assert!(
+            case_volume["configMap"].is_object(),
+            "case files must come from the engine's ConfigMap"
+        );
+        let checks_container = acceptance_containers
+            .iter()
+            .find(|c| c["name"] == "checks")
+            .unwrap();
+        assert!(
+            checks_container["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["name"] != case_mount["name"]),
+            "checks mounts the case volume at another path"
+        );
+        let absent = output(h.run(&pod, "checks", "test ! -e /wicked-accept && test ! -L /wicked-accept && ! /floor/busybox grep -q wicked-accept /proc/mounts && if touch /wicked-accept/probe 2>/dev/null; then exit 1; else echo CASES_PATH_ABSENT; fi"));
         assert!(absent.contains("CASES_PATH_ABSENT"));
+        output(h.run(
+            &pod,
+            "checks",
+            &format!("test ! -e /work/head/{CASE_FILE} && test ! -L /work/head/{CASE_FILE}"),
+        ));
+        output(h.run(&pod, "cases", &format!("test -r /wicked-accept/{CASE_FILE} && if touch /wicked-accept/probe 2>/dev/null; then exit 1; else echo CASES_READ_ONLY; fi")));
         output(h.run(&pod, "cases", "node --disable-sigusr1 -e 0"));
         // The HTTP round trip is already asserted. Now attack every signalable checks process;
-        // killing that server must not kill or change the waiting case in the other namespace.
+        // the signal sent from checks must not change the waiting case in the other namespace.
         let signal = h.run(
             &pod,
             "checks",
@@ -524,7 +910,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             std::thread::sleep(Duration::from_millis(100));
         }
         output(h.run(&pod, "cases", "touch /tmp/release-2109"));
-        let raw = pass.finish();
+        let (raw, _) = pass.finish();
         assert_eq!(raw.not_run, None, "{raw:?}");
         assert_eq!(
             raw.runner.as_ref().map(|r| r.runner.as_str()),
@@ -548,13 +934,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             !h.pods().iter().any(|p| p["metadata"]["name"] == pod),
             "acceptance pod leaked"
         );
-        assert!(
-            h.kube
-                .list_owned(Some(&h.ns()), "configmaps", &[])
-                .unwrap()
-                .is_empty(),
-            "case ConfigMap leaked"
-        );
+        h.assert_no_case_maps();
         drop(verify);
         drop(place);
         h.finish();
@@ -565,14 +945,23 @@ test('case reaches the engine server, which reaches the case stub', async t => {
     #[test]
     #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
     fn k8s_live_a_quota_refused_acceptance_pass_is_named_2109() {
+        if worker_requested("L3") {
+            return;
+        }
         let _one = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let mut h = Harness::install();
-        // Warm exactly the real pass's npm/node probes and dependency-free npm cache before
-        // tightening quota: the refused creation must be the acceptance pod, not a fill/probe.
-        let warm = h.prepare_verify();
-        drop(warm);
+        let mut pass = Pass::start(&h, "L3");
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !h.home.join("L3-ready").exists() {
+            assert!(pass.running(), "warm acceptance worker failed");
+            assert!(
+                Instant::now() < deadline,
+                "warm installation did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert!(
             h.pods().is_empty(),
             "warm-up pod remains before quota proof"
@@ -600,10 +989,17 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        let lines = Mutex::new(Vec::new());
-        let raw = crate::acceptance_floor::run(&h.root, &h.ctx, &h.spec(), None, &|line| {
-            lines.lock().unwrap().push(line.to_string())
-        });
+        std::fs::write(h.home.join("L3-go"), "quota active").unwrap();
+        let (raw, lines) = pass.finish();
+        assert_eq!(
+            raw.runner.as_ref().map(|r| r.runner.as_str()),
+            Some("container"),
+            "quota refused preparation, not acceptance pod startup: {raw:?}"
+        );
+        assert!(
+            !raw.serve.ready,
+            "quota-refused pass must never start its server"
+        );
         let (class, reason) = raw
             .not_run
             .as_ref()
@@ -626,23 +1022,12 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             "QE acceptance did not run: the run's pod quota refused the acceptance pod ({reason})"
         );
         assert_eq!(
-            lines
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|line| **line == expected)
-                .count(),
+            lines.iter().filter(|line| **line == expected).count(),
             1,
             "quota cause must be visible immediately on the live stream"
         );
         assert!(h.pods().is_empty(), "quota-refused pass left a pod");
-        assert!(
-            h.kube
-                .list_owned(Some(&ns), "configmaps", &[])
-                .unwrap()
-                .is_empty(),
-            "quota-refused pass left a case ConfigMap"
-        );
+        h.assert_no_case_maps();
         eprintln!("L3 quota refusal pass record: {raw:?}");
         h.finish();
     }
