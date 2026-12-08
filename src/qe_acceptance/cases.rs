@@ -1700,10 +1700,16 @@ assert.equal(r.status, 200);\n});\n";
     /// (R-A r1, agy 4) `case <id> defective` is a whole word: `defective_foo` names nothing.
     #[test]
     fn a_defective_claim_is_a_whole_word_2109() {
+        // The ruled one-line format (coord 2026-12-08T16:23Z): the text after the marker.
         assert_eq!(
-            defective_ids("QE-INCONCLUSIVE: case c1 defective: no request"),
-            ["c1"]
+            defective_ids(" case c1, c2 defective: no request"),
+            ["c1", "c2"]
         );
+        assert_eq!(defective_ids("**case c1,c2 defective**"), ["c1", "c2"]);
+        assert!(defective_ids("case c1, defective").is_empty());
+        assert!(defective_ids("case c1 c2 defective").is_empty());
+        // Prose is never parsed: the list starts the line.
+        assert!(defective_ids("I think case c1 defective").is_empty());
         assert_eq!(defective_ids("case c1 defective"), ["c1"]);
         assert!(defective_ids("case c1 defective_foo").is_empty());
         assert!(defective_ids("case c1 defectives").is_empty());

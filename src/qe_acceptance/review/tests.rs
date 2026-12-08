@@ -653,6 +653,23 @@ impl StepRunner for Scripted {
                 "Error: not logged in. Run /login".to_string(),
             ),
             "ok-signed-out" => (StepStatus::Ok, "it said: not logged in".to_string()),
+            // (R-B r1) c1 on the marker line, c2 only in prose (garden's text before the ruling).
+            "defective-prose" => {
+                write_verdict(
+                    &self.ledger,
+                    &qe_run,
+                    "FAIL",
+                    input.unit.qe_review_session.as_deref(),
+                    &input.run_id,
+                    "2099-01-01T00:00:05.000Z",
+                );
+                (
+                    StepStatus::Ok,
+                    "Case c2 is defective too: case c2 defective, it asserts nothing.\n\
+                     QE-INCONCLUSIVE: case c1 defective: it sends no request\nVERDICT: FAIL"
+                        .to_string(),
+                )
+            }
             // (core#2109) A reviewer that calls one acceptance case defective.
             a if a.starts_with("defective-") => {
                 write_verdict(
@@ -663,12 +680,13 @@ impl StepRunner for Scripted {
                     &input.run_id,
                     "2099-01-01T00:00:05.000Z",
                 );
-                // `defective-c1,c2`: one marker line per named case.
-                let lines: String = a["defective-".len()..]
-                    .split(',')
-                    .map(|id| format!("QE-INCONCLUSIVE: case {id} defective: it sends no request\n"))
-                    .collect();
-                (StepStatus::Ok, format!("{lines}VERDICT: FAIL"))
+                // `defective-c1,c2`: the ruled format (coord 2026-12-08T16:23Z), ONE marker
+                // line naming every case: `QE-INCONCLUSIVE: case c1, c2 defective`.
+                let ids = a["defective-".len()..].split(',').collect::<Vec<_>>().join(", ");
+                (
+                    StepStatus::Ok,
+                    format!("QE-INCONCLUSIVE: case {ids} defective: it sends no request\nVERDICT: FAIL"),
+                )
             }
             "silent" => (StepStatus::Ok, "I looked at it.".to_string()),
             _ => (StepStatus::Failed, "boom".to_string()),
@@ -2605,6 +2623,18 @@ fn accept_review(
     answer: &'static str,
     seats: Vec<QeReviewerSeat>,
 ) -> (QeReview, Vec<StepInput>, Ledger) {
+    accept_review_on(ids, refuse, fake, answer, seats, &|_: &str| {})
+}
+
+/// [`accept_review`] with the run's stream going to `emit`.
+fn accept_review_on(
+    ids: &[&str],
+    refuse: bool,
+    fake: &FakePass,
+    answer: &'static str,
+    seats: Vec<QeReviewerSeat>,
+    emit: &crate::workflow::DeltaSink,
+) -> (QeReview, Vec<StepInput>, Ledger) {
     let l = Ledger::new("accept");
     let (id, dir) = l.evidence(RUN, &now_iso());
     declare(&dir, ids);
@@ -2639,7 +2669,7 @@ fn accept_review(
         &input_for(with_dir(u, &dir)),
         &executor_output(&dir.to_string_lossy()),
         0,
-        &|_: &str| {},
+        emit,
         &pass,
     )
     .expect("the QE unit runs a reviewer");
@@ -3035,14 +3065,14 @@ fn a_defective_claim_must_cover_every_failed_case_2109() {
     assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
 }
 
-/// (R-A r2, codex) Defective claims are read from every marker line, uncut: two cases named on
-/// two lines, or eight cases with 32-character ids, stay inconclusive; leaving one failed case
-/// unnamed is still a FAIL.
+/// (R-B r1 W12, coord ruling 2026-12-08T16:23Z) The probe: two failed cases the reviewer judges
+/// defective, named on the ONE ruled line `QE-INCONCLUSIVE: case c1, c2 defective`, through
+/// `review::run`: inconclusive, the redo offered, never a FAIL of the work.
 #[cfg(unix)]
 #[test]
-fn every_defective_line_counts_however_long_2109() {
+fn two_defective_cases_on_the_one_line_are_inconclusive_2109() {
     let fake = FakePass::new(both_fail);
-    let (got, _, _l) = accept_review(
+    let (got, _, l) = accept_review(
         &["c1", "c2"],
         false,
         &fake,
@@ -3050,6 +3080,16 @@ fn every_defective_line_counts_however_long_2109() {
         vec![seat("claude", BASIS_DISTINCT)],
     );
     assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    let u = parked(got, &l.root);
+    assert!(redo_offer(&u).is_ok(), "{:?}", redo_offer(&u));
+}
+
+/// (R-B r1, coord ruling) The one line is read uncut: eight 32-character ids (over the 300-char
+/// display cap) stay inconclusive; naming seven leaves the eighth a FAIL, and the reason names it.
+#[cfg(unix)]
+#[test]
+fn eight_long_ids_on_the_one_line_count_2109() {
+    let fake = FakePass::new(both_fail);
     let ids: Vec<String> = (0..8).map(|i| format!("{i}{}", "x".repeat(31))).collect();
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     for (named, outcome) in [(8, OUTCOME_INCONCLUSIVE), (7, OUTCOME_FAIL)] {
@@ -3071,6 +3111,59 @@ fn every_defective_line_counts_however_long_2109() {
             );
         }
     }
+}
+
+/// (R-B r1, coord ruling) A named id that passed or was never declared is ignored and logged on
+/// the run's stream; it never turns a failure into a PASS.
+#[cfg(unix)]
+#[test]
+fn a_named_id_that_passed_or_does_not_exist_is_ignored_and_logged_2109() {
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let emit = move |l: &str| sink.lock().unwrap().push(l.to_string());
+    let fake = FakePass::new(c1_fails);
+    let (got, _, _l) = accept_review_on(
+        &["c1", "c2"],
+        false,
+        &fake,
+        "defective-c1,c2,c9",
+        vec![seat("claude", BASIS_DISTINCT)],
+        &emit,
+    );
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "c1 is named: {got:?}");
+    let logged = lines.lock().unwrap().clone();
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.contains("ignored") && l.contains("c2") && l.contains("c9")),
+        "{logged:?}"
+    );
+    // Only ids that did not fail: the failed case is never named among the ignored.
+    let fake = FakePass::new(c1_fails);
+    let (got, _, _l) = accept_review(
+        &["c1", "c2"],
+        false,
+        &fake,
+        "defective-c2,c9",
+        vec![seat("claude", BASIS_DISTINCT)],
+    );
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+}
+
+/// PIN (R-B r1, coord ruling): prose is never parsed. A reply naming c1 on the marker line and c2
+/// only in prose leaves c2 a FAIL of the work.
+#[cfg(unix)]
+#[test]
+fn a_case_named_only_in_prose_is_not_claimed_2109() {
+    let fake = FakePass::new(both_fail);
+    let (got, _, _l) = accept_review(
+        &["c1", "c2"],
+        false,
+        &fake,
+        "defective-prose",
+        vec![seat("claude", BASIS_DISTINCT)],
+    );
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
 }
 
 /// (R-A r1, codex 11) A declared case the pass never reported is `not_run`: one reported PASS
