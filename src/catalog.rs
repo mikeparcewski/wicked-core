@@ -1509,6 +1509,7 @@ fn entry(
         write_set: Vec::new(),
         requires_capture_report: false,
         answer_only: false,
+        rework_on_review_fail: false,
         id: id.to_string(),
         kind,
         instructions: None,
@@ -3180,5 +3181,109 @@ chmod +x node_modules/.bin/vitest
                 .iter()
                 .all(|p| p.role != PhaseRole::Creator && !p.executes_code));
         }
+    }
+
+    /// (core#2145) `rework_on_review_fail` is declared on exactly the producers whose following
+    /// review grades their OWN output (a FAIL there is the producer's error, which a re-run with
+    /// the findings repairs), and nowhere a FAIL is the job's answer or the review grades itself.
+    /// Read through the composed def's wire shape, as crew and the gate read it.
+    #[test]
+    fn the_rework_marker_sits_on_exactly_the_producers_their_review_grades() {
+        let marked = [
+            ("analyze-codebase", "map"),
+            ("map-requirements", "trace"),
+            ("plan", "plan"),
+            ("run-cost", "model"),
+        ];
+        for name in READ_ONLY_PRESETS
+            .iter()
+            .copied()
+            .chain(["run-cost", "test-analysis"])
+        {
+            for p in &composed(name).phases {
+                let wire = serde_json::to_value(p).unwrap();
+                assert_eq!(
+                    wire.get("rework_on_review_fail") == Some(&serde_json::json!(true)),
+                    marked.contains(&(name, p.id.as_str())),
+                    "{name}/{}",
+                    p.id
+                );
+            }
+        }
+        // A composed plan may declare it only on a neutral agent step a review follows.
+        let plan = |steps: serde_json::Value| -> crate::plan::PlanSteps {
+            serde_json::from_value(serde_json::json!({ "steps": steps })).unwrap()
+        };
+        let ok = plan(serde_json::json!([
+            {"catalog": "understand", "id": "map", "rework_on_review_fail": true},
+            {"catalog": "critique", "id": "check", "depends_on": ["map"]}
+        ]));
+        let def = crate::plan::compose(catalog(), &ok).unwrap();
+        assert!(serde_json::to_value(&def.phases[0]).unwrap()["rework_on_review_fail"] == true);
+        let units = crate::plan::plan_from_def(&def, "ask", "r");
+        assert!(serde_json::to_value(&units[0]).unwrap()["rework_on_review_fail"] == true);
+        assert!(serde_json::to_value(&units[1])
+            .unwrap()
+            .get("rework_on_review_fail")
+            .is_none());
+        for (why, steps) in [
+            (
+                "on the review itself",
+                serde_json::json!([
+                    {"catalog": "understand", "id": "map"},
+                    {"catalog": "critique", "id": "check", "rework_on_review_fail": true}
+                ]),
+            ),
+            (
+                "with no review after it",
+                serde_json::json!([{"catalog": "understand", "id": "map", "rework_on_review_fail": true}]),
+            ),
+            (
+                "on a creator",
+                serde_json::json!([
+                    {"catalog": "produce", "id": "draft", "rework_on_review_fail": true},
+                    {"catalog": "critique", "id": "check"}
+                ]),
+            ),
+            (
+                "where another neutral step sits between it and its review",
+                serde_json::json!([
+                    {"catalog": "understand", "id": "a", "rework_on_review_fail": true},
+                    {"catalog": "understand", "id": "b"},
+                    {"catalog": "critique", "id": "check"}
+                ]),
+            ),
+            (
+                "behind a creator, which takes its review's send-back",
+                serde_json::json!([
+                    {"catalog": "produce", "id": "draft"},
+                    {"catalog": "understand", "id": "map", "rework_on_review_fail": true},
+                    {"catalog": "critique", "id": "check"}
+                ]),
+            ),
+        ] {
+            let err = crate::plan::compose(catalog(), &plan(steps));
+            assert!(err.is_err(), "refused {why}: {:?}", err.map(|d| d.id));
+        }
+        // Two review pairs: the later review grades its own unmarked producer, so its FAIL never
+        // reaches the earlier marked one; the first review's does.
+        let two = plan(serde_json::json!([
+            {"catalog": "understand", "id": "map", "rework_on_review_fail": true},
+            {"catalog": "critique", "id": "check-map", "depends_on": ["map"]},
+            {"catalog": "understand", "id": "claims"},
+            {"catalog": "critique", "id": "verify", "depends_on": ["claims"]}
+        ]));
+        let def = crate::plan::compose(catalog(), &two).unwrap();
+        let mut units = crate::plan::plan_from_def(&def, "ask", "r2");
+        for u in &mut units {
+            u.status = crate::domain::UnitStatus::Done;
+        }
+        let target = |i: usize| crate::pipeline::send_back_target(&units, &units[i]).map(|u| u.ord);
+        assert_eq!(target(1), Some(1), "check-map's FAIL goes back to the map");
+        assert_eq!(
+            target(3),
+            None,
+            "verify's FAIL never reaches past claims to the map"
+        );
     }
 }

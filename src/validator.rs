@@ -4005,6 +4005,12 @@ pub(crate) fn capture_report_denial(raw: &str) -> (Option<CaptureReport>, Option
 pub(crate) const EVALUATOR_VERDICT_MISSING: &str = "no `VERDICT:` line in the evaluator's output \
      (contract: end with `VERDICT: PASS` or `VERDICT: FAIL`)";
 
+/// The head line of an evaluator's EXPLICIT `VERDICT: FAIL` denial
+/// ([`EvaluatorVerdict::denial_reason`]): engine-written, the seat's findings start on the next line.
+/// (core#2145) The hand-off's automatic rework of a reviewed producer keys on it, so a missing,
+/// empty or other token (each its own head) never takes that round.
+pub(crate) const EVALUATOR_VERDICT_FAIL_HEAD: &str = "the evaluator's verdict is FAIL";
+
 /// The verdict an Evaluator-role work unit wrote into its OWN output (DES-L1 PR-1A; des-adjudicated
 /// §4.1 — ONE grammar, shared with the prompt line `assumptions::EVALUATOR_VERDICT_CONVENTION` the
 /// seat was handed and with garden's evaluator text). Distinct from [`AgentVerdict`]: that is the
@@ -4041,7 +4047,7 @@ impl EvaluatorVerdict {
     pub(crate) fn denial_reason(&self) -> String {
         let head = match self.token.as_deref() {
             None => EVALUATOR_VERDICT_MISSING.to_string(),
-            Some("FAIL") => "the evaluator's verdict is FAIL".to_string(),
+            Some("FAIL") => EVALUATOR_VERDICT_FAIL_HEAD.to_string(),
             Some("") => "the evaluator's `VERDICT:` line carries no token (contract: `VERDICT: \
                          PASS` or `VERDICT: FAIL`)"
                 .to_string(),

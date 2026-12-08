@@ -9,6 +9,7 @@
   {
    "catalog": "understand",
    "id": "trace",
+   "rework_on_review_fail": true,
    "depends_on": [
     "requirements"
    ],

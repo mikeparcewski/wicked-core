@@ -3314,6 +3314,7 @@ mod tests {
             capture_report: None,
             requires_capture_report: false,
             answer_only: false,
+            rework_on_review_fail: false,
             base_skill_ref: None,
             id: "u-gov".to_string(),
             session_id: "run-gov".to_string(),

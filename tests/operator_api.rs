@@ -62,6 +62,7 @@ mod tests {
             write_set: Vec::new(),
             requires_capture_report: false,
             answer_only: false,
+            rework_on_review_fail: false,
             capture_report: None,
             base_skill_ref: None,
             id: format!("u-opapi-{ord}"),

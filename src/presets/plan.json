@@ -9,6 +9,7 @@
   {
    "catalog": "understand",
    "id": "plan",
+   "rework_on_review_fail": true,
    "depends_on": [
     "scope"
    ],

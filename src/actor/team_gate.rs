@@ -414,6 +414,7 @@ fn plan_accepted(session: &AgentSession, units: &[WorkUnit], plan_rev: u32) -> T
                         verified_evidence: None,
                         requires_capture_report: None,
                         answer_only: None,
+                        rework_on_review_fail: None,
                         required_deliverables: None,
                     }
                 })

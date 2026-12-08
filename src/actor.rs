@@ -11178,9 +11178,17 @@ fn escalate_denied_unit(
     // (`review_adjudication`, core#761) the operator decides, never the engine.
     // (crew#1554) …except a QE binding miss: nothing the builder does can bind QE evidence, so the
     // hand-off re-runs the QE step instead (the gate's own `RetryQe` checks still decide).
+    // (core#2145) Where this gate's request changes sends the work: the prompt offers it only
+    // there, and the hand-off takes a producer the review grades only for an explicit, lone FAIL.
+    let units = crate::domain::session_units(store, &session.id)?;
+    let back = send_back(&units, Some(unit), session.unit_ix);
+    let producer = match back {
+        SendBack::Producer(p) if power_gate::explicit_lone_fail(unit, hook_denied) => Some(p),
+        _ => None,
+    };
     let redo_qe = power_gate::auto_redo_qe(subscribers, session, unit, &reason);
     let send_back = (!redo_qe)
-        .then(|| power_gate::auto_send_back(subscribers, session, unit, class, &reason))
+        .then(|| power_gate::auto_send_back(subscribers, session, unit, class, &reason, producer))
         .flatten()
         .filter(|_| adjudication.is_none());
     let (gate_kind, prompt) = match adjudication {
@@ -11191,7 +11199,7 @@ fn escalate_denied_unit(
         ),
         None => (
             ESCALATION_GATE_KIND,
-            denial_gate_prompt(unit, class, &reason, mutation, note),
+            denial_gate_prompt(unit, class, &reason, mutation, note, back),
         ),
     };
     let paused = pause_for_human(
@@ -11265,10 +11273,38 @@ fn denial_gate_prompt(
     reason: &str,
     mutation: Option<&crate::worktree_guard::WorktreeMutation>,
     note: &str,
+    back: SendBack,
 ) -> String {
-    let mut prompt = denial_gate_prompt_body(unit, class, reason, mutation, note);
+    let mut prompt = denial_gate_prompt_body(unit, class, reason, mutation, note, back);
     prompt.push_str(&failover_note(unit, class != "dead_seat"));
     prompt
+}
+
+/// (core#2145) Where a gate's request changes sends the work, read from the gate's own rule
+/// ([`send_back`]): the prompt offers a send-back only where the gate takes one, and says where it
+/// goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendBack {
+    /// No unit to send the work back to: the gate refuses request changes.
+    None,
+    /// A creator reworks it.
+    Creator,
+    /// The marked step at this ord, whose own output the review grades, runs again with the
+    /// findings ([`crate::pipeline::send_back_target`]). The only target the power hand-off takes on
+    /// a run with no build step.
+    Producer(u32),
+    /// The conversational step at this ord takes a follow-up ([`conversation_target`]).
+    Conversation(u32),
+}
+
+impl SendBack {
+    /// The prompt's "request changes" option, ending in ", " (before "or reject"); empty for none.
+    fn rework_clause(self) -> &'static str {
+        match self {
+            SendBack::None => "",
+            _ => "request changes to send it back for rework, ",
+        }
+    }
 }
 
 /// (core#1496) What a gate says when the step's result came from a seat it was failed over to:
@@ -11342,8 +11378,10 @@ fn denial_gate_prompt_body(
     reason: &str,
     mutation: Option<&crate::worktree_guard::WorktreeMutation>,
     note: &str,
+    back: SendBack,
 ) -> String {
     let ord = unit.ord;
+    let rework = back.rework_clause();
     let source = unit
         .denial
         .as_ref()
@@ -11506,7 +11544,7 @@ fn denial_gate_prompt_body(
              checks: {}. No product failure was found and none was ruled out.{} Approve to judge it \
              yourself (it counts; the run's QE acceptance becomes skipped by operator, labelled \
              \"QE acceptance: skipped by operator\" on the run, every gate and the delivery), \
-             request changes to send it back for rework, or reject to cancel the run{note}",
+             {rework}or reject to cancel the run{note}",
             reason_head(reason),
             qe_redo_clause(unit)
         )
@@ -11519,8 +11557,7 @@ fn denial_gate_prompt_body(
             format!(
                 "Unit {ord} could not be judged — no eligible judge seat remained: {}. The work was \
                  not rejected.{} Approve to judge it yourself (it counts, labelled \"judged by \
-                 operator\"), request changes to send it back for rework, or reject to cancel the \
-                 run{note}",
+                 operator\"), {rework}or reject to cancel the run{note}",
                 reason_head(reason),
                 qe_redo_clause(unit)
             )
@@ -11537,24 +11574,31 @@ fn denial_gate_prompt_body(
                 })
                 .map(|r| r.rule_id.as_str())
                 .collect();
-            let lead = if waivable.is_empty() {
-                "Request".to_string()
-            } else {
-                let (is, it) = if waivable.len() == 1 {
-                    ("is a warning", "it")
-                } else {
-                    ("are warnings", "them")
-                };
-                format!(
-                    "{} {is}: skip {it} with a written reason (action `{}`: labelled on the run, \
-                     the gate and the delivery), or request",
-                    waivable.join(", "),
-                    crate::rule_check::SKIP_ACTION
-                )
+            let lead = match (waivable.is_empty(), back) {
+                (true, SendBack::None) => "Approve".to_string(),
+                (true, _) => "Request changes to send it back for rework, approve".to_string(),
+                (false, _) => {
+                    let (is, it) = if waivable.len() == 1 {
+                        ("is a warning", "it")
+                    } else {
+                        ("are warnings", "them")
+                    };
+                    let or_back = if back == SendBack::None {
+                        ""
+                    } else {
+                        "or request changes to send it back for rework, "
+                    };
+                    format!(
+                        "{} {is}: skip {it} with a written reason (action `{}`: labelled on the \
+                         run, the gate and the delivery), {or_back}approve",
+                        waivable.join(", "),
+                        crate::rule_check::SKIP_ACTION
+                    )
+                }
             };
             format!(
-                "Unit {ord} BROKE steering rule(s): {}. {lead} changes to send it back for \
-                 rework, approve to run the step again, or reject to cancel the run{note}{}",
+                "Unit {ord} BROKE steering rule(s): {}. {lead} to run the step again, or reject \
+                 to cancel the run{note}{}",
                 reason_head(reason),
                 judge_hold_behind_rules(unit)
             )
@@ -11564,8 +11608,8 @@ fn denial_gate_prompt_body(
             "Unit {ord}'s steering rules are UNCHECKED or waived by your instruction — {}. The \
              work was not rejected. Re-run the rule check on the same work (action `{}`; the step \
              does not run again), confirm a waiver or skip an unchecked rule with a written \
-             reason (action `{}`: labelled on the run, the gate and the delivery), approve to run the step again, request changes to send it back for \
-             rework, or reject to cancel the run{note}{}",
+             reason (action `{}`: labelled on the run, the gate and the delivery), approve to run \
+             the step again, {rework}or reject to cancel the run{note}{}",
             reason_head(reason),
             crate::rule_check::RETRY_ACTION,
             crate::rule_check::SKIP_ACTION,
@@ -11575,8 +11619,7 @@ fn denial_gate_prompt_body(
             "Unit {ord} could not be judged — no eligible judge seat remained: {}. The work was \
              not rejected. Approve to judge it yourself (it counts, labelled \"judged by \
              operator\"), re-run the judge on the same work once a judge seat can rule (action \
-             `rejudge`; the step does not run again), request changes to send it back for \
-             rework, or reject to cancel the run{note}",
+             `rejudge`; the step does not run again), {rework}or reject to cancel the run{note}",
             reason_head(reason)
         ),
         // (DES-L1 PR-1A) The generic verdict gate names its THREE arms — retry, request changes
@@ -11602,11 +11645,29 @@ fn denial_gate_prompt_body(
             };
             // (F23) A QE record that bound no verdict leads with the redo of the QE check.
             let redo = qe_redo_clause(unit);
-            let confirm = if redo.is_empty() { " confirm" } else { " Or confirm" };
+            let confirm = if redo.is_empty() {
+                " confirm"
+            } else {
+                " Or confirm"
+            };
+            // (core#2145) The send-back as the gate takes it: to the creator, to the step whose
+            // output the review grades, or not at all.
+            let back = match back {
+                SendBack::None => String::new(),
+                SendBack::Creator => {
+                    " request changes to send the review back to the creator phase,".to_string()
+                }
+                SendBack::Conversation(_) => {
+                    " request changes to send it back for rework,".to_string()
+                }
+                SendBack::Producer(p) => format!(
+                    " request changes to send the review back to the step that produced the work \
+                     (unit {p}), which runs again with these findings,"
+                ),
+            };
             format!(
-                "Unit {ord} verdict is NOT PASS{said} —{redo}{confirm} to retry the phase, request \
-                 changes to send the review back to the creator phase,{skip} or reject to cancel \
-                 the run{note}"
+                "Unit {ord} verdict is NOT PASS{said} —{redo}{confirm} to retry the phase,{back}{skip} \
+                 or reject to cancel the run{note}"
             )
         }
     }
@@ -19797,6 +19858,8 @@ fn units_are(
                 && u.skill_ref == p.skill_ref
                 && u.tool_cmd == p.tool_cmd
                 && u.rubric == p.rubric
+                // (core#2145) A revision that only turns the rework marker on or off is a new plan.
+                && u.rework_on_review_fail == p.rework_on_review_fail
         }))
 }
 
@@ -22788,10 +22851,8 @@ pub(crate) fn refuse_before_resolving(
             let reviewed_ord = reviewed.map_or(cursor_ord, |u| u.ord);
             // (F-LEARN-2 live, run 55a1fac3) a follow-up on a conversational step is a send-back
             // too: the pre-check refused it before the rewind could route it.
-            let has_creator = reviewed
-                .is_some_and(|c| c.role == crate::workflow::PhaseRole::Creator)
-                || crate::pipeline::most_recent_prior_creator(units, reviewed_ord).is_some()
-                || conversation_target(units, session.unit_ix).is_some();
+            // (core#2145) …and a review of a producer that declared `rework_on_review_fail`.
+            let has_creator = send_back(units, reviewed, session.unit_ix) != SendBack::None;
             if !has_creator {
                 if cursor.is_none() && reviewed.is_some() {
                     anyhow::bail!(
@@ -24013,6 +24074,31 @@ pub(crate) fn conversation_target(
     .then_some(i)
 }
 
+/// (core#2145) Where a `request_changes` at a gate over `reviewed` (the cursor's unit, as
+/// [`send_back_cursor_ix`] reads it) sends the work: the reviewed unit when it is a creator, else
+/// [`crate::pipeline::send_back_target`] (the creator before it, or the marked producer its review
+/// grades), else the conversational step ([`conversation_target`]). [`SendBack::None`]: the gate
+/// takes no send-back. The ONE rule the gate's pre-check and the escalation prompt read; the rewind
+/// ([`rewind_writes`]) picks the same unit through the same two functions.
+pub(crate) fn send_back(
+    units: &[crate::domain::WorkUnit],
+    reviewed: Option<&crate::domain::WorkUnit>,
+    cursor_ix: usize,
+) -> SendBack {
+    if reviewed.is_some_and(|c| c.role == crate::workflow::PhaseRole::Creator) {
+        return SendBack::Creator;
+    }
+    if let Some(t) = reviewed.and_then(|r| crate::pipeline::send_back_target(units, r)) {
+        return if t.role == crate::workflow::PhaseRole::Creator {
+            SendBack::Creator
+        } else {
+            SendBack::Producer(t.ord)
+        };
+    }
+    conversation_target(units, cursor_ix)
+        .map_or(SendBack::None, |i| SendBack::Conversation(units[i].ord))
+}
+
 /// The most of a conversation's history a re-run carries (characters; the newest turns win).
 const CONVERSATION_MAX_CHARS: usize = 16_000;
 
@@ -24160,14 +24246,19 @@ fn rewind_writes(
     } else if cursor.role == crate::workflow::PhaseRole::Creator || failed_tool_unit {
         cursor_ix
     } else {
-        let creator_id = crate::pipeline::most_recent_prior_creator(&units, cursor.ord)
-            .map(|c| c.id.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no creator phase precedes unit {} — approve (retry) or reject",
-                    cursor.ord
-                )
-            })?;
+        // (core#2145) An operator's or the hand-off's send-back may rework the producer a review
+        // grades; a suggestion is adopted only by a creator.
+        let target = if scope == "request_changes" {
+            crate::pipeline::send_back_target(&units, cursor)
+        } else {
+            crate::pipeline::most_recent_prior_creator(&units, cursor.ord)
+        };
+        let creator_id = target.map(|c| c.id.clone()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no creator phase precedes unit {} — approve (retry) or reject",
+                cursor.ord
+            )
+        })?;
         units
             .iter()
             .position(|u| u.id == creator_id)
@@ -28331,8 +28422,10 @@ mod substance_gate_tests {
     /// An Evaluator AGENT unit whose own output ends `VERDICT: FAIL` is denied INTO THE ESCALATION
     /// GATE: `evaluatorVerdict = FAIL`, `denial.source = evaluator_verdict` with the findings as its
     /// reason, `gateEscalated{verdict_not_pass, evaluator_verdict}` carrying them in
-    /// `verdictSummary`, the run `AwaitingHuman` under `escalation` with a prompt that names all
-    /// three arms — never `sessionFailed` (`gate_shape` asserts it), the phase Rejected.
+    /// `verdictSummary`, the run `AwaitingHuman` under `escalation` with a prompt that names the
+    /// arms its gate takes — never `sessionFailed` (`gate_shape` asserts it), the phase Rejected.
+    /// (core#2145) This run is the lone review with nothing before it, so the gate takes no send-back
+    /// and the prompt offers none (it used to offer one the gate then refused).
     #[test]
     fn an_evaluator_fail_verdict_denies_into_the_escalation_gate() {
         let run_id = format!("evaluator-verdict-fail-{}", std::process::id());
@@ -28386,7 +28479,8 @@ mod substance_gate_tests {
             paused
                 .3
                 .starts_with("Unit 1 verdict is NOT PASS (the evaluator's verdict is FAIL)")
-                && paused.3.contains("request changes")
+                && paused.3.contains("confirm to retry the phase")
+                && !paused.3.contains("request changes")
                 && paused.3.contains("reject to cancel"),
             "{}",
             paused.3
@@ -29900,7 +29994,14 @@ mod request_changes_tests {
         assert_eq!(denial_class(Some(&denial), false), "judge_unavailable");
         let mut u = WorkUnit::pending("r:u1", "r", 1, "verify");
         u.denial = Some(denial.clone());
-        let p = denial_gate_prompt(&u, "judge_unavailable", &denial.reason, None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "judge_unavailable",
+            &denial.reason,
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(
             p.contains("could not be judged") && p.contains("copilot (exhausted its quota)"),
             "{p}"
@@ -31057,14 +31158,28 @@ mod request_changes_tests {
         u.assigned_cli = Some("a".into());
         u.denial = Some(UnitDenial::new("dead_seat", "seat a exhausted its quota"));
         u.last_attempt = Some(0);
-        let seated = denial_gate_prompt(&u, "dead_seat", "seat a exhausted its quota", None, "");
+        let seated = denial_gate_prompt(
+            &u,
+            "dead_seat",
+            "seat a exhausted its quota",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(
             seated.starts_with("Unit 1 (a) failed on a dead seat")
                 && seated.contains("Reassign the unit"),
             "{seated}"
         );
         u.last_attempt = None;
-        let never = denial_gate_prompt(&u, "dead_seat", "no eligible seat for the run", None, "");
+        let never = denial_gate_prompt(
+            &u,
+            "dead_seat",
+            "no eligible seat for the run",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(
             never.starts_with("Unit 1 was never seated: no eligible seat")
                 && never.contains("Sign a seat in, then approve to retry on 'a'")
@@ -32474,16 +32589,37 @@ mod request_changes_tests {
             "checks failed",
         ));
         u.denials_behind = Some(Vec::new());
-        let p = denial_gate_prompt(&u, "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains("action `operator_judgment`"), "{p}");
         assert!(p.contains("floor overridden by operator"), "{p}");
         assert!(p.contains("QE acceptance is still required"), "{p}");
         // Not offered where the engine would refuse it: another layer denied too, or no record.
         u.denials_behind = Some(vec![UnitDenial::new("agent_validator", "REJECT")]);
-        let p = denial_gate_prompt(&u, "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(!p.contains("operator_judgment"), "{p}");
         u.denials_behind = None;
-        let p = denial_gate_prompt(&u, "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(!p.contains("operator_judgment"), "{p}");
         u.denials_behind = Some(Vec::new());
         // A floor that did not finish is the same floor class, and takes the same offer.
@@ -32492,10 +32628,17 @@ mod request_changes_tests {
             "test timed out",
         ));
         assert_eq!(denial_class(u.denial.as_ref(), false), "floor_failed");
-        let p = denial_gate_prompt(&u, "floor_failed", "test timed out", None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "floor_failed",
+            "test timed out",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains("action `operator_judgment`"), "{p}");
         u.denial = Some(UnitDenial::new("substance", "no change"));
-        let p = denial_gate_prompt(&u, "floor_failed", "no change", None, "");
+        let p = denial_gate_prompt(&u, "floor_failed", "no change", None, "", SendBack::Creator);
         assert!(!p.contains("operator_judgment"), "{p}");
     }
 
@@ -32540,7 +32683,14 @@ mod request_changes_tests {
         put_node(&mut store, units[3].to_node()).unwrap();
 
         // Offered: the verbatim clause right before the closer, and the judge's part after it.
-        let p = denial_gate_prompt(&units[2], "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &units[2],
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains(OFFER_CLAUSE), "{p}");
         assert!(
             p.contains("judge: operator (no judge seat available)"),
@@ -32693,7 +32843,14 @@ mod request_changes_tests {
         ]);
         seed_floor_failed_fix(&mut store, &run_id, Some(vec![marked]));
         let units = crate::domain::session_units(&store, &run_id).unwrap();
-        let p = denial_gate_prompt(&units[2], "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &units[2],
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains("action `operator_judgment`"), "{p}");
         assert!(
             p.contains(
@@ -32726,7 +32883,14 @@ mod request_changes_tests {
         calls.push(refused(None, crate::gate_hook::BOUNDARY_WRITE_RULE_ID));
         seed_floor_failed_fix(&mut store, &run_id, Some(vec![governance(calls)]));
         let units = crate::domain::session_units(&store, &run_id).unwrap();
-        let p = denial_gate_prompt(&units[2], "floor_failed", "checks failed", None, "");
+        let p = denial_gate_prompt(
+            &units[2],
+            "floor_failed",
+            "checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(
             p.contains("also, 7 call(s) refused before they ran: (1) "),
             "{p}"
@@ -32789,7 +32953,14 @@ mod request_changes_tests {
             let run_id = format!("core1562-{name}-{}", std::process::id());
             seed_floor_failed_fix(&mut store, &run_id, behind);
             let units = crate::domain::session_units(&store, &run_id).unwrap();
-            let p = denial_gate_prompt(&units[2], "floor_failed", "checks failed", None, "");
+            let p = denial_gate_prompt(
+                &units[2],
+                "floor_failed",
+                "checks failed",
+                None,
+                "",
+                SendBack::Creator,
+            );
             assert!(!p.contains("operator_judgment"), "{name}: offered: {p}");
             assert!(
                 p.contains("Your own judgment over the failed floor is not offered"),
@@ -32900,7 +33071,14 @@ mod request_changes_tests {
             let run_id = format!("floor-over-{name}-{}", std::process::id());
             seed_floor_failed_fix(&mut store, &run_id, behind);
             let units = crate::domain::session_units(&store, &run_id).unwrap();
-            let p = denial_gate_prompt(&units[2], "floor_failed", "checks failed", None, "");
+            let p = denial_gate_prompt(
+                &units[2],
+                "floor_failed",
+                "checks failed",
+                None,
+                "",
+                SendBack::Creator,
+            );
             assert!(!p.contains("operator_judgment"), "{name}: offered: {p}");
             assert!(!p.contains("no judge seat available"), "{name}: {p}");
             let (r, _) = operator_judgment(&mut store, &run_id, "flakes under load");
@@ -33120,7 +33298,7 @@ mod request_changes_tests {
             crate::domain::DENIAL_SOURCE_JUDGE_UNAVAILABLE,
             reason,
         ));
-        let p = denial_gate_prompt(&u, "judge_unavailable", reason, None, "");
+        let p = denial_gate_prompt(&u, "judge_unavailable", reason, None, "", SendBack::Creator);
         assert!(p.contains("Approve to judge it yourself"), "{p}");
         assert!(!p.contains("approve to re-run"), "{p}");
         assert!(
@@ -33128,7 +33306,7 @@ mod request_changes_tests {
             "{p}"
         );
         u.member_step = Some(Default::default());
-        let p = denial_gate_prompt(&u, "judge_unavailable", reason, None, "");
+        let p = denial_gate_prompt(&u, "judge_unavailable", reason, None, "", SendBack::Creator);
         assert!(p.contains("approve to re-run the phase"), "{p}");
     }
 
@@ -33716,13 +33894,27 @@ mod request_changes_tests {
         for class in ["rules_unchecked", CLASS_RULE_BROKEN] {
             unit.denial = Some(UnitDenial::new(class, "R1 needs a call"));
             unit.denials_behind = Some(Vec::new());
-            let prompt = denial_gate_prompt_body(&unit, class, "R1 needs a call", None, "");
+            let prompt = denial_gate_prompt_body(
+                &unit,
+                class,
+                "R1 needs a call",
+                None,
+                "",
+                SendBack::Creator,
+            );
             assert!(!prompt.contains("no eligible judge seat remained"));
             unit.denials_behind = Some(vec![UnitDenial::new(
                 "judge_unavailable",
                 "only the creator is signed in\nfull details",
             )]);
-            let prompt = denial_gate_prompt_body(&unit, class, "R1 needs a call", None, "");
+            let prompt = denial_gate_prompt_body(
+                &unit,
+                class,
+                "R1 needs a call",
+                None,
+                "",
+                SendBack::Creator,
+            );
             assert!(
                 prompt.contains("no eligible judge seat remained"),
                 "{prompt}"
@@ -34876,6 +35068,7 @@ mod request_changes_tests {
             fix.denial_reason.as_deref().unwrap(),
             None,
             "",
+            SendBack::Creator,
         );
         assert!(
             prompt.contains(&format!(
@@ -34939,6 +35132,7 @@ mod request_changes_tests {
             fix.denial_reason.as_deref().unwrap(),
             None,
             "",
+            SendBack::Creator,
         );
         assert!(
             prompt.contains("also: QE acceptance has no bound verdict")
@@ -34961,6 +35155,7 @@ mod request_changes_tests {
             failed.denial_reason.as_deref().unwrap(),
             None,
             "",
+            SendBack::Creator,
         );
         assert!(
             prompt.contains("Your own judgment is not offered while the QE reviewer's FAIL stands"),
@@ -34992,6 +35187,7 @@ mod request_changes_tests {
             unavailable.denial_reason.as_deref().unwrap(),
             None,
             "",
+            SendBack::Creator,
         );
         assert!(
             prompt.contains("not offered while the QE layer denies this step")
@@ -35095,7 +35291,14 @@ mod request_changes_tests {
         units[3].denial_reason = Some(qe_fail().reason);
         units[3].denials_behind = Some(vec![qe_fail()]);
         put_node(&mut store, units[3].to_node()).unwrap();
-        let p = denial_gate_prompt(&units[3], "verdict_not_pass", &qe_fail().reason, None, "");
+        let p = denial_gate_prompt(
+            &units[3],
+            "verdict_not_pass",
+            &qe_fail().reason,
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains("action `skip_qe`"), "{p}");
         let (r, _) = answer(&mut store, &run_id, skip_qe("QE reviewed by hand"));
         r.unwrap();
@@ -35246,7 +35449,14 @@ mod request_changes_tests {
         u.status = UnitStatus::Rejected;
         u.denial = Some(floor);
         u.denials_behind = Some(vec![hook]);
-        let p = denial_gate_prompt(&u, "floor_failed", "repo checks failed", None, "");
+        let p = denial_gate_prompt(
+            &u,
+            "floor_failed",
+            "repo checks failed",
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(p.contains("also: a tool call was refused (`Bash`)"), "{p}");
         assert!(!p.contains("DENIED by input governance"), "{p}");
     }
@@ -36651,7 +36861,14 @@ mod request_changes_tests {
             let u = &units[3];
             let class = denial_class(u.denial.as_ref(), false);
             assert_eq!(class, "judge_unavailable");
-            let p = denial_gate_prompt(u, class, u.denial_reason.as_deref().unwrap(), None, "");
+            let p = denial_gate_prompt(
+                u,
+                class,
+                u.denial_reason.as_deref().unwrap(),
+                None,
+                "",
+                SendBack::Creator,
+            );
             let judge_at = p.find("Approve to judge it yourself").expect(&p);
             if round < 3 {
                 let redo_at = p.find("Redo the QE check (action `retry_qe`)").expect(&p);
@@ -36793,7 +37010,14 @@ mod request_changes_tests {
             let units = crate::domain::session_units(&store, &run_id).unwrap();
             let u = &units[3];
             let class = denial_class(u.denial.as_ref(), false);
-            let p = denial_gate_prompt(u, class, u.denial_reason.as_deref().unwrap(), None, "");
+            let p = denial_gate_prompt(
+                u,
+                class,
+                u.denial_reason.as_deref().unwrap(),
+                None,
+                "",
+                SendBack::Creator,
+            );
             assert!(p.contains(lead), "{name}: {p}");
             if outcome == r::OUTCOME_INVALID {
                 assert!(p.contains("Or confirm to retry the phase"), "{p}");
@@ -36822,7 +37046,14 @@ mod request_changes_tests {
             true,
         );
         let units = crate::domain::session_units(&store, &run_id).unwrap();
-        let p = denial_gate_prompt(&units[3], "verdict_not_pass", &qe_fail().reason, None, "");
+        let p = denial_gate_prompt(
+            &units[3],
+            "verdict_not_pass",
+            &qe_fail().reason,
+            None,
+            "",
+            SendBack::Creator,
+        );
         assert!(!p.contains("retry_qe"), "{p}");
         assert!(p.contains("— confirm to retry the phase"), "unchanged: {p}");
         let (res, _) = answer(&mut store, &run_id, HumanDecision::RetryQe);
@@ -38129,7 +38360,7 @@ mod request_changes_tests {
             let reason = u.denial_reason.clone().unwrap();
             let class = denial_class(u.denial.as_ref(), false);
             assert_eq!(class, "floor_failed");
-            let p = denial_gate_prompt(u, class, &reason, None, "");
+            let p = denial_gate_prompt(u, class, &reason, None, "", SendBack::Creator);
             assert!(
                 p.starts_with(&format!(
                     "Unit {}'s checks did not run: the host has 1.0 GiB free",
@@ -38175,7 +38406,7 @@ mod request_changes_tests {
         };
         let mut part = verify.clone();
         part.repo_checks.as_mut().unwrap().checks.push(check(0));
-        let p = denial_gate_prompt(&part, "floor_failed", "x", None, "");
+        let p = denial_gate_prompt(&part, "floor_failed", "x", None, "", SendBack::Creator);
         assert!(
             p.starts_with("Unit 4's checks did not finish: the host has"),
             "{p}"
@@ -38200,7 +38431,7 @@ mod request_changes_tests {
             behind.denials_behind = record;
             assert!(floor_not_run(&behind).is_none());
             assert!(floor_fix_applies(&behind));
-            let p = denial_gate_prompt(&behind, "floor_failed", "x", None, "");
+            let p = denial_gate_prompt(&behind, "floor_failed", "x", None, "", SendBack::Creator);
             assert!(p.contains("failed its deterministic floor"), "{p}");
         }
     }
@@ -38358,7 +38589,7 @@ mod request_changes_tests {
         assert_eq!(class, "floor_failed");
         let mut sink = crate::event_log::EventSink::default();
         assert_eq!(
-            super::power_gate::auto_send_back(&mut sink, &mut s, &build, class, &reason),
+            super::power_gate::auto_send_back(&mut sink, &mut s, &build, class, &reason, None),
             None,
             "no send-back"
         );

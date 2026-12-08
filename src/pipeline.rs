@@ -2972,7 +2972,7 @@ fn denial_for_outcome(
 /// before the history merge: the gate's outcome denial (output governance can replace the ranked
 /// winner there), the ranked winner itself, and every layer behind it — never the repo-checks
 /// floor, each once (the phase `apply_unit` stamps is not part of a layer's identity).
-fn fold_record(
+pub(crate) fn fold_record(
     outcome: Option<crate::domain::UnitDenial>,
     ranked_winner: Option<crate::domain::UnitDenial>,
     behind: Vec<crate::domain::UnitDenial>,
@@ -4500,6 +4500,35 @@ pub(crate) fn most_recent_prior_creator(
         .iter()
         .filter(|u| u.ord < evaluator_ord && u.role == crate::workflow::PhaseRole::Creator)
         .max_by_key(|u| u.ord)
+}
+
+/// (core#2145) The unit a send-back of `reviewed`'s verdict reworks: the most recent creator before
+/// it ([`most_recent_prior_creator`]); else, when `reviewed` is an agent review (an Evaluator, not a
+/// Tool), its producer: the most recent neutral agent step before it that ran, and only when THAT
+/// step declared [`rework_on_review_fail`](crate::domain::WorkUnit::rework_on_review_fail) (the
+/// review grades its own output, as analyze-codebase's check grades the map). An unmarked producer
+/// in between is the one reviewed, so an earlier marked step is never reached past it. `None` when
+/// neither.
+pub(crate) fn send_back_target<'a>(
+    units: &'a [crate::domain::WorkUnit],
+    reviewed: &crate::domain::WorkUnit,
+) -> Option<&'a crate::domain::WorkUnit> {
+    most_recent_prior_creator(units, reviewed.ord).or_else(|| {
+        (reviewed.role == crate::workflow::PhaseRole::Evaluator && reviewed.tool_cmd.is_none())
+            .then(|| {
+                units
+                    .iter()
+                    .filter(|u| {
+                        u.ord < reviewed.ord
+                            && u.role == crate::workflow::PhaseRole::Neutral
+                            && u.tool_cmd.is_none()
+                            && u.status == crate::domain::UnitStatus::Done
+                    })
+                    .max_by_key(|u| u.ord)
+                    .filter(|u| u.rework_on_review_fail)
+            })
+            .flatten()
+    })
 }
 
 /// A deterministic short id from parts (sha256 prefix).

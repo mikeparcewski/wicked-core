@@ -653,6 +653,9 @@ pub struct PlanStep {
     /// only that an answer exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_only: Option<bool>,
+    /// (core#2145) The review after the step grades its own output: its FAIL reworks this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_on_review_fail: Option<bool>,
     /// The deliverables the step must produce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_deliverables: Option<Vec<String>>,

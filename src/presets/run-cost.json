@@ -16,6 +16,7 @@
   {
    "catalog": "understand",
    "id": "model",
+   "rework_on_review_fail": true,
    "depends_on": [
     "facts"
    ],

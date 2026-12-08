@@ -1377,6 +1377,12 @@ pub struct WorkUnit {
     /// Skip-if-false: every other unit serializes byte-identical to before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
+    /// (core#2145) Whether this unit's backing phase declared
+    /// [`rework_on_review_fail`](crate::workflow::PhaseDef::rework_on_review_fail), carried at plan
+    /// time: the review after it sends its explicit FAIL back here
+    /// ([`crate::pipeline::send_back_target`]). Skip-if-false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rework_on_review_fail: bool,
     /// (BC-80, core#535) The counts the capture phase REPORTED, read from its output marker by the
     /// gate fold. `None` on every unit that declares no capture report, and on one whose marker
     /// was missing (that case denies — the denial is the record). Evidence on the persisted unit,
@@ -2076,6 +2082,7 @@ impl WorkUnit {
             executes_code: false,
             requires_capture_report: false,
             answer_only: false,
+            rework_on_review_fail: false,
             capture_report: None,
             tool_cmd: None,
             worker_failed_clis: Vec::new(),

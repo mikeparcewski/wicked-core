@@ -411,7 +411,7 @@ fn every_step_field_is_classified_and_every_loosening_is_refused() {
     let full_step = json!({"catalog": "full", "id": "x", "instructions": "own", "gate": "auto",
         "gate_type": "value", "validator_pin": "p", "executes_code": true,
         "writes_nothing": true, "verified_evidence": true, "requires_capture_report": true,
-        "answer_only": true, "budget_secs": 1,
+        "answer_only": true, "rework_on_review_fail": true, "budget_secs": 1,
         "pool": 1, "skill_ref": "s",
         "allowed_skills": [], "required_deliverables": [], "depends_on": [],
         "executor": {"type": "agent"}, "owner": "team", "kind": "build", "role": "creator",
@@ -666,6 +666,27 @@ fn every_step_field_is_classified_and_every_loosening_is_refused() {
                     compose_one("tool", json!({"executor": cmd})).unwrap(),
                     "{field}"
                 );
+            }
+            // (core#2145) The rework marker: the composed def's validation refuses it on a creator
+            // and on a Tool phase, and it lands on a neutral agent step a review follows.
+            FieldRule::OutputDeclaration if field == "rework_on_review_fail" => {
+                let r = compose_one("full", json!({"rework_on_review_fail": true}))
+                    .expect_err("rework_on_review_fail on a creator");
+                assert_eq!(r.reason(), "invalid_def", "{r}");
+                let cmd = json!({"type": "tool", "cmd": ["true"]});
+                let r = compose_one(
+                    "tool",
+                    json!({"executor": cmd, "rework_on_review_fail": true}),
+                )
+                .expect_err("rework_on_review_fail on a Tool phase");
+                assert_eq!(r.reason(), "invalid_def", "{r}");
+                let plan: PlanSteps = serde_json::from_value(json!({"steps": [
+                    {"catalog": "understand", "id": "x", "rework_on_review_fail": true},
+                    {"catalog": "critique", "id": "y", "depends_on": ["x"]}
+                ]}))
+                .unwrap();
+                let def = compose(catalog(), &plan).unwrap_or_else(|e| panic!("{field}: {e}"));
+                assert!(def.phases[0].rework_on_review_fail, "{field}");
             }
             // (crew#1311) An output declaration: the composed def's validation refuses it on a
             // code phase and on a Tool phase, and it lands on a read-only agent step of the real

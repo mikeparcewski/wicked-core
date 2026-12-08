@@ -1146,3 +1146,546 @@ fn boot_supersedes_dispatched_attempts_of_live_parked_runs() {
         );
     }
 }
+
+/// (core#2145) J1 run 773886a0's review output: a TRUE finding about the map, then the verdict.
+const MAP_FINDING: &str = "The map says mean is wrong for every non-empty input. It is not: \
+    mean([0,4]) = sum([0,4]) / 2 = 2, the true mean (src/math.js:11-13); the i = 1 bug in sum \
+    only shows when xs[0] != 0.";
+
+/// (core#2145) A creator-free preset's run parked on its review's denial: the REAL preset's units
+/// (`plan_from_def` over the composed built-in), every earlier step Done, the last step Rejected
+/// with the evaluator's verdict exactly as the fold writes it (pipeline.rs:1805-1808:
+/// `UnitDenial::new("evaluator_verdict", parse_evaluator_verdict(output).denial_reason())`) and
+/// its `denials_behind` record built by the fold's own writer (`pipeline::fold_record`: the winner,
+/// phase cleared, then `behind`, the layers the fold ranked after it). Power on with no build
+/// step: J1's `orchestrator.ord` is null.
+fn parked_on_review(
+    store: &mut dyn wicked_apps_core::GraphStore,
+    run: &str,
+    preset: &str,
+    review_output: &str,
+    behind: Vec<crate::domain::UnitDenial>,
+    power_on: bool,
+) -> (crate::domain::AgentSession, Vec<crate::domain::WorkUnit>) {
+    use wicked_apps_core::ToNode;
+    let steps = crate::catalog::builtin_preset(preset).unwrap();
+    let def = crate::plan::compose(
+        crate::catalog::catalog(),
+        &PlanSteps {
+            steps,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut units = crate::plan::plan_from_def(&def, "explain how mean works", run);
+    let last = units.len() - 1;
+    for u in &mut units[..last] {
+        u.status = crate::domain::UnitStatus::Done;
+        u.last_attempt = Some(0);
+        u.assigned_cli = Some("a".into());
+    }
+    let verdict = crate::validator::parse_evaluator_verdict(review_output);
+    let review = &mut units[last];
+    review.assigned_cli = Some("b".into());
+    review.status = crate::domain::UnitStatus::Rejected;
+    review.last_attempt = Some(0);
+    let mut denial = crate::domain::UnitDenial::new("evaluator_verdict", verdict.denial_reason());
+    // `apply_unit` names the phase on the outcome's denial (J1: `"phase": "unit-2"`).
+    denial.phase = Some(format!("unit-{}", review.ord));
+    review.denial_reason = Some(denial.reason.clone());
+    // The record as the fold writes it: the winner too, then the layers ranked behind it.
+    review.denials_behind = Some(crate::pipeline::fold_record(
+        Some(denial.clone()),
+        Some(denial.clone()),
+        behind,
+    ));
+    review.denial = Some(denial);
+    let session: crate::domain::AgentSession = serde_json::from_value(json!({
+        "id": run, "workflow_id": preset, "problem": "explain how mean works",
+        "entity_mode": crate::EntityMode::Shared, "clis": ["a", "b"],
+        "status": SessionStatus::Executing, "unit_ix": last,
+        "power": crate::power::PowerState::launched(power_on, 0)
+    }))
+    .unwrap();
+    crate::domain::put_node(store, session.to_node()).unwrap();
+    for u in &units {
+        crate::domain::put_node(store, u.to_node()).unwrap();
+    }
+    (session, units)
+}
+
+/// (core#2145) Escalate the parked review as the fold does; the engine's own answer, if any.
+fn escalate_review(
+    store: &mut dyn wicked_apps_core::GraphStore,
+    session: &mut crate::domain::AgentSession,
+    review: &crate::domain::WorkUnit,
+    hook_denied: bool,
+) -> (
+    Option<(HumanDecision, Option<String>)>,
+    std::sync::mpsc::Receiver<CoreEvent>,
+) {
+    let mut sink = crate::event_log::EventSink::default();
+    let (events, seen) = std::sync::mpsc::channel();
+    sink.push(events);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::actor::escalate_denied_unit(
+        store,
+        &mut sink,
+        &tx,
+        session,
+        review,
+        0,
+        hook_denied,
+        true,
+        true,
+        "",
+    )
+    .unwrap();
+    let answer = rx.try_iter().find_map(|cmd| match cmd {
+        Command::ConfirmGate {
+            decision, actor, ..
+        } => Some((decision, actor)),
+        _ => None,
+    });
+    (answer, seen)
+}
+
+/// (core#2145) The run 773886a0 shape: analyze-codebase's neutral `map`, then its `check` whose
+/// evaluator says an explicit `VERDICT: FAIL` with a true finding, nothing else denying, power on
+/// with no build step. The hand-off sends the findings back to the map on its own, through the
+/// ordinary audited `request_changes` arm, and the map re-runs with them.
+#[test]
+fn an_explicit_review_fail_on_analyze_codebase_reworks_the_map_on_its_own() {
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let run = "rework-map";
+    let output = format!("{MAP_FINDING}\nVERDICT: FAIL");
+    let (mut session, units) =
+        parked_on_review(&mut store, run, "analyze-codebase", &output, vec![], true);
+    let (answer, seen) = escalate_review(&mut store, &mut session, &units[1], false);
+    let (decision, actor) = answer.expect("the hand-off answers the review's FAIL");
+    assert_eq!(actor.as_deref(), Some(crate::power::HANDOFF_ACTOR));
+    let HumanDecision::RequestChanges { note: Some(note) } = &decision else {
+        panic!("a send-back with its note: {decision:?}");
+    };
+    assert!(note.contains("unit 1"), "{note}");
+    assert!(
+        !note.contains("orchestrator"),
+        "no orchestrator here: {note}"
+    );
+    assert!(seen.try_iter().any(|ev| matches!(
+        ev,
+        CoreEvent::PowerHandoffStepped {
+            round: 1,
+            max_rounds: 3,
+            ..
+        }
+    )));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut sink = crate::event_log::EventSink::default();
+    let runner: Arc<dyn StepRunner> = Worker::scripted(|_, _| turn("the map, again", None));
+    crate::actor::confirm_gate_as(
+        &mut store,
+        &mut sink,
+        &runner,
+        &tx,
+        &mut std::collections::HashSet::new(),
+        run,
+        decision,
+        actor,
+        &None,
+        &None,
+        uuid::Uuid::nil(),
+        false,
+    )
+    .unwrap();
+    let units = crate::domain::session_units(&store, run).unwrap();
+    assert_eq!(units[0].rework_of, Some(2));
+    assert!(units[0]
+        .rework_amendment
+        .as_deref()
+        .unwrap()
+        .contains("mean([0,4]) = sum([0,4]) / 2 = 2"));
+    let session = crate::domain::get_session(&store, run).unwrap().unwrap();
+    assert_eq!(session.power.unwrap().handoff.unwrap().round, 2);
+    // The check's next run is its hand-off round: `running` at dispatch, `passed` once it counts,
+    // so a run whose re-map passes does not keep a failed review as its latest row.
+    let mut sink = crate::event_log::EventSink::default();
+    crate::actor::power_gate::on_dispatch(&mut store, &mut sink, run, &units[1]);
+    let status = |store: &dyn wicked_apps_core::GraphStore| {
+        let s = crate::domain::get_session(store, run).unwrap().unwrap();
+        let h = s.power.unwrap().handoff.unwrap();
+        let row = h.steps.iter().rev().find(|r| r.ord == Some(2)).unwrap();
+        (row.step.clone(), row.status.clone())
+    };
+    assert_eq!(
+        status(&store),
+        ("review".to_string(), "running".to_string())
+    );
+    crate::actor::power_gate::on_counted(&mut store, &mut sink, run, 2);
+    assert_eq!(status(&store), ("review".to_string(), "passed".to_string()));
+}
+
+/// (core#2145) The hand-off's budget is the build's: the third NOT-PASS asks the operator.
+#[test]
+fn the_maps_rework_stops_at_the_hand_off_cap() {
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let run = "rework-map-cap";
+    let output = format!("{MAP_FINDING}\nVERDICT: FAIL");
+    let (mut session, units) =
+        parked_on_review(&mut store, run, "analyze-codebase", &output, vec![], true);
+    session.power.as_mut().unwrap().handoff = Some(crate::power::Handoff {
+        round: crate::power::MAX_HANDOFF_ROUNDS,
+        max_rounds: crate::power::MAX_HANDOFF_ROUNDS,
+        steps: Vec::new(),
+    });
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
+    assert!(answer.is_none(), "{answer:?}");
+}
+
+/// (core#2145, coord ruling 12:26Z) Only an explicit parsed `VERDICT: FAIL` with nothing else
+/// denying, on a producer that opted in, takes the automatic round. Every other shape opens the
+/// operator's gate as before.
+#[test]
+fn a_review_denial_that_is_not_an_explicit_lone_fail_on_a_marked_producer_keeps_the_gate() {
+    let fail = format!("{MAP_FINDING}\nVERDICT: FAIL");
+    let judge = crate::domain::UnitDenial::new("agent_validator", "REJECT: the report is unsound");
+    let cases: Vec<(&str, &str, String, Vec<crate::domain::UnitDenial>)> = vec![
+        // No verdict line: the same `evaluator_verdict` source, a MISSING head.
+        (
+            "missing-verdict",
+            "analyze-codebase",
+            MAP_FINDING.to_string(),
+            vec![],
+        ),
+        // An empty token and a non-FAIL token: not an explicit FAIL either.
+        (
+            "empty-verdict",
+            "analyze-codebase",
+            format!("{MAP_FINDING}\nVERDICT:"),
+            vec![],
+        ),
+        (
+            "conditional",
+            "analyze-codebase",
+            format!("{MAP_FINDING}\nVERDICT: CONDITIONAL"),
+            vec![],
+        ),
+        // The evaluator's FAIL outranks the judge's REJECT (pipeline.rs:2149); the judge is behind.
+        (
+            "judge-behind",
+            "analyze-codebase",
+            fail.clone(),
+            vec![judge],
+        ),
+        // A broken steering rule and a judge that could not rule, each in the record beside it.
+        (
+            "rule-behind",
+            "analyze-codebase",
+            fail.clone(),
+            vec![crate::domain::UnitDenial::new(
+                crate::rule_check::DENIAL_SOURCE_BROKEN,
+                "rule R1 is broken (src/math.js:4)",
+            )],
+        ),
+        (
+            "judge-unavailable-behind",
+            "analyze-codebase",
+            fail.clone(),
+            vec![crate::domain::UnitDenial::new(
+                crate::domain::DENIAL_SOURCE_JUDGE_UNAVAILABLE,
+                "no judge seat could rule",
+            )],
+        ),
+        // validate-docs' `claims` does not opt in: a FAIL there is the job's answer.
+        ("validate-docs", "validate-docs", fail.clone(), vec![]),
+    ];
+    for (run, preset, output, behind) in cases {
+        let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        let (mut session, units) = parked_on_review(&mut store, run, preset, &output, behind, true);
+        let (answer, _) = escalate_review(&mut store, &mut session, units.last().unwrap(), false);
+        assert!(answer.is_none(), "{run}: {answer:?}");
+        let session = crate::domain::get_session(&store, run).unwrap().unwrap();
+        assert_eq!(session.status, SessionStatus::AwaitingHuman, "{run}");
+    }
+    // The marker unset on analyze-codebase's own map: the same FAIL keeps the gate.
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let (mut session, mut units) = parked_on_review(
+        &mut store,
+        "unmarked",
+        "analyze-codebase",
+        &fail,
+        vec![],
+        true,
+    );
+    let mut map = serde_json::to_value(&units[0]).unwrap();
+    map.as_object_mut().unwrap().remove("rework_on_review_fail");
+    units[0] = serde_json::from_value(map).unwrap();
+    {
+        use wicked_apps_core::ToNode;
+        crate::domain::put_node(&mut store, units[0].to_node()).unwrap();
+    }
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
+    assert!(answer.is_none(), "unmarked: {answer:?}");
+    // A hook also denied the attempt: not a lone FAIL.
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let (mut session, units) = parked_on_review(
+        &mut store,
+        "hooked",
+        "analyze-codebase",
+        &fail,
+        vec![],
+        true,
+    );
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], true);
+    assert!(answer.is_none(), "hook-denied: {answer:?}");
+    // The layers behind it are unknown (a unit from before the field): read as not empty.
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let (mut session, mut units) = parked_on_review(
+        &mut store,
+        "unknown-behind",
+        "analyze-codebase",
+        &fail,
+        vec![],
+        true,
+    );
+    units[1].denials_behind = None;
+    {
+        use wicked_apps_core::ToNode;
+        crate::domain::put_node(&mut store, units[1].to_node()).unwrap();
+    }
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[1], false);
+    assert!(answer.is_none(), "unknown behind: {answer:?}");
+}
+
+/// (core#2145) The escalation prompt offers a send-back exactly when the gate takes one, on every
+/// arm that offers it: (A) a marked producer before the review, (B) nothing before it, (C) an
+/// unmarked producer before it. Power off, so the operator answers.
+#[test]
+fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
+    let fail = format!("{MAP_FINDING}\nVERDICT: FAIL");
+    let arms: [(&str, &str); 6] = [
+        ("generic", "evaluator_verdict"),
+        ("judge", crate::domain::DENIAL_SOURCE_JUDGE_UNAVAILABLE),
+        ("broken", crate::rule_check::DENIAL_SOURCE_BROKEN),
+        ("unchecked", crate::rule_check::DENIAL_SOURCE_UNCHECKED),
+        (
+            "qe-inconclusive",
+            crate::qe_acceptance::review::DENIAL_SOURCE_QE_INCONCLUSIVE,
+        ),
+        (
+            "qe-unavailable",
+            crate::qe_acceptance::review::DENIAL_SOURCE_QE_REVIEWER_UNAVAILABLE,
+        ),
+    ];
+    // (shape, preset, how many units to drop from the front, expect a send-back, and what the
+    // generic arm says of it)
+    let shapes: [(&str, &str, usize, bool, &str); 4] = [
+        (
+            "marked",
+            "analyze-codebase",
+            0,
+            true,
+            "back to the step that produced the work (unit 1), which runs again with these findings",
+        ),
+        ("creator", "docs", 0, true, "back to the creator phase"),
+        ("lone", "analyze-codebase", 1, false, ""),
+        ("unmarked", "risk-analysis", 0, false, ""),
+    ];
+    for (shape, preset, drop, want, says) in shapes {
+        for (arm, source) in arms {
+            let run = format!("prompt-{shape}-{arm}");
+            let mut seeded = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            let (mut session, mut units) =
+                parked_on_review(&mut seeded, &run, preset, &fail, vec![], false);
+            if source != "evaluator_verdict" {
+                let review = units.last_mut().unwrap();
+                let d = crate::domain::UnitDenial::new(source, "the layer's reason");
+                review.denial_reason = Some(d.reason.clone());
+                review.denials_behind = Some(crate::pipeline::fold_record(
+                    Some(d.clone()),
+                    Some(d.clone()),
+                    vec![],
+                ));
+                review.denial = Some(d);
+            }
+            // A lone review: the earlier steps are not part of the run.
+            units.drain(..drop);
+            for (i, u) in units.iter_mut().enumerate() {
+                u.ord = i as u32 + 1;
+            }
+            session.unit_ix = units.len() - 1;
+            // The gate reads what the store holds: persist the shape exactly as escalated.
+            let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            {
+                use wicked_apps_core::ToNode;
+                crate::domain::put_node(&mut store, session.to_node()).unwrap();
+                for u in &units {
+                    crate::domain::put_node(&mut store, u.to_node()).unwrap();
+                }
+            }
+            let review = units.last().unwrap().clone();
+            let (answer, _) = escalate_review(&mut store, &mut session, &review, false);
+            assert!(answer.is_none(), "{run}: power is off");
+            let prompt = crate::interaction::list_interactions(
+                &store,
+                Some(&run),
+                Some(crate::interaction::InteractionStatus::Open),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.prompt)
+            .next()
+            .expect("the gate is open");
+            let offered = prompt.to_lowercase().contains("request changes");
+            let taken = crate::actor::gate_actions::gate_actions(&store, &run)
+                .unwrap()
+                .expect("the run awaits a person")
+                .actions
+                .iter()
+                .any(|a| a.action == "request_changes");
+            assert_eq!(
+                (offered, taken),
+                (want, want),
+                "{run}: prompt offers {offered}, gate takes {taken}: {prompt}"
+            );
+            if arm == "generic" && want {
+                assert!(prompt.contains(says), "{run}: {prompt}");
+            }
+        }
+    }
+}
+
+/// (core#2145, R-B r1 on #2146) J1 run 773886a0 through the REAL engine: a power launch of
+/// analyze-codebase (no build step), its map runs, its check says an explicit `VERDICT: FAIL` with
+/// a true finding, and the judge answers `judge`. The fold writes the unit's record itself
+/// (`pipeline::fold_record` keeps the winning FAIL in `denials_behind`, as J1's saved record
+/// shows). Returns how many times the map ran, whether its re-run carried the finding, and the
+/// run once it settled: the map dispatched again, or the run waits for a person with no hand-off
+/// round recorded (the automatic round records its row in the same write as the pause).
+fn real_fold_of_the_reviews_fail(
+    name: &str,
+    judge: &'static str,
+) -> (usize, bool, crate::domain::SessionView) {
+    let maps = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (m, c, f) = (maps.clone(), checks.clone(), carried.clone());
+    let w = Worker::scripted(move |i, _| {
+        let phase = i.unit.id.rsplit(':').next().unwrap_or("").to_string();
+        match phase.as_str() {
+            "pa-scope" => turn(&pa_output("SCOPE {\"touch\":[]}"), None),
+            "map" => {
+                if m.fetch_add(1, AtomicOrdering::SeqCst) > 0
+                    && i.unit
+                        .rework_amendment
+                        .as_deref()
+                        .is_some_and(|a| a.contains("mean([0,4]) = sum([0,4]) / 2 = 2"))
+                {
+                    f.store(true, AtomicOrdering::SeqCst);
+                }
+                turn(
+                    "mean is wrong for every non-empty input (src/math.js:11)",
+                    None,
+                )
+            }
+            "check" => match c.fetch_add(1, AtomicOrdering::SeqCst) {
+                0 => turn(&format!("{MAP_FINDING}\nVERDICT: FAIL"), None),
+                _ => hold(),
+            },
+            "validator-agent" => match crate::rule_check::stub_rule_verdicts(&i.unit.description) {
+                Some(v) => turn(&v, None),
+                None => turn(judge, None),
+            },
+            _ => hold(),
+        }
+    });
+    let e = engine(name, w.clone());
+    let (path, _head) = git_repo(&e.rig.dir);
+    let repo = e
+        .core
+        .register_repo(crate::RepoSpec {
+            name: name.into(),
+            root_path: path.to_string_lossy().into_owned(),
+            registered_at: 0,
+        })
+        .unwrap();
+    launch_power_workflow(&e, "pj1", &repo.id, "analyze-codebase", None);
+    let settled = || {
+        let v = view(&e, "pj1");
+        maps.load(AtomicOrdering::SeqCst) >= 2
+            || (v.session.status == SessionStatus::AwaitingHuman
+                && v.session
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.handoff.is_none()))
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !settled() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let v = view(&e, "pj1");
+    if !settled() {
+        let events: Vec<String> = e
+            .events
+            .try_iter()
+            .map(|ev| format!("{ev:?}").chars().take(600).collect())
+            .collect();
+        panic!(
+            "unsettled: status {:?}, calls {:?}, events {events:#?}",
+            v.session.status,
+            e.worker.calls()
+        );
+    }
+    release_all(&w);
+    (
+        maps.load(AtomicOrdering::SeqCst),
+        carried.load(AtomicOrdering::SeqCst),
+        v,
+    )
+}
+
+/// (core#2145) The judge passes: the review's FAIL is the only denial, so the map re-runs once
+/// with the findings on hand-off round 2, and no person answered anything.
+#[test]
+fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
+    let (maps, carried, v) = real_fold_of_the_reviews_fail("pw2145", "PASS");
+    let check = v
+        .units
+        .iter()
+        .find(|u| u.id.ends_with(":check"))
+        .expect("the check unit");
+    assert_eq!(
+        maps, 2,
+        "the map re-runs with the findings; run {:?}, check denial {:?}, behind {:?}",
+        v.session.status, check.denial, check.denials_behind
+    );
+    assert!(carried, "the re-run map is handed the review's finding");
+    let p = v.session.power.expect("power");
+    assert_eq!(p.handoff.as_ref().map(|h| h.round), Some(2));
+    assert_eq!(p.operator_gates, 0, "no person answered anything");
+}
+
+/// (core#2145, coord ruling 12:26Z) The judge REJECTs the same review: its denial ranks behind the
+/// evaluator's FAIL in the fold's record, so this is not a lone FAIL and the gate waits for a
+/// person, with no hand-off round.
+#[test]
+fn a_real_fold_of_the_reviews_fail_with_the_judges_reject_keeps_the_gate() {
+    let (maps, _, v) =
+        real_fold_of_the_reviews_fail("pw2145j", "REJECT: the report's claims do not hold");
+    let check = v
+        .units
+        .iter()
+        .find(|u| u.id.ends_with(":check"))
+        .expect("the check unit");
+    assert_eq!(maps, 1, "no automatic re-run: {:?}", check.denials_behind);
+    assert_eq!(v.session.status, SessionStatus::AwaitingHuman);
+    assert!(
+        check
+            .denials_behind
+            .as_ref()
+            .is_some_and(|b| b.iter().any(|d| d.source == "agent_validator")),
+        "the judge's REJECT is in the record: {:?}",
+        check.denials_behind
+    );
+    assert!(v.session.power.unwrap().handoff.is_none());
+}

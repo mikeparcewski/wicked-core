@@ -257,6 +257,9 @@ pub fn plan_from_def(def: &WorkflowDef, intent: &str, session_id: &str) -> Vec<W
             // (crew#1311) The phase's `answer_only` declaration rides the unit for the same reason:
             // the substance floor that reads it has no route back to the def.
             unit.answer_only = phase.answer_only;
+            // (core#2145) …and its `rework_on_review_fail`: the escalation that sends a review's
+            // FAIL back reads it off the unit.
+            unit.rework_on_review_fail = phase.rework_on_review_fail;
             // Carry the tool command for Tool-executor phases so the actor can run it directly.
             if let crate::workflow::PhaseExecutor::Tool { cmd } = &phase.executor {
                 unit.tool_cmd = Some(cmd.clone());
@@ -601,6 +604,12 @@ pub struct PlanStep {
     /// that floor fill extends past it is refused as `invalid_def`, never silently exempted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_only: Option<bool>,
+    /// (core#2145) The review after this step grades this step's OWN output, so that review's own
+    /// explicit FAIL is repaired by running this step again with the findings
+    /// ([`crate::workflow::PhaseDef::rework_on_review_fail`]). A declaration no catalog entry
+    /// makes: accepted only on a neutral agent step a review follows (`WorkflowDef::validate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_on_review_fail: Option<bool>,
     /// (ASK-K1b) The step's wall budget in seconds: may only LOWER the entry's (an entry with no
     /// budget takes any; the carrier's ceiling still applies above it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,6 +1076,7 @@ pub const STEP_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("verified_evidence", FieldRule::TightenOnly),
     ("requires_capture_report", FieldRule::TightenOnly),
     ("answer_only", FieldRule::OutputDeclaration),
+    ("rework_on_review_fail", FieldRule::OutputDeclaration),
     ("budget_secs", FieldRule::TightenOnly),
     ("pool", FieldRule::TightenOnly),
     ("required_deliverables", FieldRule::TightenOnly),
@@ -1279,6 +1289,11 @@ fn apply_step(
     // validation refuses it on a code phase or a phase with anything behind it.
     if let Some(answer) = step.answer_only {
         phase.answer_only = answer;
+    }
+    // rework_on_review_fail (core#2145) — a declaration on the phase; the composed def's validation
+    // refuses it anywhere but a neutral agent step a review follows.
+    if let Some(rework) = step.rework_on_review_fail {
+        phase.rework_on_review_fail = rework;
     }
     // budget_secs — TightenOnly: lower the entry's wall budget, never raise it (ASK-K1b).
     if let Some(budget) = step.budget_secs {
