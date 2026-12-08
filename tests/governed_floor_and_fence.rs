@@ -1397,8 +1397,20 @@ fn retry_a_follow_up_after(
         "the first attempt moved the run: its base followed"
     );
     // The first attempt's push (`git push -u origin <branch>`) landed before the step that
-    // failed: the clone's tracking ref of the run branch is the delivered tip.
+    // failed: the clone's tracking ref of the run branch is the delivered tip, and the branch
+    // tracks it (a later fetch moves `HEAD@{upstream}` to whatever the pull request's head
+    // became, as the parked core#2133 read it).
     push_to_origin(&run.repo, &format!("{branch}:refs/heads/{branch}"));
+    git(
+        &run.repo,
+        &[
+            "branch",
+            "-q",
+            "--set-upstream-to",
+            &format!("origin/{branch}"),
+            &branch,
+        ],
+    );
     merge(&run, &branch);
     if fetched_after_the_merge {
         // Another deliver in the same clone fetched main after the merge, before the retry.
@@ -1531,8 +1543,13 @@ fn fast_forward_merge_then_a_giphy_bump(run: &Run2124, branch: &str) {
 /// run diff and the next Tool unit's `WICKED_RUN_BASE..HEAD` name the follow-up alone, never
 /// giphy's config (core#2131's loud shape, the side that installs nothing wrongly).
 #[cfg(unix)]
-fn a_follow_up_after_moves_the_base(name: &str, merge: impl Fn(&Run2124, &str)) {
-    let Some((run, tip, _, evs)) = retry_a_follow_up_after(name, merge, false) else {
+fn a_follow_up_after_moves_the_base(
+    name: &str,
+    merge: impl Fn(&Run2124, &str),
+    fetched_after_the_merge: bool,
+) {
+    let Some((run, tip, _, evs)) = retry_a_follow_up_after(name, merge, fetched_after_the_merge)
+    else {
         return;
     };
     let tail: String = evs
@@ -1572,13 +1589,15 @@ fn run_base_diff(evs: &str) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_the_merge_was_reverted_moves_the_base_2131() {
-    a_follow_up_after_moves_the_base("deliver-2131-rv", fast_forward_merge_then_revert);
+    a_follow_up_after_moves_the_base("deliver-2131-rv", fast_forward_merge_then_revert, false);
 }
 
 /// Another pull request bumps giphy's config on main; the pull request's branch takes main in
 /// (`absorb`, run in a clone on the pull request's head `pr`), that head is pushed onto the run's
 /// branch on `origin` (a revision run, GitHub's "Update branch", a manual push), and the pull
 /// request merges by fast-forward. Main's tip then carries giphy's bump on top of the run's work.
+/// The rows fetch before the retry, so the run branch's tracking ref is the absorbed head (as when
+/// a revision run pushes onto the pull request from the same clone).
 #[cfg(unix)]
 fn main_absorbed_then_fast_forward(run: &Run2124, branch: &str, absorb: &[&[&str]]) {
     let other = clone_with_the_pull_request(run, branch);
@@ -1619,13 +1638,17 @@ fn main_absorbed_then_fast_forward(run: &Run2124, branch: &str, absorb: &[&[&str
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_main_was_merged_into_the_pull_request_moves_the_base_2131() {
-    a_follow_up_after_moves_the_base("deliver-2131-um", |run, branch| {
-        main_absorbed_then_fast_forward(
-            run,
-            branch,
-            &[&["merge", "-q", "--no-edit", "origin/HEAD"]],
-        )
-    });
+    a_follow_up_after_moves_the_base(
+        "deliver-2131-um",
+        |run, branch| {
+            main_absorbed_then_fast_forward(
+                run,
+                branch,
+                &[&["merge", "-q", "--no-edit", "origin/HEAD"]],
+            )
+        },
+        true,
+    );
 }
 
 /// core#2131 DES row 2, the update-by-rebase variant: the pull request's branch is rebased onto
@@ -1633,9 +1656,13 @@ fn a_follow_up_after_main_was_merged_into_the_pull_request_moves_the_base_2131()
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_the_pull_request_was_rebased_onto_main_moves_the_base_2131() {
-    a_follow_up_after_moves_the_base("deliver-2131-ur", |run, branch| {
-        main_absorbed_then_fast_forward(run, branch, &[&["rebase", "-q", "origin/HEAD"]])
-    });
+    a_follow_up_after_moves_the_base(
+        "deliver-2131-ur",
+        |run, branch| {
+            main_absorbed_then_fast_forward(run, branch, &[&["rebase", "-q", "origin/HEAD"]])
+        },
+        true,
+    );
 }
 
 /// core#2131 (DES row 3, the residual W4): the run's pull request merged, then another pull
@@ -1645,7 +1672,11 @@ fn a_follow_up_after_the_pull_request_was_rebased_onto_main_moves_the_base_2131(
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_merge_beside_another_pull_request_moves_the_base_2131() {
-    a_follow_up_after_moves_the_base("deliver-2131-gb", fast_forward_merge_then_a_giphy_bump);
+    a_follow_up_after_moves_the_base(
+        "deliver-2131-gb",
+        fast_forward_merge_then_a_giphy_bump,
+        false,
+    );
 }
 
 /// 2E deletes `run_forcing_install` (the no-base deliver floor); this pins that nothing in the
