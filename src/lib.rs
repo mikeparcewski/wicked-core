@@ -27,6 +27,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod acceptance_floor;
 mod acp_permission;
 mod acp_runner;
 mod actor;
