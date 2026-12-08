@@ -104,7 +104,14 @@ pub(crate) fn carries_ledger_root(unit: &WorkUnit) -> bool {
 /// the run markers); empty for every other unit.
 /// (DES-QE-EVERY-SEAT) …and the engine's reviewer turn alone also gets its nonce
 /// ([`review::REVIEW_SESSION_ENV`]).
+/// (core#2109) …and the executor attempt whose acceptance pass will run gets
+/// [`ACCEPTANCE_CASES_ENV`].
 pub(crate) fn ledger_env(unit: &WorkUnit) -> Vec<(String, String)> {
+    ledger_env_on(unit, acceptance_host)
+}
+
+/// [`ledger_env`] with this host's answer to "does the acceptance pass run here" as `host`.
+pub(crate) fn ledger_env_on(unit: &WorkUnit, _host: impl FnOnce() -> bool) -> Vec<(String, String)> {
     let Some(root) = unit.qe_ledger_root.as_ref() else {
         return Vec::new();
     };
@@ -113,6 +120,28 @@ pub(crate) fn ledger_env(unit: &WorkUnit) -> Vec<(String, String)> {
         env.push((review::REVIEW_SESSION_ENV.to_string(), nonce.clone()));
     }
     env
+}
+
+/// (core#2109, garden#1684) The engine capability marker garden's QE skills gate every
+/// acceptance-case rule on: set to `1` only for the executor attempt whose acceptance pass will
+/// run. Without it the executor declares no cases and QE runs as before.
+pub(crate) const ACCEPTANCE_CASES_ENV: &str = "WICKED_QE_ACCEPTANCE_CASES";
+
+/// Whether this engine host runs the acceptance pass: a unix host whose floor runner is not the
+/// host sandbox, with the daemon's cluster configured.
+fn acceptance_host() -> bool {
+    acceptance_host_on(cfg!(unix), crate::checks_container::mode(), || {
+        crate::k8s::engine_home().is_some_and(|h| crate::k8s::kube_for(&h).is_ok())
+    })
+}
+
+/// [`acceptance_host`] on its inputs: the host's family, the floor runner mode, and the cluster.
+pub(crate) fn acceptance_host_on(
+    _unix: bool,
+    _mode: Result<crate::checks_container::Mode, String>,
+    _cluster: impl FnOnce() -> bool,
+) -> bool {
+    false
 }
 
 /// [`ledger_env`] as the unit's carrier stamps it. A unit that runs in a CONTAINER seat
