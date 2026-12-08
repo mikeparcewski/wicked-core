@@ -106,7 +106,9 @@ pub(crate) struct CaseRaw {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaseOutcome {
-    /// Exit 0, and the TAP gate held (at least one test; none skipped, todo or cancelled).
+    /// Exit 0, and the TAP gate held (at least one test; none skipped, todo or cancelled), and its
+    /// negative control held: run again against the engine's stand-in for the server (every
+    /// request answered with the same fixed text), every one of its tests failed (core#2143).
     Pass,
     /// A non-zero exit, or the server never became ready.
     Fail,
@@ -124,7 +126,9 @@ pub enum NotRunClass {
     QuotaRefused,
     /// OOM, a lost stream, another admission refusal, the self-check: the floor, not the case.
     Infra,
-    /// The case ran but proved nothing (TAP gate), or the case text does not fit the reviewer.
+    /// The case ran but proved nothing (TAP gate), a test of it did not fail against the engine's
+    /// stand-in for the server (its negative control, core#2143), or the case text does not fit
+    /// the reviewer.
     Defective,
     /// The pass's wall budget ran out before this case.
     Budget,
@@ -796,8 +800,10 @@ HTTP claim in a seat's step-N.json is not evidence, because the seat cannot list
 full text below and judge whether it tests what its scenario asserts. A case is defective when it sends no \
 request to ACCEPT_URL, asserts nothing about a response, asserts something the scenario does not claim, or \
 depends on the stub in a way that makes the assertion true whatever the server does. A defective case is \
-never a PASS. A case the engine marked pass passed its own assertions, and the engine checked that at \
-least one test ran and none was skipped; whether those assertions are enough is your judgment. A case \
+never a PASS. A case the engine marked pass passed its own assertions; the engine checked that at \
+least one test ran and none was skipped, then put a stand-in that answers every request with the same \
+fixed text in place of the server and ran the case again, and every one of its tests failed. Whether \
+those assertions pin what the scenario claims is your judgment. A case \
 marked fail or timed_out is a FAIL of the work, unless the case itself is defective: then write \
 one line, `QE-INCONCLUSIVE: case <id>[, <id>...] defective`, naming every such case, and say \
 why. A case marked not_run gives no evidence either way: the engine has already made the outcome \

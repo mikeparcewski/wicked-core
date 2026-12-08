@@ -2882,7 +2882,7 @@ exec)
     [ "$1" = -i ] && shift
     [ "$1" = -c ] || { echo "exec without -c" >&2; exit 1; }
     c=$2; shift 3; [ "$1" = -- ] && shift
-    echo "exec $c $*" >> "$d/calls"
+    printf '%s\n' "exec $c $*" >> "$d/calls"
     case "$1" in
     /floor/busybox) [ -f "$d/offline-open" ] && { echo net=open; echo node=closed; exit 0; }
         echo net=closed; echo node=closed ;;
