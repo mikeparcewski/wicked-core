@@ -1595,6 +1595,7 @@ fn wire_step(s: &PlanStep) -> Value {
         ("verified_evidence", s.verified_evidence),
         ("requires_capture_report", s.requires_capture_report),
         ("answer_only", s.answer_only),
+        ("rework_on_review_fail", s.rework_on_review_fail),
     ] {
         if let Some(b) = set {
             o.insert(key.into(), json!(b));

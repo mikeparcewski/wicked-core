@@ -1509,6 +1509,7 @@ fn entry(
         write_set: Vec::new(),
         requires_capture_report: false,
         answer_only: false,
+        rework_on_review_fail: false,
         id: id.to_string(),
         kind,
         instructions: None,

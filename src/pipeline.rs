@@ -4502,6 +4502,33 @@ pub(crate) fn most_recent_prior_creator(
         .max_by_key(|u| u.ord)
 }
 
+/// (core#2145) The unit a send-back of `reviewed`'s verdict reworks: the most recent creator before
+/// it ([`most_recent_prior_creator`]); else, when `reviewed` is a review (an Evaluator), the most
+/// recent step before it that declared
+/// [`rework_on_review_fail`](crate::domain::WorkUnit::rework_on_review_fail): a neutral agent step,
+/// already run, whose own output that review grades (analyze-codebase's map). `None` when neither.
+pub(crate) fn send_back_target<'a>(
+    units: &'a [crate::domain::WorkUnit],
+    reviewed: &crate::domain::WorkUnit,
+) -> Option<&'a crate::domain::WorkUnit> {
+    most_recent_prior_creator(units, reviewed.ord).or_else(|| {
+        (reviewed.role == crate::workflow::PhaseRole::Evaluator)
+            .then(|| {
+                units
+                    .iter()
+                    .filter(|u| {
+                        u.ord < reviewed.ord
+                            && u.rework_on_review_fail
+                            && u.role == crate::workflow::PhaseRole::Neutral
+                            && u.tool_cmd.is_none()
+                            && u.status == crate::domain::UnitStatus::Done
+                    })
+                    .max_by_key(|u| u.ord)
+            })
+            .flatten()
+    })
+}
+
 /// A deterministic short id from parts (sha256 prefix).
 pub fn deterministic_id(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};

@@ -1204,6 +1204,13 @@ pub struct PhaseDef {
     /// declares nothing serializes byte-identically to before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
+    /// (core#2145) The review after this phase grades this phase's OWN output (analyze-codebase's
+    /// map, map-requirements' trace): that review's explicit FAIL, with nothing else denying, goes
+    /// back to this phase with the findings, on a power run on its own (the hand-off's rounds) and
+    /// by the operator's request changes on any run. Validated: a neutral agent phase a review
+    /// follows. Skip-if-false: a phase that declares nothing serializes as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rework_on_review_fail: bool,
     /// Whether the phase verdict requires re-verified evidence (re-run the pinned verifier).
     ///
     /// ENFORCED AT REGISTRATION (FINDING-055). The only mechanism that re-verifies anything is a
@@ -1296,6 +1303,7 @@ impl PhaseDef {
             pool: None,
             requires_capture_report: false,
             answer_only: false,
+            rework_on_review_fail: false,
             verified_evidence: false,
             required_deliverables: Vec::new(),
             depends_on: Vec::new(),
@@ -1511,6 +1519,12 @@ pub enum WorkflowDefError {
         phase: String,
         why: String,
     },
+    /// (core#2145) A phase declares [`PhaseDef::rework_on_review_fail`] where no review's FAIL can
+    /// be repaired by running it again: it is not a neutral agent phase, or no review follows it.
+    ReworkMarkerMisplaced {
+        phase: String,
+        why: String,
+    },
     /// (DES-CATALOG-002 §5.2) A phase names a rubric no data file defines, or one whose
     /// instructions its own instructions do not carry (a claimed check that asks for nothing).
     RubricNotExpanded {
@@ -1579,6 +1593,11 @@ impl std::fmt::Display for WorkflowDefError {
                  {why} \u{2014} declare it only on the last phase: an agent step the PA owns that \
                  executes no code and carries no validator pin"
             ),
+            WorkflowDefError::ReworkMarkerMisplaced { phase, why } => write!(
+                f,
+                "rework_on_review_fail on {phase} would send a review's findings where they repair \
+                 nothing: {why} \u{2014} declare it only on a neutral agent step a review follows"
+            ),
             WorkflowDefError::RubricNotExpanded { phase, rubric } => write!(
                 f,
                 "rubric {rubric} on {phase} is unknown or not in its instructions \u{2014} name a \
@@ -1643,6 +1662,29 @@ impl WorkflowDef {
                 };
                 if let Some(why) = why {
                     return Err(WorkflowDefError::AnswerOnlyMisplaced {
+                        phase: p.id.clone(),
+                        why: why.to_string(),
+                    });
+                }
+            }
+            // (core#2145) The rework marker names the producer a later review grades: a neutral agent
+            // phase (a creator is already sent back to; a review's own output is its verdict, and a
+            // Tool re-runs its command, not the findings), with a review after it.
+            if p.rework_on_review_fail {
+                let why = if p.role != PhaseRole::Neutral {
+                    Some("only a neutral step is reworked through it")
+                } else if !matches!(p.executor, PhaseExecutor::Agent) {
+                    Some("a Tool phase re-runs its own command, never with a review's findings")
+                } else if !self.phases[i + 1..]
+                    .iter()
+                    .any(|q| q.role == PhaseRole::Evaluator)
+                {
+                    Some("no review follows it")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    return Err(WorkflowDefError::ReworkMarkerMisplaced {
                         phase: p.id.clone(),
                         why: why.to_string(),
                     });
