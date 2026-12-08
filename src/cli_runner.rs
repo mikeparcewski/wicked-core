@@ -3959,6 +3959,83 @@ fn with_floor_heartbeat<R>(
     })
 }
 
+/// (core#2109) The unit's live note while the engine runs the QE executor's acceptance cases.
+const ACCEPTANCE_NOTE: &str = "QE acceptance: the engine runs the declared acceptance cases";
+
+/// (core#2109) The acceptance pass, beating like a floor so the stall watchdog never reads it as a
+/// wedged worker, and ended by the run's `stop`: a cancel before or during it is `not_run`, so a
+/// cancelled pass never stands behind a PASS.
+fn acceptance_pass(
+    emit: &DeltaSink,
+    every: Duration,
+    stop: Option<&crate::repo_checks::FloorStop>,
+    pass: impl FnOnce() -> crate::qe_acceptance::cases::RawRun,
+) -> crate::qe_acceptance::cases::RawRun {
+    use crate::qe_acceptance::cases::{NotRunClass, RawRun};
+    let stopped = |why: &str| RawRun {
+        not_run: Some((
+            NotRunClass::Cancelled,
+            format!("the run stopped the acceptance pass ({why})"),
+        )),
+        ..RawRun::default()
+    };
+    if let Some(why) = stop.and_then(crate::repo_checks::FloorStop::reason) {
+        return stopped(why);
+    }
+    with_floor_heartbeat(emit, ACCEPTANCE_NOTE, every, || {
+        let raw = pass();
+        match stop.and_then(crate::repo_checks::FloorStop::reason) {
+            Some(why) if !matches!(raw.not_run, Some((NotRunClass::Cancelled, _))) => stopped(why),
+            _ => raw,
+        }
+    })
+}
+
+/// (core#2109) The pass on the floor: a guarded checkout of the tree the unit started on (as the
+/// verify floor's), removed after. A unit with no pinned tree runs nothing.
+fn floor_acceptance(
+    input: &StepInput,
+    spec: &crate::qe_acceptance::cases::AcceptanceSpec,
+    stop: Option<&crate::repo_checks::FloorStop>,
+    emit: &DeltaSink,
+) -> crate::qe_acceptance::cases::RawRun {
+    use crate::qe_acceptance::cases::{NotRunClass, RawRun};
+    let not_run = |why: String| RawRun {
+        not_run: Some((NotRunClass::Infra, why)),
+        ..RawRun::default()
+    };
+    let baseline = input.unit.worktree_baseline.as_ref();
+    let (Some(wd), Some(tree), Some(git_dir)) = (
+        input.workdir.as_deref(),
+        baseline.map(|b| b.tree.as_str()),
+        baseline.and_then(|b| b.git_dir.as_deref()),
+    ) else {
+        return not_run("the unit has no pinned tree to run the acceptance cases on".to_string());
+    };
+    let checkout = match crate::repo_checks::checkout_guarded_tree(
+        wd,
+        std::path::Path::new(git_dir),
+        tree,
+        &format!(
+            "{}-{}-a{}-accept",
+            input.run_id, input.unit.ord, input.attempt
+        ),
+    ) {
+        Ok(c) => c,
+        Err(why) => return not_run(format!("the tree could not be checked out: {why}")),
+    };
+    let ctx = crate::repo_checks::FloorContext {
+        stage: crate::repo_checks::FloorStage::Verify,
+        stop: stop.cloned(),
+        git_dir: Some(std::path::PathBuf::from(git_dir)),
+        run_id: Some(input.run_id.clone()),
+        ..Default::default()
+    };
+    let raw = crate::acceptance_floor::run(&checkout.dir, &ctx, spec, stop, emit);
+    drop(checkout);
+    raw
+}
+
 /// (core#1217) The engine's reads of the tree between the seat's last turn and the floor: a git
 /// snapshot of a large worktree on a loaded host took 4-5 min there with no event. Work that runs
 /// longer than `after` says so on the run's stream, then once a minute, so the wait is named.
@@ -6080,6 +6157,9 @@ fn run_unit_and_judge_in<'scope, 'env>(
             Ok(dir) => {
                 let mut i = input.clone();
                 i.unit.qe_evidence_dir = Some(dir);
+                // (core#2109) The executor learns why its last cases did not pass.
+                i.prior_outputs
+                    .extend(crate::qe_acceptance::review::prior_record(&i.unit));
                 Some(i)
             }
             Err(why) => {
@@ -6445,7 +6525,21 @@ fn run_unit_and_judge_in<'scope, 'env>(
                 crate::qe_acceptance::review::on_floor_rerun(&input.unit, false)
             }
             None => {
-                crate::qe_acceptance::review::run(runner, input, &output, qe_not_before, emit_delta)
+                // (core#2109) The executor's declared acceptance cases run once, on the floor, on
+                // a guarded checkout of the tree the unit started on.
+                let pass = |spec: &crate::qe_acceptance::cases::AcceptanceSpec| {
+                    acceptance_pass(emit_delta, FLOOR_HEARTBEAT_EVERY, stop.as_ref(), || {
+                        floor_acceptance(input, spec, stop.as_ref(), emit_delta)
+                    })
+                };
+                crate::qe_acceptance::review::run(
+                    runner,
+                    input,
+                    &output,
+                    qe_not_before,
+                    emit_delta,
+                    &pass,
+                )
             }
         });
         // T5: `step.completed`, then the bounded gate wait for S's `ledger.folded` (fail-closed
@@ -15425,6 +15519,68 @@ mod floor_heartbeat_tests {
                 "ticks are spaced by `every`, not a busy loop: {after:?}"
             );
         }
+    }
+
+    /// T15 (core#2109): the acceptance pass beats like a floor while it runs, and the run's `stop`
+    /// ends it as `not_run` (cancelled): before it starts nothing runs, and a stop that lands
+    /// during it voids whatever the pass observed, so a cancelled pass never stands behind a PASS.
+    #[test]
+    fn the_acceptance_pass_beats_and_stops_2109() {
+        use crate::qe_acceptance::cases::{CaseOutcome, CaseRaw, NotRunClass, RawRun};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let passed = || RawRun {
+            cases: vec![CaseRaw {
+                id: "c1".into(),
+                outcome: CaseOutcome::Pass,
+                exit: Some(0),
+                duration_ms: 1,
+                tap: None,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                log_refs: Vec::new(),
+            }],
+            ..RawRun::default()
+        };
+        // Beats: a frame at the start and within each cadence while the pass runs.
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = recording_sink(&seen, Instant::now());
+        let raw = acceptance_pass(&sink, Duration::from_millis(100), None, || {
+            std::thread::sleep(Duration::from_millis(450));
+            passed()
+        });
+        assert!(raw.not_run.is_none(), "{raw:?}");
+        let frames = seen.lock().unwrap().clone();
+        assert!(frames.len() >= 3, "{frames:?}");
+        assert!(
+            frames.iter().all(|(_, s)| s.contains(ACCEPTANCE_NOTE)),
+            "{frames:?}"
+        );
+        // A stop before the pass: nothing runs.
+        let stopped = crate::repo_checks::FloorStop::new(|| Some("cancelled"));
+        let ran = AtomicBool::new(false);
+        let raw = acceptance_pass(&|_: &str| {}, FLOOR_HEARTBEAT_EVERY, Some(&stopped), || {
+            ran.store(true, Ordering::SeqCst);
+            passed()
+        });
+        assert!(!ran.load(Ordering::SeqCst), "a stopped run starts no pass");
+        assert!(
+            matches!(raw.not_run, Some((NotRunClass::Cancelled, _))),
+            "{raw:?}"
+        );
+        // A stop mid-pass: what the pass saw does not count.
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&flag);
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            f.load(Ordering::SeqCst).then_some("superseded")
+        });
+        let raw = acceptance_pass(&|_: &str| {}, FLOOR_HEARTBEAT_EVERY, Some(&stop), || {
+            flag.store(true, Ordering::SeqCst);
+            passed()
+        });
+        let Some((NotRunClass::Cancelled, why)) = &raw.not_run else {
+            panic!("a stop mid-pass is not_run: {raw:?}");
+        };
+        assert!(why.contains("superseded"), "{why}");
     }
 
     /// Review on #512: a floor that PANICS must not leave the ticker spinning with false liveness.

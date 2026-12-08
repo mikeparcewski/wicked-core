@@ -1828,6 +1828,11 @@ pub struct QeReview {
     /// Every reviewer turn of the attempt, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<QeReviewAttempt>,
+    /// (core#2109) The engine's own run of the acceptance cases the executor declared: what ran,
+    /// on which tree, with each outcome and every case file's text. `None` when the executor
+    /// declared none (and on every record written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<crate::qe_acceptance::cases::AcceptanceRecord>,
 }
 
 /// (F23) One "redo the QE check" ([`crate::workflow::HumanDecision::RetryQe`]): the QE unit ran
@@ -1856,6 +1861,10 @@ pub struct QeRedo {
     pub by: String,
     /// When (unix millis).
     pub at: i64,
+    /// (core#2109) The redone record's engine acceptance record: the redo's executor is handed it,
+    /// so it learns why its cases did not pass beyond the bounded reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<crate::qe_acceptance::cases::AcceptanceRecord>,
 }
 
 /// One reviewer turn: the seat, its basis and how the turn ended.
@@ -2592,6 +2601,19 @@ mod tests {
         assert_eq!(node.metadata["instructions"], prose);
         // Recording must not mutate the unit that the engine executes/replays.
         assert_eq!(unit.denial_reason.as_deref(), Some(prose.as_str()));
+    }
+
+    /// T17 PIN (core#2109): a review stored before the acceptance record existed reads with no
+    /// record, and a record that has none writes no `cases` key (the stored shape is unchanged).
+    #[test]
+    fn an_old_qe_review_without_cases_deserializes_2109() {
+        let old = r#"{"outcome":"pass","reason":"the isolated QE reviewer on `claude` (distinct) recorded PASS on QE run r1","evidence_dir":"/l/.wicked-qe/evidence/r1","qe_run_id":"r1","tree":"t1","verdict":"PASS","attempts":[{"seat":"claude","basis":"distinct","status":"verdict","session":"n1","attempt":1}]}"#;
+        let r: QeReview = serde_json::from_str(old).expect("an old record reads");
+        assert!(r.cases.is_none());
+        assert!(!serde_json::to_string(&r).unwrap().contains("cases"));
+        let redo = r#"{"from_attempt":1,"outcome":"inconclusive","reason":"r","by":"op","at":1}"#;
+        let r: QeRedo = serde_json::from_str(redo).expect("an old redo reads");
+        assert!(r.cases.is_none());
     }
 
     /// (core#1795) A one-run unit read reaches the run's units through the store's name index: it

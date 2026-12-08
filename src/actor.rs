@@ -32496,6 +32496,7 @@ mod request_changes_tests {
         put_node(&mut store, session.to_node()).unwrap();
         let mut units = crate::domain::session_units(&store, &run_id).unwrap();
         units[2].qe_review = Some(crate::domain::QeReview {
+            cases: None,
             outcome: crate::qe_acceptance::review::OUTCOME_UNAVAILABLE.into(),
             reason: "no run seat could review in isolation".into(),
             evidence_dir: None,
@@ -34883,6 +34884,7 @@ mod request_changes_tests {
             "QE acceptance: every reviewer seat failed as a seat",
         ));
         v.qe_review = Some(crate::domain::QeReview {
+            cases: None,
             outcome: crate::qe_acceptance::review::OUTCOME_UNAVAILABLE.into(),
             reason: "every reviewer seat failed as a seat (pi: seat_failure:quota_exhausted)"
                 .into(),
@@ -35110,6 +35112,7 @@ mod request_changes_tests {
         seed_floor_failed_fix(&mut store, &run_id, Some(vec![unbound]));
         require_qe(&mut store, &run_id);
         let record = |outcome: &str, verdict: Option<&str>| crate::domain::QeReview {
+            cases: None,
             outcome: outcome.into(),
             reason: "the reviewer's verdict could not be bound".into(),
             evidence_dir: None,
@@ -35500,6 +35503,7 @@ mod request_changes_tests {
 
     fn qe_record(outcome: &str, verdict: Option<&str>) -> crate::domain::QeReview {
         crate::domain::QeReview {
+            cases: None,
             outcome: outcome.into(),
             reason:
                 "the isolated QE reviewer on `codex` (distinct) recorded FAIL on QE run dd76 as \
