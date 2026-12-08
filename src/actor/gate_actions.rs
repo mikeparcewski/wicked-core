@@ -644,6 +644,7 @@ mod tests {
         qe.qe_acceptance = session.assurance.qe.clone();
         let tree = crate::worktree_guard::snapshot(&wt, &repo).unwrap().tree;
         qe.qe_review = Some(crate::domain::QeReview {
+            cases: None,
             outcome: crate::qe_acceptance::review::OUTCOME_PASS.into(),
             reason: "PASS".into(),
             evidence_dir: Some("/ev/qe-1".into()),
