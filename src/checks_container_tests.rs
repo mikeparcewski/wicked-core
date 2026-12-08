@@ -3026,6 +3026,7 @@ esac
             }
             let git = |args: &[&str]| {
                 let o = std::process::Command::new("git")
+                    .hardened()
                     .arg("-C")
                     .arg(&repo)
                     .args([
