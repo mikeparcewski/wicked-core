@@ -8,8 +8,10 @@
 //! wrapper and `after`; the declared server started in `checks` and held; a TCP probe of its port
 //! from `cases`; then each case in `cases`, with an argv the engine fixes. A passing exit counts
 //! only when kubectl and the case's own rc file agree, no container saw an OOM kill, and the case's
-//! TAP summary shows at least one test and none skipped, todo or cancelled. Nothing is retried, and
-//! the pass has one wall budget. The pod, then the ConfigMap, go when the floor is dropped.
+//! TAP summary shows at least one test and none skipped, todo or cancelled. No step is retried,
+//! save the pod's start when the run's quota refuses it (core#2149: waited out while more than
+//! [`RUN_RESERVE`] of the budget is left), and the pass has one wall budget. The pod, then the
+//! ConfigMap, go when the floor is dropped.
 
 use std::io::Read;
 use std::path::Path;
@@ -28,6 +30,18 @@ use crate::workflow::DeltaSink;
 pub(crate) const BUDGET: Duration = Duration::from_secs(30 * 60);
 /// The most chars of the API server's own text a refusal keeps.
 const QUOTA_TEXT_MAX: usize = 300;
+/// (core#2149) The part of [`BUDGET`] kept for the pass itself: a quota refusal is waited out only
+/// while more than this is left, so headroom that comes back late still leaves the steps their time.
+pub(crate) const RUN_RESERVE: Duration = Duration::from_secs(15 * 60);
+/// The first gap between admission attempts after a quota refusal; it doubles up to
+/// [`QUOTA_GAP_MAX`] (the steps of the runtime wait, `runtime_wait.rs`).
+const QUOTA_GAP_FIRST: Duration = Duration::from_secs(2);
+const QUOTA_GAP_MAX: Duration = Duration::from_secs(30);
+/// How often a wait for quota headroom looks at the run's stop.
+const STOP_SLICE: Duration = Duration::from_millis(250);
+/// The live-stream line a quota refusal that is waited out starts with.
+pub(crate) const WAIT_LEAD: &str =
+    "QE acceptance is waiting for quota headroom: the run's pod quota refused the acceptance pod";
 /// How long the server has to listen on its port.
 const READY_WAIT_S: u64 = 60;
 /// The ready probe, run by node in `cases`: TCP-connect to `127.0.0.1:<argv[1]>`, retrying every
@@ -62,7 +76,19 @@ pub(crate) fn run(
     stop: Option<&FloorStop>,
     emit: &DeltaSink,
 ) -> RawRun {
-    let deadline = Instant::now() + BUDGET;
+    run_until(root, ctx, spec, stop, emit, Instant::now() + BUDGET)
+}
+
+/// [`run`], ending at `deadline` instead of [`BUDGET`] from now (core#2149: a live row's shorter
+/// wait for quota headroom, with no setting a person could turn).
+pub(crate) fn run_until(
+    root: &Path,
+    ctx: &FloorContext,
+    spec: &AcceptanceSpec,
+    stop: Option<&FloorStop>,
+    emit: &DeltaSink,
+    deadline: Instant,
+) -> RawRun {
     if let Err(why) = pass_runner(cfg!(unix), crate::checks_container::mode()) {
         return whole(why);
     }
@@ -174,7 +200,8 @@ fn cancelled(why: &str) -> (NotRunClass, String) {
 
 /// The pass's pod or floor could not start: a quota refusal (the admission text names the quota)
 /// is class `quota_refused` with the API server's own text, and is named on the unit's live stream
-/// at once; any other refusal is infrastructure.
+/// when the pass ends on it (after any wait for headroom, [`start_pod`]); any other refusal is
+/// infrastructure.
 fn refused(err: &str, emit: &DeltaSink) -> RawRun {
     match err.find("exceeded quota") {
         Some(i) => {
@@ -187,6 +214,93 @@ fn refused(err: &str, emit: &DeltaSink) -> RawRun {
             whole((NotRunClass::QuotaRefused, text))
         }
         None => whole((NotRunClass::Infra, clean(err, 1000))),
+    }
+}
+
+/// (core#2149) Until when a quota refusal is waited out: while more than [`RUN_RESERVE`] of the
+/// pass's budget is left.
+fn quota_until(deadline: Instant) -> Instant {
+    deadline
+        .checked_sub(RUN_RESERVE)
+        .unwrap_or_else(Instant::now)
+}
+
+/// (core#2149) The gap after the `n`th refused attempt (0-based): 2 s, doubling, at most 30 s.
+fn quota_gap(n: u32) -> Duration {
+    QUOTA_GAP_FIRST
+        .saturating_mul(1 << n.min(5))
+        .min(QUOTA_GAP_MAX)
+}
+
+/// (core#2149) Start the acceptance pod, waiting for quota headroom: `None` once it runs, else the
+/// pass's end. A start the run's quota
+/// refuses (`exceeded quota`) is tried again after [`quota_gap`] while `until` has not passed:
+/// another of the run's pods ending gives the headroom back. The first such refusal is named on
+/// the stream, and so is an admission after it; no attempt starts more than [`STOP_SLICE`] past
+/// `until`. The run's stop ends the wait ([`cancelled`]); any
+/// other refusal, or one still there at `until`, ends the pass through [`refused`]. Each refused
+/// start has already removed its pod and ConfigMap; one whose ConfigMap deletion the API server
+/// did not take ends the wait too, and leaves that ConfigMap to the floor's drop.
+fn start_pod(
+    floor: &ChecksFloor,
+    until: Instant,
+    stop: Option<&FloorStop>,
+    emit: &DeltaSink,
+) -> Option<RawRun> {
+    let stopped = || stop.and_then(FloorStop::reason);
+    let t0 = Instant::now();
+    let mut n = 0;
+    loop {
+        let err = match floor.start_head() {
+            Ok(_) => {
+                if n > 0 {
+                    emit(&format!(
+                        "QE acceptance: the acceptance pod was admitted after {} s",
+                        t0.elapsed().as_secs()
+                    ));
+                }
+                return None;
+            }
+            Err(e) => e,
+        };
+        if let Some(why) = stopped() {
+            return Some(whole(cancelled(why)));
+        }
+        // A start that left a ConfigMap the API server would not delete ends the wait: retries
+        // would leave one each.
+        let now = Instant::now();
+        let Some(i) = err
+            .find("exceeded quota")
+            .filter(|_| now < until && !floor.has_stray_maps())
+        else {
+            return Some(refused(&err, emit));
+        };
+        if n == 0 {
+            emit(&format!(
+                "{WAIT_LEAD} ({}); it retries for up to {} min",
+                clean(&err[i..], QUOTA_TEXT_MAX),
+                (until - now).as_millis().max(1).div_ceil(60_000)
+            ));
+        }
+        let wake = now + quota_gap(n).min(until - now);
+        while let Some(left) = wake
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        {
+            std::thread::sleep(left.min(STOP_SLICE));
+            if let Some(why) = stopped() {
+                return Some(whole(cancelled(why)));
+            }
+        }
+        // Looked at again before the next start, which may come late (a slow line, a busy host):
+        // none starts after a stop, nor more than a slice past the window.
+        if let Some(why) = stopped() {
+            return Some(whole(cancelled(why)));
+        }
+        if Instant::now() >= until + STOP_SLICE {
+            return Some(refused(&err, emit));
+        }
+        n += 1;
     }
 }
 
@@ -334,8 +448,8 @@ fn steps(
     if let Some(why) = stopped() {
         return whole(cancelled(why));
     }
-    if let Err(e) = floor.start_head() {
-        return refused(&e, emit);
+    if let Some(raw) = start_pod(floor, quota_until(deadline), stop, emit) {
+        return raw;
     }
     if let Some(why) = stopped() {
         return whole(cancelled(why));
@@ -909,6 +1023,27 @@ impl Drop for Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (core#2149) The wait for quota headroom polls on a schedule: 2 s, doubling, at most 30 s,
+    /// so a 15-minute window holds at most 34 attempts; less than the reserve left holds none.
+    #[test]
+    fn the_quota_wait_backs_off_to_30_s_and_stays_bounded_2149() {
+        let gaps: Vec<u64> = (0..8).map(|n| quota_gap(n).as_secs()).collect();
+        assert_eq!(gaps, [2, 4, 8, 16, 30, 30, 30, 30]);
+        assert_eq!(quota_gap(u32::MAX), QUOTA_GAP_MAX);
+        // Attempts at 0 s and after each full gap until the window's end, the last one at it.
+        let window = RUN_RESERVE.as_secs();
+        let (mut t, mut attempts, mut n) = (0, 1, 0);
+        while t < window {
+            t = (t + quota_gap(n).as_secs()).min(window);
+            attempts += 1;
+            n += 1;
+        }
+        assert_eq!(attempts, 34);
+        let now = Instant::now();
+        assert!(quota_until(now + BUDGET) > now + Duration::from_secs(14 * 60));
+        assert!(quota_until(now + Duration::from_secs(60)) <= Instant::now());
+    }
 
     /// (core#2109, T10) The pass runs on pods on every unix engine host under `auto`, Linux
     /// included (main's `auto` keeps Linux on the host floor), and under `container`. An explicit

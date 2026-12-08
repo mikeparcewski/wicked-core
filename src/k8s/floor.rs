@@ -165,17 +165,22 @@ impl Place {
         )])
     }
 
-    /// (core#2109) Delete the ConfigMap `name` (this daemon's only). One not confirmed gone goes
-    /// with the run's namespace.
-    pub(crate) fn delete_config_map(&self, name: &str) {
-        if let Err(e) = self
+    /// (core#2109) Delete the ConfigMap `name` (this daemon's only): whether the API server took
+    /// the deletion (the engine's ConfigMaps carry no finalizer, so a taken deletion removes it).
+    /// One it did not take goes with the run's namespace at the latest.
+    pub(crate) fn delete_config_map(&self, name: &str) -> bool {
+        match self
             .kube
             .delete_owned(Some(&self.ns), "configmap", name, false)
         {
-            eprintln!(
-                "wicked-core: acceptance ConfigMap {name} in {} not confirmed gone: {e}",
-                self.ns
-            );
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!(
+                    "wicked-core: acceptance ConfigMap {name} in {} not confirmed gone: {e}",
+                    self.ns
+                );
+                false
+            }
         }
     }
 

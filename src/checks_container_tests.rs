@@ -3710,8 +3710,8 @@ fn a_quota_refusal_that_clears_within_the_window_runs_the_pass_2149() {
 
 /// (core#2149) A quota refusal that outlasts the window still ends the pass `quota_refused` with
 /// the API server's text: named as waiting once, then as not run once. The gap between attempts
-/// doubles and the last attempt is at the window's end, never past it; nothing runs and nothing
-/// is left.
+/// doubles and the last attempt is at the window's end (at most one stop slice past it); nothing
+/// runs and nothing is left.
 #[cfg(unix)]
 #[test]
 fn a_quota_refusal_that_persists_ends_quota_refused_after_the_window_2149() {
@@ -3835,6 +3835,60 @@ fn a_stop_while_waiting_for_quota_headroom_is_cancelled_2149() {
     assert_eq!(class, NotRunClass::Cancelled, "{raw:?}");
     assert!(f.emitted.lock().unwrap().is_empty(), "{:?}", f.emitted);
     assert_nothing_left(&f);
+}
+
+/// (core#2149, R-A) A retry is looked at again when it is due, not only when its gap began: a
+/// waiting line that holds the pass past the window starts no further attempt (the last
+/// refusal ends it), and a stop that comes during that line is honoured.
+#[cfg(unix)]
+#[test]
+fn a_retry_due_after_the_window_or_a_stop_does_not_start_2149() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    for stop_in_line in [false, true] {
+        let mut f = Fake::new(&spec, &[]);
+        f.set("quota", "");
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = stopped.clone();
+        let emitted = f.emitted.clone();
+        // The waiting line takes 3 s to be taken (a slow stream), past the 2 s window.
+        let emit = move |l: &str| {
+            if l.starts_with(WAITING) {
+                std::thread::sleep(Duration::from_secs(3));
+                set.store(stop_in_line, std::sync::atomic::Ordering::SeqCst);
+            }
+            emitted.lock().unwrap().push(l.to_string());
+        };
+        let seen = stopped.clone();
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            seen.load(std::sync::atomic::Ordering::SeqCst)
+                .then_some("cancelled")
+        });
+        let raw = crate::acceptance_floor::pass(
+            f.floor.as_ref().unwrap(),
+            &f.repo,
+            &spec,
+            Some(&stop),
+            &emit,
+            Instant::now() + Duration::from_secs(15 * 60 + 2),
+        );
+        drop(f.floor.take());
+        let calls = f.calls();
+        let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+        let want = if stop_in_line {
+            NotRunClass::Cancelled
+        } else {
+            NotRunClass::QuotaRefused
+        };
+        assert_eq!(class, want, "{raw:?}");
+        assert_eq!(
+            calls.iter().filter(|c| *c == "apply Pod").count(),
+            1,
+            "stop in line {stop_in_line}: {calls:#?}"
+        );
+        assert_nothing_left(&f);
+    }
 }
 
 /// (core#2149) A refused start whose ConfigMap the API server would not delete ends the wait (a
