@@ -1377,6 +1377,25 @@ fn a_review_denial_that_is_not_an_explicit_lone_fail_on_a_marked_producer_keeps_
             fail.clone(),
             vec![judge],
         ),
+        // A broken steering rule and a judge that could not rule, each in the record beside it.
+        (
+            "rule-behind",
+            "analyze-codebase",
+            fail.clone(),
+            vec![crate::domain::UnitDenial::new(
+                crate::rule_check::DENIAL_SOURCE_BROKEN,
+                "rule R1 is broken (src/math.js:4)",
+            )],
+        ),
+        (
+            "judge-unavailable-behind",
+            "analyze-codebase",
+            fail.clone(),
+            vec![crate::domain::UnitDenial::new(
+                crate::domain::DENIAL_SOURCE_JUDGE_UNAVAILABLE,
+                "no judge seat could rule",
+            )],
+        ),
         // validate-docs' `claims` does not opt in: a FAIL there is the job's answer.
         ("validate-docs", "validate-docs", fail.clone(), vec![]),
     ];
@@ -1538,20 +1557,32 @@ fn the_escalation_prompt_offers_request_changes_only_where_the_gate_takes_it() {
 
 /// (core#2145, R-B r1 on #2146) J1 run 773886a0 through the REAL engine: a power launch of
 /// analyze-codebase (no build step), its map runs, its check says an explicit `VERDICT: FAIL` with
-/// a true finding, the judge passes. The fold records the winning evaluator FAIL in
-/// `denials_behind` too (pipeline.rs `fold_record`, as J1's saved record shows), and that alone
-/// must not keep the automatic round from sending the findings back to the map.
-#[test]
-fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
+/// a true finding, and the judge answers `judge`. The fold writes the unit's record itself
+/// (`pipeline::fold_record` keeps the winning FAIL in `denials_behind`, as J1's saved record
+/// shows). Returns how many times the map ran, whether its re-run carried the finding, and the
+/// run once it settled: the map dispatched again, or the run waits for a person with no hand-off
+/// round recorded (the automatic round records its row in the same write as the pause).
+fn real_fold_of_the_reviews_fail(
+    name: &str,
+    judge: &'static str,
+) -> (usize, bool, crate::domain::SessionView) {
     let maps = Arc::new(AtomicUsize::new(0));
     let checks = Arc::new(AtomicUsize::new(0));
-    let (m, c) = (maps.clone(), checks.clone());
+    let carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (m, c, f) = (maps.clone(), checks.clone(), carried.clone());
     let w = Worker::scripted(move |i, _| {
         let phase = i.unit.id.rsplit(':').next().unwrap_or("").to_string();
         match phase.as_str() {
             "pa-scope" => turn(&pa_output("SCOPE {\"touch\":[]}"), None),
             "map" => {
-                m.fetch_add(1, AtomicOrdering::SeqCst);
+                if m.fetch_add(1, AtomicOrdering::SeqCst) > 0
+                    && i.unit
+                        .rework_amendment
+                        .as_deref()
+                        .is_some_and(|a| a.contains("mean([0,4]) = sum([0,4]) / 2 = 2"))
+                {
+                    f.store(true, AtomicOrdering::SeqCst);
+                }
                 turn(
                     "mean is wrong for every non-empty input (src/math.js:11)",
                     None,
@@ -1563,25 +1594,22 @@ fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
             },
             "validator-agent" => match crate::rule_check::stub_rule_verdicts(&i.unit.description) {
                 Some(v) => turn(&v, None),
-                None => turn("PASS", None),
+                None => turn(judge, None),
             },
             _ => hold(),
         }
     });
-    let e = engine("pw2145", w.clone());
+    let e = engine(name, w.clone());
     let (path, _head) = git_repo(&e.rig.dir);
     let repo = e
         .core
         .register_repo(crate::RepoSpec {
-            name: "pw2145".into(),
+            name: name.into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
         })
         .unwrap();
     launch_power_workflow(&e, "pj1", &repo.id, "analyze-codebase", None);
-    // Settled either way: the map dispatched again, or the run waits for a person with no
-    // hand-off round recorded (the automatic round, when it fires, records its row in the same
-    // write as the pause).
     let settled = || {
         let v = view(&e, "pj1");
         maps.load(AtomicOrdering::SeqCst) >= 2
@@ -1595,47 +1623,69 @@ fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
     while !settled() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let v = view(&e, "pj1");
     if !settled() {
-        let v = view(&e, "pj1");
-        let units: Vec<_> = v
-            .units
-            .iter()
-            .map(|u| {
-                (
-                    u.id.clone(),
-                    u.status,
-                    u.denial.clone(),
-                    u.denials_behind.clone(),
-                )
-            })
-            .collect();
         let events: Vec<String> = e
             .events
             .try_iter()
             .map(|ev| format!("{ev:?}").chars().take(600).collect())
             .collect();
         panic!(
-            "unsettled: status {:?}, calls {:?}, units {units:?}, events {events:#?}",
+            "unsettled: status {:?}, calls {:?}, events {events:#?}",
             v.session.status,
             e.worker.calls()
         );
     }
-    let v = view(&e, "pj1");
+    release_all(&w);
+    (
+        maps.load(AtomicOrdering::SeqCst),
+        carried.load(AtomicOrdering::SeqCst),
+        v,
+    )
+}
+
+/// (core#2145) The judge passes: the review's FAIL is the only denial, so the map re-runs once
+/// with the findings on hand-off round 2, and no person answered anything.
+#[test]
+fn a_real_fold_of_the_reviews_fail_sends_the_map_back_on_its_own() {
+    let (maps, carried, v) = real_fold_of_the_reviews_fail("pw2145", "PASS");
     let check = v
         .units
         .iter()
         .find(|u| u.id.ends_with(":check"))
         .expect("the check unit");
     assert_eq!(
-        maps.load(AtomicOrdering::SeqCst),
-        2,
+        maps, 2,
         "the map re-runs with the findings; run {:?}, check denial {:?}, behind {:?}",
-        v.session.status,
-        check.denial,
-        check.denials_behind
+        v.session.status, check.denial, check.denials_behind
     );
+    assert!(carried, "the re-run map is handed the review's finding");
     let p = v.session.power.expect("power");
     assert_eq!(p.handoff.as_ref().map(|h| h.round), Some(2));
     assert_eq!(p.operator_gates, 0, "no person answered anything");
-    release_all(&w);
+}
+
+/// (core#2145, coord ruling 12:26Z) The judge REJECTs the same review: its denial ranks behind the
+/// evaluator's FAIL in the fold's record, so this is not a lone FAIL and the gate waits for a
+/// person, with no hand-off round.
+#[test]
+fn a_real_fold_of_the_reviews_fail_with_the_judges_reject_keeps_the_gate() {
+    let (maps, _, v) =
+        real_fold_of_the_reviews_fail("pw2145j", "REJECT: the report's claims do not hold");
+    let check = v
+        .units
+        .iter()
+        .find(|u| u.id.ends_with(":check"))
+        .expect("the check unit");
+    assert_eq!(maps, 1, "no automatic re-run: {:?}", check.denials_behind);
+    assert_eq!(v.session.status, SessionStatus::AwaitingHuman);
+    assert!(
+        check
+            .denials_behind
+            .as_ref()
+            .is_some_and(|b| b.iter().any(|d| d.source == "agent_validator")),
+        "the judge's REJECT is in the record: {:?}",
+        check.denials_behind
+    );
+    assert!(v.session.power.unwrap().handoff.is_none());
 }

@@ -1055,15 +1055,26 @@ pub(super) fn auto_redo_qe(
 
 /// (core#2145) The review's denial is its evaluator's EXPLICIT `VERDICT: FAIL` and nothing else:
 /// the `evaluator_verdict` source with the FAIL head the fold writes (a missing, empty or other
-/// token writes another head), no layer ranked behind it (a judge's REJECT, a rule, a hold, a
-/// floor: `denials_behind` empty, and unknown counts as not empty) and no hook denial.
+/// token writes another head), no other layer in the fold's record (a judge's REJECT, a rule, a
+/// hold, a floor; unknown counts as another) and no hook denial. The record holds the winner too
+/// (`pipeline::fold_record`, phase cleared), so that one entry is the FAIL itself, not another.
 pub(super) fn explicit_lone_fail(unit: &crate::domain::WorkUnit, hook_denied: bool) -> bool {
+    let Some(fail) = unit.denial.as_ref().filter(|d| {
+        d.source == "evaluator_verdict"
+            && d.reason.lines().next() == Some(crate::validator::EVALUATOR_VERDICT_FAIL_HEAD)
+    }) else {
+        return false;
+    };
+    let unphased = |d: &crate::domain::UnitDenial| crate::domain::UnitDenial {
+        phase: None,
+        ..d.clone()
+    };
+    let fail = unphased(fail);
     !hook_denied
-        && unit.denial.as_ref().is_some_and(|d| {
-            d.source == "evaluator_verdict"
-                && d.reason.lines().next() == Some(crate::validator::EVALUATOR_VERDICT_FAIL_HEAD)
-        })
-        && unit.denials_behind.as_ref().is_some_and(Vec::is_empty)
+        && unit
+            .denials_behind
+            .as_ref()
+            .is_some_and(|behind| behind.iter().all(|d| unphased(d) == fail))
 }
 
 /// (program DES-POWER-MODE §6) A hand-off NOT-PASS on a power run goes back to the SAME
