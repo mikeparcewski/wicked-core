@@ -14,6 +14,19 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.10** — 2026-12-08. An analyze job whose map fails its own review is reworked on its own instead of waiting for a person.
+
+  Planned pairing: wicked-crew 0.27.2 (no Crew change is needed). Upgrade the running product after this release is published.
+
+  - On a power run with no build step (analyze-codebase, map-requirements, plan, run-cost), a review's explicit `VERDICT: FAIL` with nothing else denying now sends the work back to the step that produced it, with the findings, up to the existing hand-off round limit. Before this, a correct FAIL of the map stopped the run at an escalation that only a person could clear: Retry re-checked the same map, and the offered send-back was refused. The escalation prompt now offers "request changes" only where the gate accepts it. [#2146](https://github.com/mikeparcewski/wicked-core/pull/2146); [#2145](https://github.com/mikeparcewski/wicked-core/issues/2145).
+  - Engine groundwork for running a QE executor's acceptance cases (option E): the interface and the engine's acceptance record. Without the matching garden QE skills and the floor's acceptance pod, QE runs as before. [#2142](https://github.com/mikeparcewski/wicked-core/pull/2142), [#2148](https://github.com/mikeparcewski/wicked-core/pull/2148); part of [#2109](https://github.com/mikeparcewski/wicked-core/issues/2109).
+
+  - **Known limits:**
+
+    - **The rework still shows an escalation in the event record, [#2146](https://github.com/mikeparcewski/wicked-core/pull/2146).** The hand-off answers the escalation within milliseconds as `engine:power-handoff`, so the run's events carry `gateEscalated` and `awaitingHuman` without any decision by a person.
+    - **Round limit, [#2146](https://github.com/mikeparcewski/wicked-core/pull/2146).** After the hand-off rounds are spent, or when a judge REJECT, a rule, a hold or a hook denial sits beside the FAIL, the run waits for a person as before.
+    - **Marked producers only, [#2146](https://github.com/mikeparcewski/wicked-core/pull/2146).** Presets whose FAIL is the job's answer (validate-docs, the review presets) are not marked and keep their gate.
+
 - **core-ts 0.18.9** — 2026-12-08. Preserve delivered work in supported same-run follow-ups and clarify report-judge instructions.
 
   Planned pairing: wicked-crew 0.27.2 or a later compatible patch. Upgrade the running product after both releases are published.
