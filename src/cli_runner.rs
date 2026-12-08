@@ -7257,7 +7257,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
             let registry = roster;
             let mut roster = run_x.as_slice();
             let criterion = if let Some(rubric) = report_rubric.filter(|_| report_judge) {
-                crate::rubric::expand(input.unit.instructions.as_deref(), rubric)
+                crate::rubric::judge_criterion(input.unit.instructions.as_deref(), rubric)
             } else {
                 crate::validator::default_judge_criterion(&input.unit)
             };
@@ -9507,7 +9507,9 @@ mod tests {
                 (true, 1) if asked.contains(crate::rubric::VERDICT_CONTRACT) => {
                     "PASS\n- src/math.js:2 starts the loop at 1, as the report says.\nVERDICT: PASS"
                 }
-                (true, 1) => "PASS\n- src/math.js:2 starts the loop at 1, as the report says.\nPASS",
+                (true, 1) => {
+                    "PASS\n- src/math.js:2 starts the loop at 1, as the report says.\nPASS"
+                }
                 (true, _) => "REJECT",
             };
             StepOutput {
@@ -9574,7 +9576,10 @@ mod tests {
         );
         // The step's own criteria still lead, and the judge still knows the report's format.
         assert!(asked.contains("Phase 2/2 CHECK"), "{asked}");
-        assert!(asked.contains("the report's format, not your reply's"), "{asked}");
+        assert!(
+            asked.contains("the report's format, not your reply's"),
+            "{asked}"
+        );
     }
 
     /// (core#2140) The journey: a judge that follows its criterion passes a correct report on one
@@ -9670,11 +9675,20 @@ mod tests {
             .description
             .contains("OWN REPORT: cited findings"));
         assert!(!judge.unit.description.contains("OTHER REPORT"));
+        // The rubric's checks reach the judge; its output rule for the report does not (core#2140).
+        let rubric = &crate::rubric::rubric("cited-findings")
+            .unwrap()
+            .instructions;
         assert!(judge.unit.description.contains(
-            &crate::rubric::rubric("cited-findings")
+            rubric
+                .strip_suffix(crate::rubric::VERDICT_CONTRACT)
                 .unwrap()
-                .instructions
+                .trim_end()
         ));
+        assert!(!judge
+            .unit
+            .description
+            .contains(crate::rubric::VERDICT_CONTRACT));
         assert!(judge
             .unit
             .description

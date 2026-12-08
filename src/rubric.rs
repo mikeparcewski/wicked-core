@@ -77,6 +77,23 @@ pub(crate) fn expand(own: Option<&str>, r: &Rubric) -> String {
     }
 }
 
+/// The criterion a report's judge reads (core#2140): the step's instructions with rubric `r` in
+/// them once (the plan route has already appended it to a stored unit's instructions), and the
+/// rubric's output rule restated as a fact about the report. Left as written, that rule tells the
+/// judge to close its own reply with `VERDICT: PASS`, against the judge contract's bare closing
+/// word, and such a reply goes to a one-word confirm call that can flip the verdict.
+pub(crate) fn judge_criterion(own: Option<&str>, r: &Rubric) -> String {
+    let criterion = match own.filter(|own| own.contains(r.instructions.as_str())) {
+        Some(own) => own.trim_end().to_string(),
+        None => expand(own, r),
+    };
+    criterion.replace(
+        VERDICT_CONTRACT,
+        "The report ends with one plain-text `VERDICT: PASS` or `VERDICT: FAIL` line (the \
+         report's format, not your reply's).",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +128,25 @@ mod tests {
         assert!(!excludes_gatherers(Some(PARITY)));
         assert!(!excludes_gatherers(Some("no-such-rubric")));
         assert!(!excludes_gatherers(None));
+    }
+
+    /// (core#2140) The judge's criterion has every rubric once, whether or not the step's stored
+    /// instructions already carry it, and never the rubric's output rule for the report.
+    #[test]
+    fn a_judge_criterion_carries_the_rubric_once_and_no_report_verdict_rule_2140() {
+        for r in rubrics() {
+            let heading = r.instructions.split(':').next().unwrap();
+            for own in [None, Some("Check the claims."), Some("Check the claims. ")] {
+                let stored = expand(own, r);
+                for criterion in [judge_criterion(own, r), judge_criterion(Some(&stored), r)] {
+                    assert_eq!(criterion.matches(heading).count(), 1, "{criterion}");
+                    assert!(!criterion.contains(VERDICT_CONTRACT), "{criterion}");
+                    assert!(criterion.ends_with("not your reply's)."), "{criterion}");
+                    if own.is_some() {
+                        assert!(criterion.starts_with("Check the claims. "), "{criterion}");
+                    }
+                }
+            }
+        }
     }
 }
