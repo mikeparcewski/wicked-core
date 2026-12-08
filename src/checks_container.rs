@@ -2563,17 +2563,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         };
         let rc = l.rc.take().and_then(|id| {
             self.place
-                .run(
-                    &l.name,
-                    &[
-                        "sh",
-                        "-c",
-                        "f=/wicked-rc/rc-$1; cat \"$f\" 2>/dev/null; rm -f \"$f\"; exit 0",
-                        "rc",
-                        &id,
-                    ],
-                    REAP,
-                )
+                .run(&l.name, &["sh", "-c", RC_READ, "rc", &id], REAP)
                 .ok()
         });
         crate::k8s::floor::rc_verdict(Some(seen), rc.as_deref().filter(|r| !r.trim().is_empty()))
@@ -2622,18 +2612,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         let rc = match l.cases_rc.take() {
             Some(id) => self
                 .place
-                .run_in(
-                    &l.name,
-                    CASES,
-                    &[
-                        "sh",
-                        "-c",
-                        "f=/wicked-rc/rc-$1; cat \"$f\" 2>/dev/null; rm -f \"$f\"; exit 0",
-                        "rc",
-                        &id,
-                    ],
-                    REAP,
-                )
+                .run_in(&l.name, CASES, &["sh", "-c", RC_READ, "rc", &id], REAP)
                 .ok(),
             None => None,
         };
@@ -2671,7 +2650,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         if server_oom {
             let why = format!(
                 "floor infrastructure: the served code's container (checks) ran out of memory \
-                 (cap {}, {MEMORY_ENV}) during the case — not a failure of the change",
+                 (cap {}, {MEMORY_ENV}) during the acceptance pass — not a failure of the change",
                 self.memory
             );
             l.dead = Some(why.clone());
@@ -2872,17 +2851,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         let rc = match l.rc.take() {
             Some(id) => self
                 .place
-                .run(
-                    &l.name,
-                    &[
-                        "sh",
-                        "-c",
-                        "f=/wicked-rc/rc-$1; cat \"$f\" 2>/dev/null; rm -f \"$f\"; exit 0",
-                        "rc",
-                        &id,
-                    ],
-                    REAP,
-                )
+                .run(&l.name, &["sh", "-c", RC_READ, "rc", &id], REAP)
                 .ok(),
             None => None,
         };
@@ -4323,6 +4292,12 @@ fn nested_parents(work: &str, nm: &[NmMount]) -> Vec<String> {
 const OOM_BEFORE_MARK: &str = "n=$( (cat /sys/fs/cgroup/memory.events \
      || cat /sys/fs/cgroup/memory/memory.oom_control) 2>/dev/null | sed -n 's/^oom_kill //p'); \
      [ \"${n:-0}\" = 0 ] || { echo 'the install ran out of memory'; exit 4; };";
+
+/// Reads (and removes) one check's exit-code file, `rc-$1`: a regular file only, at most 16 bytes.
+/// The check's own processes can write the rc dir, so a link to a device or a huge file there
+/// never reaches the engine as an unbounded read (core#2109 R-A r2).
+const RC_READ: &str = "f=/wicked-rc/rc-$1; [ -f \"$f\" ] && [ ! -L \"$f\" ] && head -c 16 \"$f\" \
+     2>/dev/null; rm -f \"$f\"; exit 0";
 
 /// Reads the container's OOM counter: cgroup v2 `memory.events`, else v1 `memory.oom_control`.
 const OOM_READ: &str = "cat /sys/fs/cgroup/memory.events 2>/dev/null \

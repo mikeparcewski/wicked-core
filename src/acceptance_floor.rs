@@ -250,18 +250,44 @@ pub(crate) fn tap_summary(out: &str) -> Option<TapSummary> {
     })
 }
 
-/// The top-level test points of a case's TAP output that are tests the case registered: node
-/// reports a file that registered none as one passing point named for the file itself.
-fn registered_tests(out: &str, path: &str) -> usize {
-    out.lines()
-        .filter_map(|l| {
-            l.strip_prefix("ok ")
-                .or_else(|| l.strip_prefix("not ok "))
-                .and_then(|r| r.split_once(" - "))
-                .map(|(_, d)| d.split(" # ").next().unwrap_or(d).trim())
-        })
-        .filter(|d| *d != path)
-        .count()
+/// Whether one line of a case's TAP output is a top-level test point of a test the case
+/// registered: node reports a file that registered none as one passing point named for the file.
+fn registered_point(line: &str, path: &str) -> bool {
+    line.strip_prefix("ok ")
+        .or_else(|| line.strip_prefix("not ok "))
+        .and_then(|r| r.split_once(" - "))
+        .map(|(_, d)| d.split(" # ").next().unwrap_or(d).trim())
+        .is_some_and(|d| d != path)
+}
+
+/// The most bytes of one output line [`Points`] looks at: a test point's lead is short.
+const LINE_KEEP: usize = 4096;
+
+/// Counts a case's registered test points as its stdout streams, so output past the kept tail
+/// (a long diagnostic after the last test) cannot hide them.
+struct Points {
+    file: String,
+    line: Vec<u8>,
+    n: usize,
+}
+
+impl Points {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.end_line();
+            } else if self.line.len() < LINE_KEEP {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        if registered_point(&String::from_utf8_lossy(&self.line), &self.file) {
+            self.n += 1;
+        }
+        self.line.clear();
+    }
 }
 
 /// The test-count gate on a passing exit (R4): a test the case registered ran, every test passed,
@@ -313,17 +339,24 @@ fn steps(
     if let Err(e) = floor.start_head() {
         return refused(&e, emit);
     }
+    if let Some(why) = stopped() {
+        return whole(cancelled(why));
+    }
     let left = || deadline.checked_duration_since(Instant::now());
     let self_check = match left() {
         Some(left) => floor
             .cases_exec(&SELF_CHECK)
-            .and_then(|c| run_cmd(c, SELF_CHECK_LIMIT.min(left), stop)),
+            .and_then(|c| run_cmd(c, SELF_CHECK_LIMIT.min(left), stop, None))
+            .map(|r| (r, left < SELF_CHECK_LIMIT)),
         None => return whole(over_budget("its self-check")),
     };
     match self_check {
-        Ok(r) if r.code == Some(0) => {}
-        Ok(r) if r.stopped.is_some() => return whole(cancelled(r.stopped.unwrap_or_default())),
-        Ok(r) => {
+        Ok((r, _)) if r.code == Some(0) => {}
+        Ok((r, _)) if r.stopped.is_some() => {
+            return whole(cancelled(r.stopped.unwrap_or_default()))
+        }
+        Ok((r, true)) if r.timed_out => return whole(over_budget("its self-check")),
+        Ok((r, _)) => {
             return whole((
                 NotRunClass::Infra,
                 format!(
@@ -362,7 +395,7 @@ fn steps(
         };
         let ran = floor
             .command(Tree::Head, root, &name, &spec.dir, &argv, &[])
-            .and_then(|c| run_cmd(c, bound.min(left), stop));
+            .and_then(|c| run_cmd(c, bound.min(left), stop, None));
         let ran = match ran {
             Ok(r) => r,
             Err(e) => return whole((NotRunClass::Infra, format!("the {name} step: {e}"))),
@@ -409,6 +442,9 @@ fn steps(
         }
     }
     // The server, held in `checks` until the floor goes.
+    if let Some(why) = stopped() {
+        return whole(cancelled(why));
+    }
     if left().is_none() {
         return whole(over_budget("its server started"));
     }
@@ -430,7 +466,7 @@ fn steps(
     let probe = match left() {
         Some(left) => floor
             .cases_exec(&["node", "--disable-sigusr1", "-e", READY_PROBE, &port])
-            .and_then(|c| run_cmd(c, probe_bound.min(left), stop))
+            .and_then(|c| run_cmd(c, probe_bound.min(left), stop, None))
             .map(|r| (r, left < probe_bound)),
         None => Err(String::new()),
     };
@@ -501,8 +537,23 @@ fn steps(
         emit(&format!("QE acceptance: {why}; every case fails"));
     } else {
         let url = format!("http://127.0.0.1:{port}");
+        // Once the server's exec has ended: `Some(reason)` when its stream was lost (its exit is
+        // not the server's own), read once.
+        let mut serve_lost: Option<Option<String>> = None;
         for c in &spec.cases {
-            let case = run_case(floor, c, &url, factor, stop, deadline);
+            let mut case = run_case(floor, c, &url, factor, stop, deadline);
+            if matches!(case.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut) {
+                if let Some(seen) = held.exited() {
+                    let lost = serve_lost.get_or_insert_with(|| floor.served_exit_lost(seen));
+                    if let Some(why) = lost {
+                        // The server's exec went from under the case: not the work's failure.
+                        case.outcome = CaseOutcome::NotRun {
+                            class: NotRunClass::Infra,
+                            reason: format!("the server: {why}"),
+                        };
+                    }
+                }
+            }
             emit(&format!(
                 "QE acceptance: case {} {}",
                 case.id,
@@ -575,7 +626,7 @@ fn run_case(
             &[("ACCEPT_URL".to_string(), url.to_string())],
             &argv,
         )
-        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop));
+        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop, Some(&argv[4])));
     let ran = match ran {
         Ok(r) => r,
         Err(e) => {
@@ -586,16 +637,22 @@ fn run_case(
     raw.duration_ms = ran.ms;
     raw.stdout_tail = tail(&ran.out, TAIL);
     raw.stderr_tail = tail(&ran.err, TAIL);
+    // A cancel or the budget ends the pass here: no later case runs, and the pod goes with the
+    // floor, so its reads are skipped.
+    if let Some(why) = ran.stopped {
+        raw.outcome = not_run(NotRunClass::Cancelled, cancelled(why).1);
+        return raw;
+    }
+    if ran.timed_out && bound > left {
+        raw.outcome = not_run(
+            NotRunClass::Budget,
+            "the pass's budget ran out during this case".into(),
+        );
+        return raw;
+    }
     let after = floor.after_case(ran.code);
     raw.outcome = if let Some(why) = after {
         not_run(NotRunClass::Infra, why)
-    } else if let Some(why) = ran.stopped {
-        not_run(NotRunClass::Cancelled, cancelled(why).1)
-    } else if ran.timed_out && bound > left {
-        not_run(
-            NotRunClass::Budget,
-            "the pass's budget ran out during this case".into(),
-        )
     } else if ran.timed_out {
         CaseOutcome::TimedOut
     } else {
@@ -612,7 +669,7 @@ fn run_case(
                 raw.exit = Some(0);
                 let out = String::from_utf8_lossy(&ran.out);
                 raw.tap = tap_summary(&out);
-                match gate(raw.tap, registered_tests(&out, &argv[4])) {
+                match gate(raw.tap, ran.registered) {
                     Ok(()) => CaseOutcome::Pass,
                     Err(rule) => not_run(NotRunClass::Defective, format!("case defective: {rule}")),
                 }
@@ -637,29 +694,40 @@ struct Ran {
     err: Vec<u8>,
     /// Both outputs were read to their end, with no read error.
     complete: bool,
+    /// The registered test points counted on the whole of stdout (a case only).
+    registered: usize,
     ms: u64,
 }
 
 /// A pipe drained on its own thread, keeping its last bytes only.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
-    /// Sends whether the pipe was read to its end with no error.
-    done: mpsc::Receiver<bool>,
+    /// Sends whether the pipe was read to its end with no error, and the registered test points
+    /// counted on it.
+    done: mpsc::Receiver<(bool, usize)>,
     keep: usize,
 }
 
-fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize) -> Drain {
+fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize, points_of: Option<String>) -> Drain {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let (tx, done) = mpsc::channel();
     let b = buf.clone();
     std::thread::spawn(move || {
         let mut clean_end = true;
+        let mut points = points_of.map(|file| Points {
+            file,
+            line: Vec::new(),
+            n: 0,
+        });
         if let Some(mut p) = pipe {
             let mut chunk = [0u8; 8192];
             loop {
                 match p.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(p) = points.as_mut() {
+                            p.feed(&chunk[..n]);
+                        }
                         let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
                         g.extend_from_slice(&chunk[..n]);
                         if g.len() > 2 * keep {
@@ -675,23 +743,36 @@ fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize) -> Drain {
                 }
             }
         }
-        let _ = tx.send(clean_end);
+        let n = points.map_or(0, |mut p| {
+            p.end_line();
+            p.n
+        });
+        let _ = tx.send((clean_end, n));
     });
     Drain { buf, done, keep }
 }
 
 impl Drain {
-    /// What was read, waiting at most `wait` for the end of the stream, and whether the stream
-    /// was read to its end with no error.
-    fn take(&self, wait: Duration) -> (Vec<u8>, bool) {
-        let complete = self.done.recv_timeout(wait).unwrap_or(false);
+    /// What was read, waiting at most `wait` for the end of the stream, whether the stream was
+    /// read to its end with no error, and the registered test points counted on it.
+    fn take(&self, wait: Duration) -> (Vec<u8>, bool, usize) {
+        let (complete, points) = self.done.recv_timeout(wait).unwrap_or((false, 0));
         let g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        (g[g.len().saturating_sub(self.keep)..].to_vec(), complete)
+        (
+            g[g.len().saturating_sub(self.keep)..].to_vec(),
+            complete,
+            points,
+        )
     }
 }
 
-/// Spawn `cmd` in its own process group, both outputs drained.
-fn spawn(mut cmd: Command, out_keep: usize) -> Result<(Child, Drain, Drain), String> {
+/// Spawn `cmd` in its own process group, both outputs drained (stdout's registered test points of
+/// the case file `points_of` counted).
+fn spawn(
+    mut cmd: Command,
+    out_keep: usize,
+    points_of: Option<&str>,
+) -> Result<(Child, Drain, Drain), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -709,6 +790,7 @@ fn spawn(mut cmd: Command, out_keep: usize) -> Result<(Child, Drain, Drain), Str
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
         out_keep,
+        points_of.map(str::to_string),
     );
     let err = drain(
         child
@@ -716,6 +798,7 @@ fn spawn(mut cmd: Command, out_keep: usize) -> Result<(Child, Drain, Drain), Str
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
         ERR_KEEP,
+        None,
     );
     Ok((child, out, err))
 }
@@ -732,10 +815,16 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Run `cmd` to its end, at most `limit`, ended early by the run's `stop`.
-fn run_cmd(cmd: Command, limit: Duration, stop: Option<&FloorStop>) -> Result<Ran, String> {
+/// Run `cmd` to its end, at most `limit`, ended early by the run's `stop`; `points_of`: the case
+/// file whose registered test points its stdout carries.
+fn run_cmd(
+    cmd: Command,
+    limit: Duration,
+    stop: Option<&FloorStop>,
+    points_of: Option<&str>,
+) -> Result<Ran, String> {
     let t0 = Instant::now();
-    let (mut child, out, err) = spawn(cmd, OUT_KEEP)?;
+    let (mut child, out, err) = spawn(cmd, OUT_KEEP, points_of)?;
     let (mut timed_out, mut stopped) = (false, None);
     let code = loop {
         match child.try_wait() {
@@ -759,8 +848,8 @@ fn run_cmd(cmd: Command, limit: Duration, stop: Option<&FloorStop>) -> Result<Ra
         std::thread::sleep(Duration::from_millis(100));
     };
     let grace = Duration::from_secs(5);
-    let (out, out_done) = out.take(grace);
-    let (err, err_done) = err.take(grace);
+    let (out, out_done, registered) = out.take(grace);
+    let (err, err_done, _) = err.take(grace);
     Ok(Ran {
         code,
         timed_out,
@@ -768,6 +857,7 @@ fn run_cmd(cmd: Command, limit: Duration, stop: Option<&FloorStop>) -> Result<Ra
         out,
         err,
         complete: out_done && err_done,
+        registered,
         ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -780,7 +870,7 @@ struct Held {
 }
 
 fn hold(cmd: Command) -> Result<Held, String> {
-    let (child, out, err) = spawn(cmd, ERR_KEEP)?;
+    let (child, out, err) = spawn(cmd, ERR_KEEP, None)?;
     Ok(Held { child, out, err })
 }
 
@@ -880,6 +970,12 @@ mod tests {
         f.set("sleep-a.mjs", "300");
         let t0 = Instant::now();
         let raw = f.pass_until(&spec, t0 + std::time::Duration::from_secs(15));
+        // The cut is the budget's, not the case's own bound (60 s x the load factor).
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(40),
+            "{:?}",
+            t0.elapsed()
+        );
         if raw.not_run.is_some() {
             // Only a host too loaded to finish the fake's setup in 15 s ends the pass before its
             // cases: then no case ran.
@@ -898,6 +994,14 @@ mod tests {
                 assert!(why.contains("budget"), "{why}");
             }
             assert_eq!(f.case_runs("a.mjs"), 1, "the cut case ran once");
+            // The cut ends the pass: no after-case reads on a pod that is going.
+            assert!(
+                f.calls()
+                    .iter()
+                    .all(|c| !(c.starts_with("exec cases sh") && c.contains("kill -9 -1"))),
+                "{:#?}",
+                f.calls()
+            );
         }
         assert_eq!(f.case_runs("b.mjs"), 0);
     }
@@ -937,6 +1041,26 @@ mod tests {
                 "{steer}: the next case runs"
             );
         }
+        // (R-A r2) An OOM count that cannot be read is no proof that nothing was killed: the pod
+        // gives no more evidence.
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("oomjunk-a.mjs", "cases");
+        let raw = f.pass(&spec);
+        for c in &raw.cases {
+            let (class, _) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{c:?}");
+        }
+        assert!(
+            not_run(&raw.cases[0].outcome)
+                .unwrap()
+                .1
+                .contains("OOM kill count"),
+            "{raw:?}"
+        );
+        assert_eq!(f.case_runs("b.mjs"), 0);
+
         let mut f = Fake::new(&spec, &[]);
         f.set("changed", "");
         let raw = f.pass(&spec);

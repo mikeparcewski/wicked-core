@@ -2889,7 +2889,10 @@ exec)
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
-        if [ "$4" = 0 ]; then exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"; fi
+        if [ "$4" = 0 ]; then
+            [ -f "$d/selfcheckhang" ] && sleep 30
+            exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"
+        fi
         # The probe answers only once the server's exec has started (as a real port would).
         i=0
         until grep -q 'wicked-argv node serve.js$' "$d/calls"; do
@@ -2918,6 +2921,7 @@ exec)
             cat "$d/tap-$f" 2>/dev/null
             code=$(cat "$d/exit-$f" 2>/dev/null || echo 0)
             [ -f "$d/oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/oomin-$f")"
+            [ -f "$d/oomjunk-$f" ] && echo 'oom_kill' > "$d/oom-$(cat "$d/oomjunk-$f")"
             if [ -f "$d/rcmismatch-$f" ]; then cat "$d/rcmismatch-$f" > "$d/rc-$c-$id"
             elif [ ! -f "$d/lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
             exit "$code" ;;
@@ -2926,7 +2930,13 @@ exec)
             if [ -f "$d/serve-exit" ]; then
                 code=$(cat "$d/serve-exit"); echo "$code" > "$d/rc-$c-$id"; exit "$code"
             fi
-            echo serving; sleep 30; exit 0 ;;
+            echo serving
+            # Gone after it listened: its exec lost (no rc of its own), or a crash of its own.
+            if [ -f "$d/serve-gone" ]; then sleep "$(cat "$d/serve-gone")"; exit 1; fi
+            if [ -f "$d/serve-crash" ]; then
+                sleep "$(cat "$d/serve-crash")"; echo 7 > "$d/rc-$c-$id"; exit 7
+            fi
+            sleep 30; exit 0 ;;
         checks:*)
             code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
             echo "$code" > "$d/rc-$c-$id"
@@ -3365,6 +3375,33 @@ fn a_server_that_never_listens_fails_every_case_2109() {
         0,
         "nothing runs against a server that may be gone"
     );
+
+    // (R-A r2) A server that listened, then lost its exec: the failures after it are the floor's.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("serve-gone", "1");
+    f.set("sleep-a.mjs", "3");
+    for id in ["a", "b"] {
+        f.set(&format!("tap-{id}.mjs"), "TAP version 13\nnot ok 1 - x\n");
+        f.set(&format!("exit-{id}.mjs"), "1");
+    }
+    let raw = f.pass(&spec);
+    assert!(raw.serve.ready, "{raw:?}");
+    assert_eq!(raw.cases.len(), 2, "{raw:?}");
+    for c in &raw.cases {
+        let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+        assert_eq!(class, NotRunClass::Infra, "{c:?}");
+        assert!(why.contains("exec stream was lost"), "{why}");
+    }
+    // One that crashed on its own (its rc agrees) leaves the failures the work's.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("serve-crash", "1");
+    f.set("sleep-a.mjs", "3");
+    f.set("tap-a.mjs", "TAP version 13\nnot ok 1 - x\n");
+    f.set("exit-a.mjs", "1");
+    f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+    let raw = f.pass(&spec);
+    assert_eq!(raw.cases[0].outcome, CaseOutcome::Fail, "{raw:?}");
+    assert_eq!(raw.serve.exit, Some(7), "{raw:?}");
 }
 
 /// (core#2109, T7) An image whose node refuses `--disable-sigusr1` runs no case: every case is
@@ -3482,6 +3519,12 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     f.set("quota", &long);
     let raw = f.pass(&spec);
     let calls = f.calls();
+    // Each refused run deletes its own ConfigMap and runs nothing.
+    assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
+    assert!(
+        calls.iter().any(|c| c.starts_with("delete configmap acc-")),
+        "{calls:#?}"
+    );
     let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
     assert_eq!(class, NotRunClass::QuotaRefused);
     let i = long.find("exceeded quota").unwrap();
@@ -3512,7 +3555,7 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     let mut f = Fake::new(&spec, &[]);
     f.set("quota", "");
     let raw = f.pass(&spec);
-    let calls = [calls, f.calls()].concat();
+    let calls = f.calls();
     let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
     assert_eq!(class, NotRunClass::QuotaRefused);
     assert!(
@@ -3558,6 +3601,7 @@ fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
         "canc.mjs",
         "half.mjs",
         "ok.mjs",
+        "big.mjs",
     ]);
     let mut f = Fake::new(&spec, &[]);
     f.set("tap-none.mjs", &tap(0, 0, 0, 0));
@@ -3585,6 +3629,13 @@ fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
     );
     f.set("tap-half.mjs", &tap(2, 1, 0, 0));
     f.set("tap-ok.mjs", &tap(2, 2, 0, 0));
+    // (R-A r2) A passing test whose diagnostics after its point run past the kept stdout tail.
+    let big = tap(1, 1, 0, 0);
+    let (head, summary) = big.split_at(big.find("1..1").unwrap());
+    f.set(
+        "tap-big.mjs",
+        &format!("{head}{}{summary}", "# diagnostic line\n".repeat(8 * 1024)),
+    );
     let raw = f.pass(&spec);
     assert_eq!(raw.not_run, None, "{raw:?}");
     let by = |id: &str| raw.cases.iter().find(|c| c.id == id).unwrap().clone();
@@ -3607,6 +3658,7 @@ fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
             "{why}"
         );
     }
+    assert_eq!(by("big").outcome, CaseOutcome::Pass, "{:?}", by("big"));
     let ok = by("ok");
     assert_eq!(ok.outcome, CaseOutcome::Pass);
     assert_eq!(ok.tap.map(|t| (t.tests, t.pass)), Some((2, 2)));
@@ -3642,4 +3694,96 @@ fn a_cancel_while_the_server_starts_is_not_run_2109() {
         "the probe was not left to run"
     );
     assert_eq!(f.case_runs("a.mjs"), 0);
+
+    // (R-A r2) The same while the self-check runs.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("selfcheckhang", "");
+    let calls = f.dir.join("calls");
+    let stop = crate::repo_checks::FloorStop::new(move || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .contains("--disable-sigusr1 -e 0\n")
+            .then_some("cancelled")
+    });
+    let t0 = Instant::now();
+    let raw = f.pass_with(
+        &spec,
+        Instant::now() + Duration::from_secs(1800),
+        Some(&stop),
+    );
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Cancelled);
+    assert!(t0.elapsed() < Duration::from_secs(25), "{:?}", t0.elapsed());
+    assert!(f.calls().iter().all(|c| !c.contains("wicked-argv")));
+
+    // (R-A r2) A stop seen once the pod is up runs no self-check; one seen as the last prepare's
+    // `after` reads the tree (its second read) starts no server.
+    for (seen, n, never) in [
+        ("exec checks /floor/busybox", 1, "--disable-sigusr1 -e 0"),
+        ("exec checks python3", 2, "wicked-argv node serve.js"),
+    ] {
+        let mut f = Fake::new(&spec, &[]);
+        let calls = f.dir.join("calls");
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            (std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .matches(seen)
+                .count()
+                >= n)
+                .then_some("cancelled")
+        });
+        let raw = f.pass_with(
+            &spec,
+            Instant::now() + Duration::from_secs(1800),
+            Some(&stop),
+        );
+        let (class, _) = raw
+            .not_run
+            .clone()
+            .unwrap_or_else(|| panic!("{seen}: {raw:?}"));
+        assert_eq!(class, NotRunClass::Cancelled, "{seen}");
+        let calls = f.calls();
+        assert!(
+            calls.iter().all(|c| !c.contains(never)),
+            "{seen}: {calls:#?}"
+        );
+    }
+}
+
+/// (core#2109 R-A r2) The rc read is bounded where it runs: a link to a device, or a huge file,
+/// left in the rc dir by the check's own processes, gives at most 16 bytes, never a stream.
+#[cfg(unix)]
+#[test]
+fn the_rc_read_takes_a_regular_file_and_at_most_16_bytes_2109() {
+    let dir = std::env::temp_dir().join(format!("wfc-rc-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = super::RC_READ.replace("/wicked-rc", dir.to_str().unwrap());
+    // At most 64 KiB of what the read prints is looked at: an unbounded read fails this row
+    // instead of filling the host's memory.
+    let read = |id: &str| {
+        use std::io::Read as _;
+        // spawn-audit: test-only — the system sh runs the engine's own rc read.
+        let mut child = Command::new("sh")
+            .args(["-c", &script, "rc", id])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = Vec::new();
+        let pipe = child.stdout.take().unwrap();
+        pipe.take(1 << 16).read_to_end(&mut out).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        out
+    };
+    std::fs::write(dir.join("rc-ok"), "3\n").unwrap();
+    assert_eq!(read("ok"), b"3\n");
+    std::os::unix::fs::symlink("/dev/zero", dir.join("rc-zero")).unwrap();
+    assert_eq!(read("zero"), b"", "a link is no exit code");
+    std::fs::write(dir.join("rc-big"), vec![b'1'; 1 << 20]).unwrap();
+    assert_eq!(read("big").len(), 16);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "each read removes its file"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
