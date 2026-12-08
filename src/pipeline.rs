@@ -520,6 +520,7 @@ pub(crate) fn pre_distribute(
         ),
         run_context: None,
         revision_of: None,
+        delivered_trees: Vec::new(),
     };
     // (QE acceptance) The operator's word applies where the contract is BUILT. A session whose
     // launch stub already exists carries the stub's contract forward below (the word was applied
@@ -536,6 +537,7 @@ pub(crate) fn pre_distribute(
         if let Ok(Some(existing)) = crate::domain::get_session(&*store, session_id) {
             session.run_branch = existing.run_branch;
             session.base_commit = existing.base_commit;
+            session.delivered_trees = existing.delivered_trees;
             session.revision_of = existing.revision_of;
             // The launch bench computed above (the floor in force NOW) is folded in, the
             // recorded reason winning for a seat both name.

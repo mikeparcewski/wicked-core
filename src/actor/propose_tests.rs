@@ -79,6 +79,7 @@ fn fixture(
         power: None,
         run_context: None,
         revision_of: None,
+        delivered_trees: Vec::new(),
     };
     put_node(store, session.to_node()).unwrap();
     for (i, (phase, st, last)) in units.iter().enumerate() {

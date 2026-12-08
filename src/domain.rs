@@ -182,11 +182,21 @@ pub struct AgentSession {
     /// (F-7R2-013) The run's diff base: the commit the worktree was minted FROM
     /// (`runBaseResolved.baseCommit`) until deliver moves the run onto a newer tip of the default
     /// branch, then that tip (core#2124: the deliver unit's `UnitEvidence::delivered_base`; the
-    /// mint event keeps the original). `None` for an unbound run, or a worktree reused from an
-    /// existing branch (a resume, a pre-provisioned tree) whose base was never observed.
-    /// `#[serde(default)]`.
+    /// mint event keeps the original). Deliver keeps it (core#2131) when that tip's tree is one
+    /// the run itself delivered with this base ([`Self::delivered_trees`]): the run's pull
+    /// request merged, so moving would drop its merged work from the diff. `None` for an unbound
+    /// run, or a worktree reused from an existing branch (a resume, a pre-provisioned tree) whose
+    /// base was never observed. `#[serde(default)]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// (core#2131) The run branch's tree after each deliver command that ran since
+    /// [`Self::base_commit`] was last set, when the branch forked from main at that base (the
+    /// deliver unit's `UnitEvidence::delivered_tree`): `diff(base, tree)` is the run's own diff.
+    /// A pair with `base_commit`: cleared whenever the base is set, carried wherever it is. The
+    /// last [`crate::deliver_lift::DELIVERED_TREES_CAP`], oldest first. Empty for a session from
+    /// before the field, which keeps core#2124's behaviour. `#[serde(default)]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_trees: Vec<String>,
     /// (core#2100) The pull request branch a revision run was launched to revise (the launch's
     /// explicit `base_ref`). The deliver gate checks every revision against the default branch's
     /// current tip, whether or not the engine minted a merge for it. `None` for any other run.
@@ -2974,7 +2984,37 @@ mod tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
+    }
+
+    /// core#2131: `delivered_trees` is back-compatible both ways. A session main's writer stored
+    /// (`to_node` before the field: no key) reads back with none, which keeps core#2124's
+    /// behaviour; an empty list writes no key; a recorded list round-trips.
+    #[test]
+    fn delivered_trees_reads_absent_as_empty_and_writes_empty_as_absent_2131() {
+        let mut node = sample_session().to_node();
+        assert!(
+            !node.metadata.contains_key("delivered_trees"),
+            "an empty list writes no key: {:?}",
+            node.metadata.keys().collect::<Vec<_>>()
+        );
+        // The pre-#2131 writer's node, with the rest of the fields this one writes.
+        node.metadata.remove("delivered_trees");
+        assert_eq!(
+            AgentSession::from_node(&node).unwrap().delivered_trees,
+            Vec::<String>::new()
+        );
+        let recorded = AgentSession {
+            delivered_trees: vec!["c".repeat(40)],
+            ..sample_session()
+        };
+        let node = recorded.to_node();
+        assert_eq!(
+            node.metadata.get("delivered_trees"),
+            Some(&serde_json::json!(["c".repeat(40)]))
+        );
+        assert_eq!(AgentSession::from_node(&node).unwrap(), recorded);
     }
 
     /// wicked-core#1230: the runs a checkout re-index waits for — active on THIS repo only; a run
