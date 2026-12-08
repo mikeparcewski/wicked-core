@@ -4990,6 +4990,9 @@ mod tests {
         );
     }
 
+    /// A fixture step run in one checkout (the worktree, or the clone that merges).
+    type GitStep<'a> = &'a dyn Fn(&Path);
+
     /// The core#2131 setup, up to the retry: the run commits its work on the minted base (and
     /// `prepare` adds any more of its own commits), its first deliver records the branch's tree
     /// (nothing moved: main did not move), and it pushes the branch as `pr`. `merge` then lands
@@ -4998,9 +5001,9 @@ mod tests {
     /// clone, the worktree, the minted base and the first deliver's tree.
     fn follow_up_2131(
         run: &str,
-        prepare: &dyn Fn(&Path),
-        merge: &dyn Fn(&Path),
-        local: &dyn Fn(&Path),
+        prepare: GitStep,
+        merge: GitStep,
+        local: GitStep,
     ) -> (PathBuf, PathBuf, String, String) {
         let giphy = [("servers/giphy/config.json", "{\"version\": 1}\n")];
         let (clone, wt) = stale_base_layout_seeded(run, &giphy);
@@ -5111,7 +5114,7 @@ mod tests {
         let reword = |wt: &Path| {
             run_git(wt, &["commit", "-q", "--amend", "-m", "reworded"]);
         };
-        let rows: [(&str, &dyn Fn(&Path), &dyn Fn(&Path), &dyn Fn(&Path), &str); 7] = [
+        let rows: [(&str, GitStep, GitStep, GitStep, &str); 7] = [
             (
                 "keep2131ff",
                 &nothing,
@@ -5229,7 +5232,7 @@ mod tests {
             run_git(o, &["checkout", "-q", "main"]);
             run_git(o, &["merge", "-q", "--ff-only", "pr"]);
         };
-        let rows: [(&str, &dyn Fn(&Path), bool); 6] = [
+        let rows: [(&str, GitStep, bool); 6] = [
             ("move2131rv", &revert, true),
             ("move2131bs", &beside, true),
             ("move2131af", &after, true),
