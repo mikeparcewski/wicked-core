@@ -1112,11 +1112,17 @@ fn cases_container(
     volumes: &mut Vec<Value>,
 ) -> Result<Value, String> {
     let fixed = [FLOOR_DIR, super::floor::RC_DIR, "/tmp", ACCEPT_DIR];
+    // An absolute, normalized path that neither is, sits under, nor holds a fixed mount.
     if !c.home.starts_with('/')
-        || c.home.split('/').any(|p| p == "..")
-        || fixed
-            .iter()
-            .any(|p| c.home == *p || c.home.starts_with(&format!("{p}/")))
+        || c.home
+            .split('/')
+            .skip(1)
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        || fixed.iter().any(|p| {
+            c.home == *p
+                || c.home.starts_with(&format!("{p}/"))
+                || p.starts_with(&format!("{}/", c.home))
+        })
     {
         return Err(format!("`{}` cannot be the cases container's HOME", c.home));
     }

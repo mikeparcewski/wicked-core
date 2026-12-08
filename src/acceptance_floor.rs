@@ -161,6 +161,16 @@ fn whole(why: (NotRunClass, String)) -> RawRun {
     }
 }
 
+fn over_budget(before: &str) -> (NotRunClass, String) {
+    (
+        NotRunClass::Budget,
+        format!(
+            "the pass's {}-minute budget ran out before {before}",
+            BUDGET.as_secs() / 60
+        ),
+    )
+}
+
 fn cancelled(why: &str) -> (NotRunClass, String) {
     (
         NotRunClass::Cancelled,
@@ -208,8 +218,8 @@ fn tail(b: &[u8], n: usize) -> String {
 }
 
 /// The last TAP summary in a case's stdout: the counts after the last `# tests <n>` line at the
-/// start of a line (node's reporter escapes a `#` a test prints, so its own output cannot end the
-/// file with one).
+/// start of a line (node's reporter escapes a `#` a test prints, so a test's own output cannot
+/// forge one). `None` unless every count node prints is there.
 pub(crate) fn tap_summary(out: &str) -> Option<TapSummary> {
     let lines: Vec<&str> = out.lines().collect();
     let count = |l: &str, key: &str| {
@@ -219,34 +229,46 @@ pub(crate) fn tap_summary(out: &str) -> Option<TapSummary> {
             .and_then(|n| n.trim().parse::<u32>().ok())
     };
     let at = lines.iter().rposition(|l| count(l, "tests").is_some())?;
-    let mut t = TapSummary {
-        tests: count(lines[at], "tests")?,
-        ..TapSummary::default()
-    };
-    for l in &lines[at + 1..] {
-        if !l.starts_with("# ") {
-            break;
-        }
-        for (key, field) in [
-            ("pass", &mut t.pass),
-            ("fail", &mut t.fail),
-            ("skipped", &mut t.skipped),
-            ("todo", &mut t.todo),
-            ("cancelled", &mut t.cancelled),
-        ] {
+    let mut seen = [None; 5];
+    for l in lines[at + 1..].iter().take_while(|l| l.starts_with("# ")) {
+        for (i, key) in ["pass", "fail", "skipped", "todo", "cancelled"]
+            .into_iter()
+            .enumerate()
+        {
             if let Some(n) = count(l, key) {
-                *field = n;
+                seen[i] = Some(n);
             }
         }
     }
-    Some(t)
+    Some(TapSummary {
+        tests: count(lines[at], "tests")?,
+        pass: seen[0]?,
+        fail: seen[1]?,
+        skipped: seen[2]?,
+        todo: seen[3]?,
+        cancelled: seen[4]?,
+    })
 }
 
-/// The test-count gate on a passing exit (R4): at least one test ran, every test passed, and none
-/// was skipped, todo or cancelled. `Err` names the rule.
-fn gate(t: Option<TapSummary>) -> Result<(), &'static str> {
-    let t = t.ok_or("no TAP summary in its output")?;
-    if t.tests == 0 {
+/// The top-level test points of a case's TAP output that are tests the case registered: node
+/// reports a file that registered none as one passing point named for the file itself.
+fn registered_tests(out: &str, path: &str) -> usize {
+    out.lines()
+        .filter_map(|l| {
+            l.strip_prefix("ok ")
+                .or_else(|| l.strip_prefix("not ok "))
+                .and_then(|r| r.split_once(" - "))
+                .map(|(_, d)| d.split(" # ").next().unwrap_or(d).trim())
+        })
+        .filter(|d| *d != path)
+        .count()
+}
+
+/// The test-count gate on a passing exit (R4): a test the case registered ran, every test passed,
+/// and none was skipped, todo or cancelled. `Err` names the rule.
+fn gate(t: Option<TapSummary>, registered: usize) -> Result<(), &'static str> {
+    let t = t.ok_or("no complete TAP summary in its output")?;
+    if t.tests == 0 || registered == 0 {
         Err("no test ran")
     } else if t.skipped > 0 {
         Err("a test was skipped")
@@ -254,7 +276,7 @@ fn gate(t: Option<TapSummary>) -> Result<(), &'static str> {
         Err("a test is todo")
     } else if t.cancelled > 0 {
         Err("a test was cancelled")
-    } else if t.pass != t.tests {
+    } else if t.pass != t.tests || t.fail > 0 {
         Err("not every test passed")
     } else {
         Ok(())
@@ -291,16 +313,29 @@ fn steps(
     if let Err(e) = floor.start_head() {
         return refused(&e, emit);
     }
-    if let Err((code, e)) = floor.run_in_cases(&SELF_CHECK, SELF_CHECK_LIMIT) {
-        return whole((
-            NotRunClass::Infra,
-            format!(
-                "the checks image's node does not take --disable-sigusr1 ({}: {}); no case runs \
-                 without it",
-                code.map_or("no exit code".to_string(), |c| format!("exit {c}")),
-                clean(&e, 200)
-            ),
-        ));
+    let left = || deadline.checked_duration_since(Instant::now());
+    let self_check = match left() {
+        Some(left) => floor
+            .cases_exec(&SELF_CHECK)
+            .and_then(|c| run_cmd(c, SELF_CHECK_LIMIT.min(left), stop)),
+        None => return whole(over_budget("its self-check")),
+    };
+    match self_check {
+        Ok(r) if r.code == Some(0) => {}
+        Ok(r) if r.stopped.is_some() => return whole(cancelled(r.stopped.unwrap_or_default())),
+        Ok(r) => {
+            return whole((
+                NotRunClass::Infra,
+                format!(
+                    "the checks image's node does not take --disable-sigusr1 ({}: {}); no case \
+                     runs without it",
+                    r.code
+                        .map_or("no exit code".to_string(), |c| format!("exit {c}")),
+                    clean(&tail(&r.err, 200), 200)
+                ),
+            ))
+        }
+        Err(e) => return whole((NotRunClass::Infra, format!("the self-check: {e}"))),
     }
     let (load1, cpus) = crate::repo_checks::host_load();
     let factor = crate::repo_checks::load_factor(load1, cpus);
@@ -322,11 +357,8 @@ fn steps(
         if let Some(why) = stopped() {
             return whole(cancelled(why));
         }
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return whole((
-                NotRunClass::Budget,
-                format!("the pass's budget ran out before its {name} step"),
-            ));
+        let Some(left) = left() else {
+            return whole(over_budget(&format!("its {name} step")));
         };
         let ran = floor
             .command(Tree::Head, root, &name, &spec.dir, &argv, &[])
@@ -335,9 +367,8 @@ fn steps(
             Ok(r) => r,
             Err(e) => return whole((NotRunClass::Infra, format!("the {name} step: {e}"))),
         };
-        if let Some(why) = floor.after(Tree::Head, ran.code) {
-            return whole((NotRunClass::Infra, format!("the {name} step: {why}")));
-        }
+        // A cancel or the budget ends the pass before `after`: a step killed mid-write leaves
+        // whatever it leaves, and the pod goes with the floor.
         if let Some(why) = ran.stopped {
             return whole(cancelled(why));
         }
@@ -354,10 +385,14 @@ fn steps(
                 )
             });
         }
+        if let Some(why) = floor.after(Tree::Head, ran.code) {
+            return whole((NotRunClass::Infra, format!("the {name} step: {why}")));
+        }
         if ran.code != Some(0) {
             // The install is the builder's lockfile; a prepare is the QE executor's declaration.
-            // Neither is a case's evidence, so neither is a fail of the work.
-            let class = if name == "install" {
+            // Neither is a case's evidence, so neither is a fail of the work. A step with no exit
+            // code was ended from outside (its exec, not its manifest).
+            let class = if name == "install" || ran.code.is_none() {
                 NotRunClass::Infra
             } else {
                 NotRunClass::Defective
@@ -374,6 +409,9 @@ fn steps(
         }
     }
     // The server, held in `checks` until the floor goes.
+    if left().is_none() {
+        return whole(over_budget("its server started"));
+    }
     let env: Vec<(String, String)> = spec
         .serve
         .env
@@ -388,39 +426,64 @@ fn steps(
         Err(e) => return whole((NotRunClass::Infra, format!("the server did not start: {e}"))),
     };
     let port = spec.serve.port.to_string();
-    let ready = match floor.run_in_cases(
-        &["node", "--disable-sigusr1", "-e", READY_PROBE, &port],
-        Duration::from_secs(READY_WAIT_S + 30),
-    ) {
-        Ok(_) => true,
-        Err((Some(NOT_LISTENING), _)) => false,
-        Err((code, e)) => {
-            let raw = whole((
-                NotRunClass::Infra,
-                format!(
-                    "the ready probe did not run in cases ({}): {}",
-                    code.map_or("no exit code".to_string(), |c| format!("exit {c}")),
-                    clean(&e, 200)
-                ),
-            ));
-            return RawRun {
-                serve: held.end(false),
-                ..raw
-            };
+    let probe_bound = Duration::from_secs(READY_WAIT_S + 30);
+    let probe = match left() {
+        Some(left) => floor
+            .cases_exec(&["node", "--disable-sigusr1", "-e", READY_PROBE, &port])
+            .and_then(|c| run_cmd(c, probe_bound.min(left), stop))
+            .map(|r| (r, left < probe_bound)),
+        None => Err(String::new()),
+    };
+    let not_run = |why: (NotRunClass, String), held: Held| RawRun {
+        serve: held.end(false),
+        ..whole(why)
+    };
+    let ready = match probe {
+        Ok((r, _)) if r.code == Some(0) => true,
+        Ok((r, _)) if r.stopped.is_some() => {
+            return not_run(cancelled(r.stopped.unwrap_or_default()), held)
         }
+        Ok((r, cut)) if r.timed_out && cut => {
+            return not_run(over_budget("its server listened"), held)
+        }
+        Ok((r, _)) if r.code == Some(NOT_LISTENING) => false,
+        Ok((r, _)) => {
+            return not_run(
+                (
+                    NotRunClass::Infra,
+                    format!(
+                        "the ready probe did not run in cases ({}): {}",
+                        r.code
+                            .map_or("no exit code".to_string(), |c| format!("exit {c}")),
+                        clean(&tail(&r.err, 200), 200)
+                    ),
+                ),
+                held,
+            )
+        }
+        Err(e) if e.is_empty() => return not_run(over_budget("its server listened"), held),
+        Err(e) => return not_run((NotRunClass::Infra, format!("the ready probe: {e}")), held),
     };
     let mut cases = Vec::new();
     if !ready {
-        // An OOM kill of the server while it started is the floor's, not the work's.
+        if let Some(why) = stopped() {
+            return not_run(cancelled(why), held);
+        }
+        // An OOM kill of the server while it started, or a server exec that failed or lost its
+        // stream, is the floor's, not the work's.
         if let Some(why) = floor.after_case(None) {
-            return RawRun {
-                serve: held.end(false),
-                ..whole((NotRunClass::Infra, why))
-            };
+            return not_run((NotRunClass::Infra, why), held);
+        }
+        let exited = held.exited();
+        if let Some(seen) = exited {
+            if let Some(why) = floor.served_exit_lost(seen) {
+                return not_run((NotRunClass::Infra, format!("the server: {why}")), held);
+            }
         }
         let why = format!(
             "wicked-core: the server did not listen on 127.0.0.1:{port} within {READY_WAIT_S} s{}",
-            held.exited()
+            exited
+                .flatten()
                 .map_or(String::new(), |c| format!(" (it exited {c})"))
         );
         for c in &spec.cases {
@@ -541,10 +604,15 @@ fn run_case(
                 NotRunClass::Infra,
                 "the case's exec ended with no exit code".into(),
             ),
+            Some(0) if !ran.complete => not_run(
+                NotRunClass::Infra,
+                "the case's output was not read to its end".into(),
+            ),
             Some(0) => {
                 raw.exit = Some(0);
-                raw.tap = tap_summary(&String::from_utf8_lossy(&ran.out));
-                match gate(raw.tap) {
+                let out = String::from_utf8_lossy(&ran.out);
+                raw.tap = tap_summary(&out);
+                match gate(raw.tap, registered_tests(&out, &argv[4])) {
                     Ok(()) => CaseOutcome::Pass,
                     Err(rule) => not_run(NotRunClass::Defective, format!("case defective: {rule}")),
                 }
@@ -567,13 +635,16 @@ struct Ran {
     stopped: Option<&'static str>,
     out: Vec<u8>,
     err: Vec<u8>,
+    /// Both outputs were read to their end, with no read error.
+    complete: bool,
     ms: u64,
 }
 
 /// A pipe drained on its own thread, keeping its last bytes only.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
-    done: mpsc::Receiver<()>,
+    /// Sends whether the pipe was read to its end with no error.
+    done: mpsc::Receiver<bool>,
     keep: usize,
 }
 
@@ -582,31 +653,40 @@ fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize) -> Drain {
     let (tx, done) = mpsc::channel();
     let b = buf.clone();
     std::thread::spawn(move || {
+        let mut clean_end = true;
         if let Some(mut p) = pipe {
             let mut chunk = [0u8; 8192];
-            while let Ok(n) = p.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
-                g.extend_from_slice(&chunk[..n]);
-                if g.len() > 2 * keep {
-                    let cut = g.len() - keep;
-                    g.drain(..cut);
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
+                        g.extend_from_slice(&chunk[..n]);
+                        if g.len() > 2 * keep {
+                            let cut = g.len() - keep;
+                            g.drain(..cut);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        clean_end = false;
+                        break;
+                    }
                 }
             }
         }
-        let _ = tx.send(());
+        let _ = tx.send(clean_end);
     });
     Drain { buf, done, keep }
 }
 
 impl Drain {
-    /// What was read, waiting at most `wait` for the end of the stream.
-    fn take(&self, wait: Duration) -> Vec<u8> {
-        let _ = self.done.recv_timeout(wait);
+    /// What was read, waiting at most `wait` for the end of the stream, and whether the stream
+    /// was read to its end with no error.
+    fn take(&self, wait: Duration) -> (Vec<u8>, bool) {
+        let complete = self.done.recv_timeout(wait).unwrap_or(false);
         let g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        g[g.len().saturating_sub(self.keep)..].to_vec()
+        (g[g.len().saturating_sub(self.keep)..].to_vec(), complete)
     }
 }
 
@@ -679,12 +759,15 @@ fn run_cmd(cmd: Command, limit: Duration, stop: Option<&FloorStop>) -> Result<Ra
         std::thread::sleep(Duration::from_millis(100));
     };
     let grace = Duration::from_secs(5);
+    let (out, out_done) = out.take(grace);
+    let (err, err_done) = err.take(grace);
     Ok(Ran {
         code,
         timed_out,
         stopped,
-        out: out.take(grace),
-        err: err.take(grace),
+        out,
+        err,
+        complete: out_done && err_done,
         ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -702,9 +785,9 @@ fn hold(cmd: Command) -> Result<Held, String> {
 }
 
 impl Held {
-    /// Its exit code, when it has exited.
-    fn exited(&mut self) -> Option<i32> {
-        self.child.try_wait().ok().flatten().and_then(|s| s.code())
+    /// `Some(its exit code)` once its exec has ended (`Some(None)`: ended by a signal).
+    fn exited(&mut self) -> Option<Option<i32>> {
+        self.child.try_wait().ok().flatten().map(|s| s.code())
     }
 
     /// The server as the pass saw it; its exec is ended (the pod goes with the floor).
@@ -720,8 +803,17 @@ impl Held {
         ServeRaw {
             ready,
             exit,
-            stdout_tail: tail(&self.out.take(wait), TAIL),
-            stderr_tail: tail(&self.err.take(wait), TAIL),
+            stdout_tail: tail(&self.out.take(wait).0, TAIL),
+            stderr_tail: tail(&self.err.take(wait).0, TAIL),
+        }
+    }
+}
+
+impl Drop for Held {
+    /// An unwind before `end` still ends the served exec's process group.
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            kill(&mut self.child);
         }
     }
 }
@@ -729,7 +821,6 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qe_acceptance::cases::CaseOutcome;
 
     /// (core#2109, T10) The pass runs on pods on every unix engine host under `auto`, Linux
     /// included (main's `auto` keeps Linux on the host floor), and under `container`. An explicit
@@ -784,23 +875,30 @@ mod tests {
         assert_eq!(f.case_runs("a.mjs"), 1, "no retry");
         assert_eq!(raw.cases[1].outcome, CaseOutcome::Pass);
 
+        // The budget cuts a running case: that case and every later one are `not_run` (budget).
         let mut f = Fake::new(&spec, &[]);
-        f.set("sleep-a.mjs", "60");
-        let raw = f.pass_until(&spec, Instant::now() + std::time::Duration::from_secs(10));
-        match &raw.not_run {
-            Some((class, _)) => assert_eq!(*class, NotRunClass::Budget, "{raw:?}"),
-            None => {
-                assert_eq!(raw.cases.len(), 2, "{raw:?}");
-                for c in &raw.cases {
-                    assert_eq!(
-                        not_run(&c.outcome).map(|n| n.0),
-                        Some(NotRunClass::Budget),
-                        "{c:?}"
-                    );
-                }
+        f.set("sleep-a.mjs", "300");
+        let t0 = Instant::now();
+        let raw = f.pass_until(&spec, t0 + std::time::Duration::from_secs(15));
+        if raw.not_run.is_some() {
+            // Only a host too loaded to finish the fake's setup in 15 s ends the pass before its
+            // cases: then no case ran.
+            assert_eq!(
+                raw.not_run.as_ref().map(|n| n.0),
+                Some(NotRunClass::Budget),
+                "{raw:?}"
+            );
+            assert!(t0.elapsed() >= std::time::Duration::from_secs(15));
+            assert_eq!(f.case_runs("a.mjs"), 0);
+        } else {
+            assert_eq!(raw.cases.len(), 2, "{raw:?}");
+            for c in &raw.cases {
+                let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+                assert_eq!(class, NotRunClass::Budget, "{c:?}");
+                assert!(why.contains("budget"), "{why}");
             }
+            assert_eq!(f.case_runs("a.mjs"), 1, "the cut case ran once");
         }
-        assert!(f.case_runs("a.mjs") <= 1);
         assert_eq!(f.case_runs("b.mjs"), 0);
     }
 
@@ -812,18 +910,21 @@ mod tests {
     fn every_after_reason_is_not_run_2109() {
         use crate::checks_container::tests::acceptance_fake::*;
         let spec = spec(&["a.mjs", "b.mjs"]);
-        for (steer, rule) in [
-            ("oomin-a.mjs", "ran out of memory"),
-            ("lose-a.mjs", "exec stream was lost"),
-            ("rcmismatch-a.mjs", "exec stream was lost"),
+        // (steer, its value, kubectl's exit for case a, the rule): both directions of a lost or
+        // mismatched rc, a false pass (exit 0, rc 1) and a false fail (exit 1, rc 0 or none).
+        for (steer, value, exit, rule) in [
+            ("oomin-a.mjs", "cases", "0", "ran out of memory"),
+            ("lose-a.mjs", "", "0", "exec stream was lost"),
+            ("lose-a.mjs", "", "1", "exec stream was lost"),
+            ("rcmismatch-a.mjs", "0", "1", "exec stream was lost"),
+            ("rcmismatch-a.mjs", "1", "0", "exec stream was lost"),
         ] {
             let mut f = Fake::new(&spec, &[]);
             f.set("tap-a.mjs", &tap(1, 1, 0, 0));
             f.set("tap-b.mjs", &tap(1, 1, 0, 0));
-            f.set(steer, "cases");
-            if steer == "rcmismatch-a.mjs" {
-                f.set("exit-a.mjs", "1");
-            }
+            f.set(steer, value);
+            f.set("exit-a.mjs", exit);
+            let steer = format!("{steer}={value} exit {exit}");
             let raw = f.pass(&spec);
             assert_eq!(raw.not_run, None, "{steer}: {raw:?}");
             let (class, why) = not_run(&raw.cases[0].outcome)

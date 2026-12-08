@@ -2533,22 +2533,50 @@ print(json.dumps({'dirs':dirs,'files':files}))
         }
     }
 
-    /// (core#2109) Run `argv` in the head pod's `cases` container, bounded, outside the check
-    /// wrapper (the self-check and the ready probe): stdout, or kubectl's exit code and text.
-    pub(crate) fn run_in_cases(
-        &self,
-        argv: &[&str],
-        limit: Duration,
-    ) -> Result<String, (Option<i32>, String)> {
-        let name = {
-            let live = self
-                .live
-                .lock()
-                .map_err(|_| (None, "the container floor's state is poisoned".to_string()))?;
-            Self::head_alive(&live).map_err(|e| (None, e))?.name.clone()
+    /// (core#2109) The exec of `argv` in the head pod's `cases` container, outside the check
+    /// wrapper (the self-check and the ready probe; the caller bounds it).
+    pub(crate) fn cases_exec(&self, argv: &[&str]) -> Result<Command, String> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| "the container floor's state is poisoned".to_string())?;
+        let l = Self::head_alive(&live)?;
+        let mut c = self.place.exec_in(&l.name, crate::k8s::floor::CASES, false);
+        c.args(argv);
+        Ok(c)
+    }
+
+    /// (core#2109) Whether the exec of the check last handed out in `checks` (the held server)
+    /// ended with its own exit code: `Some(reason)` when kubectl's `seen` has no matching rc file
+    /// (the exec failed or its stream was lost), so the server's end is no evidence.
+    pub(crate) fn served_exit_lost(&self, seen: Option<i32>) -> Option<String> {
+        let Ok(mut live) = self.live.lock() else {
+            return Some("floor infrastructure: the container floor's state is poisoned".into());
         };
-        self.place
-            .run_coded_in(&name, crate::k8s::floor::CASES, argv, limit)
+        let l = live[idx(Tree::Head)].as_mut()?;
+        let Some(seen) = seen else {
+            return Some(
+                "floor infrastructure: the server's exec ended with no exit code — not a failure \
+                 of the change"
+                    .into(),
+            );
+        };
+        let rc = l.rc.take().and_then(|id| {
+            self.place
+                .run(
+                    &l.name,
+                    &[
+                        "sh",
+                        "-c",
+                        "f=/wicked-rc/rc-$1; cat \"$f\" 2>/dev/null; rm -f \"$f\"; exit 0",
+                        "rc",
+                        &id,
+                    ],
+                    REAP,
+                )
+                .ok()
+        });
+        crate::k8s::floor::rc_verdict(Some(seen), rc.as_deref().filter(|r| !r.trim().is_empty()))
     }
 
     /// (core#2109) The exec of one case in the head pod's `cases` container: `argv` under the fixed
@@ -2614,7 +2642,18 @@ print(json.dumps({'dirs':dirs,'files':files}))
         let mut counts = [0u64; 2];
         for (i, c) in [CONTAINER, CASES].into_iter().enumerate() {
             match self.place.run_in(&l.name, c, &["sh", "-c", OOM_READ], REAP) {
-                Ok(e) => counts[i] = oom_kills(&e),
+                // A count that cannot be read is no proof that no process was killed.
+                Ok(e) => match oom_count(&e) {
+                    Some(n) => counts[i] = n,
+                    None => {
+                        let why = format!(
+                            "floor infrastructure: the acceptance pod's {c} container gave no OOM \
+                             kill count — not a failure of the change"
+                        );
+                        l.dead = Some(why.clone());
+                        return Some(why);
+                    }
+                },
                 Err(e) => {
                     let why = format!(
                         "floor infrastructure: the acceptance pod's {c} container stopped \
@@ -4289,14 +4328,18 @@ const OOM_BEFORE_MARK: &str = "n=$( (cat /sys/fs/cgroup/memory.events \
 const OOM_READ: &str = "cat /sys/fs/cgroup/memory.events 2>/dev/null \
      || cat /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null; exit 0";
 
-/// The `oom_kill` count of a cgroup v2 `memory.events` (or a v1 `memory.oom_control`, which
-/// spells it the same way).
-pub(crate) fn oom_kills(events: &str) -> u64 {
+/// (core#2109) The `oom_kill` count of a cgroup's events, `None` when they carry none.
+pub(crate) fn oom_count(events: &str) -> Option<u64> {
     events
         .lines()
         .find_map(|l| l.strip_prefix("oom_kill "))
         .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0)
+}
+
+/// The `oom_kill` count of a cgroup v2 `memory.events` (or a v1 `memory.oom_control`, which
+/// spells it the same way).
+pub(crate) fn oom_kills(events: &str) -> u64 {
+    oom_count(events).unwrap_or(0)
 }
 
 /// Whether a check's run is the runtime's failure, not the check's: the runtime's own exec exit

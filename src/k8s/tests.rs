@@ -919,6 +919,24 @@ fn the_case_container_shares_nothing_writable_and_no_pid_namespace_2109() {
         Value::Null,
         "checks keeps the pod's uid"
     );
+    // A HOME that would shadow or hold a fixed mount, or is not a normalized absolute path, is
+    // refused before anything renders.
+    for home in [
+        "/",
+        "home",
+        "/tmp",
+        "/tmp/x",
+        "/floor",
+        "/wicked-accept/x",
+        "//tmp",
+        "/./tmp",
+        "/a/../tmp",
+        "/home/floor/",
+    ] {
+        let mut s = s.clone();
+        s.cases.as_mut().unwrap().home = home.into();
+        assert!(render::floor_pod(&s).is_err(), "{home}");
+    }
 }
 
 #[test]

@@ -2865,6 +2865,7 @@ apply)
     n=$(ls "$d" | grep -c '^applied-')
     mv "$d/body" "$d/applied-$n-$kind.json"
     echo "apply $kind" >> "$d/calls"
+    if [ "$kind" = Pod ] && [ -s "$d/quota" ]; then cat "$d/quota" >&2; exit 1; fi
     if [ "$kind" = Pod ] && [ -f "$d/quota" ]; then
         echo 'Error from server (Forbidden): error when creating "STDIN": pods "wfloor-x" is forbidden: exceeded quota: run-budget, requested: requests.memory=1280Mi, used: requests.memory=7424Mi, limited: requests.memory=8Gi' >&2
         exit 1
@@ -2883,7 +2884,8 @@ exec)
     c=$2; shift 3; [ "$1" = -- ] && shift
     echo "exec $c $*" >> "$d/calls"
     case "$1" in
-    /floor/busybox) echo net=closed; echo node=closed ;;
+    /floor/busybox) [ -f "$d/offline-open" ] && { echo net=open; echo node=closed; exit 0; }
+        echo net=closed; echo node=closed ;;
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
@@ -2893,12 +2895,14 @@ exec)
         until grep -q 'wicked-argv node serve.js$' "$d/calls"; do
             i=$((i + 1)); [ "$i" -gt 300 ] && exit 3; sleep 0.1
         done
+        [ -f "$d/readyhang" ] && sleep 30
+        sleep 0.5
         exit "$(cat "$d/ready" 2>/dev/null || echo 0)" ;;
     sh)
         case "$3" in
         *kill\ -9\ -1*) exit 0 ;;
         f=/wicked-rc/*) cat "$d/rc-$c-$5" 2>/dev/null; rm -f "$d/rc-$c-$5"; exit 0 ;;
-        *memory.events*) cat "$d/oom-$c" 2>/dev/null; exit 0 ;;
+        *memory.events*) cat "$d/oom-$c" 2>/dev/null || echo 'oom_kill 0'; exit 0 ;;
         *tar\ -x*) cat >/dev/null; exit 0 ;;
         esac
         echo "unexpected sh $*" >&2; exit 1 ;;
@@ -2914,10 +2918,14 @@ exec)
             cat "$d/tap-$f" 2>/dev/null
             code=$(cat "$d/exit-$f" 2>/dev/null || echo 0)
             [ -f "$d/oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/oomin-$f")"
-            if [ -f "$d/rcmismatch-$f" ]; then echo 0 > "$d/rc-$c-$id"
+            if [ -f "$d/rcmismatch-$f" ]; then cat "$d/rcmismatch-$f" > "$d/rc-$c-$id"
             elif [ ! -f "$d/lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
             exit "$code" ;;
         "checks:node serve.js")
+            [ -f "$d/serve-lost" ] && exit 1
+            if [ -f "$d/serve-exit" ]; then
+                code=$(cat "$d/serve-exit"); echo "$code" > "$d/rc-$c-$id"; exit "$code"
+            fi
             echo serving; sleep 30; exit 0 ;;
         checks:*)
             code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
@@ -3081,13 +3089,23 @@ esac
 
         /// The pass, ending at `deadline`; then the floor is dropped (its teardown).
         pub(crate) fn pass_until(&mut self, spec: &AcceptanceSpec, deadline: Instant) -> RawRun {
+            self.pass_with(spec, deadline, None)
+        }
+
+        /// [`Self::pass_until`] under the run's `stop`.
+        pub(crate) fn pass_with(
+            &mut self,
+            spec: &AcceptanceSpec,
+            deadline: Instant,
+            stop: Option<&crate::repo_checks::FloorStop>,
+        ) -> RawRun {
             let emitted = self.emitted.clone();
             let emit = move |l: &str| emitted.lock().unwrap().push(l.to_string());
             let raw = crate::acceptance_floor::pass(
                 self.floor.as_ref().unwrap(),
                 &self.repo,
                 spec,
-                None,
+                stop,
                 &emit,
                 deadline,
             );
@@ -3292,6 +3310,8 @@ fn a_server_that_never_listens_fails_every_case_2109() {
     let raw = f.pass(&spec);
     assert_eq!(raw.not_run, None, "{raw:?}");
     assert!(!raw.serve.ready);
+    let ids: Vec<&str> = raw.cases.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["a", "b"], "every declared case has its row");
     for c in &raw.cases {
         assert_eq!(c.outcome, CaseOutcome::Fail, "{c:?}");
         assert!(
@@ -3302,6 +3322,28 @@ fn a_server_that_never_listens_fails_every_case_2109() {
         );
     }
     assert_eq!(f.case_runs("a.mjs") + f.case_runs("b.mjs"), 0);
+
+    // A server that exits on its own (its wrapper's rc agrees) is the work's: every case fails.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("ready", "3");
+    f.set("serve-exit", "2");
+    let raw = f.pass(&spec);
+    assert_eq!(raw.not_run, None, "{raw:?}");
+    assert_eq!(raw.cases.len(), 2);
+    assert!(
+        raw.cases
+            .iter()
+            .all(|c| c.outcome == CaseOutcome::Fail && c.stderr_tail.contains("(it exited 2)")),
+        "{raw:?}"
+    );
+    // A server exec that failed or lost its stream (no rc of its own) is no evidence.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("ready", "3");
+    f.set("serve-lost", "");
+    let raw = f.pass(&spec);
+    let (class, why) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Infra);
+    assert!(why.contains("exec stream was lost"), "{why}");
 
     let mut f = Fake::new(&spec, &[]);
     f.set("tap-a.mjs", &tap(1, 1, 0, 0));
@@ -3330,7 +3372,7 @@ fn a_server_that_never_listens_fails_every_case_2109() {
 #[cfg(unix)]
 #[test]
 fn a_missing_sigusr1_flag_is_not_run_2109() {
-    use crate::qe_acceptance::cases::{CaseOutcome, NotRunClass};
+    use crate::qe_acceptance::cases::NotRunClass;
     use acceptance_fake::*;
     let spec = spec(&["a.mjs", "b.mjs"]);
     let mut f = Fake::new(&spec, &[]);
@@ -3340,7 +3382,20 @@ fn a_missing_sigusr1_flag_is_not_run_2109() {
     let (class, why) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
     assert_eq!(class, NotRunClass::Infra);
     assert!(why.contains("--disable-sigusr1"), "{why}");
-    assert!(raw.cases.iter().all(|c| c.outcome != CaseOutcome::Fail));
+    assert!(raw.cases.is_empty(), "{raw:?}");
+    assert!(
+        calls.iter().all(|c| !c.contains("wicked-argv")),
+        "{calls:#?}"
+    );
+    assert!(f.at(&["delete configmap acc-"]) > f.at(&["delete pod "]));
+    // A pod that fails its offline proof is torn down the same way, the ConfigMap last.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("offline-open", "");
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Infra);
+    assert!(raw.cases.is_empty(), "{raw:?}");
     assert!(
         calls.iter().all(|c| !c.contains("wicked-argv")),
         "{calls:#?}"
@@ -3418,9 +3473,46 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     use acceptance_fake::*;
     let spec = spec(&["a.mjs"]);
     let mut f = Fake::new(&spec, &[]);
-    f.set("quota", "");
+    // The API server's text with controls inside and longer than the record keeps.
+    let long = format!(
+        "Error from server (Forbidden): pods \"w\" is forbidden: exceeded quota: run-budget,\t\x1b[31m \
+         requested: requests.memory=1280Mi,\r\nused: requests.memory=7424Mi, {}",
+        "limité: requests.memory=8Gi; ".repeat(20)
+    );
+    f.set("quota", &long);
     let raw = f.pass(&spec);
     let calls = f.calls();
+    let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::QuotaRefused);
+    let i = long.find("exceeded quota").unwrap();
+    let want: String = long[i..]
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    assert_eq!(text, want);
+    assert_eq!(text.chars().count(), 300);
+    assert_eq!(
+        f.emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| **l
+                == format!(
+                "QE acceptance did not run: the run's pod quota refused the acceptance pod ({want})"
+            ))
+            .count(),
+        1
+    );
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    let raw = f.pass(&spec);
+    let calls = [calls, f.calls()].concat();
     let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
     assert_eq!(class, NotRunClass::QuotaRefused);
     assert!(
@@ -3456,12 +3548,42 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
 fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
     use crate::qe_acceptance::cases::{CaseOutcome, NotRunClass};
     use acceptance_fake::*;
-    let spec = spec(&["none.mjs", "skip.mjs", "todo.mjs", "nosum.mjs", "ok.mjs"]);
+    let spec = spec(&[
+        "none.mjs",
+        "wrap.mjs",
+        "skip.mjs",
+        "todo.mjs",
+        "nosum.mjs",
+        "part.mjs",
+        "canc.mjs",
+        "half.mjs",
+        "ok.mjs",
+    ]);
     let mut f = Fake::new(&spec, &[]);
     f.set("tap-none.mjs", &tap(0, 0, 0, 0));
+    // A file that registered no test: node 24's reporter counts the file itself as one passing
+    // test (the shape `node --test --test-reporter=tap` prints for a file of imports only).
+    f.set(
+        "tap-wrap.mjs",
+        "TAP version 13\n# Subtest: /wicked-accept/wrap.mjs\nok 1 - /wicked-accept/wrap.mjs\n  ---\n  \
+         duration_ms: 66.0\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n\
+         # cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 71.0\n",
+    );
+    // A summary cut short: no skipped, todo or cancelled count to check.
+    f.set(
+        "tap-part.mjs",
+        "TAP version 13\nok 1 - x\n1..1\n# tests 1\n# pass 1\n",
+    );
     f.set("tap-skip.mjs", &tap(2, 1, 1, 0));
     f.set("tap-todo.mjs", &tap(2, 1, 0, 1));
     f.set("tap-nosum.mjs", "TAP version 13\nok 1 - x\n");
+    f.set(
+        "tap-canc.mjs",
+        &tap(2, 1, 0, 0)
+            .replace("# fail 1", "# fail 0")
+            .replace("# cancelled 0", "# cancelled 1"),
+    );
+    f.set("tap-half.mjs", &tap(2, 1, 0, 0));
     f.set("tap-ok.mjs", &tap(2, 2, 0, 0));
     let raw = f.pass(&spec);
     assert_eq!(raw.not_run, None, "{raw:?}");
@@ -3470,7 +3592,11 @@ fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
         ("none", "no test ran"),
         ("skip", "skipped"),
         ("todo", "todo"),
-        ("nosum", "no TAP summary"),
+        ("wrap", "no test ran"),
+        ("nosum", "TAP summary"),
+        ("part", "TAP summary"),
+        ("canc", "cancelled"),
+        ("half", "not every test passed"),
     ] {
         let c = by(id);
         assert_eq!(c.exit, Some(0), "{c:?}");
@@ -3484,4 +3610,36 @@ fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
     let ok = by("ok");
     assert_eq!(ok.outcome, CaseOutcome::Pass);
     assert_eq!(ok.tap.map(|t| (t.tests, t.pass)), Some((2, 2)));
+}
+
+/// (core#2109, R-A r1) A run cancelled while the server starts is `not_run` (cancelled), never a
+/// fail of every case: the ready probe is ended by the run's stop.
+#[cfg(unix)]
+#[test]
+fn a_cancel_while_the_server_starts_is_not_run_2109() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("readyhang", "");
+    let calls = f.dir.join("calls");
+    let stop = crate::repo_checks::FloorStop::new(move || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .contains(&format!(" {PORT}\n"))
+            .then_some("cancelled")
+    });
+    let t0 = Instant::now();
+    let raw = f.pass_with(
+        &spec,
+        Instant::now() + Duration::from_secs(1800),
+        Some(&stop),
+    );
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Cancelled);
+    assert!(
+        t0.elapsed() < Duration::from_secs(25),
+        "the probe was not left to run"
+    );
+    assert_eq!(f.case_runs("a.mjs"), 0);
 }
