@@ -2837,3 +2837,643 @@ fn the_floor_reads_a_nerdctl_servers_platform_2092() {
         "{server:?}"
     );
 }
+
+/// (core#2109, option E) The acceptance pass against a fake kubectl: a real git tree, the real
+/// floor code from the pod start on (the node's image store stands in as loaded), and a kubectl
+/// that answers as the cluster would and logs every call. Files in the fake's dir steer it.
+#[cfg(unix)]
+pub(crate) mod acceptance_fake {
+    use super::*;
+    use crate::qe_acceptance::cases::{AcceptanceSpec, CaseSpec, RawRun, Serve};
+
+    pub(crate) const PORT: u16 = 8123;
+    /// The case text's marker: it reaches the pod only on the ConfigMap, never in an argv.
+    pub(crate) const TEXT_MARK: &str = "case-text-marker";
+    /// A `serve.env` value: it rides only the serve exec's argv.
+    pub(crate) const SERVE_MARK: &str = "serve-env-marker";
+
+    const KUBECTL: &str = r#"#!/bin/sh
+d=${0%/*}
+while [ "$#" -gt 0 ]; do
+    case "$1" in --context|--namespace|--kubeconfig) shift 2 ;; *) break ;; esac
+done
+verb=$1; shift
+case "$verb" in
+apply)
+    cat > "$d/body"
+    if grep -q '"kind":"Pod"' "$d/body"; then kind=Pod; else kind=ConfigMap; fi
+    n=$(ls "$d" | grep -c '^applied-')
+    mv "$d/body" "$d/applied-$n-$kind.json"
+    echo "apply $kind" >> "$d/calls"
+    if [ "$kind" = Pod ] && [ -f "$d/quota" ]; then
+        echo 'Error from server (Forbidden): error when creating "STDIN": pods "wfloor-x" is forbidden: exceeded quota: run-budget, requested: requests.memory=1280Mi, used: requests.memory=7424Mi, limited: requests.memory=8Gi' >&2
+        exit 1
+    fi
+    exit 0 ;;
+get)
+    case "$1" in
+    pod) printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}},"status":{"phase":"Running","hostIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"ready":true},{"ready":true}]}}' "$2" ;;
+    configmap) echo "get configmap $2" >> "$d/calls"; printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
+    *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;;
+    esac ;;
+delete) echo "delete $1 $2" >> "$d/calls" ;;
+exec)
+    [ "$1" = -i ] && shift
+    [ "$1" = -c ] || { echo "exec without -c" >&2; exit 1; }
+    c=$2; shift 3; [ "$1" = -- ] && shift
+    echo "exec $c $*" >> "$d/calls"
+    case "$1" in
+    /floor/busybox) echo net=closed; echo node=closed ;;
+    python3) cat >/dev/null
+        if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
+    node)
+        if [ "$4" = 0 ]; then exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"; fi
+        exit "$(cat "$d/ready" 2>/dev/null || echo 0)" ;;
+    sh)
+        case "$3" in
+        *kill\ -9\ -1*) exit 0 ;;
+        f=/wicked-rc/*) cat "$d/rc-$c-$5" 2>/dev/null; rm -f "$d/rc-$c-$5"; exit 0 ;;
+        *memory.events*) cat "$d/oom-$c" 2>/dev/null; exit 0 ;;
+        *tar\ -x*) cat >/dev/null; exit 0 ;;
+        esac
+        echo "unexpected sh $*" >&2; exit 1 ;;
+    /bin/sh)
+        id=$5
+        while [ "$#" -gt 0 ] && [ "$1" != wicked-argv ]; do shift; done
+        shift
+        what="$*"
+        case "$c:$what" in
+        cases:*)
+            f=${what##*/}
+            [ -f "$d/sleep-$f" ] && sleep "$(cat "$d/sleep-$f")"
+            cat "$d/tap-$f" 2>/dev/null
+            code=$(cat "$d/exit-$f" 2>/dev/null || echo 0)
+            [ -f "$d/oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/oomin-$f")"
+            if [ -f "$d/rcmismatch-$f" ]; then echo 0 > "$d/rc-$c-$id"
+            elif [ ! -f "$d/lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
+            exit "$code" ;;
+        "checks:node serve.js")
+            echo serving; sleep 30; exit 0 ;;
+        checks:*)
+            code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
+            echo "$code" > "$d/rc-$c-$id"
+            exit "$code" ;;
+        esac ;;
+    *) echo "unexpected exec $*" >&2; exit 1 ;;
+    esac ;;
+*) echo "unexpected kubectl $verb $*" >&2; exit 1 ;;
+esac
+"#;
+
+    /// A TAP summary as node's reporter ends one.
+    pub(crate) fn tap(tests: u32, pass: u32, skipped: u32, todo: u32) -> String {
+        format!(
+            "TAP version 13\n# Subtest: x\nok 1 - x\n1..{tests}\n# tests {tests}\n# suites 0\n\
+             # pass {pass}\n# fail {}\n# cancelled 0\n# skipped {skipped}\n# todo {todo}\n\
+             # duration_ms 12.5\n",
+            tests - pass - skipped - todo
+        )
+    }
+
+    pub(crate) fn spec(files: &[&str]) -> AcceptanceSpec {
+        AcceptanceSpec {
+            dir: "pkg".into(),
+            prepare: vec![vec!["npm".into(), "run".into(), "build".into()]],
+            serve: Serve {
+                argv: vec!["node".into(), "serve.js".into()],
+                env: [
+                    ("MCP_PORT".to_string(), PORT.to_string()),
+                    ("UPSTREAM_TOKEN".to_string(), SERVE_MARK.to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                port: PORT,
+            },
+            cases: files
+                .iter()
+                .map(|f| CaseSpec {
+                    id: f.trim_end_matches(".mjs").to_string(),
+                    file: f.to_string(),
+                    timeout_s: 60,
+                })
+                .collect(),
+            texts: files
+                .iter()
+                .map(|f| {
+                    (
+                        f.to_string(),
+                        format!("// {TEXT_MARK} {f}\nimport {{ test }} from 'node:test';\n"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) struct Fake {
+        pub(crate) dir: PathBuf,
+        pub(crate) repo: PathBuf,
+        pub(crate) floor: Option<ChecksFloor>,
+        pub(crate) emitted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        /// A fake over a tree holding `pkg/package.json`, `pkg/serve.js` and `extra`, whose floor
+        /// carries `spec`'s case files.
+        pub(crate) fn new(spec: &AcceptanceSpec, extra: &[(&str, &str)]) -> Self {
+            crate::k8s::floor::test_seam::set_images_ready(true);
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let dir = std::env::temp_dir().join(format!("acc-fake-{id}"));
+            let repo = dir.join("repo");
+            std::fs::create_dir_all(repo.join("pkg")).unwrap();
+            let mut files = vec![
+                (
+                    "pkg/package.json",
+                    r#"{"name":"pkg","scripts":{"build":"true"}}"#,
+                ),
+                (
+                    "pkg/serve.js",
+                    "require('node:http').createServer().listen(8123);\n",
+                ),
+            ];
+            files.extend_from_slice(extra);
+            for (p, body) in &files {
+                let f = repo.join(p);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, body).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let o = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args([
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@t",
+                        "-c",
+                        "core.fsmonitor=false",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "git {args:?}: {o:?}");
+                String::from_utf8(o.stdout).unwrap().trim().to_string()
+            };
+            git(&["init", "-q"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "fixture"]);
+            let tree = git(&["rev-parse", "HEAD^{tree}"]);
+            let git_dir = repo.join(".git");
+            let ns = format!("acc-{}", &id[..12]);
+            if let Some((_, lock)) = files.iter().find(|(p, _)| *p == "pkg/Cargo.lock") {
+                // The run's cargo registry already holds this lockfile's crates.
+                let entries = ls_tree(&git_dir, &tree).unwrap();
+                let marker = key16(&[
+                    b"wicked-checks:test",
+                    b"pkg",
+                    lock.as_bytes(),
+                    &cargo_inputs(&entries, &tree),
+                ]);
+                mark_filled_for_test(&format!("{ns}/{CARGO_HOME_VOLUME}/{marker}"));
+            }
+            let kubectl = dir.join("kubectl");
+            crate::test_env::install_stub(&kubectl, KUBECTL);
+            let place = crate::k8s::floor::Place {
+                kube: crate::k8s::Kube {
+                    kubectl,
+                    kubeconfig: None,
+                    context: "test".into(),
+                    owner: "me".into(),
+                },
+                ns,
+                run: "run".into(),
+                owned: false,
+            };
+            let leaf = dir.join("leaf");
+            std::fs::create_dir_all(&leaf).unwrap();
+            let mut floor = ChecksFloor::for_test(
+                place,
+                &git_dir,
+                &repo,
+                &tree,
+                &leaf,
+                vec![String::new(), "pkg".into()],
+            )
+            .unwrap();
+            floor.set_acceptance(spec.texts.clone());
+            Fake {
+                dir,
+                repo,
+                floor: Some(floor),
+                emitted: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// Steer the fake: write `body` to its control file `name`.
+        pub(crate) fn set(&self, name: &str, body: &str) {
+            std::fs::write(self.dir.join(name), body).unwrap();
+        }
+
+        /// The pass, ending at `deadline`; then the floor is dropped (its teardown).
+        pub(crate) fn pass_until(&mut self, spec: &AcceptanceSpec, deadline: Instant) -> RawRun {
+            let emitted = self.emitted.clone();
+            let emit = move |l: &str| emitted.lock().unwrap().push(l.to_string());
+            let raw = crate::acceptance_floor::pass(
+                self.floor.as_ref().unwrap(),
+                &self.repo,
+                spec,
+                None,
+                &emit,
+                deadline,
+            );
+            drop(self.floor.take());
+            raw
+        }
+
+        pub(crate) fn pass(&mut self, spec: &AcceptanceSpec) -> RawRun {
+            self.pass_until(spec, Instant::now() + Duration::from_secs(1800))
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// The index of the first call containing every one of `parts`.
+        pub(crate) fn at(&self, parts: &[&str]) -> usize {
+            let calls = self.calls();
+            calls
+                .iter()
+                .position(|c| parts.iter().all(|p| c.contains(p)))
+                .unwrap_or_else(|| panic!("no call with {parts:?} in {calls:#?}"))
+        }
+
+        /// The calls that ran case `file`.
+        pub(crate) fn case_runs(&self, file: &str) -> usize {
+            let end = format!("wicked-argv {}", case_argv(file).join(" "));
+            self.calls()
+                .iter()
+                .filter(|c| c.starts_with("exec cases ") && c.ends_with(&end))
+                .count()
+        }
+
+        pub(crate) fn applied(&self, kind: &str) -> serde_json::Value {
+            let name = std::fs::read_dir(&self.dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| n.starts_with("applied-") && n.ends_with(&format!("-{kind}.json")))
+                .unwrap_or_else(|| panic!("no {kind} applied"));
+            let list: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(self.dir.join(name)).unwrap()).unwrap();
+            list["items"][0].clone()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            drop(self.floor.take());
+            crate::k8s::floor::test_seam::set_images_ready(false);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The engine's fixed argv for one case.
+    pub(crate) fn case_argv(file: &str) -> Vec<String> {
+        [
+            "node",
+            "--disable-sigusr1",
+            "--test",
+            "--test-reporter=tap",
+            &format!("/wicked-accept/{file}"),
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    pub(crate) fn not_run(
+        o: &crate::qe_acceptance::cases::CaseOutcome,
+    ) -> Option<(crate::qe_acceptance::cases::NotRunClass, String)> {
+        match o {
+            crate::qe_acceptance::cases::CaseOutcome::NotRun { class, reason } => {
+                Some((*class, reason.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// (core#2109, T5) The pass in order: the ConfigMap, the pod, its offline proof, the tree copied in
+/// (no overlay), the `cases` self-check, install, prepare and serve in `checks`, the ready probe
+/// from `cases`, then each case in `cases` with exactly the engine's argv. The case text reaches
+/// the pod only on the ConfigMap; a `serve.env` value only on the serve exec. Teardown deletes the
+/// pod, then the ConfigMap.
+#[cfg(unix)]
+#[test]
+fn an_acceptance_pass_serves_in_checks_and_runs_cases_in_cases_2109() {
+    use crate::qe_acceptance::cases::CaseOutcome;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs", "b.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("tap-a.mjs", &tap(2, 2, 0, 0));
+    f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    assert_eq!(raw.not_run, None, "{raw:?}\n{calls:#?}");
+    assert!(raw.serve.ready, "{raw:?}");
+    assert_eq!(
+        raw.runner.as_ref().map(|r| r.runner.as_str()),
+        Some("container")
+    );
+    assert_eq!(raw.cases.len(), 2);
+    for c in &raw.cases {
+        assert_eq!(c.outcome, CaseOutcome::Pass, "{c:?}");
+        assert_eq!(c.exit, Some(0));
+    }
+    assert_eq!(raw.cases[0].tap.map(|t| (t.tests, t.pass)), Some((2, 2)));
+    let order = [
+        f.at(&["apply ConfigMap"]),
+        f.at(&["apply Pod"]),
+        f.at(&["exec checks /floor/busybox sh -c"]),
+        f.at(&["exec checks sh -c set -e; tar -x"]),
+        f.at(&["exec cases node --disable-sigusr1 -e 0"]),
+        f.at(&["exec checks /bin/sh", "wicked-argv npm ci"]),
+        f.at(&[
+            "exec checks /bin/sh",
+            "/work/head/pkg",
+            "wicked-argv npm run build",
+        ]),
+        f.at(&[
+            "exec checks /bin/sh",
+            "/work/head/pkg",
+            "wicked-argv node serve.js",
+        ]),
+        f.at(&["exec cases node --disable-sigusr1 -e ", &format!(" {PORT}")]),
+        f.at(&[
+            "exec cases /bin/sh",
+            "wicked-argv node --disable-sigusr1 --test --test-reporter=tap /wicked-accept/a.mjs",
+        ]),
+        f.at(&[
+            "exec cases /bin/sh",
+            "wicked-argv node --disable-sigusr1 --test --test-reporter=tap /wicked-accept/b.mjs",
+        ]),
+        f.at(&["delete pod "]),
+        f.at(&["delete configmap acc-"]),
+    ];
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "{order:?}\n{calls:#?}"
+    );
+    // Each case: the cases container's own /tmp, the server's URL, the engine's argv after the
+    // wrapper's fixed program, run once.
+    let a = &calls[order[9]];
+    assert!(a.contains(" /tmp /usr/bin/env -- "), "{a}");
+    assert!(
+        a.contains(&format!("ACCEPT_URL=http://127.0.0.1:{PORT} ")),
+        "{a}"
+    );
+    assert!(
+        a.ends_with(&format!("wicked-argv {}", case_argv("a.mjs").join(" "))),
+        "{a}"
+    );
+    assert_eq!(f.case_runs("a.mjs"), 1);
+    // No manifest string in any argv but `prepare` and `serve`'s own elements.
+    assert!(calls.iter().all(|c| !c.contains(TEXT_MARK)), "{calls:#?}");
+    let serve_env: Vec<&String> = calls.iter().filter(|c| c.contains(SERVE_MARK)).collect();
+    assert_eq!(serve_env.len(), 1, "{serve_env:?}");
+    assert!(
+        serve_env[0].ends_with("wicked-argv node serve.js"),
+        "{serve_env:?}"
+    );
+    // The ConfigMap holds the case files and is the engine's.
+    let cm = f.applied("ConfigMap");
+    assert_eq!(cm["kind"], "ConfigMap");
+    assert_eq!(cm["immutable"], true);
+    assert_eq!(cm["metadata"]["labels"]["wicked.dev/owner"], "me");
+    assert_eq!(cm["data"]["a.mjs"], spec.texts["a.mjs"]);
+    let pod = f.applied("Pod");
+    assert_eq!(pod["spec"]["shareProcessNamespace"], false);
+    let cases = pod["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "cases")
+        .cloned()
+        .expect("the cases container");
+    assert_eq!(cases["securityContext"]["runAsUser"], 10002);
+    let vols = pod["spec"]["volumes"].as_array().unwrap();
+    assert!(vols
+        .iter()
+        .any(|v| v["configMap"]["name"] == cm["metadata"]["name"]));
+}
+
+/// (core#2109, T6) A server that never listens fails every case, and no case runs; an OOM in
+/// `checks` (the server's container) during a case is no evidence: that case and every later one
+/// are `not_run`.
+#[cfg(unix)]
+#[test]
+fn a_server_that_never_listens_fails_every_case_2109() {
+    use crate::qe_acceptance::cases::{CaseOutcome, NotRunClass};
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs", "b.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("ready", "3");
+    let raw = f.pass(&spec);
+    assert_eq!(raw.not_run, None, "{raw:?}");
+    assert!(!raw.serve.ready);
+    for c in &raw.cases {
+        assert_eq!(c.outcome, CaseOutcome::Fail, "{c:?}");
+        assert!(
+            c.stderr_tail.contains(&format!(
+                "the server did not listen on 127.0.0.1:{PORT} within 60 s"
+            )),
+            "{c:?}"
+        );
+    }
+    assert_eq!(f.case_runs("a.mjs") + f.case_runs("b.mjs"), 0);
+
+    let mut f = Fake::new(&spec, &[]);
+    f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+    f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+    f.set("oomin-a.mjs", "checks");
+    let raw = f.pass(&spec);
+    assert_eq!(raw.cases.len(), 2, "{raw:?}");
+    for c in &raw.cases {
+        let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+        assert_eq!(class, NotRunClass::Infra);
+        assert!(!why.is_empty());
+    }
+    assert!(not_run(&raw.cases[0].outcome)
+        .unwrap()
+        .1
+        .contains("ran out of memory"));
+    assert_eq!(
+        f.case_runs("b.mjs"),
+        0,
+        "nothing runs against a server that may be gone"
+    );
+}
+
+/// (core#2109, T7) An image whose node refuses `--disable-sigusr1` runs no case: every case is
+/// `not_run`, never `fail`, and nothing of the tree runs.
+#[cfg(unix)]
+#[test]
+fn a_missing_sigusr1_flag_is_not_run_2109() {
+    use crate::qe_acceptance::cases::{CaseOutcome, NotRunClass};
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs", "b.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("selfcheck", "9");
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    let (class, why) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Infra);
+    assert!(why.contains("--disable-sigusr1"), "{why}");
+    assert!(raw.cases.iter().all(|c| c.outcome != CaseOutcome::Fail));
+    assert!(
+        calls.iter().all(|c| !c.contains("wicked-argv")),
+        "{calls:#?}"
+    );
+    assert!(f.at(&["delete configmap acc-"]) > f.at(&["delete pod "]));
+}
+
+/// (core#2109, T8) A planned dir with `Cargo.lock`: the acceptance pod never mounts the run
+/// leaf's target claim. Its target is a pod-local emptyDir; the cargo home stays read-only.
+#[cfg(unix)]
+#[test]
+fn the_acceptance_pod_mounts_no_run_target_claim_2109() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(
+        &spec,
+        &[
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+            ),
+            ("pkg/Cargo.lock", "version = 3\n"),
+        ],
+    );
+    f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    assert_eq!(raw.not_run, None, "{raw:?}\n{calls:#?}");
+    assert!(
+        calls.iter().all(|c| !c.contains("pvc")),
+        "no claim is made: {calls:#?}"
+    );
+    let pod = f.applied("Pod");
+    let vols = pod["spec"]["volumes"].as_array().unwrap();
+    let checks = &pod["spec"]["containers"][0];
+    assert_eq!(checks["name"], "checks");
+    let mount = |path: &str| {
+        checks["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mountPath"] == path)
+            .cloned()
+            .unwrap_or_else(|| panic!("no mount at {path}: {pod}"))
+    };
+    let vol = |m: &serde_json::Value| {
+        vols.iter()
+            .find(|v| v["name"] == m["name"])
+            .cloned()
+            .unwrap()
+    };
+    let target = mount(TARGET_DIR);
+    assert!(vol(&target).get("emptyDir").is_some(), "{target}");
+    let home = mount(CARGO_HOME_DIR);
+    assert_eq!(home["readOnly"], true);
+    assert_eq!(
+        vol(&home)["persistentVolumeClaim"]["claimName"],
+        CARGO_HOME_VOLUME
+    );
+    assert!(
+        vols.iter().all(|v| !v["persistentVolumeClaim"]["claimName"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("wfloor-target"))),
+        "{pod}"
+    );
+}
+
+/// (core#2109, T18, the floor's half) A pod the run's quota refuses: class `quota_refused` with
+/// the API server's own text (control-stripped, at most 300 chars), one live-stream line with the
+/// fixed sentence, no case run, and the ConfigMap made for it deleted.
+#[cfg(unix)]
+#[test]
+fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::QuotaRefused);
+    assert!(
+        text.starts_with("exceeded quota: run-budget, requested: requests.memory=1280Mi"),
+        "{text}"
+    );
+    assert!(
+        text.chars().count() <= 300 && !text.chars().any(char::is_control),
+        "{text}"
+    );
+    let lines = f.emitted.lock().unwrap().clone();
+    let named: Vec<&String> = lines
+        .iter()
+        .filter(|l| {
+            l.starts_with(
+                "QE acceptance did not run: the run's pod quota refused the acceptance pod (",
+            )
+        })
+        .collect();
+    assert_eq!(named.len(), 1, "{lines:?}");
+    assert!(named[0].contains("exceeded quota: run-budget"), "{named:?}");
+    assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
+    assert!(
+        calls.iter().any(|c| c.starts_with("delete configmap acc-")),
+        "{calls:#?}"
+    );
+}
+
+/// (core#2109, T19) The TAP gate: exit 0 with no test, a skip or a todo is a defective case
+/// (`not_run`), never a pass; exit 0 with `tests 2, pass 2` passes.
+#[cfg(unix)]
+#[test]
+fn a_passing_exit_with_no_test_or_a_skip_is_a_defective_case_2109() {
+    use crate::qe_acceptance::cases::{CaseOutcome, NotRunClass};
+    use acceptance_fake::*;
+    let spec = spec(&["none.mjs", "skip.mjs", "todo.mjs", "nosum.mjs", "ok.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("tap-none.mjs", &tap(0, 0, 0, 0));
+    f.set("tap-skip.mjs", &tap(2, 1, 1, 0));
+    f.set("tap-todo.mjs", &tap(2, 1, 0, 1));
+    f.set("tap-nosum.mjs", "TAP version 13\nok 1 - x\n");
+    f.set("tap-ok.mjs", &tap(2, 2, 0, 0));
+    let raw = f.pass(&spec);
+    assert_eq!(raw.not_run, None, "{raw:?}");
+    let by = |id: &str| raw.cases.iter().find(|c| c.id == id).unwrap().clone();
+    for (id, rule) in [
+        ("none", "no test ran"),
+        ("skip", "skipped"),
+        ("todo", "todo"),
+        ("nosum", "no TAP summary"),
+    ] {
+        let c = by(id);
+        assert_eq!(c.exit, Some(0), "{c:?}");
+        let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+        assert_eq!(class, NotRunClass::Defective, "{c:?}");
+        assert!(
+            why.starts_with("case defective: ") && why.contains(rule),
+            "{why}"
+        );
+    }
+    let ok = by("ok");
+    assert_eq!(ok.outcome, CaseOutcome::Pass);
+    assert_eq!(ok.tap.map(|t| (t.tests, t.pass)), Some((2, 2)));
+}

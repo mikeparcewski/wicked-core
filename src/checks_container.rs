@@ -1663,6 +1663,9 @@ pub(crate) struct ChecksFloor {
     seq: AtomicU32,
     live: Mutex<[Option<Live>; 2]>,
     record: Arc<Mutex<FloorRunner>>,
+    /// (core#2109) The acceptance pass's case files (name to text): the head pod then carries the
+    /// `cases` container and the engine's ConfigMap of these files ([`Self::set_acceptance`]).
+    accept: Option<std::collections::BTreeMap<String, String>>,
 }
 
 fn idx(tree: Tree) -> usize {
@@ -1839,6 +1842,7 @@ impl ChecksFloor {
                 copy_in_ms: Some(0),
                 platform_scope: Some(PLATFORM_SCOPE.to_string()),
             })),
+            accept: None,
         };
         // The head's caches now: what the container cannot fill is a reason to fall back; what
         // fails on the repository's own inputs is the floor's evidence (`SidePlan` keeps it).
@@ -1848,6 +1852,55 @@ impl ChecksFloor {
         }
         if let Ok(mut r) = floor.record.lock() {
             r.prepare_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        Ok(floor)
+    }
+
+    /// (core#2109) Make this floor's head pod an acceptance pod for `files` (case file name to
+    /// text). Set before the first check.
+    pub(crate) fn set_acceptance(&mut self, files: std::collections::BTreeMap<String, String>) {
+        let _ = files;
+    }
+
+    /// (core#2109) A floor over a prepared tree with no runtime, image or cluster probe: the fake
+    /// kubectl rows of the acceptance pass.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        place: crate::k8s::floor::Place,
+        git_dir: &Path,
+        head_root: &Path,
+        head_tree: &str,
+        leaf: &Path,
+        dirs: Vec<String>,
+    ) -> Result<Self, String> {
+        let floor = ChecksFloor {
+            rt: Runtime::answering(PathBuf::from("/nonexistent/docker")),
+            place,
+            floor_image: "wicked-floor:test".into(),
+            tag: "wicked-checks:test".into(),
+            image_id: "sha256:test".into(),
+            git_dir: git_dir.to_path_buf(),
+            head_root: head_root.to_path_buf(),
+            head_tree: head_tree.to_string(),
+            base_commit: None,
+            memory: "6g".into(),
+            jobs: 1,
+            run_label: "run".into(),
+            leaf: leaf.to_path_buf(),
+            dirs,
+            plans: Mutex::new([None, None]),
+            seq: AtomicU32::new(0),
+            live: Mutex::new([None, None]),
+            record: Arc::new(Mutex::new(FloorRunner {
+                runner: "container".into(),
+                network: "none".into(),
+                ..FloorRunner::default()
+            })),
+            accept: None,
+        };
+        let head = floor.plan_side(Tree::Head)?;
+        if let Ok(mut p) = floor.plans.lock() {
+            p[0] = Some(Ok(head));
         }
         Ok(floor)
     }
@@ -4213,4 +4266,4 @@ pub(crate) mod test_seam {
 
 #[cfg(test)]
 #[path = "checks_container_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -946,6 +946,24 @@ pub(crate) struct FloorPod {
     /// `node_modules`), which the runtime would otherwise make as root, unwritable to the checks.
     pub(crate) mkdirs: Vec<String>,
     pub(crate) deadline_secs: u64,
+    /// (core#2109) An acceptance pod's second container, where the engine runs the QE cases.
+    pub(crate) cases: Option<CasesContainer>,
+}
+
+/// (core#2109) The uid:gid the `cases` container runs as: not the tree container's [`POD_UID`].
+pub(crate) const CASE_UID: i64 = 10002;
+/// (core#2109) Where the case files are mounted (read-only, from the engine's ConfigMap) in the
+/// `cases` container. No other container mounts them.
+pub(crate) const ACCEPT_DIR: &str = "/wicked-accept";
+
+/// (core#2109) The `cases` container of an acceptance pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CasesContainer {
+    /// The engine's ConfigMap of case files, mounted read-only at [`ACCEPT_DIR`] here only.
+    pub(crate) config_map: String,
+    /// The container's own `HOME` (an in-memory dir of its own).
+    pub(crate) home: String,
+    pub(crate) env: Vec<(String, String)>,
 }
 
 /// A checks-floor pod (PARITY B13): the checks image idling under the engine's PID 1 loop, no

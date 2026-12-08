@@ -26,6 +26,8 @@ use super::{cluster, label_value, Kube};
 
 /// The container every floor, fill and probe pod runs its work in.
 pub(crate) const CONTAINER: &str = "checks";
+/// (core#2109) An acceptance pod's second container: the QE cases run here, never in [`CONTAINER`].
+pub(crate) const CASES: &str = "cases";
 /// The in-memory dir the check wrapper writes its exit code to.
 pub(crate) const RC_DIR: &str = "/wicked-rc";
 /// How long a floor or fill pod may take to be admitted and start.
@@ -136,6 +138,7 @@ impl Place {
             claims: Vec::new(),
             mkdirs: Vec::new(),
             deadline_secs: 6 * 60 * 60,
+            cases: None,
         }
     }
 
@@ -192,9 +195,11 @@ impl Place {
     /// Create `spec`'s pod and wait until it runs. A pod that does not start is deleted, and
     /// the reason names what held it (an image, a policy, the quota).
     pub(crate) fn start(&self, spec: &FloorPod) -> Result<(), String> {
-        let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
-        super::images::ensure_for(&self.kube, &rt, &[&spec.image, &spec.floor_image])
-            .map_err(|(why, e)| format!("{}: {e}", why.as_str()))?;
+        if !test_seam::images_ready() {
+            let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
+            super::images::ensure_for(&self.kube, &rt, &[&spec.image, &spec.floor_image])
+                .map_err(|(why, e)| format!("{}: {e}", why.as_str()))?;
+        }
         self.reap_earlier()?;
         let doc = render::floor_pod(spec)?;
         let dependencies = crate::checks_container::dependency_mounts(
@@ -459,6 +464,28 @@ pub(crate) fn rc_verdict(seen: Option<i32>, rc: Option<&str>) -> Option<String> 
             "floor infrastructure: the exec stream was lost before the check finished (kubectl \
              said {seen}, the check left no exit code) — not a failure of the change"
         )),
+    }
+}
+
+/// (core#2109) A fake-kubectl test's stand-in for the node's image store: the images are there.
+pub(crate) mod test_seam {
+    #[cfg(test)]
+    thread_local! {
+        static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether this thread's pods skip the image load (never outside a test).
+    pub(crate) fn images_ready() -> bool {
+        #[cfg(test)]
+        return READY.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Skip the image load for this thread's pods.
+    #[cfg(test)]
+    pub(crate) fn set_images_ready(on: bool) {
+        READY.with(|c| c.set(on));
     }
 }
 
