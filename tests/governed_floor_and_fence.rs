@@ -1450,8 +1450,9 @@ fn a_follow_up_after_the_merge_keeps_the_merged_work(
         evs.contains("delivered the follow-up"),
         "the retry ran the deliver script and it delivered the follow-up: {tail}"
     );
-    assert!(
-        evs.contains("run-base-diff: src/b.txt src/fix.txt "),
+    assert_eq!(
+        run_base_diff(&evs).as_deref(),
+        Some("src/b.txt src/fix.txt "),
         "the Tool unit after deliver reads the merged commit in `WICKED_RUN_BASE..HEAD`: {tail}"
     );
     assert_eq!(
@@ -1496,8 +1497,8 @@ fn a_follow_up_after_a_squash_merge_keeps_the_merged_work_2131() {
 }
 
 /// core#2131, coord 13:37Z: the clone fetched main after a fast-forward or merge-commit merge,
-/// before the retry read it, so main's commits include the run's own. The run's pushed line
-/// tells them apart.
+/// before the retry read it, so main's commits include the run's own. Main's tip still carries
+/// the tree the engine recorded on the first deliver, so the base stays.
 #[cfg(unix)]
 #[test]
 fn a_follow_up_after_a_fast_forward_merge_fetched_before_the_retry_keeps_the_merged_work_2131() {

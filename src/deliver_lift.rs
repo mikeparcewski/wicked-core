@@ -1883,7 +1883,9 @@ pub(crate) struct DeliveredBase {
 /// `head_tree` is recorded only after the command ran, with `HEAD` on the run branch, when the
 /// branch forks from main exactly at the base it has after this attempt (or the base was kept as
 /// above): `diff(base, HEAD)` is then the run's own diff. A script that rebased past the engine's
-/// pin, or a revision run off main's line, records nothing.
+/// pin, a revision run off main's line, or an attempt that left the branch's tree at the base's
+/// (nothing committed) records nothing. A script that rebased past the pin still moves the base
+/// onto the pin (core#2124's answer, unchanged here), so `base..HEAD` holds what landed between.
 pub(crate) fn delivered_base(
     ctx: &LiftContext,
     run_id: &str,
@@ -1933,9 +1935,12 @@ pub(crate) fn delivered_base(
         && tree(&new).is_some_and(|t| ctx.delivered_trees.contains(&t));
     let moved_to = (moves && !keeps).then_some(new);
     let base = moved_to.as_deref().unwrap_or(old);
+    // An attempt that left nothing past the base delivered nothing: its tree is the base's own,
+    // which would later match a main that returned to it (a revert of everything since).
     let head_tree = (cleared.is_some() && (keeps || fork.as_deref() == Some(base)))
         .then(|| tree(&head))
-        .flatten();
+        .flatten()
+        .filter(|t| tree(base).is_some_and(|b| b != *t));
     DeliveredBase {
         moved_to,
         head_tree,
@@ -5294,6 +5299,33 @@ mod tests {
                 head_tree: None,
             },
             "rebased past the pin: main's move, nothing recorded"
+        );
+        // core#2124's pin answer, unchanged: what landed past the pin stays in the diff.
+        assert_eq!(
+            names(&wt, &format!("{pin}..HEAD")),
+            "servers/giphy/config.json\nsrc/b.ts"
+        );
+        let _ = std::fs::remove_dir_all(clone.parent().unwrap());
+
+        // An attempt whose command ran but committed nothing (the work is still uncommitted on
+        // the base): the branch's tree is the base's own, so nothing is recorded. A main that
+        // later returns to that tree (merged, then reverted) is no tree the run delivered.
+        let run = "move2131nc";
+        let giphy = [("servers/giphy/config.json", "{\"version\": 1}\n")];
+        let (clone, wt) = stale_base_layout_seeded(run, &giphy);
+        let minted = run_git(&wt, &["rev-parse", "HEAD"]);
+        let ctx = LiftContext {
+            base_commit: Some(minted.clone()),
+            ..ctx_for(&clone, &wt, None)
+        };
+        assert_eq!(
+            delivered_base(&ctx, run, Some(Some(minted.as_str()))),
+            DeliveredBase::default(),
+            "nothing committed past the base: nothing recorded"
+        );
+        assert_eq!(
+            delivered_base(&ctx, run, Some(None)),
+            DeliveredBase::default()
         );
         let _ = std::fs::remove_dir_all(clone.parent().unwrap());
 
