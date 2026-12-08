@@ -43,6 +43,7 @@ fn session(assurance: RunAssurance) -> AgentSession {
         power: None,
         run_context: None,
         revision_of: None,
+        delivered_trees: Vec::new(),
     }
 }
 

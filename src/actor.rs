@@ -2035,6 +2035,11 @@ pub(crate) fn run(
                         verified_tree: None,
                         run_branch: None,
                         base_commit: prior.as_ref().and_then(|s| s.base_commit.clone()),
+                        // (core#2131) A pair with the base.
+                        delivered_trees: prior
+                            .as_ref()
+                            .map(|s| s.delivered_trees.clone())
+                            .unwrap_or_default(),
                         finished_at: None,
                         // The launch bench (`distribute::launch_benched`): seats that cannot keep a
                         // per-call check on the host floor (C5), and codex on a worktree-bound run
@@ -2426,6 +2431,8 @@ pub(crate) fn run(
                         s.run_branch = Some(crate::repo::worktree_branch(&run_id));
                         if base_commit.is_some() {
                             s.base_commit = base_commit.clone();
+                            // (core#2131) A new base: no tree was delivered with it yet.
+                            s.delivered_trees.clear();
                         }
                         // (core#2100) A revision run stays one at deliver, merge or no merge. A
                         // fresh mint records what this launch asked for; a reused worktree keeps
@@ -7785,12 +7792,34 @@ fn apply_step_result(
     // the base only when the branch was moved and still holds commits past the new base
     // (`deliver_lift::delivered_base` never answers the branch tip, so a retry after the pull
     // request merged, or a refused lift of uncommitted work, moves nothing).
+    //
+    // (core#2131) The run trees the deliver recorded pair with the base: a move clears them, then
+    // this attempt's tree (recorded against the base it leaves) joins the last few.
+    let mut session_changed = false;
     if let Some(b) = evidence
         .delivered_base
         .as_ref()
         .filter(|b| session.base_commit.as_ref() != Some(*b))
     {
         session.base_commit = Some(b.clone());
+        session.delivered_trees.clear();
+        session_changed = true;
+    }
+    if let Some(t) = evidence
+        .delivered_tree
+        .as_ref()
+        .filter(|t| session.delivered_trees.last() != Some(*t))
+    {
+        session.delivered_trees.retain(|x| x != t);
+        session.delivered_trees.push(t.clone());
+        let over = session
+            .delivered_trees
+            .len()
+            .saturating_sub(crate::deliver_lift::DELIVERED_TREES_CAP);
+        session.delivered_trees.drain(..over);
+        session_changed = true;
+    }
+    if session_changed {
         put_node(store, session.to_node())?;
     }
     // The operator retry's armed floor re-run (`RepoChecksReport::recheck`) is CONSUMED by the
@@ -15673,13 +15702,16 @@ fn dispatch_unit_with(
             // script's rebase may have moved it onto main's newer tip. Read here, off the actor,
             // after the command ran (or was refused: a lift can move the branch before a failed
             // re-verify).
-            let lift_delivered_base = lift_ctx.as_ref().and_then(|ctx| {
-                crate::deliver_lift::delivered_base(
-                    ctx,
-                    &input.run_id,
-                    lift_cleared.as_ref().map(|p| p.as_deref()),
-                )
-            });
+            let lift_delivered_base = lift_ctx
+                .as_ref()
+                .map(|ctx| {
+                    crate::deliver_lift::delivered_base(
+                        ctx,
+                        &input.run_id,
+                        lift_cleared.as_ref().map(|p| p.as_deref()),
+                    )
+                })
+                .unwrap_or_default();
             // (crew#1623) A PR-checks deliver refusal carries a CI job's log: redacted HERE, where the
             // tool's output is captured, before the live delta below and the result both carry it.
             // (The fold redacts again at its top: the same function, idempotent, for any other
@@ -15745,7 +15777,8 @@ fn dispatch_unit_with(
                     worktree_guard: None,
                     repo_checks: lift_checks,
                     verified_tree: lift_verified_tree,
-                    delivered_base: lift_delivered_base,
+                    delivered_base: lift_delivered_base.moved_to,
+                    delivered_tree: lift_delivered_base.head_tree,
                     tree_changed: None,
                     judge_skipped: None,
                     judge_auth_refusals: Vec::new(),
@@ -25081,6 +25114,7 @@ pub(crate) mod sessions_detail_fold_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
 
@@ -25418,6 +25452,7 @@ mod gate_pause_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
     fn unit(ord: u32, gate: GateSpec, status: UnitStatus) -> WorkUnit {
@@ -25746,6 +25781,7 @@ mod terminal_gate_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         // One APPROVED terminal unit whose OWN gate is `terminal_gate`.
@@ -26089,6 +26125,7 @@ retry the deliver phase";
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(
@@ -26887,6 +26924,7 @@ mod substance_gate_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -28934,6 +28972,7 @@ mod request_changes_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -29020,6 +29059,7 @@ mod request_changes_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let phases = [
@@ -30486,6 +30526,7 @@ mod request_changes_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -30637,6 +30678,7 @@ mod request_changes_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         for (ix, (phase, role)) in [
@@ -31348,6 +31390,7 @@ mod request_changes_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         s.assurance.floor_overrides = overrides
             .into_iter()
@@ -38463,6 +38506,7 @@ mod code_evidence_floor_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:build"), run_id, 1, "build the feature");
@@ -39105,6 +39149,7 @@ mod deliverable_floor_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -39817,6 +39862,7 @@ mod seat_failover_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
     }
@@ -42652,6 +42698,7 @@ mod def_gate_disclosure_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("d:u1", "d", 1, "clarify the problem");
@@ -42769,6 +42816,7 @@ mod def_gate_disclosure_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending("d:u1", "d", 1, "the verdict phase");
@@ -42877,6 +42925,7 @@ mod def_gate_disclosure_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let u1 = WorkUnit::pending("rl:u1", "rl", 1, "build the feature");
@@ -43242,6 +43291,7 @@ mod terminal_worktree_reap_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         (root, wt)
@@ -44277,6 +44327,7 @@ mod terminal_worktree_reap_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         let term_session = AgentSession {
             id: "s-term".into(),
@@ -44480,6 +44531,7 @@ mod worker_code_graph_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
 
@@ -44960,6 +45012,7 @@ mod project_graph_binding_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
 
@@ -45721,6 +45774,7 @@ mod phase_boundary_governance_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         // One unit at ord=1 (phase "unit-1").
@@ -46196,6 +46250,7 @@ mod turn_timeout_vs_cancel_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "work");
@@ -46366,6 +46421,117 @@ mod turn_timeout_vs_cancel_tests {
             (Ok(true), Some(minted.clone())),
             "a result for a unit already done moves nothing"
         );
+    }
+
+    /// core#2131: the run tree the deliver unit recorded joins the session's `delivered_trees`,
+    /// paired with the run's base. A move clears the trees recorded with the old base first. A
+    /// failed attempt whose command ran records too (the first deliver parks at its gate), a
+    /// result with no tree (a lift refused before the command) records nothing, a repeat is not
+    /// added twice, and the list keeps the last `DELIVERED_TREES_CAP`.
+    #[test]
+    fn the_tree_deliver_recorded_pairs_with_the_run_base_2131() {
+        let (minted, tip) = ("a".repeat(40), "b".repeat(40));
+        let t = |n: usize| format!("{n:040x}");
+        let fold = |before: Vec<String>,
+                    status: StepStatus,
+                    delivered: Option<&str>,
+                    tree: Option<&str>| {
+            let run_id = format!(
+                "trees-2131-{}-{status:?}-{}-{}-{}",
+                std::process::id(),
+                before.len(),
+                delivered.is_some(),
+                tree.unwrap_or("none")
+            );
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_run(&mut store, &run_id, 1);
+            wicked_orchestration::register_workflow(
+                &mut store,
+                format!("wf-{run_id}"),
+                "p",
+                &[(format!("wf-{run_id}:unit-1"), "work")],
+            )
+            .unwrap();
+            let mut session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            session.base_commit = Some(minted.clone());
+            session.delivered_trees = before;
+            put_node(&mut store, session.to_node()).unwrap();
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            let mut subs = crate::event_log::EventSink::default();
+            let out = StepOutput {
+                run_id: run_id.clone(),
+                unit_ix: 0,
+                attempt: 1,
+                output: "deliver: done".into(),
+                status,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            };
+            apply_step_result(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                out,
+                None,
+                crate::workflow::UnitEvidence {
+                    delivered_base: delivered.map(str::to_string),
+                    delivered_tree: tree.map(str::to_string),
+                    ..Default::default()
+                },
+                "",
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            )
+            .unwrap();
+            let s = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            (s.base_commit.unwrap(), s.delivered_trees)
+        };
+        assert_eq!(
+            fold(Vec::new(), StepStatus::Failed, None, Some(&t(1))),
+            (minted.clone(), vec![t(1)]),
+            "a failed attempt whose command ran records its tree"
+        );
+        assert_eq!(
+            fold(vec![t(1)], StepStatus::Ok, None, Some(&t(2))),
+            (minted.clone(), vec![t(1), t(2)]),
+            "the base stayed: the tree joins the ones recorded with it"
+        );
+        assert_eq!(
+            fold(vec![t(1)], StepStatus::Ok, Some(&tip), Some(&t(2))),
+            (tip.clone(), vec![t(2)]),
+            "a move clears the trees recorded with the old base"
+        );
+        assert_eq!(
+            fold(vec![t(1)], StepStatus::Failed, Some(&tip), None),
+            (tip.clone(), Vec::<String>::new()),
+            "a move with nothing recorded leaves none"
+        );
+        assert_eq!(
+            fold(vec![t(1)], StepStatus::Failed, None, None),
+            (minted.clone(), vec![t(1)]),
+            "no tree (the lift refused before the command): nothing recorded"
+        );
+        assert_eq!(
+            fold(vec![t(1), t(2)], StepStatus::Ok, None, Some(&t(1))),
+            (minted.clone(), vec![t(2), t(1)]),
+            "a repeat moves to the end, never twice"
+        );
+        let cap = crate::deliver_lift::DELIVERED_TREES_CAP;
+        let full: Vec<String> = (0..cap).map(t).collect();
+        let (_, kept) = fold(full, StepStatus::Ok, None, Some(&t(99)));
+        assert_eq!(kept.len(), cap, "the cap holds");
+        assert_eq!(kept.first(), Some(&t(1)), "the oldest dropped");
+        assert_eq!(kept.last(), Some(&t(99)));
     }
 
     /// (core#791) An attempt that leaves by the cancel backstop never folds, so it wrote no
@@ -47086,6 +47252,7 @@ mod turn_timeout_vs_cancel_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
@@ -47156,6 +47323,7 @@ mod turn_timeout_vs_cancel_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         let archived = AgentSession {
             id: "s-archived".into(),
@@ -47244,6 +47412,7 @@ mod turn_timeout_vs_cancel_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
         assert!(crate::domain::bench_seat(
@@ -48462,6 +48631,7 @@ mod dead_seat_park_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "build the feature");
@@ -48615,6 +48785,7 @@ mod plan_gate_confirm_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut u1 = WorkUnit::pending("r:understand", "r", 1, "understand the problem");
@@ -49152,6 +49323,7 @@ mod catalog_alias_governance_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(&mut store, session.to_node()).unwrap();
         let mut u = WorkUnit::pending(format!("r:{phase_id}"), "r", 1, "a unit");
@@ -49282,6 +49454,7 @@ mod consent_plan_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         };
         put_node(store, session.to_node()).unwrap();
         let mut plan = WorkUnit::pending(format!("{run_id}:install-plan"), run_id, 1, "plan");
@@ -49576,6 +49749,7 @@ mod work_author_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
 
@@ -49990,6 +50164,7 @@ mod council_ballot_tests {
             power: None,
             run_context: None,
             revision_of: None,
+            delivered_trees: Vec::new(),
         }
     }
 

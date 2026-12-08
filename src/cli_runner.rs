@@ -7656,6 +7656,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
         verified_tree,
         // Only the deliver (tool) unit advances the run's base (core#2124), never an agent unit.
         delivered_base: None,
+        delivered_tree: None,
         tree_changed,
         judge_skipped,
         judge_auth_refusals,
