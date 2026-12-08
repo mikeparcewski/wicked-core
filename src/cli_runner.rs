@@ -7257,7 +7257,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
             let registry = roster;
             let mut roster = run_x.as_slice();
             let criterion = if let Some(rubric) = report_rubric.filter(|_| report_judge) {
-                crate::rubric::expand(input.unit.instructions.as_deref(), rubric)
+                crate::rubric::judge_criterion(input.unit.instructions.as_deref(), rubric)
             } else {
                 crate::validator::default_judge_criterion(&input.unit)
             };
@@ -9418,6 +9418,188 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// (core#2140) The `analyze-codebase` check step's instructions as the plan route stores them
+    /// on the unit (`plan.rs` appends the cited-findings rubric), with `src/math.js` committed in
+    /// a fresh repository the report cites.
+    fn stored_report_input_2140() -> (std::path::PathBuf, StepInput) {
+        let dir = std::env::temp_dir().join(format!("core-2140-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/math.js"),
+            "function sum(xs) {\n  for (let i = 1; i < xs.length; i++) {}\n}\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            let out = std::process::Command::new("git")
+                .hardened()
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let (_, steps) = crate::catalog::builtin_presets()
+            .into_iter()
+            .find(|(name, _)| *name == "analyze-codebase")
+            .expect("the analyze-codebase preset");
+        let def = crate::plan::compose(
+            crate::catalog::catalog(),
+            &crate::plan::PlanSteps {
+                steps,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let check = crate::plan::plan_from_def(&def, "analyze", "s")
+            .into_iter()
+            .find(|u| u.rubric.as_deref() == Some(crate::rubric::CITED_FINDINGS))
+            .expect("the check unit");
+        let mut input = report_input(&dir);
+        input.unit.instructions = check.instructions;
+        assert_eq!(
+            input
+                .unit
+                .instructions
+                .as_deref()
+                .unwrap()
+                .matches(crate::rubric::VERDICT_CONTRACT)
+                .count(),
+            1,
+            "the stored shape carries the rubric once"
+        );
+        input.unit.worktree_baseline = Some(crate::worktree_guard::snapshot(&dir, &dir).unwrap());
+        (dir, input)
+    }
+
+    /// (core#2140) A judge that follows the criterion's output rule: it closes with
+    /// `VERDICT: PASS` when its prompt asks the reply for that line, and with the bare word
+    /// otherwise; asked to confirm an unclosed verdict, it answers `REJECT`.
+    #[derive(Default)]
+    struct CriterionFollowingJudge(std::sync::Mutex<Vec<StepInput>>);
+
+    impl StepRunner for CriterionFollowingJudge {
+        fn run_unit(&self, input: &StepInput) -> StepOutput {
+            let mut calls = self.0.lock().unwrap();
+            calls.push(input.clone());
+            let judged = calls
+                .iter()
+                .filter(|i| i.unit.session_id == "validator")
+                .count();
+            let asked = &input.unit.description;
+            let output = match (input.unit.session_id == "validator", judged) {
+                (false, _) => {
+                    "FINDING (high): src/math.js:2 starts the loop at 1, so sum() \
+                     skips the first element.\nVERDICT: PASS"
+                }
+                (true, 1) if asked.contains(crate::rubric::VERDICT_CONTRACT) => {
+                    "PASS\n- src/math.js:2 starts the loop at 1, as the report says.\nVERDICT: PASS"
+                }
+                (true, 1) => {
+                    "PASS\n- src/math.js:2 starts the loop at 1, as the report says.\nPASS"
+                }
+                (true, _) => "REJECT",
+            };
+            StepOutput {
+                run_id: input.run_id.clone(),
+                unit_ix: input.unit_ix,
+                attempt: input.attempt,
+                output: output.into(),
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            }
+        }
+    }
+
+    fn judge_stored_report_2140() -> (
+        Arc<CriterionFollowingJudge>,
+        Option<crate::validator::AgentVerdict>,
+    ) {
+        let (dir, input) = stored_report_input_2140();
+        let roster = [
+            seat("codex", "codex exec {PROMPT}"),
+            seat("pi", "pi -p {PROMPT}"),
+        ];
+        let rec = Arc::new(CriterionFollowingJudge::default());
+        let runner: Arc<dyn StepRunner> = rec.clone();
+        let (_, verdict, _) = run_unit_and_judge_on(
+            &runner,
+            &input,
+            None,
+            &|_| {},
+            &roster,
+            &[],
+            &[],
+            JudgeFallbackCtx::default(),
+            None,
+            None,
+            None,
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        (rec, verdict)
+    }
+
+    /// (core#2140) A report judge's criterion carries the rubric once, and never the rubric's
+    /// output rule for the report: that rule contradicts the judge's own closing-line contract.
+    #[test]
+    fn a_report_judge_reads_the_rubric_once_without_the_reports_verdict_rule_2140() {
+        let (rec, _) = judge_stored_report_2140();
+        let calls = rec.0.lock().unwrap();
+        let asked = &calls
+            .iter()
+            .find(|i| i.unit.session_id == "validator")
+            .expect("a judge call")
+            .unit
+            .description;
+        assert!(!asked.contains(crate::rubric::VERDICT_CONTRACT), "{asked}");
+        assert_eq!(
+            asked
+                .matches("CITED FINDINGS (independent recheck)")
+                .count(),
+            1,
+            "{asked}"
+        );
+        // The step's own criteria still lead, and the judge still knows the report's format.
+        assert!(asked.contains("Phase 2/2 CHECK"), "{asked}");
+        assert!(
+            asked.contains("the report's format, not your reply's"),
+            "{asked}"
+        );
+    }
+
+    /// (core#2140) The journey: a judge that follows its criterion passes a correct report on one
+    /// call, with no confirm call whose one word could flip the verdict.
+    #[test]
+    fn a_criterion_following_judge_passes_a_correct_report_in_one_call_2140() {
+        let (rec, verdict) = judge_stored_report_2140();
+        let judged = rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.unit.session_id == "validator")
+            .count();
+        let verdict = verdict.expect("a verdict");
+        assert!(verdict.pass, "{verdict:?}");
+        assert_eq!(judged, 1, "no confirm call");
+    }
+
     #[test]
     fn a_guarded_report_gets_a_judge_of_its_own_output_or_an_explicit_skip() {
         let dir = std::env::temp_dir().join(format!("core-report-{}", uuid::Uuid::new_v4()));
@@ -9494,11 +9676,20 @@ mod tests {
             .description
             .contains("OWN REPORT: cited findings"));
         assert!(!judge.unit.description.contains("OTHER REPORT"));
+        // The rubric's checks reach the judge; its output rule for the report does not (core#2140).
+        let rubric = &crate::rubric::rubric("cited-findings")
+            .unwrap()
+            .instructions;
         assert!(judge.unit.description.contains(
-            &crate::rubric::rubric("cited-findings")
+            rubric
+                .strip_suffix(crate::rubric::VERDICT_CONTRACT)
                 .unwrap()
-                .instructions
+                .trim_end()
         ));
+        assert!(!judge
+            .unit
+            .description
+            .contains(crate::rubric::VERDICT_CONTRACT));
         assert!(judge
             .unit
             .description

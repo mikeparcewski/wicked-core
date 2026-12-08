@@ -22,6 +22,10 @@ pub const CITED_FINDINGS: &str = "cited-findings";
 /// The fidelity-to-source rubric's id (a `critique` or `review` step).
 pub const FIDELITY_TO_SOURCE: &str = "fidelity-to-source";
 
+/// The output rule that closes every rubric: the shape of the evaluator's report.
+pub(crate) const VERDICT_CONTRACT: &str = "End with one plain-text line VERDICT: PASS or \
+     VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line.";
+
 /// One rubric, as its data file declares it. `deny_unknown_fields`: a misspelled key is refused.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +77,34 @@ pub(crate) fn expand(own: Option<&str>, r: &Rubric) -> String {
     }
 }
 
+/// The criterion a report's judge reads (core#2140): the step's instructions with rubric `r` in
+/// them once (the plan route has already appended it to a stored unit's instructions), and the
+/// rubric's output rule restated as a fact about the report. Left as written, that rule tells the
+/// judge to close its own reply with `VERDICT: PASS`, against the judge contract's bare closing
+/// word, and such a reply goes to a one-word confirm call that can flip the verdict.
+pub(crate) fn judge_criterion(own: Option<&str>, r: &Rubric) -> String {
+    let judged = match r.instructions.strip_suffix(VERDICT_CONTRACT) {
+        Some(checks) => format!(
+            "{checks}The report ends with one plain-text `VERDICT: PASS` or `VERDICT: FAIL` line, \
+             its findings above it, and quotes no other VERDICT line (the report's format, not \
+             your reply's)."
+        ),
+        None => r.instructions.clone(),
+    };
+    match own.map(str::trim_end).filter(|s| !s.is_empty()) {
+        // Only the appended rubric is rewritten: step text that quotes the sentence stays as is.
+        Some(own) => match own.rfind(r.instructions.as_str()) {
+            Some(at) => format!(
+                "{}{judged}{}",
+                &own[..at],
+                &own[at + r.instructions.len()..]
+            ),
+            None => format!("{own} {judged}"),
+        },
+        None => judged,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,9 +117,7 @@ mod tests {
             assert!(!r.title.trim().is_empty(), "{}", r.id);
             assert!(!r.instructions.contains('\n'), "{}: single-line", r.id);
             assert!(
-                r.instructions
-                    .trim_end()
-                    .ends_with("never quote another VERDICT line."),
+                r.instructions.ends_with(VERDICT_CONTRACT),
                 "{}: the VERDICT contract closes every rubric",
                 r.id
             );
@@ -109,5 +139,39 @@ mod tests {
         assert!(!excludes_gatherers(Some(PARITY)));
         assert!(!excludes_gatherers(Some("no-such-rubric")));
         assert!(!excludes_gatherers(None));
+    }
+
+    /// (core#2140) The judge's criterion has every rubric's checks once, whether or not the
+    /// step's stored instructions already carry the rubric, and the rubric's output rule only as
+    /// the report's format; step text that quotes that rule is left as written.
+    #[test]
+    fn a_judge_criterion_carries_the_rubric_once_and_no_report_verdict_rule_2140() {
+        let quoting = format!("Check the docs say \"{VERDICT_CONTRACT}\" verbatim.");
+        for r in rubrics() {
+            let checks = r.instructions.strip_suffix(VERDICT_CONTRACT).unwrap();
+            for own in [
+                None,
+                Some("Check the claims."),
+                Some("Check the claims. "),
+                Some(quoting.as_str()),
+            ] {
+                let stored = expand(own, r);
+                let criterion = judge_criterion(own, r);
+                assert_eq!(judge_criterion(Some(&stored), r), criterion);
+                assert_eq!(criterion.matches(checks).count(), 1, "{criterion}");
+                assert!(
+                    criterion.ends_with(
+                        "its findings above it, and quotes no other VERDICT line (the report's \
+                         format, not your reply's)."
+                    ),
+                    "{criterion}"
+                );
+                let quoted = usize::from(own == Some(quoting.as_str()));
+                assert_eq!(criterion.matches(VERDICT_CONTRACT).count(), quoted);
+                if let Some(own) = own {
+                    assert!(criterion.starts_with(own.trim_end()), "{criterion}");
+                }
+            }
+        }
     }
 }
