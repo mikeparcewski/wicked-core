@@ -1,0 +1,22 @@
+TAP version 13
+# Subtest: the server answers
+ok 1 - the server answers
+  ---
+  duration_ms: 19.5655
+  type: 'test'
+  ...
+# Subtest: the openapi document is served
+ok 2 - the openapi document is served
+  ---
+  duration_ms: 1.544958
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 2
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 94.600875

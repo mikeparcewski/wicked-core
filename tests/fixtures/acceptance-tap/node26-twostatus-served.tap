@@ -1,0 +1,22 @@
+TAP version 13
+# Subtest: GET /health returns 200
+ok 1 - GET /health returns 200
+  ---
+  duration_ms: 18.204042
+  type: 'test'
+  ...
+# Subtest: an upstream error answers 500
+ok 2 - an upstream error answers 500
+  ---
+  duration_ms: 1.62375
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 2
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 91.026666

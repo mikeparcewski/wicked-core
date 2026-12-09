@@ -2900,13 +2900,25 @@ exec)
     [ "$1" = -i ] && shift
     [ "$1" = -c ] || { echo "exec without -c" >&2; exit 1; }
     c=$2; shift 3; [ "$1" = -- ] && shift
-    echo "exec $c $*" >> "$d/calls"
+    printf '%s\n' "exec $c $*" >> "$d/calls"
     case "$1" in
     /floor/busybox) [ -f "$d/offline-open" ] && { echo net=open; echo node=closed; exit 0; }
         echo net=closed; echo node=closed ;;
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
+        # (core#2143) The engine's emptying of HOME and tmp before a negative control: the case
+        # files' fixed paths (`tmp/<file>`) go with it.
+        case "$4" in *rmSync*)
+            # Once steered: its exec lost (kubectl killed by a signal, no exit code).
+            [ -f "$d/fresh-lost" ] && { rm -f "$d/fresh-lost"; kill -9 $$; }
+            rm -rf "$d/tmp"; exit "$(cat "$d/fresh-exit" 2>/dev/null || echo 0)" ;;
+        esac
+        # (core#2143) A stand-in's probe (`$6`: the status it expects), once the server is stopped.
+        case "$4" in *'negative control'*)
+            [ "$6" = 500 ] && exit "$(cat "$d/standin2-probe" 2>/dev/null || echo 0)"
+            exit "$(cat "$d/standin-probe" 2>/dev/null || echo 0)" ;;
+        esac
         if [ "$4" = 0 ]; then
             [ -f "$d/selfcheckhang" ] && sleep 30
             exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"
@@ -2921,7 +2933,12 @@ exec)
         exit "$(cat "$d/ready" 2>/dev/null || echo 0)" ;;
     sh)
         case "$3" in
-        *kill\ -9\ -1*) exit 0 ;;
+        *kill\ -9\ -1*)
+            # (core#2143) After-reads that hang once the second stand-in is in place.
+            if [ -f "$d/reapsleep2" ] && [ "$(grep -c ' wicked-argv true$' "$d/calls")" -ge 2 ]; then
+                : > "$d/reaping2"; sleep "$(cat "$d/reapsleep2")"
+            fi
+            exit 0 ;;
         f=/wicked-rc/*) cat "$d/rc-$c-$5" 2>/dev/null; rm -f "$d/rc-$c-$5"; exit 0 ;;
         *memory.events*) cat "$d/oom-$c" 2>/dev/null || echo 'oom_kill 0'; exit 0 ;;
         *tar\ -x*) cat >/dev/null; exit 0 ;;
@@ -2929,20 +2946,58 @@ exec)
         echo "unexpected sh $*" >&2; exit 1 ;;
     /bin/sh)
         id=$5
+        # (core#2143) A case run after the engine stopped the server (its no-op check) is a
+        # negative control, against the engine's first stand-in (`ctl`-prefixed steering files) or,
+        # after its second stop, the second (`ct2`); by default it prints its passing run's output
+        # with every test failed.
+        p=; dcode=0
+        case "$(grep -c ' wicked-argv true$' "$d/calls")" in
+        0) ;;
+        1) p=ctl; dcode=1 ;;
+        *) p=ct2; dcode=1 ;;
+        esac
         while [ "$#" -gt 0 ] && [ "$1" != wicked-argv ]; do shift; done
         shift
         what="$*"
         case "$c:$what" in
         cases:*)
             f=${what##*/}
-            [ -f "$d/sleep-$f" ] && sleep "$(cat "$d/sleep-$f")"
-            cat "$d/tap-$f" 2>/dev/null
-            code=$(cat "$d/exit-$f" 2>/dev/null || echo 0)
-            [ -f "$d/oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/oomin-$f")"
-            [ -f "$d/oomjunk-$f" ] && echo 'oom_kill' > "$d/oom-$(cat "$d/oomjunk-$f")"
-            if [ -f "$d/rcmismatch-$f" ]; then cat "$d/rcmismatch-$f" > "$d/rc-$c-$id"
-            elif [ ! -f "$d/lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
+            [ -f "$d/${p}sleep-$f" ] && sleep "$(cat "$d/${p}sleep-$f")"
+            # (core#2143) A case whose module makes a fixed path in tmp: a run that finds it there
+            # dies before its tests (`EEXIST`).
+            if [ -f "$d/eexist-$f" ]; then
+                if [ -e "$d/tmp/$f" ]; then
+                    cat "$d/eexist-$f"; echo 1 > "$d/rc-$c-$id"; exit 1
+                fi
+                mkdir -p "$d/tmp/$f"
+            fi
+            if [ -f "$d/${p}tap-$f" ]; then cat "$d/${p}tap-$f"
+            elif [ -n "$p" ] && [ -f "$d/tap-$f" ]; then
+                # The passing run's output with every test failed.
+                n=$(sed -n 's/^# tests //p' "$d/tap-$f" | tail -n 1)
+                sed -e 's/^ok /not ok /' -e 's/^# pass .*/# pass 0/' -e "s/^# fail .*/# fail $n/" "$d/tap-$f"
+            fi
+            code=$(cat "$d/${p}exit-$f" 2>/dev/null || echo "$dcode")
+            [ -f "$d/${p}oomin-$f" ] && echo 'oom_kill 1' > "$d/oom-$(cat "$d/${p}oomin-$f")"
+            [ -f "$d/${p}oomjunk-$f" ] && echo 'oom_kill' > "$d/oom-$(cat "$d/${p}oomjunk-$f")"
+            if [ -f "$d/${p}rcmismatch-$f" ]; then cat "$d/${p}rcmismatch-$f" > "$d/rc-$c-$id"
+            elif [ ! -f "$d/${p}lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
             exit "$code" ;;
+        "checks:node -e "*)
+            # (core#2143) The engine's stand-ins, held until the pass ends (or gone early): the
+            # second (status 500), or the first, which the engine's second stop ends unless steered
+            # to survive it.
+            case "$what" in *' 500')
+                if [ -f "$d/standin2-gone" ]; then sleep "$(cat "$d/standin2-gone")"; exit 1; fi
+                sleep 300; exit 0 ;;
+            esac
+            if [ -f "$d/standin-gone" ]; then sleep "$(cat "$d/standin-gone")"; exit 1; fi
+            i=0
+            until [ -f "$d/stopped-2" ]; do
+                i=$((i + 1)); [ "$i" -gt 3000 ] && exit 0; sleep 0.1
+            done
+            [ -f "$d/standin-survives" ] && sleep 30
+            exit 137 ;;
         "checks:node serve.js")
             [ -f "$d/serve-lost" ] && exit 1
             if [ -f "$d/serve-exit" ]; then
@@ -2954,7 +3009,23 @@ exec)
             if [ -f "$d/serve-crash" ]; then
                 sleep "$(cat "$d/serve-crash")"; echo 7 > "$d/rc-$c-$id"; exit 7
             fi
-            sleep 30; exit 0 ;;
+            # (core#2143) The engine's stop (`kill -9 -1` in `checks`) ends it, unless steered to
+            # survive.
+            i=0
+            until [ -f "$d/stopped-1" ]; do
+                i=$((i + 1)); [ "$i" -gt 300 ] && exit 0; sleep 0.1
+            done
+            [ -f "$d/serve-survives" ] && sleep 30
+            exit 137 ;;
+        "checks:true")
+            # (core#2143) The engine's stops (the server's, then the first stand-in's): a
+            # `kill -9 -1` that ran only when it exits 0.
+            n=$(grep -c ' wicked-argv true$' "$d/calls")
+            if [ "$n" = 1 ]; then sf=stop-exit; else sf=stop2-exit; fi
+            code=$(cat "$d/$sf" 2>/dev/null || echo 0)
+            [ "$code" = 0 ] && : > "$d/stopped-$n"
+            echo "$code" > "$d/rc-$c-$id"
+            exit "$code" ;;
         checks:*)
             code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
             echo "$code" > "$d/rc-$c-$id"
@@ -3163,13 +3234,35 @@ esac
                 .unwrap_or_else(|| panic!("no call with {parts:?} in {calls:#?}"))
         }
 
-        /// The calls that ran case `file`.
+        /// The calls that ran case `file` against the server.
         pub(crate) fn case_runs(&self, file: &str) -> usize {
+            self.runs(file, 0)
+        }
+
+        /// (core#2143) The calls that ran case `file`'s negative control against the first
+        /// stand-in: after the engine's no-op check that stops the server, before its second.
+        pub(crate) fn control_runs(&self, file: &str) -> usize {
+            self.runs(file, 1)
+        }
+
+        /// (core#2143) The calls that ran case `file` against the second stand-in.
+        pub(crate) fn control2_runs(&self, file: &str) -> usize {
+            self.runs(file, 2)
+        }
+
+        /// The runs of `file` in a phase: 0 against the server, then after each stop.
+        fn runs(&self, file: &str, phase: usize) -> usize {
             let end = format!("wicked-argv {}", case_argv(file).join(" "));
-            self.calls()
-                .iter()
-                .filter(|c| c.starts_with("exec cases ") && c.ends_with(&end))
-                .count()
+            let mut seen = 0;
+            let mut n = 0;
+            for c in self.calls() {
+                if c.ends_with(" wicked-argv true") {
+                    seen += 1;
+                } else if seen == phase && c.starts_with("exec cases ") && c.ends_with(&end) {
+                    n += 1;
+                }
+            }
+            n
         }
 
         pub(crate) fn applied(&self, kind: &str) -> serde_json::Value {

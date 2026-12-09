@@ -1,0 +1,81 @@
+TAP version 13
+# Subtest: the MCP endpoint and the REST surface refuse a missing or wrong bearer
+not ok 1 - the MCP endpoint and the REST surface refuse a missing or wrong bearer
+  ---
+  duration_ms: 15.2615
+  type: 'test'
+  location: '/wicked-accept/strong.mjs:124:1'
+  failureType: 'testCodeFailure'
+  error: `Unexpected token 'w', "wicked-cor"... is not valid JSON`
+  code: 'ERR_TEST_FAILURE'
+  name: 'SyntaxError'
+  stack: |-
+    JSON.parse (<anonymous>)
+    rpc (file:///wicked-accept/strong.mjs:78:20)
+    process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    async TestContext.<anonymous> (file:///wicked-accept/strong.mjs:126:19)
+    async Test.run (node:internal/test_runner/test:1409:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  ...
+# Subtest: the OpenAPI document lists the tool
+not ok 2 - the OpenAPI document lists the tool
+  ---
+  duration_ms: 2.8855
+  type: 'test'
+  location: '/wicked-accept/strong.mjs:132:1'
+  failureType: 'testCodeFailure'
+  error: `Unexpected token 'w', "wicked-cor"... is not valid JSON`
+  code: 'ERR_TEST_FAILURE'
+  name: 'SyntaxError'
+  stack: |-
+    JSON.parse (<anonymous>)
+    parseJSONFromBytes (node:internal/deps/undici/undici:4437:19)
+    successSteps (node:internal/deps/undici/undici:7063:27)
+    readAllBytes (node:internal/deps/undici/undici:5893:13)
+    process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+  ...
+# Subtest: MCP tools/list lists the tool
+not ok 3 - MCP tools/list lists the tool
+  ---
+  duration_ms: 1.592292
+  type: 'test'
+  location: '/wicked-accept/strong.mjs:140:1'
+  failureType: 'testCodeFailure'
+  error: `Unexpected token 'w', "wicked-cor"... is not valid JSON`
+  code: 'ERR_TEST_FAILURE'
+  name: 'SyntaxError'
+  stack: |-
+    JSON.parse (<anonymous>)
+    rpc (file:///wicked-accept/strong.mjs:78:20)
+    process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    async mcpSession (file:///wicked-accept/strong.mjs:86:16)
+    async TestContext.<anonymous> (file:///wicked-accept/strong.mjs:141:19)
+    async Test.run (node:internal/test_runner/test:1409:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:974:7)
+  ...
+# Subtest: a REST call and an MCP tools/call each reach the upstream and answer its body
+not ok 4 - a REST call and an MCP tools/call each reach the upstream and answer its body
+  ---
+  duration_ms: 1.758916
+  type: 'test'
+  location: '/wicked-accept/strong.mjs:147:1'
+  failureType: 'testCodeFailure'
+  error: `Unexpected token 'w', "wicked-cor"... is not valid JSON`
+  code: 'ERR_TEST_FAILURE'
+  name: 'SyntaxError'
+  stack: |-
+    JSON.parse (<anonymous>)
+    parseJSONFromBytes (node:internal/deps/undici/undici:4437:19)
+    successSteps (node:internal/deps/undici/undici:7063:27)
+    readAllBytes (node:internal/deps/undici/undici:5893:13)
+    process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+  ...
+1..4
+# tests 4
+# suites 0
+# pass 0
+# fail 4
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 123.059333

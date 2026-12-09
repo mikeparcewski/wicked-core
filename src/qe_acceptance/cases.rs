@@ -106,7 +106,15 @@ pub(crate) struct CaseRaw {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaseOutcome {
-    /// Exit 0, and the TAP gate held (at least one test; none skipped, todo or cancelled).
+    /// Exit 0, and the TAP gate held (at least one test; none skipped, todo or cancelled), and its
+    /// negative control held (core#2143): run again, on an emptied HOME and tmp, against the
+    /// engine's stand-in for the server (every request answered `200` with the same fixed text)
+    /// and, where a test still passed or it exited 0, against a second answering `500`, no test
+    /// passed against both (tests matched by their TAP name paths; where what passed cannot be
+    /// matched to one test of the same name in each run, only when every test failed against the
+    /// second: else the case is `not_run`, unproven).
+    /// That shows the case does not pass whatever the server answers (a file that fails before its
+    /// tests run fails), not that its tests check what its scenario claims.
     Pass,
     /// A non-zero exit, or the server never became ready.
     Fail,
@@ -122,9 +130,15 @@ pub enum CaseOutcome {
 pub enum NotRunClass {
     /// The run's pod quota refused the ConfigMap or the acceptance pod.
     QuotaRefused,
-    /// OOM, a lost stream, another admission refusal, the self-check: the floor, not the case.
+    /// OOM, a lost stream, another admission refusal, the self-check: the floor, not the case. Also
+    /// a negative control the engine could not read test by test (what passed against its two
+    /// stand-ins cannot be matched to one test of the same name in each run): unproven either way,
+    /// so a reviewer's PASS is inconclusive (core#2143).
     Infra,
-    /// The case ran but proved nothing (TAP gate), or the case text does not fit the reviewer.
+    /// The case ran but proved nothing (TAP gate), a test of it (matched by its TAP name path, once
+    /// in each run) passed against both of the engine's stand-ins for the server, or its control
+    /// against them ended without a full TAP account (its negative control, core#2143), or the case
+    /// text does not fit the reviewer.
     Defective,
     /// The pass's wall budget ran out before this case.
     Budget,
@@ -796,8 +810,12 @@ HTTP claim in a seat's step-N.json is not evidence, because the seat cannot list
 full text below and judge whether it tests what its scenario asserts. A case is defective when it sends no \
 request to ACCEPT_URL, asserts nothing about a response, asserts something the scenario does not claim, or \
 depends on the stub in a way that makes the assertion true whatever the server does. A defective case is \
-never a PASS. A case the engine marked pass passed its own assertions, and the engine checked that at \
-least one test ran and none was skipped; whether those assertions are enough is your judgment. A case \
+never a PASS. A case the engine marked pass passed its own assertions; the engine checked that at \
+least one test ran and none was skipped, then ran the case again against a stand-in that answers every \
+request 200 with the same fixed text in place of the server and, where a test still passed or it \
+exited 0, against a second that answers 500: no test passed against both. That shows the case does not \
+pass whatever the server answers (a file that fails before its tests run fails), not that its tests \
+check what the scenario claims: whether they do is your judgment. A case \
 marked fail or timed_out is a FAIL of the work, unless the case itself is defective: then write \
 one line, `QE-INCONCLUSIVE: case <id>[, <id>...] defective`, naming every such case, and say \
 why. A case marked not_run gives no evidence either way: the engine has already made the outcome \
@@ -1744,5 +1762,30 @@ assert.equal(r.status, 200);\n});\n";
         assert!(defective_ids("case c1 defective_foo").is_empty());
         assert!(defective_ids("case c1 defectives").is_empty());
         assert!(defective_ids("showcase c1 defective").is_empty());
+    }
+
+    /// (core#2143, C4) The reviewer's rules say exactly what a `pass` means: the engine re-ran the
+    /// case against its stand-ins for the server and no test passed against both, which shows the
+    /// case does not pass whatever the server answers, not that its tests check the scenario: that
+    /// stays the reviewer's judgment.
+    #[test]
+    fn the_brief_names_the_negative_control_2143() {
+        let block = render(&worst_case());
+        assert!(
+            block.contains(
+                "then ran the case again against a stand-in that answers every request 200 with \
+                 the same fixed text in place of the server and, where a test still passed or it \
+                 exited 0, against a second that answers 500: no test passed against both. That \
+                 shows the case does not pass whatever the server answers (a file that fails \
+                 before its tests run fails), not that its tests check what the scenario claims: \
+                 whether they do is your judgment."
+            ),
+            "{block}"
+        );
+        // R-B #2155: a test may pass against one stand-in when it failed against the other.
+        assert!(!block.contains("every one of its tests failed"), "{block}");
+        // R-A #2155: a file that dies before its tests run holds; no claim about each test.
+        assert!(!block.contains("each test can fail"), "{block}");
+        assert!(!block.contains("whether those assertions are enough"));
     }
 }

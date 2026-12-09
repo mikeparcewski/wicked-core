@@ -1,0 +1,39 @@
+TAP version 13
+# Subtest: the endpoint answers
+not ok 1 - the endpoint answers
+  ---
+  duration_ms: 24.803291
+  type: 'test'
+  location: '/wicked-accept/dupname.mjs:4:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    500 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 500
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///wicked-accept/dupname.mjs:6:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    async Test.run (node:internal/test_runner/test:1409:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  ...
+# Subtest: the endpoint answers
+ok 2 - the endpoint answers
+  ---
+  duration_ms: 1.561083
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 1
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 101.611083
