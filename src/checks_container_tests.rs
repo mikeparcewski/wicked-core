@@ -2500,6 +2500,52 @@ fn a_subfolder_package_with_its_own_lockfile_is_provisioned_for_the_seats_1970()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (core#2162) A tree whose npm package has a `package.json` and no lockfile (a `/new mcp` into a
+/// fresh folder), in a subfolder or at the root, is a node tree for the seats: its package is
+/// seen, never "not node" or "no lockfile". This tree does not ignore node_modules, so the fill
+/// is refused before any pod starts, with that reason.
+#[cfg(unix)]
+#[test]
+fn a_package_with_no_lockfile_is_provisioned_for_the_seats_2162() {
+    for at in ["notes/", ""] {
+        let root = std::env::temp_dir().join(format!("seat-nolock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(format!("{at}src"))).unwrap();
+        let git = |args: &[&str]| {
+            // spawn-audit: test-only — builds the fixture repository.
+            let o = std::process::Command::new("git")
+                .hardened()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("README.md"), "x\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        // The step's new package, untracked as a seat leaves it, with no lockfile.
+        std::fs::write(
+            root.join(format!("{at}package.json")),
+            r#"{"name":"notes","dependencies":{"@modelcontextprotocol/sdk":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(format!("{at}src/index.ts")), "export {};\n").unwrap();
+        let p = provision_seat_node_modules("run-2162", &root, Some(&root.join(".git")));
+        match &p {
+            crate::seat_deps::Provisioned::Skipped(why) => {
+                assert!(
+                    why.contains("does not ignore node_modules"),
+                    "{at:?}: {why}"
+                )
+            }
+            other => panic!("{at:?}: refused before any pod, with the reason: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// core#1970: the seat package set, read through the product's own route (the worktree guard's
 /// snapshot, then `ls_tree`): the root, and each subfolder package with its own npm lockfile that
 /// the root's workspaces do not hold. A step's new package (untracked) is in it.
@@ -3743,6 +3789,121 @@ fn only_a_declared_npm_ci_with_no_lockfile_resolves_one_2159() {
     let undeclared = f.floor_in(&format!("acc-u2159-{}", f.id()), &[]).unwrap();
     assert!(undeclared.plan(Tree::Head).unwrap().nm.is_empty());
     assert_eq!(f.calls().len(), before, "no pod ran");
+}
+
+/// (core#2162) A seat's fill of the fake's package `dir`, in namespace `ns`, through the seat's
+/// own route: [`seat_package`] (a package it may not fill is its `Skip`, as
+/// [`seat_node_modules`] records it), then [`fill_seat_package`].
+#[cfg(unix)]
+fn seat_fill(f: &acceptance_fake::Fake, ns: &str, dir: &str) -> Result<SeatNm, String> {
+    let place = crate::k8s::floor::Place {
+        kube: crate::k8s::Kube {
+            kubectl: f.dir.join("kubectl"),
+            kubeconfig: None,
+            context: "test".into(),
+            owner: "me".into(),
+        },
+        ns: ns.to_string(),
+        run: "run".into(),
+        owned: false,
+    };
+    let git_dir = f.repo.join(".git");
+    let filler = Filler {
+        place: &place,
+        tag: "wicked-checks:test",
+        floor_image: "wicked-floor:test",
+        memory: "6g",
+        git_dir: &git_dir,
+    };
+    let (entries, tree) = f.tree();
+    match seat_package(&git_dir, &tree, &entries, dir)? {
+        Ok(p) => fill_seat_package(&filler, &tree, &entries, &p),
+        Err(why) => Ok(SeatNm::Skip(why)),
+    }
+}
+
+/// (core#2162) The text of `rel` in the copy the fake's last fill pod read.
+#[cfg(unix)]
+fn fill_copy_file(f: &acceptance_fake::Fake, rel: &str) -> Option<String> {
+    let out = f
+        .dir
+        .join(format!("fill-unpacked-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out).unwrap();
+    let st = std::process::Command::new("tar")
+        .hardened()
+        .arg("-x")
+        .arg("-f")
+        .arg(f.dir.join("fill-stdin"))
+        .arg("-C")
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::read_to_string(out.join(rel)).ok()
+}
+
+/// (core#2162) A seat package with a `package.json` and no lockfile (row 24's generated `notes/`)
+/// gets the floor's own claim: the engine resolves the lockfile as for the acceptance floor (the
+/// same resolve, memo and key), keys the claim on it and fills it from a copy holding it at
+/// `pkg/package-lock.json`. The acceptance floor of the same run and tree then reuses both.
+/// Nothing is written into the tree or the checkout.
+#[cfg(unix)]
+#[test]
+fn a_seat_package_with_no_lockfile_gets_the_resolved_claim_2162() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[]);
+    f.set("resolved-lock", RESOLVED_LOCK);
+    let (entries, tree) = f.tree();
+    let volume = pkg_volume(&entries, &tree, RESOLVED_LOCK.as_bytes());
+    let ns = format!("seat-r2162-{}", f.id());
+    let count = |part: &str| f.calls().iter().filter(|c| c.contains(part)).count();
+    assert_eq!(count("package-lock-only"), 0);
+    let got = seat_fill(&f, &ns, "pkg").unwrap();
+    let SeatNm::Claim { claim, hit, .. } = &got else {
+        panic!("the seat gets a claim: {got:?}");
+    };
+    assert_eq!((claim.as_str(), *hit), (volume.as_str(), false));
+    assert_eq!(count("package-lock-only"), 1);
+    assert_eq!(count("if ! npm ci"), 1);
+    assert_eq!(
+        fill_copy_file(&f, "pkg/package-lock.json").as_deref(),
+        Some(RESOLVED_LOCK)
+    );
+    let floor = f.floor_in(&ns, &["pkg"]).unwrap();
+    assert_eq!(floor.plan(Tree::Head).unwrap().nm[0].volume, volume);
+    assert_eq!(
+        count("package-lock-only"),
+        1,
+        "the floor reuses the lockfile"
+    );
+    assert_eq!(count("if ! npm ci"), 1, "and the filled claim");
+    drop(floor);
+    assert!(!f.repo.join("pkg/package-lock.json").exists());
+    assert_eq!(f.git(&["status", "--porcelain", "--ignored"]), "");
+}
+
+/// (core#2162) A seat package with its own lockfile is filled from it, unchanged: no resolve, the
+/// claim keyed on the tree's lockfile, and the fill's copy holds the tree's bytes.
+#[cfg(unix)]
+#[test]
+fn a_seat_package_with_its_own_lockfile_is_filled_from_it_unchanged_2162() {
+    use acceptance_fake::*;
+    let own = r#"{"name":"pkg","lockfileVersion":3,"requires":true,"packages":{"":{"name":"pkg","version":"1.0.0"}}}"#;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[("pkg/package-lock.json", own)]);
+    f.set("resolved-lock", RESOLVED_LOCK);
+    let (entries, tree) = f.tree();
+    let got = seat_fill(&f, &format!("seat-o2162-{}", f.id()), "pkg").unwrap();
+    let SeatNm::Claim { claim, .. } = &got else {
+        panic!("the seat gets a claim: {got:?}");
+    };
+    assert_eq!(claim, &pkg_volume(&entries, &tree, own.as_bytes()));
+    assert!(f.calls().iter().all(|c| !c.contains("package-lock-only")));
+    assert_eq!(
+        fill_copy_file(&f, "pkg/package-lock.json").as_deref(),
+        Some(own)
+    );
 }
 
 /// (core#2109, T5) The pass in order: the ConfigMap, the pod, its offline proof, the tree copied in
