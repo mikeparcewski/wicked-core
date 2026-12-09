@@ -7031,6 +7031,234 @@ fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation(
     let _ = std::fs::remove_dir_all(&wt);
 }
 
+/// core#2164: one rework attempt (attempt 1) of a unit whose attempt-0 floor FAILED on the tree
+/// it was dispatched with (`t0`), folded through the gate. The attempt changed the tree (`t1`) and
+/// its floor refused to start with `why` (`runner_refused`, the admission refusal's writer),
+/// stamped with `t1` as cli_runner.rs `FloorPlan::finish` stamps it. `pinned`
+/// pins the built-in evidence validator (passed, read off the actor as core#1418 reads it) with a
+/// distinct judge that approved: run 2dc25011's unit 3, a build phase. `declared` makes the floor
+/// a `verified_evidence` phase's (unit 4, Test) instead of the default floor.
+fn fold_rework_after_red(
+    sid: &str,
+    why: String,
+    pinned: bool,
+    declared: bool,
+) -> (
+    bool,
+    crate::event::CoreEvent,
+    crate::domain::WorkUnit,
+    std::path::PathBuf,
+) {
+    use crate::event::CoreEvent;
+    use crate::scope::EntityMode;
+    use wicked_apps_core::ToNode;
+    let seat = |key: &str| wicked_council::AgenticCli {
+        key: key.into(),
+        display_name: key.into(),
+        binary: "unused".into(),
+        headless_invocation: "unused {PROMPT}".into(),
+        category: Default::default(),
+        input_mode: Default::default(),
+        version_probe: vec![],
+        trust_flags: vec![],
+        alt_binaries: vec![],
+        confidence: Default::default(),
+        enabled_for_council: true,
+        seat_eligible_for_work: true,
+        acp: None,
+        capabilities: None,
+        login_invocation: None,
+        logout_invocation: None,
+        governance_class: None,
+        credential: None,
+        free_tier: None,
+        health: None,
+    };
+    let wt = scratch(sid);
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let crate::pipeline::Planned {
+        mut units,
+        workflow_id,
+        cli_keys,
+        mut session,
+    } = crate::pipeline::plan_and_distribute(
+        &mut store,
+        &[seat("a"), seat("b")],
+        "Do step one.",
+        EntityMode::Shared,
+        sid,
+        crate::domain::HumanConfirm::None,
+        false,
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        &mut |_| {},
+        None,
+        false,
+        false,
+        Vec::new(),
+        None,
+        true,
+        &crate::assurance::QeOverride::Auto,
+    )
+    .expect("plan");
+    let workdir = wt.to_string_lossy().into_owned();
+    session.workdir = Some(workdir.clone());
+    crate::domain::put_node(&mut store, session.to_node()).unwrap();
+    let unit = &mut units[0];
+    unit.default_floor = !declared;
+    unit.repo_checks_floor = declared;
+    unit.worktree_guarded = false;
+    unit.worktree_baseline = Some(
+        serde_json::from_value(serde_json::json!({"head": "h0", "tree": "t0", "taken_at_ms": 0}))
+            .unwrap(),
+    );
+    let mut red = red_report(&["test a"], None);
+    red.tree = Some("t0".into());
+    unit.repo_checks = Some(red);
+    let mut report = runner_refused(&wt, &FloorContext::default(), why);
+    report.tree = Some("t1".into());
+    let mut evidence = crate::workflow::UnitEvidence {
+        tree_changed: Some(true),
+        repo_checks: Some(report),
+        ..Default::default()
+    };
+    let verdict = crate::validator::AgentVerdict {
+        pass: true,
+        reasoning: "the change does what the step asks".into(),
+        judge_cli: Some("b".into()),
+        judge_distinct: Some(true),
+        seat_failure: None,
+        judge_fallback: None,
+    };
+    if pinned {
+        let mut v = crate::builtin_floors::evidence_floor_validator();
+        v.approved = true;
+        unit.validator = Some(v.clone());
+        evidence.pinned_validator = Some(crate::workflow::PinnedValidatorRead {
+            validator: v,
+            workdir: Some(workdir),
+            db_path: None,
+            env: Vec::new(),
+            denial: None,
+        });
+    } else {
+        evidence.judge_skipped = Some("test: no judge".into());
+    }
+    let mut seen = Vec::new();
+    let outcome = crate::pipeline::apply_and_finish_unit(
+        &mut store,
+        unit,
+        "did step one again",
+        &workflow_id,
+        EntityMode::Shared,
+        sid,
+        1,
+        false,
+        false,
+        &cli_keys,
+        pinned.then_some(&verdict),
+        &evidence,
+        &mut |e| seen.push(e),
+        None,
+    )
+    .expect("fold");
+    let gate = seen
+        .into_iter()
+        .find(|e| matches!(e, CoreEvent::GateEvaluated { .. }))
+        .expect("gate evaluated");
+    (outcome.approved, gate, units.swap_remove(0), wt)
+}
+
+/// core#2164 (run 2dc25011, unit 3): a rework attempt whose floor the disk guard refused, on a tree
+/// the attempt changed after its attempt-0 floor failed, is DENIED with the floor's own reason and
+/// parks at the `floor_not_run` gate (retry or stop). It never passes on the evidence validator
+/// ("the run left a change") with the failed checks never re-run. Unit 4's declared floor, which
+/// denied in the same run, is the control. Only a missing OS write boundary is disclosed instead,
+/// and the disclosure is on the gate record.
+#[test]
+fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_is_disclosed() {
+    use crate::event::CoreEvent;
+    let disk = || disk_guard(Some(1 << 30), 15).unwrap();
+    for (sid, pinned, declared) in [
+        ("env-2164-unit3", true, false),
+        ("env-2164-unpinned", false, false),
+        ("env-2164-declared", true, true),
+    ] {
+        let (approved, gate, unit, wt) = fold_rework_after_red(sid, disk(), pinned, declared);
+        assert!(!approved, "{sid}: an unrun floor never passes the gate");
+        let denial = unit.denial.as_ref().expect("denied");
+        assert_eq!(denial.source, crate::repo_checks::DENIAL_SOURCE, "{sid}");
+        let reason = unit.denial_reason.clone().unwrap_or_default();
+        assert!(
+            reason.starts_with("repo checks floor could not run: environment:")
+                && reason.contains("1.0 GiB free")
+                && reason.contains("Free disk space"),
+            "{sid}: {reason}"
+        );
+        let f = crate::actor::floor_not_run(&unit).expect("parks at the floor_not_run gate");
+        assert_eq!(f.verb, "run", "{sid}");
+        let CoreEvent::GateEvaluated {
+            combined,
+            ungated,
+            denial_reason,
+            ..
+        } = gate
+        else {
+            unreachable!()
+        };
+        assert!(!combined && !ungated, "{sid}");
+        assert_eq!(denial_reason, unit.denial_reason, "{sid}");
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    // The missing boundary: the text of the floor's own refusal when no OS sandbox can be armed
+    // (repo_checks.rs, the `None` arm of the boundary probe), on the admission writer's report.
+    let boundary = || {
+        format!(
+            "{NO_BOUNDARY_REFUSAL_PREFIX} (no OS-sandbox tool on PATH). On this host the verify \
+             floor cannot run: install `bwrap` (Linux), or set {UNSANDBOXED_OPT_IN_ENV}=1 to run \
+             the repository's own scripts with NO write boundary, disclosed on every report"
+        )
+    };
+    for (sid, pinned) in [
+        ("boundary-2164-unit3", true),
+        ("boundary-2164-unpinned", false),
+    ] {
+        let (approved, gate, unit, wt) = fold_rework_after_red(sid, boundary(), pinned, false);
+        assert!(
+            approved,
+            "{sid}: disclosed, not denied: {:?}",
+            unit.denial_reason
+        );
+        let CoreEvent::GateEvaluated {
+            ungated,
+            ungated_reason,
+            floor_note,
+            ..
+        } = gate
+        else {
+            unreachable!()
+        };
+        // A pinned validator still gates, so the unit is not UNGATED; the absent checks are said
+        // on the floor note. With nothing else gating, the unit is UNGATED and says why.
+        assert_eq!(ungated, !pinned, "{sid}");
+        let said = if pinned { floor_note } else { ungated_reason };
+        let said = said.unwrap_or_else(|| panic!("{sid}: the refusal is on the record"));
+        assert!(
+            said.contains("the repo checks could not run")
+                && said.contains(NO_BOUNDARY_REFUSAL_PREFIX),
+            "{sid}: {said}"
+        );
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+}
+
 /// core#1605: ENOSPC beyond the display tail is terminal on the first run, the identical retry,
 /// and the creator's affected subset. Plenty of space leaves it a check failure.
 #[cfg(unix)]
