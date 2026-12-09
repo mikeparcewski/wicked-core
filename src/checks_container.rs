@@ -3680,9 +3680,10 @@ fn rel_in(dir: &str, file: &str) -> String {
 /// (`covered`: the root's install and its nested archive hold those), and is inside no other such
 /// dir (that package's install owns its tree, and two archives never unpack over one mount). A
 /// dir with no lockfile never displaces one with its own: it is left out when it holds or lies
-/// inside another such dir, and the locked dirs come first (each set sorted), so the cap leaves
-/// lockless ones out first. The floor installs the same packages in their own dirs. Over
-/// [`SEAT_PACKAGES_MAX`], the rest come back apart, to be named.
+/// inside another such dir or inside a pnpm or yarn project (the root's included), and after the
+/// root the locked dirs come first (each set sorted), so the cap leaves lockless subfolders out
+/// first. The floor installs the same packages in their own dirs. Over [`SEAT_PACKAGES_MAX`], the
+/// rest come back apart, to be named.
 pub(crate) fn seat_package_dirs(
     entries: &[Entry],
     covered: &dyn Fn(&str) -> bool,
@@ -3693,13 +3694,24 @@ pub(crate) fn seat_package_dirs(
         .map(|e| e.path.as_str())
         .collect();
     let has = |dir: &str, f: &str| files.contains(rel_in(dir, f).as_str());
+    let paths: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     const LOCKS: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
     let locked = |d: &str| LOCKS.iter().any(|f| has(d, f));
-    // (core#2162) No lockfile entry at all: a linked one is still no package here.
+    let under = |d: &str, p: &str| p.is_empty() || d.starts_with(&format!("{p}/"));
+    // (core#2162) The dirs pnpm or yarn manage (the root included): no package inside one is
+    // resolved with npm.
+    let other_pm: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| {
+            let (d, f) = e.path.rsplit_once('/').unwrap_or(("", e.path.as_str()));
+            matches!(f, "pnpm-lock.yaml" | "yarn.lock").then_some(d)
+        })
+        .collect();
+    // (core#2162) No lockfile entry at all (a linked one is still no package here), and no pnpm or
+    // yarn project around it.
     let lockless = |d: &str| {
-        LOCKS
-            .iter()
-            .all(|f| !entries.iter().any(|e| e.path == rel_in(d, f)))
+        LOCKS.iter().all(|f| !paths.contains(rel_in(d, f).as_str()))
+            && !other_pm.iter().any(|p| under(d, p))
     };
     let scratch = crate::worktree_guard::ENGINE_SCRATCH_DIR;
     let mut dirs: Vec<&str> = entries
@@ -3723,7 +3735,6 @@ pub(crate) fn seat_package_dirs(
     if has("", "package.json") {
         all.push(String::new());
     }
-    let under = |d: &str, p: &str| d.starts_with(&format!("{p}/"));
     let kept = dirs.iter().filter(|d| {
         if locked(d) {
             !dirs.iter().any(|p| under(d, p) && locked(p))
@@ -3776,7 +3787,13 @@ fn seat_package(
         // floor, and vets it there.
         None => None,
     };
-    let native = declared_native_at(git_dir, tree, dir)?;
+    let native = match declared_native_at(git_dir, tree, dir) {
+        Ok(native) => native,
+        // (core#2162) A package with no lockfile was skipped before it read its config: a config
+        // that does not parse is its own skip, never the tree's error.
+        Err(e) if lock.is_none() => return Ok(Err(e)),
+        Err(e) => return Err(e),
+    };
     if let Some(dep) = lock.as_deref().and_then(git_dependency) {
         return Ok(Err(format!(
             "the lockfile installs a git dependency ({dep}), whose `prepare` npm runs even with \
@@ -3803,56 +3820,10 @@ pub(crate) fn seat_node_modules(
     let snap = crate::worktree_guard::snapshot_through(tree, git_dir)
         .map_err(|e| format!("the tree could not be snapshotted: {e}"))?;
     let entries = ls_tree(git_dir, &snap.tree)?;
-    let covered = |d: &str| crate::repo_checks::root_covers(tree, "package.json", d);
-    let (dirs, left_out) = seat_package_dirs(&entries, &covered);
-    let whole = |why: String| SeatTree {
-        packages: vec![(String::new(), SeatNm::Skip(why))],
-        left_out: Vec::new(),
+    let (ready, t) = match seat_ready(tree, git_dir, &snap.tree, &entries)? {
+        Ok(ready) => ready,
+        Err(done) => return Ok(done),
     };
-    if dirs.is_empty() {
-        return Ok(SeatTree::default());
-    }
-    let mut ready: Vec<SeatPackage> = Vec::new();
-    let mut packages: Vec<(String, SeatNm)> = Vec::new();
-    for dir in &dirs {
-        match seat_package(git_dir, &snap.tree, &entries, dir) {
-            Ok(Ok(p)) => ready.push(p),
-            Ok(Err(why)) => packages.push((dir.clone(), SeatNm::Skip(why))),
-            // The root's error is the tree's (as before core#1970); another dir's is its own.
-            Err(e) if dir.is_empty() => return Err(e),
-            Err(e) => packages.push((dir.clone(), SeatNm::Skip(e))),
-        }
-    }
-    if ready.is_empty() {
-        return Ok(SeatTree { packages, left_out });
-    }
-    // The engine's node_modules never ride the write-back (review r1): only where the
-    // repository ignores them, at each package's root and nested (core#1970: a subfolder
-    // package's own `.gitignore` counts).
-    let probe: Vec<String> = ready
-        .iter()
-        .flat_map(|p| {
-            [
-                rel_in(&p.dir, "node_modules/.wicked"),
-                rel_in(&p.dir, "a/node_modules/.wicked"),
-            ]
-        })
-        .collect();
-    if crate::k8s::seat::host_ignored(tree, &probe)?.len() != probe.len() {
-        return Ok(whole(
-            "the repository does not ignore node_modules (the seat's would be written back)".into(),
-        ));
-    }
-    // Every node_modules of the seat's tree is the engine's (B-3 review r2): one the repository
-    // tracks, at any depth, would be emptied before the seat starts.
-    if entries
-        .iter()
-        .any(|e| crate::k8s::seat::in_node_modules(&e.path))
-    {
-        return Ok(whole(
-            "the repository tracks files under a node_modules".into(),
-        ));
-    }
     let tag = image_tag();
     let rt = crate::container_floor::runtime().map_err(|e| e.describe().to_string())?;
     if !crate::container_floor::image_present(&rt, &tag) {
@@ -3885,12 +3856,97 @@ pub(crate) fn seat_node_modules(
         memory: &memory,
         git_dir,
     };
+    fill_ready(&filler, &snap.tree, &entries, ready, t)
+}
+
+/// The packages of a seat's snapshot `tree` (its `entries`, of the worktree `worktree`) that may
+/// be filled, beside the outcomes of those that may not, before any pod starts; `Err` is the
+/// tree's whole outcome when none is to be filled.
+#[allow(clippy::type_complexity)]
+fn seat_ready(
+    worktree: &Path,
+    git_dir: &Path,
+    tree: &str,
+    entries: &[Entry],
+) -> Result<Result<(Vec<SeatPackage>, SeatTree), SeatTree>, String> {
+    let covered = |d: &str| crate::repo_checks::root_covers(worktree, "package.json", d);
+    let (dirs, left_out) = seat_package_dirs(entries, &covered);
+    let whole = |why: String| SeatTree {
+        packages: vec![(String::new(), SeatNm::Skip(why))],
+        left_out: Vec::new(),
+    };
+    if dirs.is_empty() {
+        return Ok(Err(SeatTree::default()));
+    }
+    let mut ready: Vec<SeatPackage> = Vec::new();
+    let mut packages: Vec<(String, SeatNm)> = Vec::new();
+    for dir in &dirs {
+        match seat_package(git_dir, tree, entries, dir) {
+            Ok(Ok(p)) => ready.push(p),
+            Ok(Err(why)) => packages.push((dir.clone(), SeatNm::Skip(why))),
+            // The root's error is the tree's (as before core#1970); another dir's is its own.
+            Err(e) if dir.is_empty() => return Err(e),
+            Err(e) => packages.push((dir.clone(), SeatNm::Skip(e))),
+        }
+    }
+    if ready.is_empty() {
+        return Ok(Err(SeatTree { packages, left_out }));
+    }
+    // The engine's node_modules never ride the write-back (review r1): only where the
+    // repository ignores them, at each package's root and nested (core#1970: a subfolder
+    // package's own `.gitignore` counts).
+    let probe = |p: &SeatPackage| {
+        [
+            rel_in(&p.dir, "node_modules/.wicked"),
+            rel_in(&p.dir, "a/node_modules/.wicked"),
+        ]
+    };
+    let all: Vec<String> = ready.iter().flat_map(probe).collect();
+    let ignored = crate::k8s::seat::host_ignored(worktree, &all)?;
+    let unignored = |p: &SeatPackage| !probe(p).iter().all(|x| ignored.contains(x));
+    const NOT_IGNORED: &str =
+        "the repository does not ignore node_modules (the seat's would be written back)";
+    // A package with its own lockfile decides for the tree, as before; (core#2162) one with none
+    // only for itself, so it never takes a locked package's install away.
+    if ready.iter().any(|p| p.lock.is_some() && unignored(p)) {
+        return Ok(Err(whole(NOT_IGNORED.into())));
+    }
+    let (ready, refused): (Vec<SeatPackage>, Vec<SeatPackage>) =
+        ready.into_iter().partition(|p| !unignored(p));
+    packages.extend(
+        refused
+            .into_iter()
+            .map(|p| (p.dir, SeatNm::Skip(NOT_IGNORED.into()))),
+    );
+    if ready.is_empty() {
+        return Ok(Err(SeatTree { packages, left_out }));
+    }
+    // Every node_modules of the seat's tree is the engine's (B-3 review r2): one the repository
+    // tracks, at any depth, would be emptied before the seat starts.
+    if entries
+        .iter()
+        .any(|e| crate::k8s::seat::in_node_modules(&e.path))
+    {
+        return Ok(Err(whole(
+            "the repository tracks files under a node_modules".into(),
+        )));
+    }
+    Ok(Ok((ready, SeatTree { packages, left_out })))
+}
+
+/// Fill each of `ready` with `filler`, beside the outcomes `t` holds: the seat tree's fills.
+fn fill_ready(
+    filler: &Filler<'_>,
+    tree: &str,
+    entries: &[Entry],
+    ready: Vec<SeatPackage>,
+    mut t: SeatTree,
+) -> Result<SeatTree, String> {
     for p in ready {
-        let got = fill_seat_package(&filler, &snap.tree, &entries, &p);
-        match got {
-            Ok(nm) => packages.push((p.dir, nm)),
+        match fill_seat_package(filler, tree, entries, &p) {
+            Ok(nm) => t.packages.push((p.dir, nm)),
             Err(e) if p.dir.is_empty() => return Err(e),
-            Err(e) => packages.push((
+            Err(e) => t.packages.push((
                 p.dir,
                 SeatNm::Skip(format!(
                     "the run's node_modules cache could not be filled: {e}"
@@ -3899,8 +3955,8 @@ pub(crate) fn seat_node_modules(
         }
     }
     // The root first, then the dirs in order: the order the seat mounts and unpacks them.
-    packages.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(SeatTree { packages, left_out })
+    t.packages.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(t)
 }
 
 /// (core#1970) One package's claim for a seat: the floor's own claim for that dir, or (with

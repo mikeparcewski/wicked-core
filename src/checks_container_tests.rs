@@ -3797,7 +3797,20 @@ fn only_a_declared_npm_ci_with_no_lockfile_resolves_one_2159() {
 /// [`seat_node_modules`] records it), then [`fill_seat_package`].
 #[cfg(unix)]
 fn seat_fill(f: &acceptance_fake::Fake, ns: &str, dir: &str) -> Result<SeatNm, String> {
-    let place = crate::k8s::floor::Place {
+    let place = fake_place(f, ns);
+    let git_dir = f.repo.join(".git");
+    let filler = fake_filler(&place, &git_dir);
+    let (entries, tree) = f.tree();
+    match seat_package(&git_dir, &tree, &entries, dir)? {
+        Ok(p) => fill_seat_package(&filler, &tree, &entries, &p),
+        Err(why) => Ok(SeatNm::Skip(why)),
+    }
+}
+
+/// (core#2162) The fake's cluster, in namespace `ns`.
+#[cfg(unix)]
+fn fake_place(f: &acceptance_fake::Fake, ns: &str) -> crate::k8s::floor::Place {
+    crate::k8s::floor::Place {
         kube: crate::k8s::Kube {
             kubectl: f.dir.join("kubectl"),
             kubeconfig: None,
@@ -3807,19 +3820,18 @@ fn seat_fill(f: &acceptance_fake::Fake, ns: &str, dir: &str) -> Result<SeatNm, S
         ns: ns.to_string(),
         run: "run".into(),
         owned: false,
-    };
-    let git_dir = f.repo.join(".git");
-    let filler = Filler {
-        place: &place,
+    }
+}
+
+/// (core#2162) A seat's filler over `place`, with the fake floor's images.
+#[cfg(unix)]
+fn fake_filler<'a>(place: &'a crate::k8s::floor::Place, git_dir: &'a Path) -> Filler<'a> {
+    Filler {
+        place,
         tag: "wicked-checks:test",
         floor_image: "wicked-floor:test",
         memory: "6g",
-        git_dir: &git_dir,
-    };
-    let (entries, tree) = f.tree();
-    match seat_package(&git_dir, &tree, &entries, dir)? {
-        Ok(p) => fill_seat_package(&filler, &tree, &entries, &p),
-        Err(why) => Ok(SeatNm::Skip(why)),
+        git_dir,
     }
 }
 
@@ -3893,6 +3905,177 @@ fn a_seat_package_with_no_lockfile_gets_the_resolved_claim_2162() {
     assert_eq!(f.git(&["status", "--porcelain", "--ignored"]), "");
 }
 
+/// (core#2162) Through the seat's own route over a worktree that ignores node_modules: the tree's
+/// snapshot, the package set and its gates ([`seat_ready`]), the fills ([`fill_ready`]) and the
+/// provisioning the seat is told and mounts ([`seat_provisioned`]): a lockless package's claim is
+/// the seat's, named as resolved. A lockless root is resolved at the root.
+#[cfg(unix)]
+#[test]
+fn a_lockless_package_reaches_the_seats_mounts_2162() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[(".gitignore", "node_modules/\n")]);
+    f.set("resolved-lock", RESOLVED_LOCK);
+    let git_dir = f.repo.join(".git");
+    let snap = crate::worktree_guard::snapshot_through(&f.repo, &git_dir).unwrap();
+    let entries = ls_tree(&git_dir, &snap.tree).unwrap();
+    let Ok(Ok((ready, t))) = seat_ready(&f.repo, &git_dir, &snap.tree, &entries) else {
+        panic!("pkg may be filled");
+    };
+    assert_eq!(
+        ready.iter().map(|p| p.dir.as_str()).collect::<Vec<_>>(),
+        ["pkg"]
+    );
+    let place = fake_place(&f, &format!("seat-m2162-{}", f.id()));
+    let t = fill_ready(
+        &fake_filler(&place, &git_dir),
+        &snap.tree,
+        &entries,
+        ready,
+        t,
+    )
+    .unwrap();
+    let (p, claims) = seat_provisioned(t, 0);
+    let volume = pkg_volume(&entries, &snap.tree, RESOLVED_LOCK.as_bytes());
+    assert_eq!(claims, vec![("pkg".to_string(), volume.clone())]);
+    assert_eq!(
+        p,
+        crate::seat_deps::Provisioned::Installed {
+            platform: format!(
+                "linux pods; pkg/node_modules from a lockfile the engine resolved (the tree has \
+                 none), the run's read-only cache {volume}"
+            ),
+            argv: NPM_FILL.iter().map(|s| s.to_string()).collect(),
+            duration_ms: 0,
+            restored: Vec::new(),
+        }
+    );
+    assert_eq!(f.git(&["status", "--porcelain", "--ignored"]), "");
+
+    // The root, with no lockfile: resolved and filled at the root.
+    let root = Fake::new(&spec, &[("package.json", r#"{"name":"root"}"#)]);
+    root.set("resolved-lock", RESOLVED_LOCK);
+    let got = seat_fill(&root, &format!("seat-root2162-{}", root.id()), "").unwrap();
+    let SeatNm::Claim {
+        claim,
+        resolved: true,
+        ..
+    } = &got
+    else {
+        panic!("the root gets a resolved claim: {got:?}");
+    };
+    let claim = claim.clone();
+    assert!(root
+        .calls()
+        .iter()
+        .any(|c| c.contains("cd '/work/t';") && c.contains("--package-lock-only")));
+    assert_eq!(
+        fill_copy_file(&root, "package-lock.json").as_deref(),
+        Some(RESOLVED_LOCK)
+    );
+    let (p, _) = seat_provisioned(
+        SeatTree {
+            packages: vec![(String::new(), got)],
+            left_out: Vec::new(),
+        },
+        0,
+    );
+    let crate::seat_deps::Provisioned::Installed { platform, .. } = &p else {
+        panic!("{p:?}");
+    };
+    assert_eq!(
+        platform,
+        &format!(
+            "linux pods, the run's read-only cache {claim}, from a lockfile the engine resolved \
+             (the tree has none)"
+        )
+    );
+}
+
+/// (core#2162) The gates before any pod, in a tree that mixes packages with and without a
+/// lockfile: a lockless package that its repository does not ignore is its own skip, and the
+/// locked package beside it is still filled (before, the lockless one was no package); a lockless
+/// root whose `.wicked/checks.json` does not parse is its own skip too, never the tree's error.
+#[cfg(unix)]
+#[test]
+fn a_lockless_packages_refusal_is_its_own_2162() {
+    let repo = |files: &[(&str, &str)]| {
+        let root = std::env::temp_dir().join(format!("seat-mix-{}", uuid::Uuid::new_v4()));
+        for (rel, body) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let git = |args: &[&str]| {
+            // spawn-audit: test-only — builds the fixture repository.
+            let o = std::process::Command::new("git")
+                .hardened()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        root
+    };
+    let ready_of = |root: &Path| {
+        let gd = root.join(".git");
+        let snap = crate::worktree_guard::snapshot_through(root, &gd).unwrap();
+        let entries = ls_tree(&gd, &snap.tree).unwrap();
+        match seat_ready(root, &gd, &snap.tree, &entries) {
+            Ok(Ok((ready, t))) => (
+                ready.into_iter().map(|p| p.dir).collect::<Vec<_>>(),
+                t.packages
+                    .into_iter()
+                    .map(|(d, nm)| match nm {
+                        SeatNm::Skip(why) => (d, why),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Ok(Err(t)) => panic!("nothing to fill: {t:?}"),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let lock = r#"{"lockfileVersion":3,"packages":{}}"#;
+    let mixed = repo(&[
+        ("Cargo.toml", "[package]\n"),
+        ("app/.gitignore", "node_modules/\n"),
+        ("app/package.json", r#"{"name":"app"}"#),
+        ("app/package-lock.json", lock),
+        ("fixtures/example/package.json", r#"{"name":"example"}"#),
+    ]);
+    assert_eq!(
+        ready_of(&mixed),
+        (
+            vec!["app".to_string()],
+            vec![(
+                "fixtures/example".to_string(),
+                "the repository does not ignore node_modules (the seat's would be written back)"
+                    .to_string()
+            )]
+        )
+    );
+    let bad_root = repo(&[
+        (".gitignore", "node_modules/\n"),
+        ("package.json", r#"{"name":"root"}"#),
+        (crate::repo_checks::CONFIG_PATH, "{not json"),
+        ("app/package.json", r#"{"name":"app"}"#),
+        ("app/package-lock.json", lock),
+    ]);
+    let (ready, skipped) = ready_of(&bad_root);
+    assert_eq!(ready, vec!["app".to_string()]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, "");
+    for r in [mixed, bad_root] {
+        let _ = std::fs::remove_dir_all(r);
+    }
+}
+
 /// (core#2162) A seat package with its own lockfile is filled from it, unchanged: no resolve, the
 /// claim keyed on the tree's lockfile, and the fill's copy holds the tree's bytes.
 #[cfg(unix)]
@@ -3944,7 +4127,14 @@ fn a_seat_resolve_or_vet_that_fails_is_a_named_skip_2162() {
         ),
         "{why}"
     );
+    // A failed resolve is not remembered: the next attempt of the run resolves again.
     std::fs::remove_file(f.dir.join("resolve-fail")).unwrap();
+    f.set("resolved-lock", RESOLVED_LOCK);
+    let again = seat_fill(&f, &format!("seat-f2162-{}", f.id()), "pkg").unwrap();
+    assert!(
+        matches!(again, SeatNm::Claim { resolved: true, .. }),
+        "{again:?}"
+    );
     f.set(
         "resolved-lock",
         r#"{"name":"pkg","lockfileVersion":3,"packages":{"":{"name":"pkg"},"node_modules/x":{"version":"1.0.0","resolved":"git+ssh://git@github.com/a/x.git#abc"}}}"#,
@@ -3985,7 +4175,14 @@ fn a_seat_resolve_or_vet_that_fails_is_a_named_skip_2162() {
         platform.contains("pkg/ not filled (the lockfile `npm install --package-lock-only"),
         "{platform}"
     );
-    assert!(f.calls().iter().all(|c| !c.contains("if ! npm ci")));
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|c| c.contains("if ! npm ci"))
+            .count(),
+        1,
+        "only the retried resolve filled"
+    );
 }
 
 /// (core#2162) The seat package set with packages that have no lockfile: each is a package, after
@@ -4011,9 +4208,10 @@ fn a_package_with_no_lockfile_never_displaces_a_locked_one_2162() {
         e("notes/fixture/package.json"),
         e("srv/package.json"),
         e("srv/test/fixture/package.json"),
-        // pnpm's.
+        // pnpm's, and a member of it with no lockfile: neither is npm's.
         e("p/package.json"),
         e("p/pnpm-lock.yaml"),
+        e("p/packages/ui/package.json"),
     ];
     assert_eq!(
         seat_package_dirs(&entries, &none),
@@ -4022,6 +4220,21 @@ fn a_package_with_no_lockfile_never_displaces_a_locked_one_2162() {
             Vec::<String>::new()
         )
     );
+    // Under a pnpm or yarn root no lockless package is npm's; a locked one still is (as before).
+    for root_lock in ["pnpm-lock.yaml", "yarn.lock"] {
+        let rooted = vec![
+            e("package.json"),
+            e(root_lock),
+            e("apps/a/package.json"),
+            e("examples/demo/package.json"),
+            e("examples/demo/package-lock.json"),
+        ];
+        assert_eq!(
+            seat_package_dirs(&rooted, &none).0,
+            ["", "examples/demo"].map(String::from).to_vec(),
+            "{root_lock}"
+        );
+    }
     let mut capped: Vec<Entry> = (0..8).map(|i| e(&format!("l{i}/package.json"))).collect();
     capped.push(e("z/package.json"));
     capped.push(e("z/npm-shrinkwrap.json"));
