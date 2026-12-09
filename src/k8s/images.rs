@@ -158,6 +158,8 @@ pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
 }
 
 /// Serialize imports and remember only successful loads, once per cluster/node incarnation/id.
+/// The memo is read under its own short lock, so a start whose images are already loaded never
+/// waits behind another seat's save+load (core#2149 R-B K6).
 pub(crate) fn ensure_loaded(
     kube: &Kube,
     rt: &Runtime,
@@ -170,21 +172,41 @@ pub(crate) fn ensure_loaded(
     // (kube head, node uid, image id) of every load done.
     type Loaded = HashSet<(Vec<String>, String, String)>;
     static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+    // Held only across one save+load; never while reading the memo.
+    static LOADER: Mutex<()> = Mutex::new(());
     let refuse = |e: String| {
         (
             FloorUnarmed::ImageUnavailable,
             format!("{e}; {}", node.store.fix()),
         )
     };
-    let mut cache = LOADED
-        .lock()
-        .map_err(|_| refuse("image load lock is poisoned".into()))?;
-    let loaded = cache.get_or_insert_with(HashSet::new);
+    let memo = || {
+        LOADED
+            .lock()
+            .map_err(|_| refuse("image load lock is poisoned".into()))
+    };
+    // A transfer that panicked refuses every later start, memoized or not, as one lock did.
+    if LOADED.is_poisoned() || LOADER.is_poisoned() {
+        return Err(refuse("image load lock is poisoned".into()));
+    }
+    let done = |key: &(Vec<String>, String, String)| {
+        memo().map(|m| m.as_ref().is_some_and(|l| l.contains(key)))
+    };
+    let key_of = |tag: &str| {
+        image_id(rt, tag)
+            .map(|id| (kube.head(None), node.uid.clone(), id))
+            .ok_or_else(|| refuse(format!("cannot inspect image {tag} before loading it")))
+    };
     for tag in tags {
-        let id = image_id(rt, tag)
-            .ok_or_else(|| refuse(format!("cannot inspect image {tag} before loading it")))?;
-        let key = (kube.head(None), node.uid.clone(), id);
-        if loaded.contains(&key) {
+        if done(&key_of(tag)?)? {
+            continue;
+        }
+        let _loader = LOADER
+            .lock()
+            .map_err(|_| refuse("image load lock is poisoned".into()))?;
+        // Resolved again under the loader: the tag may have moved while this start waited.
+        let key = key_of(tag)?;
+        if done(&key)? {
             continue;
         }
         let dir = archive_dir().map_err(refuse)?;
@@ -237,7 +259,7 @@ pub(crate) fn ensure_loaded(
                 r.err_text()
             )));
         }
-        loaded.insert(key);
+        memo()?.get_or_insert_with(HashSet::new).insert(key);
     }
     Ok(())
 }
