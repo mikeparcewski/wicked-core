@@ -2079,7 +2079,7 @@ impl ChecksFloor {
                 // pod copies: the engine resolves one, which the vet below reads as the tree's own.
                 None if manifest && tree == Tree::Head && self.resolve_dirs.contains(dir) => {
                     Some((
-                        self.resolve_lock(&id, &entries, dir)?,
+                        self.filler().lock_for(&id, &entries, dir)?,
                         format!(
                             "the lockfile `{}` resolved for `{}`",
                             NPM_RESOLVE.join(" "),
@@ -3129,24 +3129,6 @@ print(json.dumps({'n':len(bad),'paths':bad[:20]}))
             .fill_nm(tree, entries, dir, volume, native, lock)
     }
 
-    /// (core#2159) [`Filler::resolve_lock`], once per run namespace and npm inputs (the tree
-    /// included: a manifest can install the tree's own bytes): a later floor of the run over the
-    /// same tree reuses the lockfile, and with it the filled volume.
-    fn resolve_lock(&self, tree: &str, entries: &[Entry], dir: &str) -> Result<Vec<u8>, String> {
-        let key = resolve_key(&self.place.ns, &self.tag, dir, entries, tree);
-        // One resolve per key at a time: a second caller waits, then reuses the first's lockfile
-        // (its pod name is the key's: never two at once).
-        let _one = lock_volume(&key.replace('/', "-"))?;
-        if let Some(lock) = resolved_lock(&key) {
-            return Ok(lock);
-        }
-        let lock = self.filler().resolve_lock(tree, entries, dir, &key)?;
-        if let Ok(mut r) = RESOLVED.lock() {
-            r.push((key, lock.clone()));
-        }
-        Ok(lock)
-    }
-
     fn fill_cargo(
         &self,
         tree: &str,
@@ -3265,6 +3247,25 @@ impl Filler<'_> {
             mark_filled(&key);
         }
         Ok(got)
+    }
+
+    /// (core#2159) [`Self::resolve_lock`], once per run namespace and npm inputs (the tree
+    /// included: a manifest can install the tree's own bytes): a later floor or seat of the run
+    /// over the same tree reuses the lockfile, and with it the filled volume (core#2162: the
+    /// acceptance floor and the seats share it).
+    fn lock_for(&self, tree: &str, entries: &[Entry], dir: &str) -> Result<Vec<u8>, String> {
+        let key = resolve_key(&self.place.ns, self.tag, dir, entries, tree);
+        // One resolve per key at a time: a second caller waits, then reuses the first's lockfile
+        // (its pod name is the key's: never two at once).
+        let _one = lock_volume(&key.replace('/', "-"))?;
+        if let Some(lock) = resolved_lock(&key) {
+            return Ok(lock);
+        }
+        let lock = self.resolve_lock(tree, entries, dir, &key)?;
+        if let Ok(mut r) = RESOLVED.lock() {
+            r.push((key, lock.clone()));
+        }
+        Ok(lock)
     }
 
     /// (core#2159) The lockfile [`NPM_RESOLVE`] writes for `dir`'s manifest, in a fill pod with
@@ -3637,11 +3638,13 @@ fn remember_seat_claims(run_id: &str, tree: &Path, claims: Vec<(String, String)>
 #[derive(Debug)]
 pub(crate) enum SeatNm {
     /// The run's claim holds this package's install (`hit`: already filled), and, when the
-    /// package declares native addons, what their build said (`native`, core#1406).
+    /// package declares native addons, what their build said (`native`, core#1406). `resolved`:
+    /// installed from the lockfile the engine resolved, the tree having none (core#2162).
     Claim {
         claim: String,
         hit: bool,
         native: Option<String>,
+        resolved: bool,
     },
     /// Not filled, on purpose (the reason).
     Skip(String),
@@ -3669,14 +3672,17 @@ fn rel_in(dir: &str, file: &str) -> String {
 }
 
 /// (core#1970) The package dirs of a seat tree whose `node_modules` the engine fills, the root
-/// (`""`) first and the rest sorted: the root when it has a `package.json` (as before), and every
-/// other dir that holds a `package.json` and an npm lockfile (`npm-shrinkwrap.json` or
-/// `package-lock.json`, not links), has no pnpm or yarn lockfile, lies under no `node_modules` and
-/// outside the engine scratch, spells no glob or quote character, is not a member of the root's
-/// workspaces (`covered`: the root's install and its nested archive hold those), and is inside no
-/// other such dir (that package's install owns its tree, and two archives never unpack over one
-/// mount). The floor installs the same packages in their own dirs. Over [`SEAT_PACKAGES_MAX`], the
-/// rest come back apart, to be named.
+/// (`""`) first: the root when it has a `package.json` (as before), and every other dir that
+/// holds a `package.json` and either an npm lockfile (`npm-shrinkwrap.json` or
+/// `package-lock.json`, not links) or (core#2162) no npm lockfile at all (the engine resolves
+/// one), has no pnpm or yarn lockfile, lies under no `node_modules` and outside the engine
+/// scratch, spells no glob or quote character, is not a member of the root's workspaces
+/// (`covered`: the root's install and its nested archive hold those), and is inside no other such
+/// dir (that package's install owns its tree, and two archives never unpack over one mount). A
+/// dir with no lockfile never displaces one with its own: it is left out when it holds or lies
+/// inside another such dir, and the locked dirs come first (each set sorted), so the cap leaves
+/// lockless ones out first. The floor installs the same packages in their own dirs. Over
+/// [`SEAT_PACKAGES_MAX`], the rest come back apart, to be named.
 pub(crate) fn seat_package_dirs(
     entries: &[Entry],
     covered: &dyn Fn(&str) -> bool,
@@ -3687,6 +3693,14 @@ pub(crate) fn seat_package_dirs(
         .map(|e| e.path.as_str())
         .collect();
     let has = |dir: &str, f: &str| files.contains(rel_in(dir, f).as_str());
+    const LOCKS: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
+    let locked = |d: &str| LOCKS.iter().any(|f| has(d, f));
+    // (core#2162) No lockfile entry at all: a linked one is still no package here.
+    let lockless = |d: &str| {
+        LOCKS
+            .iter()
+            .all(|f| !entries.iter().any(|e| e.path == rel_in(d, f)))
+    };
     let scratch = crate::worktree_guard::ENGINE_SCRATCH_DIR;
     let mut dirs: Vec<&str> = entries
         .iter()
@@ -3699,11 +3713,7 @@ pub(crate) fn seat_package_dirs(
         // A glob or quote character would widen the seat's own `find -path` of the mount.
         .filter(|d| !d.contains(&['*', '?', '[', ']', '\\', '\''][..]))
         .filter(|d| has(d, "package.json"))
-        .filter(|d| {
-            ["npm-shrinkwrap.json", "package-lock.json"]
-                .iter()
-                .any(|f| has(d, f))
-        })
+        .filter(|d| locked(d) || lockless(d))
         .filter(|d| !has(d, "pnpm-lock.yaml") && !has(d, "yarn.lock"))
         .filter(|d| !covered(d))
         .collect();
@@ -3713,15 +3723,18 @@ pub(crate) fn seat_package_dirs(
     if has("", "package.json") {
         all.push(String::new());
     }
-    all.extend(
-        dirs.iter()
-            .filter(|d| {
-                !dirs
-                    .iter()
-                    .any(|p| p != *d && d.starts_with(&format!("{p}/")))
-            })
-            .map(|d| d.to_string()),
-    );
+    let under = |d: &str, p: &str| d.starts_with(&format!("{p}/"));
+    let kept = dirs.iter().filter(|d| {
+        if locked(d) {
+            !dirs.iter().any(|p| under(d, p) && locked(p))
+        } else {
+            !dirs
+                .iter()
+                .any(|o| under(d, o) || (under(o, d) && locked(o)))
+        }
+    });
+    let (own, resolved): (Vec<&&str>, Vec<&&str>) = kept.partition(|d| locked(d));
+    all.extend(own.into_iter().chain(resolved).map(|d| d.to_string()));
     let left_out = if all.len() > SEAT_PACKAGES_MAX {
         all.split_off(SEAT_PACKAGES_MAX)
     } else {
@@ -3733,7 +3746,8 @@ pub(crate) fn seat_package_dirs(
 /// (core#1970) What one package dir's fill reads from the tree, once it may be filled.
 struct SeatPackage {
     dir: String,
-    lock: Vec<u8>,
+    /// The tree's lockfile, or `None` when it has none: the engine resolves one (core#2162).
+    lock: Option<Vec<u8>>,
     native: Vec<&'static str>,
 }
 
@@ -3750,18 +3764,20 @@ fn seat_package(
         return Ok(Err(PNPM_OR_YARN.into()));
     }
     // npm's own choice of lockfile, as the floor makes it (review r1): a shrinkwrap wins.
-    let Some(lock) = ["npm-shrinkwrap.json", "package-lock.json"]
+    let lock = match ["npm-shrinkwrap.json", "package-lock.json"]
         .into_iter()
         .find_map(|f| entries.iter().find(|e| e.path == rel_in(dir, f)))
-    else {
-        return Ok(Err("no package-lock.json to install from".into()));
+    {
+        Some(lock) if lock.is_link() => return Ok(Err(format!("{} is a link", lock.path))),
+        Some(lock) => {
+            Some(read_blob(git_dir, tree, &lock.path).ok_or("the lockfile could not be read")?)
+        }
+        // (core#2162) No lockfile: the engine resolves one at the fill, as for the acceptance
+        // floor, and vets it there.
+        None => None,
     };
-    if lock.is_link() {
-        return Ok(Err(format!("{} is a link", lock.path)));
-    }
-    let lock = read_blob(git_dir, tree, &lock.path).ok_or("the lockfile could not be read")?;
     let native = declared_native_at(git_dir, tree, dir)?;
-    if let Some(dep) = git_dependency(&lock) {
+    if let Some(dep) = lock.as_deref().and_then(git_dependency) {
         return Ok(Err(format!(
             "the lockfile installs a git dependency ({dep}), whose `prepare` npm runs even with \
              scripts off"
@@ -3888,17 +3904,39 @@ pub(crate) fn seat_node_modules(
 }
 
 /// (core#1970) One package's claim for a seat: the floor's own claim for that dir, or (with
-/// native addons, core#1406) the seat's beside it, built natively.
+/// native addons, core#1406) the seat's beside it, built natively. (core#2162) A package with no
+/// lockfile is filled from the one the engine resolves for the tree ([`Filler::lock_for`], the
+/// acceptance floor's resolve, memo and key), vetted as a tree's own; a resolve or vet that fails
+/// is the package's named skip.
 fn fill_seat_package(
     filler: &Filler<'_>,
     tree: &str,
     entries: &[Entry],
     p: &SeatPackage,
 ) -> Result<SeatNm, String> {
-    let (dir, lock, native) = (p.dir.as_str(), &p.lock, &p.native);
-    let inputs = npm_inputs(entries, lock, tree);
-    let volume = seat_nm_volume(filler.tag, dir, lock, &inputs, native);
-    let hit = match filler.fill_nm(tree, entries, dir, &volume, native, None)? {
+    let (dir, native) = (p.dir.as_str(), &p.native);
+    let resolved = p.lock.is_none();
+    let lock = match &p.lock {
+        Some(lock) => lock.clone(),
+        None => match filler.lock_for(tree, entries, dir) {
+            Ok(lock) => lock,
+            Err(e) => return Ok(SeatNm::Skip(e)),
+        },
+    };
+    // The tree's own was vetted by [`seat_package`].
+    if let Some(dep) = resolved.then(|| git_dependency(&lock)).flatten() {
+        return Ok(SeatNm::Skip(format!(
+            "the lockfile `{}` resolved for `{}` installs a git dependency ({dep}), whose \
+             `prepare` npm runs even with scripts off",
+            NPM_RESOLVE.join(" "),
+            rel_in(dir, "package.json")
+        )));
+    }
+    // The fill's copy holds the engine's lockfile; the tree and the worktree never do.
+    let extra = resolved.then_some(lock.as_slice());
+    let inputs = npm_inputs(entries, &lock, tree);
+    let volume = seat_nm_volume(filler.tag, dir, &lock, &inputs, native);
+    let hit = match filler.fill_nm(tree, entries, dir, &volume, native, extra)? {
         Fill::Hit => true,
         Fill::Filled => false,
         Fill::Failed(log) => return Ok(SeatNm::Failed(log)),
@@ -3908,6 +3946,7 @@ fn fill_seat_package(
             claim: volume,
             hit,
             native: None,
+            resolved,
         });
     }
     let names = native.join(", ");
@@ -3915,6 +3954,7 @@ fn fill_seat_package(
         Ok(now) => Ok(SeatNm::Claim {
             claim: volume,
             hit: hit && !now,
+            resolved,
             native: Some(if now {
                 format!("{names} built natively just now")
             } else {
@@ -3925,8 +3965,8 @@ fn fill_seat_package(
         // never handed to the seat. The seat gets the plain install instead (the addon unbuilt,
         // as before core#1406), so it still starts.
         Err(e) => {
-            let plain = nm_volume(filler.tag, dir, lock, &inputs, &[]);
-            let hit = match filler.fill_nm(tree, entries, dir, &plain, &[], None)? {
+            let plain = nm_volume(filler.tag, dir, &lock, &inputs, &[]);
+            let hit = match filler.fill_nm(tree, entries, dir, &plain, &[], extra)? {
                 Fill::Hit => true,
                 Fill::Filled => false,
                 Fill::Failed(log) => return Ok(SeatNm::Failed(log)),
@@ -3934,6 +3974,7 @@ fn fill_seat_package(
             Ok(SeatNm::Claim {
                 claim: plain,
                 hit,
+                resolved,
                 native: Some(format!(
                     "{names} did not build natively ({e}), so a test that loads it fails in this \
                      seat"
@@ -4145,9 +4186,10 @@ pub(crate) fn provision_seat_node_modules(
             Provisioned::Skipped("the unit carries no pinned git dir to read the tree from".into())
         };
     };
-    // (core#1970) Before the snapshot (a full re-hash): a tree with no subfolder npm lockfile
-    // ends here as it always did, at its root.
-    if !subfolder_npm_lockfile(tree, git_dir) {
+    // (core#1970) Before the snapshot (a full re-hash): a tree with no subfolder npm package
+    // ends here as it always did, at its root (core#2162: one with no lockfile counts, unless the
+    // root is pnpm's or yarn's).
+    if !subfolder_npm_package(tree, git_dir, !root_other) {
         if !root_package {
             return Provisioned::NotNode;
         }
@@ -4173,37 +4215,38 @@ const PNPM_OR_YARN: &str =
     "the repository uses pnpm or yarn; the engine installs npm lockfiles only";
 
 /// (core#1970) Whether git lists an npm lockfile below the root of `tree` (tracked, or new and
-/// not ignored), outside any `node_modules` and the engine scratch: read cheaply, before the
-/// snapshot. A git error answers yes (the snapshot decides).
-fn subfolder_npm_lockfile(tree: &Path, git_dir: &Path) -> bool {
+/// not ignored), or (core#2162, `lockless`) a `package.json` there, outside any `node_modules`
+/// and the engine scratch: read cheaply, before the snapshot. A git error answers yes (the
+/// snapshot decides).
+fn subfolder_npm_package(tree: &Path, git_dir: &Path, lockless: bool) -> bool {
     let env: [(&str, &Path); 2] = [("GIT_DIR", git_dir), ("GIT_WORK_TREE", tree)];
-    crate::worktree_guard::git(
-        tree,
-        &[
-            "ls-files",
-            "-z",
-            "-c",
-            "-o",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/package-lock.json",
-            ":(glob)**/npm-shrinkwrap.json",
-        ],
-        &env,
-    )
-    .map(|out| {
-        let scratch = format!("{}/", crate::worktree_guard::ENGINE_SCRATCH_DIR);
-        out.split(|b| *b == 0)
-            .map(String::from_utf8_lossy)
-            .any(|p| {
-                p.contains('/')
-                    && !p.starts_with(&scratch)
-                    && !p
-                        .split('/')
-                        .any(|seg| seg.eq_ignore_ascii_case("node_modules"))
-            })
-    })
-    .unwrap_or(true)
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "-c",
+        "-o",
+        "--exclude-standard",
+        "--",
+        ":(glob)**/package-lock.json",
+        ":(glob)**/npm-shrinkwrap.json",
+    ];
+    if lockless {
+        args.push(":(glob)**/package.json");
+    }
+    crate::worktree_guard::git(tree, &args, &env)
+        .map(|out| {
+            let scratch = format!("{}/", crate::worktree_guard::ENGINE_SCRATCH_DIR);
+            out.split(|b| *b == 0)
+                .map(String::from_utf8_lossy)
+                .any(|p| {
+                    p.contains('/')
+                        && !p.starts_with(&scratch)
+                        && !p
+                            .split('/')
+                            .any(|seg| seg.eq_ignore_ascii_case("node_modules"))
+                })
+        })
+        .unwrap_or(true)
 }
 
 /// (core#1970) A seat tree's fills as one provisioning result, and the claims the seat mounts
@@ -4229,12 +4272,26 @@ pub(crate) fn seat_provisioned(
             format!("{dir}/")
         };
         match nm {
-            SeatNm::Claim { claim, hit, native } => {
+            SeatNm::Claim {
+                claim,
+                hit,
+                native,
+                resolved,
+            } => {
                 filled |= !hit;
-                let mut part = if dir.is_empty() {
-                    format!("linux pods, the run's read-only cache {claim}")
-                } else {
-                    format!("{dir}/node_modules from its own lockfile, the run's read-only cache {claim}")
+                let mut part = match (dir.is_empty(), resolved) {
+                    (true, false) => format!("linux pods, the run's read-only cache {claim}"),
+                    (true, true) => format!(
+                        "linux pods, the run's read-only cache {claim}, from a lockfile the engine \
+                         resolved (the tree has none)"
+                    ),
+                    (false, false) => format!(
+                        "{dir}/node_modules from its own lockfile, the run's read-only cache {claim}"
+                    ),
+                    (false, true) => format!(
+                        "{dir}/node_modules from a lockfile the engine resolved (the tree has \
+                         none), the run's read-only cache {claim}"
+                    ),
                 };
                 if let Some(n) = native {
                     part.push_str(&if dir.is_empty() {
@@ -4310,7 +4367,7 @@ pub(crate) fn seat_provisioned(
 static FILLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// (core#2159) The lockfiles this process resolved, `(<ns>/<key>, lockfile)`
-/// ([`ChecksFloor::resolve_lock`]); forgotten with their namespace.
+/// ([`Filler::lock_for`]); forgotten with their namespace.
 static RESOLVED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 
 /// The [`RESOLVED`] key of `dir`'s lockfile in namespace `ns`.

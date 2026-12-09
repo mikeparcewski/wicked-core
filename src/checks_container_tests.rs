@@ -2580,7 +2580,7 @@ fn the_seat_package_set_is_the_root_and_each_locked_subfolder_package_1970() {
     // A workspace member: the root's install holds it.
     w("packages/a/package.json", r#"{"name":"a"}"#);
     w("packages/a/package-lock.json", lock);
-    // No lockfile: nothing to install from.
+    // (core#2162) No lockfile: the engine resolves one (after the locked packages).
     w("docs/package.json", r#"{"name":"docs"}"#);
     // Yarn's.
     w("y/package.json", r#"{"name":"y"}"#);
@@ -2604,7 +2604,7 @@ fn the_seat_package_set_is_the_root_and_each_locked_subfolder_package_1970() {
     assert_eq!(
         seat_package_dirs(&entries, &covered),
         (
-            vec![String::new(), "notes".to_string()],
+            vec![String::new(), "notes".to_string(), "docs".to_string()],
             Vec::<String>::new()
         )
     );
@@ -2659,6 +2659,7 @@ fn a_seat_trees_fills_read_as_one_provisioning_1970() {
         claim: c.into(),
         hit,
         native: None,
+        resolved: false,
     };
     // As before core#1970.
     let (p, c) = seat_provisioned(SeatTree::default(), 0);
@@ -3860,10 +3861,19 @@ fn a_seat_package_with_no_lockfile_gets_the_resolved_claim_2162() {
     let count = |part: &str| f.calls().iter().filter(|c| c.contains(part)).count();
     assert_eq!(count("package-lock-only"), 0);
     let got = seat_fill(&f, &ns, "pkg").unwrap();
-    let SeatNm::Claim { claim, hit, .. } = &got else {
+    let SeatNm::Claim {
+        claim,
+        hit,
+        resolved,
+        ..
+    } = &got
+    else {
         panic!("the seat gets a claim: {got:?}");
     };
-    assert_eq!((claim.as_str(), *hit), (volume.as_str(), false));
+    assert_eq!(
+        (claim.as_str(), *hit, *resolved),
+        (volume.as_str(), false, true)
+    );
     assert_eq!(count("package-lock-only"), 1);
     assert_eq!(count("if ! npm ci"), 1);
     assert_eq!(
@@ -3895,14 +3905,152 @@ fn a_seat_package_with_its_own_lockfile_is_filled_from_it_unchanged_2162() {
     f.set("resolved-lock", RESOLVED_LOCK);
     let (entries, tree) = f.tree();
     let got = seat_fill(&f, &format!("seat-o2162-{}", f.id()), "pkg").unwrap();
-    let SeatNm::Claim { claim, .. } = &got else {
+    let SeatNm::Claim {
+        claim, resolved, ..
+    } = &got
+    else {
         panic!("the seat gets a claim: {got:?}");
     };
     assert_eq!(claim, &pkg_volume(&entries, &tree, own.as_bytes()));
+    assert!(!resolved);
     assert!(f.calls().iter().all(|c| !c.contains("package-lock-only")));
     assert_eq!(
         fill_copy_file(&f, "pkg/package-lock.json").as_deref(),
         Some(own)
+    );
+}
+
+/// (core#2162) A resolve npm could not finish, or a resolved lockfile that installs a git
+/// dependency, is the seat package's named skip (never an error of the tree, never a crash), and
+/// nothing is filled.
+#[cfg(unix)]
+#[test]
+fn a_seat_resolve_or_vet_that_fails_is_a_named_skip_2162() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[]);
+    f.set(
+        "resolve-fail",
+        "npm error 404 Not Found - GET https://registry.npmjs.org/nope\n",
+    );
+    let got = seat_fill(&f, &format!("seat-f2162-{}", f.id()), "pkg").unwrap();
+    let SeatNm::Skip(why) = &got else {
+        panic!("a named skip: {got:?}");
+    };
+    assert!(
+        why.starts_with(
+            "`npm install --package-lock-only --ignore-scripts --allow-git=none --no-audit \
+             --no-fund` could not resolve a lockfile for `pkg/package.json`: npm error 404"
+        ),
+        "{why}"
+    );
+    std::fs::remove_file(f.dir.join("resolve-fail")).unwrap();
+    f.set(
+        "resolved-lock",
+        r#"{"name":"pkg","lockfileVersion":3,"packages":{"":{"name":"pkg"},"node_modules/x":{"version":"1.0.0","resolved":"git+ssh://git@github.com/a/x.git#abc"}}}"#,
+    );
+    let got = seat_fill(&f, &format!("seat-g2162-{}", f.id()), "pkg").unwrap();
+    let SeatNm::Skip(why) = &got else {
+        panic!("a named skip: {got:?}");
+    };
+    assert_eq!(
+        why,
+        "the lockfile `npm install --package-lock-only --ignore-scripts --allow-git=none \
+         --no-audit --no-fund` resolved for `pkg/package.json` installs a git dependency \
+         (git+ssh://git@github.com/a/x.git#abc), whose `prepare` npm runs even with scripts off"
+    );
+    // As the provisioning says it, beside a filled package.
+    let (p, _) = seat_provisioned(
+        SeatTree {
+            packages: vec![
+                (
+                    String::new(),
+                    SeatNm::Claim {
+                        claim: "wfloor-nm-r".into(),
+                        hit: true,
+                        native: None,
+                        resolved: false,
+                    },
+                ),
+                ("pkg".into(), got),
+            ],
+            left_out: Vec::new(),
+        },
+        0,
+    );
+    let crate::seat_deps::Provisioned::AlreadyFor(platform) = &p else {
+        panic!("{p:?}");
+    };
+    assert!(
+        platform.contains("pkg/ not filled (the lockfile `npm install --package-lock-only"),
+        "{platform}"
+    );
+    assert!(f.calls().iter().all(|c| !c.contains("if ! npm ci")));
+}
+
+/// (core#2162) The seat package set with packages that have no lockfile: each is a package, after
+/// the locked ones (the cap leaves them out first); one never displaces a locked package it holds
+/// or lies in, and one inside another package is that package's.
+#[test]
+fn a_package_with_no_lockfile_never_displaces_a_locked_one_2162() {
+    let e = |p: &str| Entry {
+        mode: 0o100644,
+        oid: "1".into(),
+        path: p.into(),
+    };
+    let none = |_: &str| false;
+    let entries = vec![
+        e("a/package.json"),
+        // A lockless package holding a locked one: the locked one is the package.
+        e("tools/package.json"),
+        e("tools/x/package.json"),
+        e("tools/x/package-lock.json"),
+        // Inside a locked package, or inside a lockless one: the outer one's.
+        e("notes/package.json"),
+        e("notes/package-lock.json"),
+        e("notes/fixture/package.json"),
+        e("srv/package.json"),
+        e("srv/test/fixture/package.json"),
+        // pnpm's.
+        e("p/package.json"),
+        e("p/pnpm-lock.yaml"),
+    ];
+    assert_eq!(
+        seat_package_dirs(&entries, &none),
+        (
+            ["notes", "tools/x", "a", "srv"].map(String::from).to_vec(),
+            Vec::<String>::new()
+        )
+    );
+    let mut capped: Vec<Entry> = (0..8).map(|i| e(&format!("l{i}/package.json"))).collect();
+    capped.push(e("z/package.json"));
+    capped.push(e("z/npm-shrinkwrap.json"));
+    let (kept, left) = seat_package_dirs(&capped, &none);
+    assert_eq!(kept[0], "z", "the locked package is kept under the cap");
+    assert_eq!(left, vec!["l7".to_string()]);
+    // A resolved claim reads as one.
+    let (p, _) = seat_provisioned(
+        SeatTree {
+            packages: vec![(
+                "notes".into(),
+                SeatNm::Claim {
+                    claim: "wfloor-nm-n".into(),
+                    hit: false,
+                    native: None,
+                    resolved: true,
+                },
+            )],
+            left_out: Vec::new(),
+        },
+        0,
+    );
+    let crate::seat_deps::Provisioned::Installed { platform, .. } = &p else {
+        panic!("{p:?}");
+    };
+    assert_eq!(
+        platform,
+        "linux pods; notes/node_modules from a lockfile the engine resolved (the tree has none), \
+         the run's read-only cache wfloor-nm-n"
     );
 }
 
