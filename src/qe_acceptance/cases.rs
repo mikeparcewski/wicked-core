@@ -109,10 +109,11 @@ pub enum CaseOutcome {
     /// Exit 0, and the TAP gate held (at least one test; none skipped, todo or cancelled), and its
     /// negative control held (core#2143): run again, on an emptied HOME and tmp, against the
     /// engine's stand-in for the server (every request answered `200` with the same fixed text)
-    /// and, where a test still passed, against a second answering `500`, no test passed against
-    /// both (tests matched by their TAP name paths; where they cannot be matched one-to-one, every
-    /// test failed against the second). That shows each test can fail against a fixed answer,
-    /// not that it checks what its scenario claims.
+    /// and, where a test still passed or it exited 0, against a second answering `500`, no test
+    /// passed against both (tests matched by their TAP name paths; where what passed cannot be
+    /// matched to one test of the same name in each run, every test failed against the second).
+    /// That shows the case does not pass whatever the server answers (a file that fails before its
+    /// tests run fails), not that its tests check what its scenario claims.
     Pass,
     /// A non-zero exit, or the server never became ready.
     Fail,
@@ -131,10 +132,10 @@ pub enum NotRunClass {
     /// OOM, a lost stream, another admission refusal, the self-check: the floor, not the case.
     Infra,
     /// The case ran but proved nothing (TAP gate), a test of it passed against both of the
-    /// engine's stand-ins for the server (or, where its tests cannot be matched one-to-one by
-    /// name across the two runs, a test passed against each), or its control against them ended
-    /// without a full TAP account (its negative control, core#2143), or the case text does not fit
-    /// the reviewer.
+    /// engine's stand-ins for the server (or it passed a test, or exited 0, against each, and what
+    /// passed cannot be matched to one test of the same name in each run), or its control against
+    /// them ended without a full TAP account (its negative control, core#2143), or the case text
+    /// does not fit the reviewer.
     Defective,
     /// The pass's wall budget ran out before this case.
     Budget,
@@ -808,9 +809,10 @@ request to ACCEPT_URL, asserts nothing about a response, asserts something the s
 depends on the stub in a way that makes the assertion true whatever the server does. A defective case is \
 never a PASS. A case the engine marked pass passed its own assertions; the engine checked that at \
 least one test ran and none was skipped, then ran the case again against a stand-in that answers every \
-request 200 with the same fixed text in place of the server and, where a test still passed, against a \
-second that answers 500: no test passed against both. That shows each test can fail against a fixed \
-answer, not that it checks what the scenario claims: whether it does is your judgment. A case \
+request 200 with the same fixed text in place of the server and, where a test still passed or it \
+exited 0, against a second that answers 500: no test passed against both. That shows the case does not \
+pass whatever the server answers (a file that fails before its tests run fails), not that its tests \
+check what the scenario claims: whether they do is your judgment. A case \
 marked fail or timed_out is a FAIL of the work, unless the case itself is defective: then write \
 one line, `QE-INCONCLUSIVE: case <id>[, <id>...] defective`, naming every such case, and say \
 why. A case marked not_run gives no evidence either way: the engine has already made the outcome \

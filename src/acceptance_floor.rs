@@ -14,8 +14,9 @@
 //! core#2143). A case a test of which still passed, or that exited 0, runs once more against a
 //! second stand-in (`500`, its own text), put in place as the first was. The pass stands only when
 //! the control against the first exited non-zero, was read to its end and every test of it failed,
-//! or no test (matched by its TAP name path) passed against both; each control starts on an emptied
-//! HOME and tmp. No step is retried, save the pod's
+//! or no test passed against both (tests matched by their TAP name paths; where what passed cannot
+//! be matched that way, every test must fail against the second); each control starts on an
+//! emptied HOME and tmp. No step is retried, save the pod's
 //! start when the run's quota refuses it (core#2149: waited out while more than [`RUN_RESERVE`] of
 //! the budget is left), and the pass has one wall budget. The pod, then the ConfigMap, go when the
 //! floor is dropped.
@@ -74,13 +75,17 @@ const ERR_KEEP: usize = 4 * 1024;
 const TAIL: usize = 256;
 /// (core#2143) Run by node in `cases` before each negative control: empties the case's HOME (node's
 /// `os.homedir()`: the container's, the one each case sees) and each argv dir, so the control does
-/// not start on what the real run, or an earlier control, left there (R-B #2155). Exit 2, nothing
-/// removed, on a relative path or `/`; a link is removed, never followed.
+/// not start on what the real run, or an earlier control, left there (R-B #2155). Every dir is
+/// checked before anything goes: exit 2 on a relative path or one that resolves to `/`, 1 on one
+/// that is not there. A dir under one is made writable first (a case may leave one read-only); a
+/// link is removed, never followed.
 const FRESH: &str = "const fs=require('node:fs'),os=require('node:os'),path=require('node:path');\
-const ds=[os.homedir(),...process.argv.slice(1)];\
-if(ds.some(d=>!path.isAbsolute(d)||path.resolve(d)==='/')){process.exit(2)}\
-for(const d of ds){for(const e of fs.readdirSync(d)){fs.rmSync(path.join(d,e),\
-{recursive:true,force:true})}}";
+const ds=[os.homedir(),...process.argv.slice(1)].map(d=>{if(!path.isAbsolute(d)){process.exit(2)}\
+const r=fs.realpathSync(d);if(r==='/'){process.exit(2)}return r});\
+const open=p=>{if(fs.lstatSync(p).isDirectory()){fs.chmodSync(p,0o700);\
+for(const e of fs.readdirSync(p)){open(path.join(p,e))}}};\
+for(const d of ds){for(const e of fs.readdirSync(d)){const p=path.join(d,e);open(p);\
+fs.rmSync(p,{recursive:true,force:true})}}";
 /// (core#2143) The negative control's stand-ins, run by node in `checks` in place of the stopped
 /// server: listen on `127.0.0.1:<argv[1]>` and answer every request at once (its body drained, not
 /// awaited) with status `<argv[2]>` (`200`, then `500` for a second phase), `text/plain`, one fixed
@@ -416,35 +421,26 @@ fn registered_point(line: &str, path: &str) -> bool {
         .is_some_and(|d| d != path)
 }
 
-/// (core#2143) A control's tests, each its name path (the `# Subtest:` names it sits in, then its
+/// (core#2143) A control's tests, each its name path (the names of the points it sits in, then its
 /// own) and whether it passed.
 type Tests = Vec<(Vec<String>, bool)>;
 
 /// (core#2143) The tests (not suites: a point whose YAML says `type: 'suite'`) node's TAP reporter
-/// listed in `out`. `None` unless the list accounts for exactly the `tests` its summary counts. A
-/// point's YAML block is skipped whole, so an error message cannot add a point.
+/// listed in `out`. A point closes after the points nested in it, so each one's path comes from the
+/// points that close it, never from a `# ` line (a test's own output is printed as one). Each point's
+/// YAML block (`---` to `...`) is skipped whole, so an error message cannot add a point. `None`
+/// unless every nested point is closed, every block ends, and the list accounts for exactly the
+/// `tests` its summary counts.
 fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
     let lines: Vec<&str> = out.lines().collect();
-    let mut open: Vec<String> = Vec::new();
-    let mut got = Tests::new();
+    // Per depth, the tests met whose enclosing point has not closed yet.
+    let mut open: Vec<Tests> = vec![Tests::new()];
     let mut i = 0;
     while i < lines.len() {
         let l = lines[i];
         i += 1;
         let body = l.trim_start_matches(' ');
         let indent = l.len() - body.len();
-        if !indent.is_multiple_of(4) {
-            continue;
-        }
-        let depth = indent / 4;
-        if let Some(name) = body.strip_prefix("# Subtest: ") {
-            open.truncate(depth);
-            if open.len() != depth {
-                return None;
-            }
-            open.push(name.to_string());
-            continue;
-        }
         let (ok, rest) = match (body.strip_prefix("ok "), body.strip_prefix("not ok ")) {
             (Some(r), _) => (true, r),
             (_, Some(r)) => (false, r),
@@ -453,22 +449,43 @@ fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
         let Some((n, name)) = rest.split_once(" - ") else {
             continue;
         };
-        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        if !indent.is_multiple_of(4) || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let yaml = " ".repeat(indent + 2);
+        let (start, end) = (format!("{yaml}---"), format!("{yaml}..."));
         let mut suite = false;
-        while i < lines.len() && lines[i].starts_with(&yaml) {
-            suite |= lines[i][yaml.len()..].trim_end() == "type: 'suite'";
+        if lines.get(i).is_some_and(|y| y.trim_end() == start) {
             i += 1;
+            loop {
+                let y = lines.get(i)?;
+                i += 1;
+                if y.trim_end() == end {
+                    break;
+                }
+                suite |= y
+                    .strip_prefix(&yaml)
+                    .is_some_and(|r| r.trim_end() == "type: 'suite'");
+            }
         }
-        let mut path = open.get(..depth)?.to_vec();
-        open.truncate(depth);
+        let depth = indent / 4;
+        if open.len() < depth + 2 {
+            open.resize(depth + 2, Tests::new());
+        }
+        let name = name.split(" # ").next().unwrap_or(name).to_string();
+        let inner = std::mem::take(&mut open[depth + 1]);
+        for (mut p, k) in inner {
+            p.insert(0, name.clone());
+            open[depth].push((p, k));
+        }
         if !suite {
-            path.push(name.split(" # ").next().unwrap_or(name).to_string());
-            got.push((path, ok));
+            open[depth].push((vec![name], ok));
         }
     }
+    if open[1..].iter().any(|t| !t.is_empty()) {
+        return None;
+    }
+    let got = std::mem::take(&mut open[0]);
     (got.len() == tests as usize).then_some(got)
 }
 
@@ -479,8 +496,8 @@ fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
 /// every test that passed against one stand-in failed against the other.
 fn passed_both(first: Option<&Tests>, second: Option<&Tests>, why: &str) -> Option<String> {
     let fallback = format!(
-        "{why} (by the case-level fallback: a test that passed could not be matched one-to-one by \
-         name across the two runs)"
+        "{why} (by the case-level fallback: what passed could not be matched to one test of the \
+         same name in each run)"
     );
     let (Some(a), Some(b)) = (first, second) else {
         return Some(fallback);
@@ -491,10 +508,14 @@ fn passed_both(first: Option<&Tests>, second: Option<&Tests>, why: &str) -> Opti
         .iter()
         .find(|(p, ok)| *ok && matched(p) && b.iter().any(|(q, ok)| *ok && q == p))
     {
-        return Some(format!(
-            "its test \"{}\" passed against both",
-            clean(&p.join(" > "), 200)
-        ));
+        // The verdict first, the name after it and at most NAME_MAX bytes: the record keeps 300
+        // chars of a reason (R-A #2155).
+        const NAME_MAX: usize = 100;
+        let mut name = clean(&p.join(" > "), NAME_MAX);
+        while name.len() > NAME_MAX {
+            name.pop();
+        }
+        return Some(format!("a test passed against both: \"{name}\""));
     }
     let blind =
         |l: &Tests| !l.iter().any(|(_, ok)| *ok) || l.iter().any(|(p, ok)| *ok && !matched(p));
@@ -875,6 +896,7 @@ fn controls(
     let url = format!("http://127.0.0.1:{}", spec.serve.port);
     let bound = |i: usize| Duration::from_secs_f64(spec.cases[i].timeout_s as f64 * factor);
     let mut again = Vec::new();
+    let mut lost = None;
     let mut first = stand_in(
         floor,
         root,
@@ -892,7 +914,7 @@ fn controls(
                 &url,
                 bound(i),
                 held,
-                false,
+                (false, &mut lost),
                 stop,
                 deadline,
             ),
@@ -933,7 +955,7 @@ fn controls(
                 &url,
                 bound(i),
                 held,
-                true,
+                (true, &mut lost),
                 stop,
                 deadline,
             ),
@@ -988,7 +1010,7 @@ fn controlled(
     url: &str,
     bound: Duration,
     standin: &mut Held,
-    second: bool,
+    (second, lost): (bool, &mut Option<()>),
     stop: Option<&FloorStop>,
     deadline: Instant,
 ) -> Control {
@@ -1020,7 +1042,7 @@ fn controlled(
     if standin.exited().is_some() {
         return ended("before");
     }
-    match control(floor, c, url, bound, second, stop, deadline) {
+    match control(floor, c, url, bound, (second, lost), stop, deadline) {
         Control::Held
         | Control::Passed(..)
         | Control::End(CaseOutcome::NotRun {
@@ -1248,12 +1270,14 @@ fn case_argv(c: &crate::qe_acceptance::cases::CaseSpec) -> Vec<String> {
 /// its output was read to its end and every test failed: none passed, skipped, todo or cancelled.
 /// How many registered does not count: against an answering stand-in a file that dies before its
 /// tests register died on the answer's content (R-B #2155), and not on a path the real run left.
+/// `lost`: an emptying of an earlier control that may still run.
+#[allow(clippy::too_many_arguments)]
 fn control(
     floor: &ChecksFloor,
     c: &crate::qe_acceptance::cases::CaseSpec,
     url: &str,
     bound: Duration,
-    second: bool,
+    (second, lost): (bool, &mut Option<()>),
     stop: Option<&FloorStop>,
     deadline: Instant,
 ) -> Control {
@@ -1286,30 +1310,18 @@ fn control(
         );
     };
     // HOME and tmp emptied first: a fixed path the real run made there cannot fail the control.
+    // An emptying cut or lost may still run in `cases` and delete what a later control makes:
+    // then no later control runs (`lost`, R-A #2155).
     let lead = "the engine could not empty the case's HOME and tmp";
+    if lost.is_some() {
+        return infra(format!("{lead}: an earlier emptying did not end"));
+    }
     let fresh = floor
         .cases_exec(&["node", "--disable-sigusr1", "-e", FRESH, CASES_CWD])
         .and_then(|cmd| run_cmd(cmd, STOP_LIMIT.min(left), stop, None));
-    match fresh {
-        Err(e) => return infra(format!("{lead}: {e}")),
-        Ok(r) => match (r.stopped, r.timed_out, r.code) {
-            (Some(why), _, _) => return not_run(NotRunClass::Cancelled, cancelled(why).1),
-            (None, true, _) if left < STOP_LIMIT => {
-                return not_run(
-                    NotRunClass::Budget,
-                    "the pass's budget ran out before this case's negative control".into(),
-                )
-            }
-            (None, true, _) => return infra(format!("{lead}: it ran past its bound")),
-            (None, false, Some(0)) => {}
-            (None, false, Some(c)) => {
-                return infra(format!(
-                    "{lead}: it exited {c}: {}",
-                    clean(&tail(&r.err, 200), 200)
-                ))
-            }
-            (None, false, None) => return infra(format!("{lead}: it ended with no exit code")),
-        },
+    // The run's stop, then the budget, rank before how the emptying ended.
+    if let Some(why) = stop.and_then(FloorStop::reason) {
+        return not_run(NotRunClass::Cancelled, cancelled(why).1);
     }
     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
         return not_run(
@@ -1317,6 +1329,32 @@ fn control(
             "the pass's budget ran out before this case's negative control".into(),
         );
     };
+    match fresh {
+        Err(e) => return infra(format!("{lead}: {e}")),
+        Ok(r) => match (r.timed_out, r.code) {
+            (false, Some(0)) => {}
+            (false, Some(c)) => {
+                let err = clean(&tail(&r.err, 200), 200);
+                let err = if err.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err}")
+                };
+                return infra(format!("{lead}: it exited {c}{err}"));
+            }
+            (true, _) | (false, None) => {
+                *lost = Some(());
+                return infra(format!(
+                    "{lead}: it {}",
+                    if r.timed_out {
+                        "ran past its bound"
+                    } else {
+                        "ended with no exit code"
+                    }
+                ));
+            }
+        },
+    }
     let argv = case_argv(c);
     let ran = floor
         .case_command(
