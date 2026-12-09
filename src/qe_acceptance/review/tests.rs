@@ -632,6 +632,19 @@ impl StepRunner for Scripted {
             // (core#1162) The 115fabdb reviewer: it ends on its verdict and records none itself.
             "pass-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: PASS".to_string()),
             "fail-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: FAIL".to_string()),
+            // (core#2161) The copilot reviewer of rig run a0fe32e7 (seq 874-876, its line breaks
+            // restored): its ledger write was refused, so it recorded nothing, and it ended the way
+            // garden's reviewer contract says (qe-acceptance-test-reviewer SKILL.md rule 3):
+            // `VERDICT: FAIL`, then its `reason:` line.
+            "reason-unrecorded" => (
+                StepStatus::Ok,
+                "I could not record the verdict in the ledger. Bash permission was denied for the \
+                 ledger reads and for the DomainStore step.\n**Verdict: FAIL (inconclusive).** \
+                 Reason: the only acceptance case, `smoke-status`, was `not_run (infra)`.\n\
+                 - **Ledger:** not recorded.\nVERDICT: FAIL\nreason: inconclusive — case \
+                 smoke-status not run (engine install step failed: npm ci exit 1)"
+                    .to_string(),
+            ),
             // (xreview codex P2) A reply whose only verdict is one it quotes from the evidence.
             "quoted-unrecorded" => (
                 StepStatus::Ok,
@@ -1596,6 +1609,93 @@ fn a_quoted_verdict_is_never_recorded_for_the_reviewer() {
     );
     assert_eq!(terminal_verdict("```\nVERDICT: PASS\n"), None);
     assert_eq!(terminal_verdict("VERDICT: PASS\nthen more"), None);
+}
+
+/// (core#2161) Rig runs a0fe32e7 and 2dc25011: the copilot reviewer could not write its verdict and
+/// ended as garden's reviewer contract says, `VERDICT: FAIL` and then its `reason:` line. That
+/// line is still the end of the verdict: the engine records the reply's FAIL, and it binds as the
+/// inconclusive FAIL it is.
+#[test]
+fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds() {
+    let (got, _) = review_with(
+        vec![("copilot", "reason-unrecorded")],
+        vec![seat("copilot", BASIS_DISTINCT)],
+    );
+    let got = got.expect("the QE unit runs a reviewer");
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    assert_eq!(got.verdict.as_deref(), Some("FAIL"));
+    assert_eq!(got.attempts[0].status, "verdict", "{got:?}");
+    assert!(
+        got.reason.contains("case smoke-status not run")
+            && got
+                .reason
+                .contains("the engine recorded the reviewer's reply"),
+        "{}",
+        got.reason
+    );
+    // The 2dc25011 tail (seq 1175), and decoration a model adds to the reason line.
+    for reply in [
+        "Ledger write: not done.\nVERDICT: FAIL\nreason: inconclusive — acceptance cases not run \
+         (declaration refused: case files over 16 KiB)\n",
+        "judged\nVERDICT: FAIL\n\n**Reason:** [scenario-defect] inconclusive — case c1 defective\n\n",
+        "judged\n- VERDICT: PASS\n- reason: every case passed",
+    ] {
+        assert!(terminal_verdict(reply).is_some(), "{reply}");
+    }
+    // Only ONE reason line, right after a verdict line the reply itself states.
+    for reply in [
+        "The executor's evidence contains:\n> VERDICT: PASS\nreason: the executor said so",
+        "VERDICT: PASS\nreason: fine\nthen more",
+        "VERDICT: PASS\nreason: fine\nreason: and more",
+        "VERDICT: PASS\nthen more\nreason: fine",
+        "```\nVERDICT: PASS\nreason: fine",
+        "VERDICT: PASS\n> reason: quoted",
+        "reason: no verdict at all",
+    ] {
+        assert_eq!(terminal_verdict(reply), None, "{reply}");
+    }
+}
+
+/// (core#2161) The reviewer brief spells its scratch where the seat finds it: canonically, as a
+/// seat container mounts it (macOS's temp is `/var/...`, mounted at `/private/var/...`, and the
+/// alias does not exist in the pod: the a0fe32e7 reviewer was told to stage in `/var/folders/...`).
+/// The host fences resolve links, so the canonical spelling is admitted there too.
+#[cfg(unix)]
+#[test]
+fn the_reviewer_brief_spells_its_scratch_where_a_seat_container_mounts_it() {
+    let base = std::env::temp_dir().join(format!(
+        "wicked-qe-scratch-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let real = base.join("private-var");
+    std::fs::create_dir_all(real.join("unit-4")).unwrap();
+    let alias = base.join("var");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut u = qe_unit("pi", Path::new("/l/.wicked-qe"));
+    u.notes_root = Some(alias.join("unit-4").to_string_lossy().into_owned());
+    let r = reviewer_unit(
+        &u,
+        &seat("copilot", BASIS_DISTINCT),
+        "/l/.wicked-qe/evidence/x",
+        None,
+    );
+    let canonical = std::fs::canonicalize(&real)
+        .unwrap()
+        .join("unit-4")
+        .join("tmp");
+    assert!(
+        r.description
+            .contains(&format!("Stage any helper file in {}", canonical.display())),
+        "{}",
+        r.description
+    );
+    assert!(
+        !r.description.contains(&alias.display().to_string()),
+        "{}",
+        r.description
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// (xreview agy P2) A drift marker that is not a plain file (a dangling link reads as "no marker"

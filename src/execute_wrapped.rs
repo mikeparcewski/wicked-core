@@ -9677,6 +9677,15 @@ pub(crate) fn member_view_flags(
     }
 }
 
+/// (core#2161) RED: the flags a copilot QE unit is added to record its verdict. Today: none.
+#[allow(dead_code)]
+pub(crate) fn copilot_qe_record_flags(
+    _cli: wicked_apps_core::spawn::SeatCli,
+    _unit: &WorkUnit,
+) -> Vec<String> {
+    Vec::new()
+}
+
 /// The unit id of a decision-council ballot (`decision::SeatBallots`), in session `council`.
 pub(crate) const COUNCIL_BALLOT_UNIT: &str = "council-ballot";
 
@@ -12293,6 +12302,71 @@ mod tests {
             assert!(member_view_flags(cli, Some(v)).is_empty(), "{cli:?}");
         }
         assert!(member_view_flags(SeatCli::Copilot, None).is_empty());
+    }
+
+    /// (core#2161) The paths a copilot QE unit's verdict record names, added for its own path check
+    /// (rig runs a0fe32e7 seq 863-874 and 2dc25011 seq 1167-1175: every refused reviewer call named
+    /// the image's wicked-ledger under `/opt`, and its staging scratch is the notes root): `/opt`
+    /// (the package's own dir may be missing, and copilot then refuses to start) and the notes root
+    /// at its canonical spelling, where a seat container mounts it. Nothing for any other seat or
+    /// for a unit without the QE ledger root, and never a write-capable token.
+    #[test]
+    fn a_copilot_qe_unit_is_added_the_ledger_package_and_its_scratch() {
+        use wicked_apps_core::spawn::SeatCli;
+        let notes = std::env::temp_dir()
+            .join("wicked-core-notes")
+            .join(format!("run-2161-{}", std::process::id()))
+            .join("unit-4");
+        std::fs::create_dir_all(&notes).unwrap();
+        let mut u = WorkUnit::pending("r:test", "r", 4, "verify the build");
+        u.repo_checks_floor = true;
+        u.notes_root = Some(notes.to_string_lossy().into_owned());
+        u.qe_ledger_root = Some("/w/evidence/run-1/.wicked-qe".to_string());
+        assert!(crate::qe_acceptance::carries_ledger_root(&u));
+        let canonical = crate::worker_sandbox::canon_lenient(&notes).unwrap();
+        let flags = copilot_qe_record_flags(SeatCli::Copilot, &u);
+        assert_eq!(
+            flags,
+            vec![
+                "--add-dir".to_string(),
+                "/opt".to_string(),
+                "--add-dir".to_string(),
+                canonical.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(
+            crate::qe_acceptance::SEAT_LEDGER_PKG_DIR.starts_with("/opt/"),
+            "the image's ledger sits under the added dir"
+        );
+        assert!(
+            !flags
+                .iter()
+                .any(|f| WRITE_CAPABLE_TOKENS.contains(&f.as_str())),
+            "{flags:?}"
+        );
+        for cli in [
+            SeatCli::Claude,
+            SeatCli::Codex,
+            SeatCli::Pi,
+            SeatCli::Opencode,
+        ] {
+            assert!(copilot_qe_record_flags(cli, &u).is_empty(), "{cli:?}");
+        }
+        // No notes root: the ledger package alone.
+        let mut bare = u.clone();
+        bare.notes_root = None;
+        assert_eq!(
+            copilot_qe_record_flags(SeatCli::Copilot, &bare),
+            vec!["--add-dir".to_string(), "/opt".to_string()]
+        );
+        // Not the QE unit (no ledger root, or not the floor unit): nothing.
+        let mut other = u.clone();
+        other.qe_ledger_root = None;
+        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other).is_empty());
+        let mut other = u.clone();
+        other.repo_checks_floor = false;
+        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other).is_empty());
+        let _ = std::fs::remove_dir_all(notes.parent().unwrap());
     }
 
     /// (codex council-r1/r2 on #971; core#992) A one-shot session's scratch goes when the launch ends: its
