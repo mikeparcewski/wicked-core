@@ -126,7 +126,7 @@ esac
             git_dir: Path::new("unused.git"),
         };
         assert!(matches!(
-            filler.fill_nm("tree", &[], "", "wfloor-nm-00", &[]),
+            filler.fill_nm("tree", &[], "", "wfloor-nm-00", &[], None),
             Ok(Fill::Hit)
         ));
         claims.allocate().unwrap();
@@ -551,6 +551,7 @@ fn a_nested_package_s_mount_point_parents_are_listed_outermost_first() {
         volume: "v".into(),
         failed: None,
         native: Vec::new(),
+        resolved: false,
     };
     assert_eq!(
         nested_parents(
@@ -2884,6 +2885,9 @@ get)
     case "$1" in
     pod) printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}},"status":{"phase":"Running","hostIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"ready":true},{"ready":true}]}}' "$2" ;;
     configmap) echo "get configmap $2" >> "$d/calls"; printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
+    # (core#2159) A node_modules claim the run's fill made (the pod mounts it read-only).
+    pvc) case "$2" in wfloor-nm-*) printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
+        *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;; esac ;;
     *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;;
     esac ;;
 delete)
