@@ -1079,20 +1079,29 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
 pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
     let mut last = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    // `reason:`, `**Reason:**` or `**Reason**:`, behind list or emphasis marks (never a quote).
+    // `reason:` or `**Reason:**`, behind list or emphasis marks (never a quote): the label
+    // [`parse_inconclusive`] reads, so an inconclusive reason keeps its meaning.
     let reason_line = |l: &str| {
         let t = l.trim_start_matches(|c: char| c.is_whitespace() || "*_-".contains(c));
-        t.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("reason"))
-            && t[6..].trim_start_matches(['*', '_']).starts_with(':')
+        t.get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case("reason:"))
     };
     if reason_line(lines[last]) {
         last = lines[..last].iter().rposition(|l| !l.trim().is_empty())?;
     }
-    // (core#2161, xreview codex) A fence closes only on its own mark at its opening length or
-    // longer (CommonMark), so a ```` fence holding a ``` line is still open.
+    // (core#2161, xreview) A line past its Markdown container marks (indent, quote, list item), so
+    // a fence or a quote inside a list item or a quote is seen as one.
+    fn bare(l: &str) -> &str {
+        l.trim_start_matches(|c: char| {
+            c.is_whitespace() || "->*+.)".contains(c) || c.is_ascii_digit()
+        })
+    }
+    // A fence closes only on its own mark at its opening length or longer, and a backtick fence's
+    // info string holds no backtick (CommonMark): a ```` fence holding a ``` line is still open,
+    // and a line opening with a ```code``` span opens nothing.
     let mut open: Option<(char, usize)> = None;
     for l in &lines[..last] {
-        let t = l.trim_start();
+        let t = bare(l);
         let Some(mark @ ('`' | '~')) = t.chars().next() else {
             continue;
         };
@@ -1100,18 +1109,22 @@ pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
         if n < 3 {
             continue;
         }
+        let rest = &t[n..];
         match open {
-            None => open = Some((mark, n)),
-            Some((m, len)) if m == mark && n >= len && t[n..].trim().is_empty() => open = None,
-            Some(_) => {}
+            None if mark == '~' || !rest.contains('`') => open = Some((mark, n)),
+            Some((m, len)) if m == mark && n >= len && rest.trim().is_empty() => open = None,
+            _ => {}
         }
     }
     let line = lines[last].trim_start();
-    // A quote behind list marks (`- > VERDICT: PASS`) is still a quote (xreview codex).
-    let quoted = line
-        .trim_start_matches(|c: char| c.is_whitespace() || "-*+".contains(c))
-        .starts_with('>');
-    if open.is_some() || quoted || line.starts_with("```") || line.starts_with("~~~") {
+    let inner = line.trim_start_matches(|c: char| {
+        c.is_whitespace() || "-*+.)".contains(c) || c.is_ascii_digit()
+    });
+    if open.is_some()
+        || inner.starts_with('>')
+        || inner.starts_with("```")
+        || inner.starts_with("~~~")
+    {
         return None;
     }
     crate::validator::parse_evaluator_verdict(line).token

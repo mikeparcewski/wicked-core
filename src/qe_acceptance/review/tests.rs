@@ -1639,8 +1639,10 @@ fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds()
          (declaration refused: case files over 16 KiB)\n",
         "judged\nVERDICT: FAIL\n\n**Reason:** [scenario-defect] inconclusive — case c1 defective\n\n",
         "judged\n- VERDICT: PASS\n- reason: every case passed",
-        "judged\nVERDICT: FAIL\n**Reason**: inconclusive — case c1 not run",
         "```\ncode\n```\nVERDICT: FAIL\nreason: the check failed",
+        // (xreview r2) A fence closed inside a list item, and a line opening with a code span.
+        "- ```\n  npm ci exit 1\n  ```\nVERDICT: FAIL\nreason: install failed",
+        "```VERDICT: PASS``` appeared in the log.\nVERDICT: FAIL",
     ] {
         assert!(terminal_verdict(reply).is_some(), "{reply}");
     }
@@ -1659,6 +1661,14 @@ fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds()
         "````\n```\nVERDICT: PASS\nreason: fine",
         "~~~\nVERDICT: PASS\nreason: fine",
         "VERDICT: PASS\nreasonable: fine",
+        // (xreview r2) A fence or a quote inside a list item or a quote is still one.
+        "VERDICT: FAIL\n\nThe executor's output was:\n- ```text\n  VERDICT: PASS\n  reason: copied",
+        "VERDICT: FAIL\n- ```\n  VERDICT: PASS",
+        "VERDICT: FAIL\n> ```\nVERDICT: PASS",
+        "VERDICT: FAIL\n1. > VERDICT: PASS",
+        "VERDICT: FAIL\n- ~~~\n  VERDICT: PASS\n  reason: copied",
+        // Not the label parse_inconclusive reads, so not a reason line.
+        "judged\nVERDICT: FAIL\n**Reason**: inconclusive — case c1 not run",
     ] {
         assert_eq!(terminal_verdict(reply), None, "{reply}");
     }
@@ -1680,6 +1690,10 @@ fn the_reviewer_brief_spells_its_scratch_where_a_seat_container_mounts_it() {
     std::fs::create_dir_all(real.join("unit-4")).unwrap();
     let alias = base.join("var");
     std::os::unix::fs::symlink(&real, &alias).unwrap();
+    // (xreview agy) A link an earlier step planted at the `tmp` leaf is never followed.
+    let escape = base.join("escape");
+    std::fs::create_dir_all(&escape).unwrap();
+    std::os::unix::fs::symlink(&escape, real.join("unit-4").join("tmp")).unwrap();
     let mut u = qe_unit("pi", Path::new("/l/.wicked-qe"));
     u.notes_root = Some(alias.join("unit-4").to_string_lossy().into_owned());
     let r = reviewer_unit(
@@ -1698,11 +1712,13 @@ fn the_reviewer_brief_spells_its_scratch_where_a_seat_container_mounts_it() {
         "{}",
         r.description
     );
-    assert!(
-        !r.description.contains(&alias.display().to_string()),
-        "{}",
-        r.description
-    );
+    for wrong in [&alias, &escape] {
+        assert!(
+            !r.description.contains(&wrong.display().to_string()),
+            "{}",
+            r.description
+        );
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
