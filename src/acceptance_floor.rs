@@ -68,24 +68,26 @@ const OUT_KEEP: usize = 64 * 1024;
 const ERR_KEEP: usize = 4 * 1024;
 /// The tails a record carries (DES v3 §3.4).
 const TAIL: usize = 256;
-/// (core#2143) The negative control's stand-in, run by node in `checks` in place of the stopped
+/// (core#2143) The negative control's stand-ins, run by node in `checks` in place of the stopped
 /// server: listen on `127.0.0.1:<argv[1]>` and answer every request at once (its body drained, not
-/// awaited), `200`, `text/plain`, with one fixed marker line no server under test answers. A port
-/// not yet released by the stopped server is retried for 3 s. Only `node:http`.
-const STAND_IN: &str = "const b='wicked-core negative control: not the server under test\\n';\
-const port=Number(process.argv[1]);const end=Date.now()+3000;const s=require('node:http')\
-.createServer((q,r)=>{q.resume();r.writeHead(200,{'content-type':'text/plain'}).end(b)});\
-const l=()=>s.listen(port,'127.0.0.1');s.on('error',e=>{if(e.code==='EADDRINUSE'&&\
-Date.now()<end){setTimeout(l,100)}else{throw e}});l();";
-/// The stand-in's proof, run by node in `cases`: GET `127.0.0.1:<argv[1]>/` every 250 ms, each
-/// attempt cut at 1 s (a wall timer) or past the marker's length; exit 0 on `200` with exactly the
-/// stand-in's marker, [`NOT_STAND_IN`] at 10 s.
+/// awaited) with status `<argv[2]>` (`200`, then `500` for a second phase), `text/plain`, one fixed
+/// marker line naming that status that no server under test answers. A port not yet released by
+/// the stopped server is retried for 3 s. Only `node:http`.
+const STAND_IN: &str = "const port=Number(process.argv[1]);const code=Number(process.argv[2]);\
+const b='wicked-core negative control '+code+': not the server under test\\n';\
+const end=Date.now()+3000;const s=require('node:http').createServer((q,r)=>{q.resume();\
+r.writeHead(code,{'content-type':'text/plain'}).end(b)});const l=()=>s.listen(port,'127.0.0.1');\
+s.on('error',e=>{if(e.code==='EADDRINUSE'&&Date.now()<end){setTimeout(l,100)}else{throw e}});l();";
+/// A stand-in's proof, run by node in `cases`: GET `127.0.0.1:<argv[1]>/` every 250 ms, each
+/// attempt cut at 1 s (a wall timer) or past the marker's length; exit 0 on status `<argv[2]>` with
+/// exactly that stand-in's marker, [`NOT_STAND_IN`] at 10 s.
 const STAND_IN_PROBE: &str = "const http=require('node:http');const port=Number(process.argv[1]);\
-const want='wicked-core negative control: not the server under test\\n';\
+const code=Number(process.argv[2]);\
+const want='wicked-core negative control '+code+': not the server under test\\n';\
 setTimeout(()=>process.exit(4),10000);const go=()=>{let done=false;\
 const again=()=>{if(!done){done=true;setTimeout(go,250)}};const q=http.get({host:'127.0.0.1',\
 port,path:'/',agent:false},r=>{let t='';r.setEncoding('utf8');r.on('data',c=>{t+=c;\
-if(t.length>want.length)q.destroy()});r.on('end',()=>{if(r.statusCode===200&&t===want){\
+if(t.length>want.length)q.destroy()});r.on('end',()=>{if(r.statusCode===code&&t===want){\
 process.exit(0)}});r.on('error',()=>{})});const k=setTimeout(()=>q.destroy(),1000);\
 q.on('error',()=>{});q.on('close',()=>{clearTimeout(k);again()})};go();";
 /// The stand-in probe's exit when the port never answered as the stand-in.
@@ -642,8 +644,6 @@ fn steps(
         Err(e) => return not_run((NotRunClass::Infra, format!("the ready probe: {e}")), held),
     };
     let mut cases = Vec::new();
-    // The registered test points of each case's run (core#2143: its control must report as many).
-    let mut registered = Vec::new();
     if !ready {
         if let Some(why) = stopped() {
             return not_run(cancelled(why), held);
@@ -684,8 +684,7 @@ fn steps(
         // not the server's own), read once.
         let mut serve_lost: Option<Option<String>> = None;
         for c in &spec.cases {
-            let (mut case, points) = run_case(floor, c, &url, factor, stop, deadline);
-            registered.push(points);
+            let mut case = run_case(floor, c, &url, factor, stop, deadline);
             if matches!(case.outcome, CaseOutcome::Fail | CaseOutcome::TimedOut) {
                 if let Some(seen) = held.exited() {
                     let lost = serve_lost.get_or_insert_with(|| floor.served_exit_lost(seen));
@@ -719,7 +718,7 @@ fn steps(
         floor,
         root,
         spec,
-        (&mut cases, &registered, &mut held),
+        (&mut cases, &mut held),
         factor,
         stop,
         emit,
@@ -740,17 +739,19 @@ fn steps(
 
 /// (core#2143) The negative controls, once every case has run against the server: the server is
 /// stopped (a no-op check in `checks`, whose wrapper ends every process there), the engine's
-/// stand-in is started on its port and proven in place from `cases`, then each case that passed
-/// runs once more with the same argv and `ACCEPT_URL`. A test that checks what the server under
-/// test answers cannot pass against the stand-in. A control that does not show every test failing
-/// makes its case `not_run`, never `fail`. Returns the server's exit as of the stop, when the
-/// engine stopped it.
+/// stand-in (every request `200`, a fixed text) is started on its port and proven in place from
+/// `cases`, then each case that passed runs once more with the same argv and `ACCEPT_URL`. A case
+/// a test of which still passed (or that exited 0) runs again against a second stand-in (`500`,
+/// started and proven the same way after the first is stopped): failing there keeps the pass (a
+/// status-only scenario), passing there too makes it defective. A control that does not show every
+/// test failing makes its case `not_run`, never `fail`. Returns the server's exit as of the stop,
+/// when the engine stopped it.
 #[allow(clippy::too_many_arguments)]
 fn controls(
     floor: &ChecksFloor,
     root: &Path,
     spec: &AcceptanceSpec,
-    (cases, registered, serve): (&mut [CaseRaw], &[usize], &mut Held),
+    (cases, serve): (&mut [CaseRaw], &mut Held),
     factor: f64,
     stop: Option<&FloorStop>,
     emit: &DeltaSink,
@@ -763,171 +764,261 @@ fn controls(
         return None;
     }
     let before = serve.exited().flatten();
-    let say = |case: &CaseRaw| {
+    let say = |case: &CaseRaw, which: &str| {
         emit(&format!(
             "QE acceptance: case {} {}",
             case.id,
             match &case.outcome {
                 CaseOutcome::NotRun { reason, .. } => format!("did not run: {reason}"),
-                _ => "held its negative control: every test failed against the stand-in".into(),
+                _ => format!("held its negative control: every test failed against {which}"),
             }
         ))
     };
-    let mut standin = match stand_in(floor, root, spec, serve, stop, deadline) {
-        Ok(h) => h,
-        Err((class, reason)) => {
-            for &i in &passed {
-                cases[i].outcome = CaseOutcome::NotRun {
-                    class,
-                    reason: reason.clone(),
-                };
-                say(&cases[i]);
-            }
-            return Some(before);
-        }
-    };
     let url = format!("http://127.0.0.1:{}", spec.serve.port);
-    let ended = || CaseOutcome::NotRun {
-        class: NotRunClass::Infra,
-        reason: "its negative control: the engine's stand-in for the server stopped".into(),
-    };
+    let bound = |i: usize| Duration::from_secs_f64(spec.cases[i].timeout_s as f64 * factor);
+    let mut again = Vec::new();
+    let mut first = stand_in(
+        floor,
+        root,
+        spec,
+        (serve, "the server's exec"),
+        200,
+        stop,
+        deadline,
+    );
     for &i in &passed {
-        let c = &spec.cases[i];
-        let bound = Duration::from_secs_f64(c.timeout_s as f64 * factor);
-        let passing = (cases[i].tap.map_or(0, |t| t.tests), registered[i]);
-        cases[i].outcome = if standin.exited().is_some() {
-            // The run's stop and the budget still name their own end (R-A #2155).
-            match (
-                stop.and_then(FloorStop::reason),
-                deadline.checked_duration_since(Instant::now()),
-            ) {
-                (Some(why), _) => {
-                    let (class, reason) = cancelled(why);
-                    CaseOutcome::NotRun { class, reason }
-                }
-                (None, None) => CaseOutcome::NotRun {
-                    class: NotRunClass::Budget,
-                    reason: "the pass's budget ran out before this case's negative control".into(),
-                },
-                (None, Some(_)) => ended(),
-            }
-        } else {
-            let got = control(floor, c, &url, (bound, passing), stop, deadline);
-            // A stand-in that ended may have ended before this control's requests: a held or a
-            // defective control is no evidence then; a stop, budget or infra end keeps its own.
-            match got {
-                None
-                | Some(CaseOutcome::NotRun {
-                    class: NotRunClass::Defective,
-                    ..
-                }) if standin.exited().is_some() => ended(),
-                None => CaseOutcome::Pass,
-                Some(o) => o,
-            }
+        let got = match &mut first {
+            Ok(held) => controlled(
+                floor,
+                &spec.cases[i],
+                &url,
+                bound(i),
+                held,
+                false,
+                stop,
+                deadline,
+            ),
+            Err((class, reason)) => Control::End(CaseOutcome::NotRun {
+                class: *class,
+                reason: reason.clone(),
+            }),
         };
-        say(&cases[i]);
+        match got {
+            Control::Passed(_) => again.push(i),
+            Control::Held => cases[i].outcome = CaseOutcome::Pass,
+            Control::End(o) => cases[i].outcome = o,
+        }
+        if !again.contains(&i) {
+            say(&cases[i], "the stand-in");
+        }
+    }
+    if again.is_empty() {
+        return Some(before);
+    }
+    let Ok(mut first) = first else {
+        return Some(before);
+    };
+    let mut second = stand_in(
+        floor,
+        root,
+        spec,
+        (&mut first, "the first stand-in's exec"),
+        500,
+        stop,
+        deadline,
+    );
+    for i in again {
+        let got = match &mut second {
+            Ok(held) => controlled(
+                floor,
+                &spec.cases[i],
+                &url,
+                bound(i),
+                held,
+                true,
+                stop,
+                deadline,
+            ),
+            Err((class, reason)) => Control::End(CaseOutcome::NotRun {
+                class: *class,
+                reason: reason.clone(),
+            }),
+        };
+        cases[i].outcome = match got {
+            Control::Passed(why) => CaseOutcome::NotRun {
+                class: NotRunClass::Defective,
+                reason: format!(
+                    "case defective: against stand-ins that answer every request with the same \
+                     fixed text, with 200 and then with 500, {why}"
+                ),
+            },
+            Control::Held => CaseOutcome::Pass,
+            Control::End(o) => o,
+        };
+        say(&cases[i], "the second stand-in (500)");
     }
     Some(before)
 }
 
-/// Stop the server and put the engine's stand-in in its place, proven by its answer from `cases`:
-/// the held stand-in, or the class and reason every passing case takes.
+/// What a negative control showed.
+enum Control {
+    /// Every test failed, the exit was non-zero, and the gate's other rules held.
+    Held,
+    /// A test passed, or the case exited 0: why, for the record.
+    Passed(String),
+    /// Anything else: the case's outcome as it stands.
+    End(CaseOutcome),
+}
+
+/// One case's control against a held stand-in (the second when `second`): a stand-in that ended
+/// before or during it makes a held, passed or case-defective control no evidence; the run's stop
+/// and the budget still name their own end.
+#[allow(clippy::too_many_arguments)]
+fn controlled(
+    floor: &ChecksFloor,
+    c: &crate::qe_acceptance::cases::CaseSpec,
+    url: &str,
+    bound: Duration,
+    standin: &mut Held,
+    second: bool,
+    stop: Option<&FloorStop>,
+    deadline: Instant,
+) -> Control {
+    let ended = || {
+        Control::End(CaseOutcome::NotRun {
+            class: NotRunClass::Infra,
+            reason: format!(
+                "its negative control: the engine's {} for the server stopped",
+                if second {
+                    "second stand-in"
+                } else {
+                    "stand-in"
+                }
+            ),
+        })
+    };
+    if standin.exited().is_some() {
+        return match (
+            stop.and_then(FloorStop::reason),
+            deadline.checked_duration_since(Instant::now()),
+        ) {
+            (Some(why), _) => {
+                let (class, reason) = cancelled(why);
+                Control::End(CaseOutcome::NotRun { class, reason })
+            }
+            (None, None) => Control::End(CaseOutcome::NotRun {
+                class: NotRunClass::Budget,
+                reason: "the pass's budget ran out before this case's negative control".into(),
+            }),
+            (None, Some(_)) => ended(),
+        };
+    }
+    match control(floor, c, url, bound, second, stop, deadline) {
+        Control::Held
+        | Control::Passed(_)
+        | Control::End(CaseOutcome::NotRun {
+            class: NotRunClass::Defective,
+            ..
+        }) if standin.exited().is_some() => ended(),
+        got => got,
+    }
+}
+
+/// Stop the occupant of the server's port (the server, or the first stand-in) and put the engine's
+/// stand-in answering `status` in its place, proven by its answer from `cases`: the held stand-in,
+/// or the class and reason every case it was for takes.
 fn stand_in(
     floor: &ChecksFloor,
     root: &Path,
     spec: &AcceptanceSpec,
-    serve: &mut Held,
+    (occupant, named): (&mut Held, &str),
+    status: u16,
     stop: Option<&FloorStop>,
     deadline: Instant,
 ) -> Result<Held, (NotRunClass, String)> {
-    let lead =
-        "the engine could not put its stand-in in place of the server for the negative control";
-    let before = "the stand-in for the negative control was in place";
+    let which = if status == 200 {
+        "stand-in"
+    } else {
+        "second stand-in (500)"
+    };
+    let lead = format!(
+        "the engine could not put its {which} in place of the server for the negative control"
+    );
+    let before = format!("the {which} for the negative control was in place");
     let port = spec.serve.port.to_string();
+    let status = status.to_string();
     let ready = || {
         if let Some(why) = stop.and_then(FloorStop::reason) {
             return Err(cancelled(why));
         }
         deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| over_budget(before))
+            .ok_or_else(|| over_budget(&before))
     };
+    let infra = |e: String| (NotRunClass::Infra, format!("{lead}: {e}"));
     let checks = |name: &str, argv: &[&str]| {
         let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
         floor
             .command(Tree::Head, root, name, "", &argv, &[])
-            .map_err(|e| (NotRunClass::Infra, format!("{lead}: {e}")))
+            .map_err(infra)
     };
     let ran = |r: Ran, left: Duration| match r.stopped {
         Some(why) => Err(cancelled(why)),
-        None if r.timed_out && left < STOP_LIMIT => Err(over_budget(before)),
+        None if r.timed_out && left < STOP_LIMIT => Err(over_budget(&before)),
         None => Ok(r),
     };
     // The stop: the wrapper's `kill -9 -1` after `true` ends every process in `checks`. Only its
-    // `0` shows the wrapper got that far (a `cd` refused first exits 126), and only the server's
-    // exec ending shows the server went (R-A #2155).
+    // `0` shows the wrapper got that far (a `cd` refused first exits 126), and only the occupant's
+    // exec ending shows it went (R-A #2155).
     let left = ready()?;
-    let cmd = checks("stop-serve", &["true"])?;
+    let cmd = checks("stop-port", &["true"])?;
     let stopped = ran(
-        run_cmd(cmd, STOP_LIMIT.min(left), stop, None)
-            .map_err(|e| (NotRunClass::Infra, format!("{lead}: {e}")))?,
+        run_cmd(cmd, STOP_LIMIT.min(left), stop, None).map_err(infra)?,
         left,
     )?;
     match (stopped.timed_out, stopped.code) {
         (false, Some(0)) => {}
-        (true, _) => {
-            return Err((
-                NotRunClass::Infra,
-                format!("{lead}: its stop ran past its bound"),
-            ))
-        }
-        (false, Some(c)) => {
-            return Err((NotRunClass::Infra, format!("{lead}: its stop exited {c}")))
-        }
-        (false, None) => {
-            return Err((
-                NotRunClass::Infra,
-                format!("{lead}: its stop ended with no exit code"),
-            ))
-        }
+        (true, _) => return Err(infra("its stop ran past its bound".into())),
+        (false, Some(c)) => return Err(infra(format!("its stop exited {c}"))),
+        (false, None) => return Err(infra("its stop ended with no exit code".into())),
     }
     let gone_by = Instant::now() + SERVE_END.min(ready()?);
-    while serve.exited().is_none() {
+    while occupant.exited().is_none() {
         ready()?;
         if Instant::now() >= gone_by {
-            return Err((
-                NotRunClass::Infra,
-                format!("{lead}: the server's exec did not end after its stop"),
-            ));
+            return Err(infra(format!("{named} did not end after its stop")));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     ready()?;
-    let held = hold(checks("stand-in", &["node", "-e", STAND_IN, &port])?)
-        .map_err(|e| (NotRunClass::Infra, format!("{lead}: {e}")))?;
+    let held = hold(checks(
+        "stand-in",
+        &["node", "-e", STAND_IN, &port, &status],
+    )?)
+    .map_err(infra)?;
     let left = ready()?;
     let probe = floor
-        .cases_exec(&["node", "--disable-sigusr1", "-e", STAND_IN_PROBE, &port])
+        .cases_exec(&[
+            "node",
+            "--disable-sigusr1",
+            "-e",
+            STAND_IN_PROBE,
+            &port,
+            &status,
+        ])
         .and_then(|c| run_cmd(c, STOP_LIMIT.min(left), stop, None))
-        .map_err(|e| (NotRunClass::Infra, format!("{lead}: {e}")))?;
+        .map_err(infra)?;
     let probe = ran(probe, left)?;
     match probe.code {
         Some(0) => Ok(held),
-        Some(NOT_STAND_IN) => Err((
-            NotRunClass::Infra,
-            format!("{lead}: 127.0.0.1:{port} never answered as the stand-in"),
-        )),
-        Some(c) => Err((
-            NotRunClass::Infra,
-            format!(
-                "{lead}: its probe exited {c}: {}",
-                clean(&tail(&probe.err, 200), 200)
-            ),
-        )),
-        None => Err((
-            NotRunClass::Infra,
-            format!("{lead}: its probe ran past its bound"),
-        )),
+        Some(NOT_STAND_IN) => Err(infra(format!(
+            "127.0.0.1:{port} never answered as the stand-in"
+        ))),
+        Some(c) => Err(infra(format!(
+            "its probe exited {c}: {}",
+            clean(&tail(&probe.err, 200), 200)
+        ))),
+        None => Err(infra("its probe ran past its bound".into())),
     }
 }
 
@@ -940,7 +1031,7 @@ fn run_case(
     factor: f64,
     stop: Option<&FloorStop>,
     deadline: Instant,
-) -> (CaseRaw, usize) {
+) -> CaseRaw {
     let mut raw = CaseRaw {
         id: c.id.clone(),
         outcome: CaseOutcome::Fail,
@@ -954,14 +1045,14 @@ fn run_case(
     let not_run = |class: NotRunClass, reason: String| CaseOutcome::NotRun { class, reason };
     if let Some(why) = stop.and_then(FloorStop::reason) {
         raw.outcome = not_run(NotRunClass::Cancelled, cancelled(why).1);
-        return (raw, 0);
+        return raw;
     }
     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
         raw.outcome = not_run(
             NotRunClass::Budget,
             "the pass's budget ran out before this case".into(),
         );
-        return (raw, 0);
+        return raw;
     };
     let bound = Duration::from_secs_f64(c.timeout_s as f64 * factor);
     let argv = case_argv(c);
@@ -976,7 +1067,7 @@ fn run_case(
         Ok(r) => r,
         Err(e) => {
             raw.outcome = not_run(NotRunClass::Infra, e);
-            return (raw, 0);
+            return raw;
         }
     };
     raw.duration_ms = ran.ms;
@@ -986,14 +1077,14 @@ fn run_case(
     // floor, so its reads are skipped.
     if let Some(why) = ran.stopped {
         raw.outcome = not_run(NotRunClass::Cancelled, cancelled(why).1);
-        return (raw, 0);
+        return raw;
     }
     if ran.timed_out && bound > left {
         raw.outcome = not_run(
             NotRunClass::Budget,
             "the pass's budget ran out during this case".into(),
         );
-        return (raw, 0);
+        return raw;
     }
     let after = floor.after_case(ran.code);
     raw.outcome = if let Some(why) = after {
@@ -1026,7 +1117,7 @@ fn run_case(
             }
         }
     };
-    (raw, ran.registered)
+    raw
 }
 
 /// The engine's fixed argv for case `c`.
@@ -1043,26 +1134,36 @@ fn case_argv(c: &crate::qe_acceptance::cases::CaseSpec) -> Vec<String> {
 }
 
 /// (core#2143) The negative control of case `c`, which passed: its argv, container, cwd and
-/// `ACCEPT_URL` (`url`) once more, against the stand-in, bounded by `bound`. `None` (the pass
-/// stands) only when it exited non-zero and every test failed: none passed, skipped, todo or
-/// cancelled, and at least the passing run's tests and registered points reported (a file that
-/// fails before its tests register proves none of them).
+/// `ACCEPT_URL` (`url`) once more, against a stand-in (the second when `second`), bounded by
+/// `bound`. [`Control::Held`] only when it exited non-zero, its output was read to its end and
+/// every test failed: none passed, skipped, todo or cancelled. How many registered does not count:
+/// against an answering stand-in a file that dies before its tests register died on the answer's
+/// content (R-B #2155).
 fn control(
     floor: &ChecksFloor,
     c: &crate::qe_acceptance::cases::CaseSpec,
     url: &str,
-    (bound, (tests, registered)): (Duration, (u32, usize)),
+    bound: Duration,
+    second: bool,
     stop: Option<&FloorStop>,
     deadline: Instant,
-) -> Option<CaseOutcome> {
-    let not_run = |class: NotRunClass, reason: String| Some(CaseOutcome::NotRun { class, reason });
+) -> Control {
+    let not_run =
+        |class: NotRunClass, reason: String| Control::End(CaseOutcome::NotRun { class, reason });
     let defective = |why: String| {
         not_run(
             NotRunClass::Defective,
-            format!(
-                "case defective: against a stand-in that answers every request with the same \
-                 fixed text, {why}"
-            ),
+            if second {
+                format!(
+                    "case defective: against a second stand-in that answers every request 500 \
+                     with the same fixed text, {why}"
+                )
+            } else {
+                format!(
+                    "case defective: against a stand-in that answers every request with the same \
+                     fixed text, {why}"
+                )
+            },
         )
     };
     let infra = |why: String| not_run(NotRunClass::Infra, format!("its negative control: {why}"));
@@ -1082,7 +1183,7 @@ fn control(
             &[("ACCEPT_URL".to_string(), url.to_string())],
             &argv,
         )
-        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop, Some(&argv[4])));
+        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop, None));
     let ran = match ran {
         Ok(r) => r,
         Err(e) => return infra(e),
@@ -1114,26 +1215,19 @@ fn control(
     let Some(t) = tap_summary(&String::from_utf8_lossy(&ran.out)) else {
         return defective("its output had no complete TAP summary".into());
     };
-    let outcome = if t.pass > 0 {
-        defective(format!("{} of its {} tests still passed", t.pass, t.tests))
+    let got = if t.pass > 0 {
+        Control::Passed(format!("{} of its {} tests still passed", t.pass, t.tests))
     } else if t.skipped > 0 || t.todo > 0 || t.cancelled > 0 {
         defective("a test was skipped, todo or cancelled".into())
-    } else if t.tests < tests {
-        defective(format!("only {} of its {tests} tests ran", t.tests))
-    } else if ran.registered < registered {
-        defective(format!(
-            "only {} of its {registered} top-level tests ran",
-            ran.registered
-        ))
     } else if code == 0 {
-        defective("it still exited 0".into())
+        Control::Passed("it still exited 0".into())
     } else {
-        None
+        Control::Held
     };
     // A stop seen while the control's after-reads ran: nothing more stands on this pod.
-    match (outcome, stop.and_then(FloorStop::reason)) {
-        (None, Some(why)) => not_run(NotRunClass::Cancelled, cancelled(why).1),
-        (o, _) => o,
+    match (got, stop.and_then(FloorStop::reason)) {
+        (Control::Held, Some(why)) => not_run(NotRunClass::Cancelled, cancelled(why).1),
+        (got, _) => got,
     }
 }
 
@@ -1570,10 +1664,12 @@ mod tests {
     /// (core#2143) The stand-in and its probe carry the same marker line.
     #[test]
     fn the_stand_in_and_its_probe_agree_on_the_marker_2143() {
-        let marker = "'wicked-core negative control: not the server under test\\n'";
+        let marker = "'wicked-core negative control '+code+': not the server under test\\n'";
         assert!(STAND_IN.contains(marker), "{STAND_IN}");
         assert!(STAND_IN_PROBE.contains(marker), "{STAND_IN_PROBE}");
-        assert!(STAND_IN.contains("200") && STAND_IN.contains("'127.0.0.1'"));
+        let code = "const code=Number(process.argv[2]);";
+        assert!(STAND_IN.contains(code) && STAND_IN_PROBE.contains(code));
+        assert!(STAND_IN.contains("r.writeHead(code,") && STAND_IN.contains("'127.0.0.1'"));
     }
 
     /// (core#2143, C6) The stand-in and its probe as node runs them: the probe knows the stand-in;
@@ -1601,12 +1697,12 @@ mod tests {
             .port();
         let mut standin = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN, &port.to_string()])
+            .args(["-e", STAND_IN, &port.to_string(), "200"])
             .spawn()
             .unwrap();
         let probe = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN_PROBE, &port.to_string()])
+            .args(["-e", STAND_IN_PROBE, &port.to_string(), "200"])
             .status();
         let upload = (|| {
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
@@ -1631,19 +1727,44 @@ mod tests {
             "{head}"
         );
 
+        // The second stand-in answers 500 with its own marker: its probe knows it, the first's
+        // does not.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port()
+            .to_string();
+        let mut standin = Command::new("node")
+            .hardened()
+            .args(["-e", STAND_IN, &port, "500"])
+            .spawn()
+            .unwrap();
+        let probe = |status: &str| {
+            Command::new("node")
+                .hardened()
+                .args(["-e", STAND_IN_PROBE, &port, status])
+                .status()
+                .map(|s| s.code())
+        };
+        let (second, first) = (probe("500"), probe("200"));
+        let _ = standin.kill();
+        let _ = standin.wait();
+        assert_eq!(second.unwrap(), Some(0));
+        assert_eq!(first.unwrap(), Some(NOT_STAND_IN));
+
         // A port the stopped server releases a moment after the stand-in starts: it binds on retry.
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = busy.local_addr().unwrap().port().to_string();
         let mut standin = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN, &port])
+            .args(["-e", STAND_IN, &port, "200"])
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(700));
         drop(busy);
         let probe = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN_PROBE, &port])
+            .args(["-e", STAND_IN_PROBE, &port, "200"])
             .status();
         let _ = standin.kill();
         let _ = standin.wait();
@@ -1655,7 +1776,7 @@ mod tests {
         let t0 = Instant::now();
         let out = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN, &port])
+            .args(["-e", STAND_IN, &port, "200"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
@@ -1663,7 +1784,7 @@ mod tests {
         let t0 = Instant::now();
         let probe = Command::new("node")
             .hardened()
-            .args(["-e", STAND_IN_PROBE, &port])
+            .args(["-e", STAND_IN_PROBE, &port, "200"])
             .status()
             .unwrap();
         assert_eq!(probe.code(), Some(NOT_STAND_IN));
@@ -1701,7 +1822,7 @@ mod tests {
         let spec = spec(&files.iter().map(String::as_str).collect::<Vec<_>>());
         let mut f = Fake::new(&spec, &[]);
         // node exits 0 only when no test failed.
-        let mut steer = |name: &str, phase: &str, tap: &str| {
+        let steer = |name: &str, phase: &str, tap: &str| {
             f.set(&format!("{phase}tap-{name}.mjs"), tap);
             let t = tap_summary(tap).unwrap();
             let code = if t.fail == 0 && t.pass > 0 { "0" } else { "1" };
@@ -1739,7 +1860,6 @@ mod tests {
             steer(name, "", &node_tap(&format!("{name}-served")));
             steer(name, "ctl", &node_tap(&format!("{name}-standin")));
         }
-        drop(steer);
         f.set("tap-fail.mjs", "TAP version 13\nnot ok 1 - x\n");
         f.set("exit-fail.mjs", "1");
         let raw = f.pass(&spec);
