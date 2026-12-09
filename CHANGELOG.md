@@ -14,6 +14,30 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.18.11** — 2026-12-09. Run QE acceptance cases against a server started by the engine.
+
+  The acceptance workflow requires **wicked-garden 12.75.0 together with wicked-core-ts 0.18.11** and a configured Kubernetes container floor. Upgrade the running product after both packages are available. This completes the execution behind the acceptance interface and records introduced in 0.18.10. Refs [#2109](https://github.com/mikeparcewski/wicked-core/issues/2109).
+
+  - The engine starts the application from the work being reviewed and runs the declared HTTP acceptance cases in a separate container in the same pod. Cases reach the application over loopback; their container has no source checkout, shared writable files or shared process namespace with the application container.
+  - Check each case's actual test output. A zero exit alone is insufficient: no registered test, incomplete results, skipped tests, todos or cancellations cannot count as a pass. The engine supplies the results to the existing acceptance record and review gate.
+  - Check passing cases against fixed responses after stopping the real server. The engine first substitutes a server that answers every request with status 200 and fixed text, then uses a 500 response when needed. A test matched by its unique, stable name that passes against both makes its case defective. Matching tests by name allows different assertions in one case to reject different responses. These checks help detect weak cases; they do not replace review of the assertions. [#2143](https://github.com/mikeparcewski/wicked-core/issues/2143).
+  - When the run's pod quota refuses the acceptance pod, wait for headroom for up to 15 minutes within the pass's remaining budget, with progress in the live output. Retry admission when possible. Persistent refusal remains missing execution, with the cluster's reason retained. [#2149](https://github.com/mikeparcewski/wicked-core/issues/2149).
+  - Bound exit-status reads to a small regular file and refuse links. This also protects the existing checks floor from a substituted or unbounded status file.
+  - Add opt-in cluster regression tests for HTTP loopback, case isolation and quota-refused startup, plus a host test for cleanup of separately grouped child processes.
+
+  - **Known limits:**
+
+    - Negative controls do not establish that every assertion is strong. A loose check can reject the fixed text while still accepting a plausible wrong application response; review the full case text. Cases deliberately written to recognize the controls can also evade them.
+    - **Correct cases can become INCONCLUSIVE (accepted risk score W12, explained in #2156).** If passing tests cannot be matched because names are duplicated or change across control runs, or control output reaches 64 KiB, the engine records an unproven control and turns a reviewer PASS into INCONCLUSIVE. A correct case may need a redo with unique names and less output. A weak case in this shape is also inconclusive rather than named defective. This limitation was accepted for this release. [#2156](https://github.com/mikeparcewski/wicked-core/issues/2156).
+    - Quota refusal during image or cache preparation remains immediate. Persistent contention after the wait still requires a redo or new run; the wait provides no fairness between competing pods. Node pressure can leave an admitted pod pending instead of producing a quota refusal.
+    - Acceptance execution needs the container floor. Explicit sandbox mode and non-Unix hosts report that the cases did not run. At this source cut, completed macOS Rancher Desktop live checks cover loopback execution, isolation and quota refusal. Live proof of the negative controls, their in-pod home/temporary-directory cleanup and quota-headroom recovery is still pending, as are live Linux cluster coverage and certification using both published packages.
+    - Cancellation and the pass deadline do not interrupt image/cache preparation or an in-flight pod-start attempt. These operations retain their own bounds, and cancellation or an expired budget takes effect when they return. A retry can begin up to one stop-check interval (250 ms) after its wait window ends.
+    - Rebuilding a mutable image tag during loading can leave an out-of-date cache entry. Use stable image identities for repeatable starts. A reviewer failure can also remain beside a missing-execution result and cause an extra rework round.
+    - Readiness probes IPv4 loopback; a server listening only on `::1` does not become ready. Preparation errors containing `exceeded quota` can also be classified as a quota refusal, so inspect the retained reason.
+    - Each control starts with the case container's home and temporary directory emptied. A cleanup failure makes execution inconclusive; an interrupted cleanup also prevents later controls in that pod. State left in the small exit-status directory, or a surviving case process holding a stub port, can still affect a control.
+    - A server process that survives the stop makes the controls inconclusive. If kubectl hangs during control cleanup, bounded reap reads can take about 90 seconds beyond the pass budget; this bound has not been measured on a cluster.
+    - The acceptance record retains bounded tails of the real case's output, without complete-log references or the controls' output. A process crash can leave an acceptance ConfigMap behind until the run namespace is removed; normal completion and handled failures clean it up.
+
 - **core-ts 0.18.10** — 2026-12-08. An analyze job whose map fails its own review is reworked on its own instead of waiting for a person.
 
   Planned pairing: wicked-crew 0.27.2 (no Crew change is needed). Upgrade the running product after this release is published.
