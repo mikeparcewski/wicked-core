@@ -126,7 +126,7 @@ esac
             git_dir: Path::new("unused.git"),
         };
         assert!(matches!(
-            filler.fill_nm("tree", &[], "", "wfloor-nm-00", &[]),
+            filler.fill_nm("tree", &[], "", "wfloor-nm-00", &[], None),
             Ok(Fill::Hit)
         ));
         claims.allocate().unwrap();
@@ -551,6 +551,7 @@ fn a_nested_package_s_mount_point_parents_are_listed_outermost_first() {
         volume: "v".into(),
         failed: None,
         native: Vec::new(),
+        resolved: false,
     };
     assert_eq!(
         nested_parents(
@@ -2861,7 +2862,9 @@ verb=$1; shift
 case "$verb" in
 apply)
     cat > "$d/body"
-    if grep -q '"kind":"Pod"' "$d/body"; then kind=Pod; else kind=ConfigMap; fi
+    if grep -q '"kind":"Pod"' "$d/body"; then kind=Pod
+    elif grep -q '"kind":"PersistentVolumeClaim"' "$d/body"; then kind=Claim
+    else kind=ConfigMap; fi
     n=$(ls "$d" | grep -c '^applied-')
     mv "$d/body" "$d/applied-$n-$kind.json"
     echo "apply $kind" >> "$d/calls"
@@ -2884,6 +2887,10 @@ get)
     case "$1" in
     pod) printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}},"status":{"phase":"Running","hostIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"ready":true},{"ready":true}]}}' "$2" ;;
     configmap) echo "get configmap $2" >> "$d/calls"; printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
+    # (core#2159) A node_modules claim the run's fill made (the pod mounts it read-only).
+    pvc) case "$2" in wfloor-nm-*) printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
+        -l) printf '{"items":[]}' ;;
+        *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;; esac ;;
     *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;;
     esac ;;
 delete)
@@ -2905,8 +2912,12 @@ exec)
     /floor/busybox) [ -f "$d/offline-open" ] && { echo net=open; echo node=closed; exit 0; }
         echo net=closed; echo node=closed ;;
     python3) cat >/dev/null
+        # (core#2159) The read of the nested node_modules a mounted volume unpacked: none here.
+        case "$*" in *wicked-nested*) echo '{"dirs":[],"files":[]}'; exit 0 ;; esac
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
+        # (core#2159) The fill pod's registry probe: the registry answers.
+        case "$3" in *AbortSignal.timeout*) exit 0 ;; esac
         # (core#2143) The engine's emptying of HOME and tmp before a negative control: the case
         # files' fixed paths (`tmp/<file>`) go with it.
         case "$4" in *rmSync*)
@@ -2940,6 +2951,13 @@ exec)
             fi
             exit 0 ;;
         f=/wicked-rc/*) cat "$d/rc-$c-$5" 2>/dev/null; rm -f "$d/rc-$c-$5"; exit 0 ;;
+        # (core#2159) The engine's resolve pod: npm's lockfile is the test's `resolved-lock`.
+        *package-lock-only*) cat >/dev/null; echo WICKED-FILL-START
+            [ -f "$d/resolve-fail" ] && { cat "$d/resolve-fail"; exit 3; }
+            echo WICKED-LOCK; cat "$d/resolved-lock"; echo; echo WICKED-LOCK-END
+            echo 'WICKED-OOM 0'; exit 0 ;;
+        # (core#2159) A node_modules fill: its copy is kept for the test to read.
+        *"if ! npm ci"*) cat > "$d/fill-stdin"; echo 'WICKED-OOM 0'; exit 0 ;;
         *memory.events*) cat "$d/oom-$c" 2>/dev/null || echo 'oom_kill 0'; exit 0 ;;
         *tar\ -x*) cat >/dev/null; exit 0 ;;
         esac
@@ -3028,6 +3046,11 @@ exec)
             exit "$code" ;;
         checks:*)
             code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
+            # (core#2159) npm itself in the pod, over a package dir with no lockfile.
+            case "$what" in "npm ci"*) if [ -f "$d/no-lockfile" ]; then
+                echo 'npm error The `npm ci` command can only install with an existing package-lock.json or' >&2
+                code=1
+            fi ;; esac
             echo "$code" > "$d/rc-$c-$id"
             exit "$code" ;;
         esac ;;
@@ -3044,6 +3067,22 @@ esac
              # pass {pass}\n# fail {}\n# cancelled 0\n# skipped {skipped}\n# todo {todo}\n\
              # duration_ms 12.5\n",
             tests - pass - skipped - todo
+        )
+    }
+
+    /// (core#2159) A lockfile as `npm install --package-lock-only` writes one for the fixture's
+    /// `pkg/package.json` (no dependencies).
+    pub(crate) const RESOLVED_LOCK: &str = "{\n  \"name\": \"pkg\",\n  \"lockfileVersion\": 3,\n  \
+        \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"pkg\"\n    }\n  }\n}\n";
+
+    /// The `node_modules` volume of the fixture's `pkg` over `lock`.
+    pub(crate) fn pkg_volume(entries: &[Entry], tree: &str, lock: &[u8]) -> String {
+        nm_volume(
+            "wicked-checks:test",
+            "pkg",
+            lock,
+            &npm_inputs(entries, lock, tree),
+            &[],
         )
     }
 
@@ -3149,6 +3188,18 @@ esac
                 ]);
                 mark_filled_for_test(&format!("{ns}/{CARGO_HOME_VOLUME}/{marker}"));
             }
+            // (core#2159) `pkg`'s lockfile (the tree's, or else the one the engine resolved for it
+            // earlier in the run) and the run's claim its fill already holds.
+            let entries = ls_tree(&git_dir, &tree).unwrap();
+            let lock = match files.iter().find(|(p, _)| *p == "pkg/package-lock.json") {
+                Some((_, lock)) => lock.as_bytes().to_vec(),
+                None => {
+                    let key = resolve_key(&ns, "wicked-checks:test", "pkg", &entries, &tree);
+                    mark_resolved_for_test(&key, RESOLVED_LOCK.as_bytes());
+                    RESOLVED_LOCK.as_bytes().to_vec()
+                }
+            };
+            mark_filled_for_test(&format!("{ns}/{}", pkg_volume(&entries, &tree, &lock)));
             let kubectl = dir.join("kubectl");
             crate::test_env::install_stub(&kubectl, KUBECTL);
             let place = crate::k8s::floor::Place {
@@ -3171,6 +3222,8 @@ esac
                 &tree,
                 &leaf,
                 vec![String::new(), "pkg".into()],
+                // The acceptance floor's install: `npm ci` at the manifest's dir.
+                vec![spec.dir.clone()],
             )
             .unwrap();
             floor.set_acceptance(spec.texts.clone());
@@ -3276,6 +3329,85 @@ esac
                 serde_json::from_slice(&std::fs::read(self.dir.join(name)).unwrap()).unwrap();
             list["items"][0].clone()
         }
+
+        /// (core#2159) The applied Pod whose name starts with `prefix`.
+        pub(crate) fn applied_named(&self, prefix: &str) -> serde_json::Value {
+            std::fs::read_dir(&self.dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with("applied-") && n.ends_with("-Pod.json")
+                })
+                .map(|e| {
+                    let list: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+                    list["items"][0].clone()
+                })
+                .find(|p| {
+                    p["metadata"]["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with(prefix))
+                })
+                .unwrap_or_else(|| panic!("no Pod {prefix}* applied"))
+        }
+
+        /// The fake's own id (its dir's suffix): a namespace name no other fake shares.
+        pub(crate) fn id(&self) -> String {
+            let name = self.dir.file_name().unwrap().to_string_lossy().into_owned();
+            name.trim_start_matches("acc-fake-")[..12].to_string()
+        }
+
+        /// `git <args>` in the fixture's checkout: its trimmed output.
+        pub(crate) fn git(&self, args: &[&str]) -> String {
+            let o = std::process::Command::new("git")
+                .hardened()
+                .arg("-C")
+                .arg(&self.repo)
+                .args(["-c", "core.fsmonitor=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        }
+
+        /// The fixture's tree: its entries and id.
+        pub(crate) fn tree(&self) -> (Vec<Entry>, String) {
+            let tree = self.git(&["rev-parse", "HEAD^{tree}"]);
+            (ls_tree(&self.repo.join(".git"), &tree).unwrap(), tree)
+        }
+
+        /// (core#2159) Another floor over the fixture's tree, in namespace `ns`, whose declared
+        /// `npm ci` installs are at `resolve_dirs`.
+        pub(crate) fn floor_in(
+            &self,
+            ns: &str,
+            resolve_dirs: &[&str],
+        ) -> Result<ChecksFloor, String> {
+            let place = crate::k8s::floor::Place {
+                kube: crate::k8s::Kube {
+                    kubectl: self.dir.join("kubectl"),
+                    kubeconfig: None,
+                    context: "test".into(),
+                    owner: "me".into(),
+                },
+                ns: ns.to_string(),
+                run: "run".into(),
+                owned: false,
+            };
+            let leaf = self.dir.join(format!("leaf-{ns}"));
+            std::fs::create_dir_all(&leaf).unwrap();
+            ChecksFloor::for_test(
+                place,
+                &self.repo.join(".git"),
+                &self.repo,
+                &self.tree().1,
+                &leaf,
+                vec![String::new(), "pkg".into()],
+                resolve_dirs.iter().map(|d| d.to_string()).collect(),
+            )
+        }
     }
 
     impl Drop for Fake {
@@ -3309,6 +3441,308 @@ esac
             _ => None,
         }
     }
+}
+
+/// (core#2159) A package with a `package.json` and no lockfile (row 24's generated `notes/`): its
+/// declared case runs. The install is the fill's `npm ci` from the lockfile the engine resolved,
+/// mounted read-only at `pkg/node_modules`; `npm ci` never runs in the pod (where npm refuses with
+/// no lockfile, and the case was `not_run`, infra). The tree and its checkout stay as they were.
+#[cfg(unix)]
+#[test]
+fn a_package_with_no_lockfile_runs_its_declared_cases_2159() {
+    use crate::qe_acceptance::cases::CaseOutcome;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("no-lockfile", "");
+    f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    assert_eq!(raw.not_run, None, "{raw:?}\n{calls:#?}");
+    assert_eq!(raw.cases.len(), 1);
+    assert_eq!(
+        raw.cases[0].outcome,
+        CaseOutcome::Pass,
+        "{:?}",
+        raw.cases[0]
+    );
+    assert!(
+        calls.iter().all(|c| !c.contains("wicked-argv npm ci")),
+        "{calls:#?}"
+    );
+    let install = f.at(&[
+        "exec checks /bin/sh",
+        "/work/head/pkg",
+        "the floor cache volume wfloor-nm-",
+        "(filled by `npm ci --ignore-scripts --no-audit --no-fund` from the lockfile the engine \
+         resolved with `npm install --package-lock-only --ignore-scripts --allow-git=none \
+         --no-audit --no-fund` in an install container",
+    ]);
+    assert!(install < f.at(&["wicked-argv npm run build"]), "{calls:#?}");
+    let pod = f.applied("Pod");
+    let mounts = pod["spec"]["containers"][0]["volumeMounts"]
+        .as_array()
+        .unwrap();
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/work/head/pkg/node_modules" && m["readOnly"] == true),
+        "{pod}"
+    );
+    assert_eq!(f.git(&["status", "--porcelain", "--ignored"]), "");
+}
+
+/// (core#2159) Cold, with nothing of the run cached: the engine resolves the lockfile in a
+/// networked pod with no claim and the fixed argv, reads it back, keys the volume on it as on a
+/// tree's own, and fills that volume with `npm ci` from a copy holding the lockfile at
+/// `pkg/package-lock.json`. The second floor over the tree starts neither again. Nothing is
+/// written into the tree or the checkout.
+#[cfg(unix)]
+#[test]
+fn the_engine_resolves_then_fills_from_the_lockfile_once_per_tree_2159() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[]);
+    f.set("resolved-lock", RESOLVED_LOCK);
+    let (entries, tree) = f.tree();
+    let volume = pkg_volume(&entries, &tree, RESOLVED_LOCK.as_bytes());
+    let ns = format!("acc-r2159-{}", f.id());
+    let count = |part: &str| f.calls().iter().filter(|c| c.contains(part)).count();
+    assert_eq!(
+        count("package-lock-only"),
+        0,
+        "the fake's own floor reused its run's lockfile"
+    );
+    let floor = f.floor_in(&ns, &["pkg"]).unwrap();
+    let plan = floor.plan(Tree::Head).unwrap();
+    assert_eq!(
+        plan.nm
+            .iter()
+            .map(|m| (
+                m.dir.as_str(),
+                m.resolved,
+                m.volume.as_str(),
+                m.failed.is_none()
+            ))
+            .collect::<Vec<_>>(),
+        [("pkg", true, volume.as_str(), true)]
+    );
+    let resolve = f.at(&[
+        "sh -c",
+        "cd '/work/t/pkg'",
+        "npm install --package-lock-only --ignore-scripts --allow-git=none --no-audit --no-fund \
+         > /tmp/resolve.log",
+        "echo WICKED-LOCK; cat package-lock.json; echo; echo WICKED-LOCK-END",
+    ]);
+    let fill = f.at(&[
+        "sh -c",
+        "if ! npm ci --ignore-scripts --no-audit --no-fund >",
+    ]);
+    assert!(resolve < fill, "{:#?}", f.calls());
+    assert!(filled_for_test(&format!("{ns}/{volume}")));
+    let resolve_pod = f.applied_named("resolve-");
+    assert!(
+        resolve_pod["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.get("persistentVolumeClaim").is_none()),
+        "the resolve mounts no claim: {resolve_pod}"
+    );
+    let env: Vec<(String, String)> = resolve_pod["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_string(),
+                e["value"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    for (k, v) in RESOLVE_ENV {
+        assert!(
+            env.contains(&(k.to_string(), v.to_string())),
+            "{k}={v}: {env:?}"
+        );
+    }
+    // The fill's copy: the engine's lockfile first, then the tree's own files.
+    let out = f.dir.join("fill-unpacked");
+    std::fs::create_dir_all(&out).unwrap();
+    let st = std::process::Command::new("tar")
+        .hardened()
+        .arg("-x")
+        .arg("-f")
+        .arg(f.dir.join("fill-stdin"))
+        .arg("-C")
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        std::fs::read_to_string(out.join("pkg/package-lock.json")).unwrap(),
+        RESOLVED_LOCK
+    );
+    assert!(out.join("pkg/package.json").is_file());
+    drop(floor);
+    let again = f.floor_in(&ns, &["pkg"]).unwrap();
+    assert_eq!(again.plan(Tree::Head).unwrap().nm[0].volume, volume);
+    assert_eq!(
+        count("package-lock-only"),
+        1,
+        "the same inputs reuse the lockfile"
+    );
+    assert_eq!(count("if ! npm ci"), 1, "and the filled volume");
+    assert!(!f.repo.join("pkg/package-lock.json").exists());
+    assert_eq!(f.git(&["status", "--porcelain", "--ignored"]), "");
+}
+
+/// (core#2159) A resolve npm could not finish, or a lockfile that does not parse, refuses the
+/// floor with its reason; nothing is filled.
+#[cfg(unix)]
+#[test]
+fn a_resolve_that_fails_refuses_the_floor_by_name_2159() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[]);
+    f.set(
+        "resolve-fail",
+        "npm error 404 Not Found - GET https://registry.npmjs.org/nope\n",
+    );
+    let err = f
+        .floor_in(&format!("acc-f2159-{}", f.id()), &["pkg"])
+        .err()
+        .unwrap();
+    assert!(
+        err.starts_with(
+            "`npm install --package-lock-only --ignore-scripts --allow-git=none --no-audit \
+             --no-fund` could not resolve a lockfile for `pkg/package.json`: npm error 404"
+        ),
+        "{err}"
+    );
+    std::fs::remove_file(f.dir.join("resolve-fail")).unwrap();
+    f.set("resolved-lock", "not json");
+    let err = f
+        .floor_in(&format!("acc-j2159-{}", f.id()), &["pkg"])
+        .err()
+        .unwrap();
+    assert!(
+        err.contains("printed a lockfile that does not parse"),
+        "{err}"
+    );
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|c| c.contains("if ! npm ci"))
+            .count(),
+        0
+    );
+}
+
+/// (core#2159) Only the acceptance floor's install opts in: a repository floor's `npm ci` (over
+/// a lockfile its host checkout has) never resolves. The memo is per namespace and tree, and goes
+/// with its namespace.
+#[test]
+fn only_the_acceptance_install_opts_in_and_the_memo_is_per_tree_2159() {
+    let check = |argv: &[&str], source: &str| RepoCheck {
+        name: "install".into(),
+        argv: argv.iter().map(|a| a.to_string()).collect(),
+        source: source.into(),
+        timeout_s: None,
+        dir: "pkg".into(),
+    };
+    let mut detected = vec![
+        check(
+            &["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            "package-lock.json (node_modules absent)",
+        ),
+        check(&["npm", "ci"], "package.json"),
+    ];
+    assert!(resolve_dirs(&detected).is_empty());
+    detected.push(check(
+        &["npm", "ci"],
+        crate::acceptance_floor::INSTALL_SOURCE,
+    ));
+    assert_eq!(resolve_dirs(&detected), ["pkg"]);
+    let e = |oid: &str| Entry {
+        mode: 0o100644,
+        oid: oid.into(),
+        path: "pkg/package.json".into(),
+    };
+    let a = resolve_key("ns-a", "img", "pkg", &[e("1")], "t1");
+    assert_ne!(a, resolve_key("ns-a", "img", "pkg", &[e("1")], "t2"));
+    assert_ne!(a, resolve_key("ns-a", "img", "pkg", &[e("2")], "t1"));
+    assert_ne!(a, resolve_key("ns-b", "img", "pkg", &[e("1")], "t1"));
+    mark_resolved_for_test(&a, b"{}");
+    assert_eq!(resolved_lock(&a), Some(b"{}".to_vec()));
+    forget_namespace("ns-a");
+    assert_eq!(resolved_lock(&a), None);
+}
+
+/// (core#2159) The lockfile the engine resolved is vetted as a tree's own: one that installs a git
+/// dependency (whose `prepare` npm runs even with scripts off) refuses the floor, by name, and
+/// nothing is filled from it.
+#[cfg(unix)]
+#[test]
+fn a_resolved_lockfile_with_a_git_dependency_is_refused_2159() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let f = Fake::new(&spec, &[]);
+    f.set(
+        "resolved-lock",
+        r#"{"name":"pkg","lockfileVersion":3,"packages":{"":{"name":"pkg"},"node_modules/x":{"version":"1.0.0","resolved":"git+ssh://git@github.com/a/x.git#abc"}}}"#,
+    );
+    let err = f
+        .floor_in(&format!("acc-g2159-{}", f.id()), &["pkg"])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        "the lockfile `npm install --package-lock-only --ignore-scripts --allow-git=none --no-audit \
+         --no-fund` resolved for `pkg/package.json` installs a git dependency \
+         (git+ssh://git@github.com/a/x.git#abc), whose `prepare` script npm runs even with \
+         scripts off; the container floor's networked installer does not run repository-chosen \
+         code"
+    );
+    assert!(
+        f.calls()
+            .iter()
+            .all(|c| !c.contains("WICKED-FILL-START; if ! npm ci")),
+        "no fill ran"
+    );
+}
+
+/// (core#2159) Plan rows: a dir with its own lockfile installs from it (no resolve); a dir with
+/// no lockfile and no declared `npm ci` (the repository floor over a complete host
+/// `node_modules`) mounts nothing there and starts no pod.
+#[cfg(unix)]
+#[test]
+fn only_a_declared_npm_ci_with_no_lockfile_resolves_one_2159() {
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let locked = Fake::new(&spec, &[("pkg/package-lock.json", RESOLVED_LOCK)]);
+    let (entries, tree) = locked.tree();
+    let plan = locked.floor.as_ref().unwrap().plan(Tree::Head).unwrap();
+    assert_eq!(
+        plan.nm
+            .iter()
+            .map(|m| (m.dir.as_str(), m.resolved, m.volume.clone()))
+            .collect::<Vec<_>>(),
+        [(
+            "pkg",
+            false,
+            pkg_volume(&entries, &tree, RESOLVED_LOCK.as_bytes())
+        )]
+    );
+    assert!(locked
+        .calls()
+        .iter()
+        .all(|c| !c.contains("package-lock-only")));
+    let f = Fake::new(&spec, &[]);
+    let before = f.calls().len();
+    let undeclared = f.floor_in(&format!("acc-u2159-{}", f.id()), &[]).unwrap();
+    assert!(undeclared.plan(Tree::Head).unwrap().nm.is_empty());
+    assert_eq!(f.calls().len(), before, "no pod ran");
 }
 
 /// (core#2109, T5) The pass in order: the ConfigMap, the pod, its offline proof, the tree copied in
@@ -3345,7 +3779,8 @@ fn an_acceptance_pass_serves_in_checks_and_runs_cases_in_cases_2109() {
         f.at(&["exec checks /floor/busybox sh -c"]),
         f.at(&["exec checks sh -c set -e; tar -x"]),
         f.at(&["exec cases node --disable-sigusr1 -e 0"]),
-        f.at(&["exec checks /bin/sh", "wicked-argv npm ci"]),
+        // (core#2159) The fixture has no lockfile: the install is the fill the floor resolved.
+        f.at(&["exec checks /bin/sh", "the floor cache volume wfloor-nm-"]),
         f.at(&[
             "exec checks /bin/sh",
             "/work/head/pkg",
