@@ -319,7 +319,16 @@ pub(crate) fn reviewer_unit(
     nonce: Option<&str>,
 ) -> WorkUnit {
     let mut u = unit.clone();
-    u.description = reviewer_brief(dir, crate::write_posture::unit_scratch_tmp(unit).as_deref());
+    // (core#2161) Spelled canonically, where a seat container mounts it (`/var` is `/private/var`
+    // on macOS, and the alias does not exist in the pod); the host fences resolve links.
+    let scratch = crate::write_posture::unit_scratch_tmp(unit).map(|t| {
+        if cfg!(unix) {
+            crate::worker_sandbox::canon_lenient(&t).unwrap_or(t)
+        } else {
+            t
+        }
+    });
+    u.description = reviewer_brief(dir, scratch.as_deref());
     if u.assigned_cli.as_deref() != Some(seat.seat.as_str()) {
         u.assigned_cli = Some(seat.seat.clone());
         u.assigned_invocation = seat.invocation.clone();
@@ -1058,9 +1067,21 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
 /// ("end your reply with the reviewer's VERDICT line"): its last non-blank line, outside any code
 /// fence and not a `>` quote. `None` otherwise — a verdict quoted from the evidence, or one the
 /// reply went on past, is never recorded on the reviewer's behalf.
+/// (core#2161) One `reason:` line right after the verdict line is still its end: garden's reviewer
+/// contract ends a FAIL with `VERDICT: FAIL` and its `reason:` line (qe-acceptance-test-reviewer
+/// SKILL.md, the verdict rules), and the copilot reviewers of rig runs a0fe32e7 and 2dc25011 put
+/// it after the verdict.
 pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
-    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let mut last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let reason_line = |l: &str| {
+        let t = l.trim_start_matches(|c: char| c.is_whitespace() || "*_-".contains(c));
+        t.get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case("reason:"))
+    };
+    if reason_line(lines[last]) {
+        last = lines[..last].iter().rposition(|l| !l.trim().is_empty())?;
+    }
     let fences = lines[..last]
         .iter()
         .filter(|l| l.trim_start().starts_with("```"))

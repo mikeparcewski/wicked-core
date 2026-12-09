@@ -4607,6 +4607,12 @@ impl WrappedCliStepRunner {
                                 }
                             }
                         }
+                        // (core#2161) …and so is a copilot QE unit the image's wicked-ledger and its
+                        // scratch, after the mount pass (`/opt` is the image's, never a host path).
+                        apply_seat_posture(
+                            &mut argv,
+                            &copilot_qe_record_flags(seat_cli, &input.unit),
+                        );
                         // Each CLI's own sandbox off inside ours (codex's cannot run in a
                         // container: it needs user namespaces).
                         crate::worker_sandbox::codex_sandbox_off_under_floor(&mut argv);
@@ -9677,13 +9683,42 @@ pub(crate) fn member_view_flags(
     }
 }
 
-/// (core#2161) RED: the flags a copilot QE unit is added to record its verdict. Today: none.
-#[allow(dead_code)]
+/// (core#2161) The directories a copilot SEAT-CONTAINER unit carrying its run's QE ledger root is
+/// added (`--add-dir`) to record its verdict. copilot verifies every path a tool call names against
+/// its cwd, its temp dir and its added directories, and a headless seat's approval prompt is
+/// answered "Denied, no one to approve": in rig runs a0fe32e7 (seq 863-874) and 2dc25011
+/// (seq 1167-1175) every refused reviewer call named a path outside them, and the reviewer lost its
+/// verdict. (The ledger root itself is already added, as a promoted write root.)
+/// - `/opt`: the image's wicked-ledger ([`crate::qe_acceptance::SEAT_LEDGER_PKG_DIR`]), which the
+///   carrier hands the unit. `/opt` itself, not the package dir: copilot refuses to start on a
+///   missing `--add-dir`, and the image removes its ledger install when that install fails. Read
+///   only: the seat's root filesystem is read-only and its floor admits `/opt` read-only.
+/// - the unit's notes root, spelled canonically, where the container mounts it: the scratch the
+///   reviewer brief names. [`promoted_write_roots`] drops it on macOS, whose temp `/var/...`
+///   resolves elsewhere (`/private/var/...`).
+///
+/// Added AFTER the container's argv mount pass, so `/opt` is never read as a host path to mount.
+/// Nothing for another seat or a unit without the root; no [`WRITE_CAPABLE_TOKENS`] entry.
 pub(crate) fn copilot_qe_record_flags(
-    _cli: wicked_apps_core::spawn::SeatCli,
-    _unit: &WorkUnit,
+    cli: wicked_apps_core::spawn::SeatCli,
+    unit: &WorkUnit,
 ) -> Vec<String> {
-    Vec::new()
+    if cli != wicked_apps_core::spawn::SeatCli::Copilot
+        || !crate::qe_acceptance::carries_ledger_root(unit)
+    {
+        return Vec::new();
+    }
+    let mut out = vec!["--add-dir".to_string(), "/opt".to_string()];
+    if let Some(notes) = unit
+        .notes_root
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .and_then(|n| crate::worker_sandbox::canon_lenient(Path::new(n)))
+    {
+        out.push("--add-dir".to_string());
+        out.push(notes.to_string_lossy().into_owned());
+    }
+    out
 }
 
 /// The unit id of a decision-council ballot (`decision::SeatBallots`), in session `council`.
@@ -13787,6 +13822,40 @@ mod tests {
         assert!(
             brief.contains(&format!("Stage any helper file in {tmp}")),
             "{brief}"
+        );
+        // (core#2161) The reviewer unit spells it canonically, where a seat container mounts it
+        // (macOS: `/private/var/...` for `/var/...`); the host fences resolve links, so that
+        // spelling is admitted here too.
+        let canonical = crate::worker_sandbox::canon_lenient(std::path::Path::new(&tmp))
+            .expect("the scratch resolves");
+        let staged = canonical
+            .join("qe_verdict_2.mjs")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            crate::gate_hook::phase_scope_denial(
+                false,
+                posture,
+                &serde_json::json!({ "path": staged }),
+                "Write",
+                &wt,
+                None,
+                &roots,
+            )
+            .is_none(),
+            "{staged}"
+        );
+        assert!(
+            crate::gate_hook::bash_write_phase_scope(
+                false,
+                posture,
+                &format!("cat > \"{staged}\" <<'EOF'\n// verdict writer\nEOF"),
+                &wt,
+                None,
+                &roots
+            )
+            .is_none(),
+            "{staged}"
         );
         // The tree stays refused.
         assert!(crate::gate_hook::phase_scope_denial(
