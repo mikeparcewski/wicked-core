@@ -2940,7 +2940,7 @@ exec)
         "checks:node -e "*)
             # (core#2143) The engine's stand-in, held until the pass ends (or gone early).
             if [ -f "$d/standin-gone" ]; then sleep "$(cat "$d/standin-gone")"; exit 1; fi
-            sleep 30; exit 0 ;;
+            sleep 300; exit 0 ;;
         "checks:node serve.js")
             [ -f "$d/serve-lost" ] && exit 1
             if [ -f "$d/serve-exit" ]; then
@@ -2952,7 +2952,20 @@ exec)
             if [ -f "$d/serve-crash" ]; then
                 sleep "$(cat "$d/serve-crash")"; echo 7 > "$d/rc-$c-$id"; exit 7
             fi
-            sleep 30; exit 0 ;;
+            # (core#2143) The engine's stop (`kill -9 -1` in `checks`) ends it, unless steered to
+            # survive.
+            i=0
+            until [ -f "$d/stopped" ]; do
+                i=$((i + 1)); [ "$i" -gt 300 ] && exit 0; sleep 0.1
+            done
+            [ -f "$d/serve-survives" ] && sleep 30
+            exit 137 ;;
+        "checks:true")
+            # (core#2143) The engine's stop: its `kill -9 -1` ran only when it exits 0.
+            code=$(cat "$d/stop-exit" 2>/dev/null || echo 0)
+            [ "$code" = 0 ] && : > "$d/stopped"
+            echo "$code" > "$d/rc-$c-$id"
+            exit "$code" ;;
         checks:*)
             code=$(cat "$d/exit-checks" 2>/dev/null || echo 0)
             echo "$code" > "$d/rc-$c-$id"
