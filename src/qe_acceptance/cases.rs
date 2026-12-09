@@ -1760,8 +1760,9 @@ assert.equal(r.status, 200);\n});\n";
         let block = render(&worst_case());
         assert!(
             block.contains(
-                "then put a stand-in that answers every request with the same fixed text in place \
-                 of the server and ran the case again, and every one of its tests failed"
+                "then put a stand-in that answers every request 200 with the same fixed text in \
+                 place of the server and ran the case again, and every one of its tests failed, \
+                 or, where one passed, every one failed against a second stand-in that answers 500"
             ),
             "{block}"
         );

@@ -4,11 +4,11 @@ Each file is the stdout of `node --disable-sigusr1 --test --test-reporter=tap <c
 on a developer host; the `-served` runs of weak, suite, toplevel and hook without `--disable-sigusr1`) with
 `ACCEPT_URL` set to:
 
-- `node26-<case>-served.tap`: a server answering every request `200` with the JSON `{}`;
-- `node26-<case>-standin.tap`: a server answering every request as the engine's negative-control stand-in
-  does: `200`, `text/plain`, a fixed marker line;
-- `node26-<case>-crash.tap`: a loopback port where nothing listens (the case's module or `describe`
-  fails before its tests register).
+- `node26-<case>-served.tap`: a server answering every request `200` with the JSON `{}` (health, jsontop
+  and jsondesc: `{"status":"ok"}`);
+- `node26-<case>-standin.tap`: a server answering every request as the engine's first negative-control
+  stand-in does: `200`, `text/plain`, a fixed marker line (the engine's `STAND_IN` with status `200`);
+- `node26-<case>-standin500.tap`: the engine's second stand-in: the same, with status `500`.
 
 The case file's directory in each `location` and file-point line is rewritten to `/wicked-accept/`, where
 the engine mounts cases. The strong case is the garden template
@@ -60,6 +60,37 @@ let init;
 before(async () => { init = await fetch(`${process.env.ACCEPT_URL}/mcp`); });
 test("init answered", () => assert.equal(init.status, 200));
 test("weak", () => assert.ok(true));
+```
+
+## health.mjs
+
+```js
+import { test } from "node:test";
+import assert from "node:assert/strict";
+test("GET /health returns 200", async () => {
+  const res = await fetch(`${process.env.ACCEPT_URL}/health`);
+  assert.equal(res.status, 200);
+});
+```
+
+## jsontop.mjs
+
+```js
+import { test } from "node:test";
+import assert from "node:assert/strict";
+const body = await (await fetch(`${process.env.ACCEPT_URL}/health`)).json();
+test("the health document reports ok", () => assert.equal(body.status, "ok"));
+```
+
+## jsondesc.mjs
+
+```js
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+describe("health", async () => {
+  const body = await (await fetch(`${process.env.ACCEPT_URL}/health`)).json();
+  it("reports ok", () => assert.equal(body.status, "ok"));
+});
 ```
 
 ## asyncdesc.mjs

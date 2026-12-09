@@ -2907,8 +2907,11 @@ exec)
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
-        # (core#2143) The stand-in's probe, once the server is stopped.
-        case "$4" in *'negative control'*) exit "$(cat "$d/standin-probe" 2>/dev/null || echo 0)" ;; esac
+        # (core#2143) A stand-in's probe (`$6`: the status it expects), once the server is stopped.
+        case "$4" in *'negative control'*)
+            [ "$6" = 500 ] && exit "$(cat "$d/standin2-probe" 2>/dev/null || echo 0)"
+            exit "$(cat "$d/standin-probe" 2>/dev/null || echo 0)" ;;
+        esac
         if [ "$4" = 0 ]; then
             [ -f "$d/selfcheckhang" ] && sleep 30
             exit "$(cat "$d/selfcheck" 2>/dev/null || echo 0)"
@@ -2932,10 +2935,15 @@ exec)
     /bin/sh)
         id=$5
         # (core#2143) A case run after the engine stopped the server (its no-op check) is a
-        # negative control, against the engine's stand-in: it reads its own `ctl`-prefixed steering
-        # files, and by default prints its passing run's output with every test failed.
+        # negative control, against the engine's first stand-in (`ctl`-prefixed steering files) or,
+        # after its second stop, the second (`ct2`); by default it prints its passing run's output
+        # with every test failed.
         p=; dcode=0
-        grep -q ' wicked-argv true$' "$d/calls" && { p=ctl; dcode=1; }
+        case "$(grep -c ' wicked-argv true$' "$d/calls")" in
+        0) ;;
+        1) p=ctl; dcode=1 ;;
+        *) p=ct2; dcode=1 ;;
+        esac
         while [ "$#" -gt 0 ] && [ "$1" != wicked-argv ]; do shift; done
         shift
         what="$*"
@@ -2956,9 +2964,20 @@ exec)
             elif [ ! -f "$d/${p}lose-$f" ]; then echo "$code" > "$d/rc-$c-$id"; fi
             exit "$code" ;;
         "checks:node -e "*)
-            # (core#2143) The engine's stand-in, held until the pass ends (or gone early).
+            # (core#2143) The engine's stand-ins, held until the pass ends (or gone early): the
+            # second (status 500), or the first, which the engine's second stop ends unless steered
+            # to survive it.
+            case "$what" in *' 500')
+                if [ -f "$d/standin2-gone" ]; then sleep "$(cat "$d/standin2-gone")"; exit 1; fi
+                sleep 300; exit 0 ;;
+            esac
             if [ -f "$d/standin-gone" ]; then sleep "$(cat "$d/standin-gone")"; exit 1; fi
-            sleep 300; exit 0 ;;
+            i=0
+            until [ -f "$d/stopped-2" ]; do
+                i=$((i + 1)); [ "$i" -gt 3000 ] && exit 0; sleep 0.1
+            done
+            [ -f "$d/standin-survives" ] && sleep 30
+            exit 137 ;;
         "checks:node serve.js")
             [ -f "$d/serve-lost" ] && exit 1
             if [ -f "$d/serve-exit" ]; then
@@ -2973,15 +2992,18 @@ exec)
             # (core#2143) The engine's stop (`kill -9 -1` in `checks`) ends it, unless steered to
             # survive.
             i=0
-            until [ -f "$d/stopped" ]; do
+            until [ -f "$d/stopped-1" ]; do
                 i=$((i + 1)); [ "$i" -gt 300 ] && exit 0; sleep 0.1
             done
             [ -f "$d/serve-survives" ] && sleep 30
             exit 137 ;;
         "checks:true")
-            # (core#2143) The engine's stop: its `kill -9 -1` ran only when it exits 0.
-            code=$(cat "$d/stop-exit" 2>/dev/null || echo 0)
-            [ "$code" = 0 ] && : > "$d/stopped"
+            # (core#2143) The engine's stops (the server's, then the first stand-in's): a
+            # `kill -9 -1` that ran only when it exits 0.
+            n=$(grep -c ' wicked-argv true$' "$d/calls")
+            if [ "$n" = 1 ]; then sf=stop-exit; else sf=stop2-exit; fi
+            code=$(cat "$d/$sf" 2>/dev/null || echo 0)
+            [ "$code" = 0 ] && : > "$d/stopped-$n"
             echo "$code" > "$d/rc-$c-$id"
             exit "$code" ;;
         checks:*)
@@ -3194,29 +3216,33 @@ esac
 
         /// The calls that ran case `file` against the server.
         pub(crate) fn case_runs(&self, file: &str) -> usize {
-            self.runs(file, false)
+            self.runs(file, 0)
         }
 
-        /// (core#2143) The calls that ran case `file`'s negative control: after the engine's
-        /// no-op check that stops the server.
+        /// (core#2143) The calls that ran case `file`'s negative control against the first
+        /// stand-in: after the engine's no-op check that stops the server, before its second.
         pub(crate) fn control_runs(&self, file: &str) -> usize {
-            self.runs(file, true)
+            self.runs(file, 1)
         }
 
-        fn runs(&self, file: &str, control: bool) -> usize {
+        /// (core#2143) The calls that ran case `file` against the second stand-in.
+        pub(crate) fn control2_runs(&self, file: &str) -> usize {
+            self.runs(file, 2)
+        }
+
+        /// The runs of `file` in a phase: 0 against the server, then after each stop.
+        fn runs(&self, file: &str, phase: usize) -> usize {
             let end = format!("wicked-argv {}", case_argv(file).join(" "));
-            let calls = self.calls();
-            let stopped = calls
-                .iter()
-                .position(|c| c.ends_with(" wicked-argv true"))
-                .unwrap_or(calls.len());
-            calls
-                .iter()
-                .enumerate()
-                .filter(|(i, c)| {
-                    c.starts_with("exec cases ") && c.ends_with(&end) && (*i > stopped) == control
-                })
-                .count()
+            let mut seen = 0;
+            let mut n = 0;
+            for c in self.calls() {
+                if c.ends_with(" wicked-argv true") {
+                    seen += 1;
+                } else if seen == phase && c.starts_with("exec cases ") && c.ends_with(&end) {
+                    n += 1;
+                }
+            }
+            n
         }
 
         pub(crate) fn applied(&self, kind: &str) -> serde_json::Value {
