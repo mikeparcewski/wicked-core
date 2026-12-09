@@ -6892,18 +6892,32 @@ fn core_1611_disk_refusal_denial_names_disk_space_not_a_missing_sandbox() {
     let _ = std::fs::remove_dir_all(&wt);
 }
 
-/// core#1611: drive the gate's existing fold so both the floor note and ungated reason are checked.
-#[test]
-fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation() {
+/// core#2164: one rework attempt (attempt 1) of a unit whose attempt-0 floor FAILED on the tree
+/// it was dispatched with (`t0`), folded through the gate; with `prior_red` false, attempt 0 with
+/// no earlier floor instead. The attempt changed the tree (`t1`) and
+/// its floor refused to start with `why` (`runner_refused`, the admission refusal's writer),
+/// stamped with `t1` as cli_runner.rs `FloorPlan::finish` stamps it. `pinned`
+/// pins the built-in evidence validator (passed, read off the actor as core#1418 reads it) with a
+/// distinct judge that approved: run 2dc25011's unit 3, a build phase. `declared` makes the floor
+/// a `verified_evidence` phase's (unit 4, Test) instead of the default floor.
+fn fold_rework_after_red(
+    sid: &str,
+    why: String,
+    pinned: bool,
+    declared: bool,
+    prior_red: bool,
+) -> (
+    bool,
+    crate::event::CoreEvent,
+    crate::domain::WorkUnit,
+    std::path::PathBuf,
+) {
     use crate::event::CoreEvent;
     use crate::scope::EntityMode;
     use wicked_apps_core::ToNode;
-    use wicked_council::AgenticCli;
-
-    let wt = scratch("disk-gate-advice");
-    let cli = AgenticCli {
-        key: "a".into(),
-        display_name: "a".into(),
+    let seat = |key: &str| wicked_council::AgenticCli {
+        key: key.into(),
+        display_name: key.into(),
         binary: "unused".into(),
         headless_invocation: "unused {PROMPT}".into(),
         category: Default::default(),
@@ -6923,8 +6937,8 @@ fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation(
         free_tier: None,
         health: None,
     };
+    let wt = scratch(sid);
     let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
-    let sid = "disk-gate-advice-1611";
     let crate::pipeline::Planned {
         mut units,
         workflow_id,
@@ -6932,7 +6946,7 @@ fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation(
         mut session,
     } = crate::pipeline::plan_and_distribute(
         &mut store,
-        &[cli],
+        &[seat("a"), seat("b")],
         "Do step one.",
         EntityMode::Shared,
         sid,
@@ -6956,78 +6970,219 @@ fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation(
         &crate::assurance::QeOverride::Auto,
     )
     .expect("plan");
-    session.workdir = Some(wt.to_string_lossy().into_owned());
+    let workdir = wt.to_string_lossy().into_owned();
+    session.workdir = Some(workdir.clone());
     crate::domain::put_node(&mut store, session.to_node()).unwrap();
     let unit = &mut units[0];
-    unit.default_floor = true;
-    unit.repo_checks_floor = false;
+    unit.default_floor = !declared;
+    unit.repo_checks_floor = declared;
     unit.worktree_guarded = false;
-    let report = runner_refused(
-        &wt,
-        &FloorContext::default(),
-        disk_guard(Some(1 << 30), 15).unwrap(),
+    unit.worktree_baseline = Some(
+        serde_json::from_value(serde_json::json!({"head": "h0", "tree": "t0", "taken_at_ms": 0}))
+            .unwrap(),
     );
-    let evidence = crate::workflow::UnitEvidence {
+    if prior_red {
+        let mut red = red_report(&["test a"], None);
+        red.tree = Some("t0".into());
+        unit.repo_checks = Some(red);
+    }
+    let mut report = runner_refused(&wt, &FloorContext::default(), why);
+    report.tree = Some("t1".into());
+    let mut evidence = crate::workflow::UnitEvidence {
         tree_changed: Some(true),
         repo_checks: Some(report),
-        judge_skipped: Some("test: no judge".into()),
         ..Default::default()
     };
+    let verdict = crate::validator::AgentVerdict {
+        pass: true,
+        reasoning: "the change does what the step asks".into(),
+        judge_cli: Some("b".into()),
+        judge_distinct: Some(true),
+        seat_failure: None,
+        judge_fallback: None,
+    };
+    if pinned {
+        let mut v = crate::builtin_floors::evidence_floor_validator();
+        v.approved = true;
+        unit.validator = Some(v.clone());
+        evidence.pinned_validator = Some(crate::workflow::PinnedValidatorRead {
+            validator: v,
+            workdir: Some(workdir),
+            db_path: None,
+            env: Vec::new(),
+            denial: None,
+        });
+    } else {
+        evidence.judge_skipped = Some("test: no judge".into());
+    }
     let mut seen = Vec::new();
-    crate::pipeline::apply_and_finish_unit(
+    let outcome = crate::pipeline::apply_and_finish_unit(
         &mut store,
         unit,
-        "did step one",
+        "did step one again",
         &workflow_id,
         EntityMode::Shared,
         sid,
-        0,
+        u32::from(prior_red),
         false,
         false,
         &cli_keys,
-        None,
+        pinned.then_some(&verdict),
         &evidence,
         &mut |e| seen.push(e),
         None,
     )
     .expect("fold");
-    let (floor_note, ungated_reason, assurance) = seen
-        .iter()
-        .find_map(|e| match e {
-            CoreEvent::GateEvaluated {
-                floor_note,
-                ungated_reason,
-                assurance,
-                ..
-            } => Some((
-                floor_note.as_deref().unwrap(),
-                ungated_reason.as_deref().unwrap(),
-                assurance.as_ref(),
-            )),
-            _ => None,
-        })
+    let gate = seen
+        .into_iter()
+        .find(|e| matches!(e, CoreEvent::GateEvaluated { .. }))
         .expect("gate evaluated");
-    for text in [floor_note, ungated_reason] {
+    (outcome.approved, gate, units.swap_remove(0), wt)
+}
+
+/// core#2164 (run 2dc25011, unit 3): a rework attempt whose floor the disk guard refused, on a tree
+/// the attempt changed after its attempt-0 floor failed, is DENIED with the floor's own reason and
+/// parks at the `floor_not_run` gate (retry or stop). It never passes on the evidence validator
+/// ("the run left a change") with the failed checks never re-run. Unit 4's declared floor, which
+/// denied in the same run, is the control, and so is a first attempt with no earlier floor (the
+/// core#1611 shape). A stop denies too, though not as an unrun floor. Only a missing OS write
+/// boundary on the default floor is disclosed instead, and the disclosure is on the gate record.
+#[test]
+fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_is_disclosed() {
+    use crate::event::CoreEvent;
+    let disk = || disk_guard(Some(1 << 30), 15).unwrap();
+    for (sid, pinned, declared, prior_red) in [
+        ("env-2164-unit3", true, false, true),
+        ("env-2164-unpinned", false, false, true),
+        ("env-2164-declared", true, true, true),
+        ("env-2164-first", false, false, false),
+    ] {
+        let (approved, gate, unit, wt) =
+            fold_rework_after_red(sid, disk(), pinned, declared, prior_red);
+        assert!(!approved, "{sid}: an unrun floor never passes the gate");
+        let denial = unit.denial.as_ref().expect("denied");
+        assert_eq!(denial.source, crate::repo_checks::DENIAL_SOURCE, "{sid}");
+        let reason = unit.denial_reason.clone().unwrap_or_default();
         assert!(
-            text.contains("1.0 GiB free") && text.contains("Free disk space"),
-            "{text}"
+            reason.starts_with("repo checks floor could not run: environment:")
+                && reason.contains("1.0 GiB free")
+                && reason.contains("Free disk space"),
+            "{sid}: {reason}"
+        );
+        let f = crate::actor::floor_not_run(&unit).expect("parks at the floor_not_run gate");
+        assert_eq!(f.verb, "run", "{sid}");
+        let CoreEvent::GateEvaluated {
+            combined,
+            ungated,
+            denial_reason,
+            floor_note,
+            ungated_reason,
+            assurance,
+            ..
+        } = gate
+        else {
+            unreachable!()
+        };
+        assert!(!combined && !ungated, "{sid}");
+        assert_eq!(denial_reason, unit.denial_reason, "{sid}");
+        // (core#1611) The disk's advice, never a missing-boundary diagnosis, anywhere it is said.
+        for text in [Some(&reason), floor_note.as_ref(), ungated_reason.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                !text.contains("OS write boundary") && !text.contains("sandbox tool"),
+                "{sid}: {text}"
+            );
+        }
+        let skipped = assurance
+            .skipped
+            .iter()
+            .find(|s| s.instrument == crate::assurance::REPO_CHECKS)
+            .expect("the checks skip is on the receipt");
+        assert_eq!(
+            skipped.reason,
+            crate::assurance::SKIP_ERROR,
+            "{sid}: {skipped:?}"
         );
         assert!(
-            !text.contains("OS write boundary") && !text.contains("sandbox tool"),
-            "{text}"
+            skipped.detail.as_deref().unwrap().contains("1.0 GiB free"),
+            "{sid}: {skipped:?}"
         );
+        assert_eq!(unit.assurance.as_ref(), Some(&*assurance), "{sid}");
+        let _ = std::fs::remove_dir_all(&wt);
     }
-    let skipped = assurance
-        .skipped
-        .iter()
-        .find(|s| s.instrument == crate::assurance::REPO_CHECKS)
-        .expect("checks skip is disclosed");
-    assert_eq!(skipped.reason, crate::assurance::SKIP_ERROR, "{skipped:?}");
-    assert!(
-        skipped.detail.as_deref().unwrap().contains("1.0 GiB free"),
-        "{skipped:?}"
+
+    // A stop before the floor started (`floor_stop_text` + ": its floor does not start") denies:
+    // it is no missing boundary, and no environment refusal for `floor_not_run` to retry.
+    let (approved, _, unit, wt) = fold_rework_after_red(
+        "stop-2164",
+        "the run was cancelled: its floor does not start".into(),
+        true,
+        false,
+        true,
     );
-    assert_eq!(unit.assurance.as_ref(), Some(assurance));
+    assert!(!approved, "a stopped floor never passes the gate");
+    assert_eq!(
+        unit.denial.as_ref().map(|d| d.source.as_str()),
+        Some(crate::repo_checks::DENIAL_SOURCE)
+    );
+    assert!(crate::actor::floor_not_run(&unit).is_none());
+    let _ = std::fs::remove_dir_all(&wt);
+
+    // The missing boundary, in its writer's words (`no_boundary_refusal`, the boundary probe's
+    // `None` arm in `run_with_sandbox_ctx`), on the admission writer's report.
+    for (sid, pinned) in [
+        ("boundary-2164-unit3", true),
+        ("boundary-2164-unpinned", false),
+    ] {
+        let (approved, gate, unit, wt) =
+            fold_rework_after_red(sid, no_boundary_refusal(None), pinned, false, true);
+        assert!(
+            approved,
+            "{sid}: disclosed, not denied: {:?}",
+            unit.denial_reason
+        );
+        let CoreEvent::GateEvaluated {
+            ungated,
+            ungated_reason,
+            floor_note,
+            ..
+        } = gate
+        else {
+            unreachable!()
+        };
+        // A pinned validator still gates, so the unit is not UNGATED and has no ungated reason;
+        // the floor note says what the checks lacked either way. With nothing else gating, the
+        // unit is UNGATED and says why.
+        assert_eq!(ungated, !pinned, "{sid}");
+        assert_eq!(ungated_reason.is_some(), !pinned, "{sid}");
+        assert!(
+            floor_note.is_some(),
+            "{sid}: the floor note is on the record"
+        );
+        for said in [floor_note, ungated_reason].into_iter().flatten() {
+            assert!(
+                said.contains("the repo checks could not run")
+                    && said.contains(NO_BOUNDARY_REFUSAL_PREFIX),
+                "{sid}: {said}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+    // The declared floor keeps its fail-closed denial on a host with no boundary.
+    let (approved, _, unit, wt) = fold_rework_after_red(
+        "boundary-2164-declared",
+        no_boundary_refusal(None),
+        true,
+        true,
+        true,
+    );
+    assert!(!approved, "a declared floor that could not run denies");
+    assert_eq!(
+        unit.denial.as_ref().map(|d| d.source.as_str()),
+        Some(crate::repo_checks::DENIAL_SOURCE)
+    );
     let _ = std::fs::remove_dir_all(&wt);
 }
 

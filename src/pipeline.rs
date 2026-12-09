@@ -28,12 +28,10 @@ pub struct SessionResult {
     pub rejected: usize,
 }
 
-/// The refusal's own advice for an environment problem; sandbox installation only for an
-/// unarmed boundary. Shared by the default floor's stderr, floor note and ungated reason.
+/// The default floor's missing-boundary refusal and its advice: install an OS sandbox. Shared by
+/// the floor's stderr, floor note and ungated reason. (core#2164) Every other refusal denies with
+/// its own reason ([`crate::repo_checks::RepoChecksReport::denial_reason`]).
 fn floor_refusal_advice(report: Option<&crate::repo_checks::RepoChecksReport>) -> String {
-    if let Some(error) = report.and_then(|r| r.environment_refusal()) {
-        return error.to_string();
-    }
     let error = report
         .and_then(|r| r.sandbox_error.as_deref())
         .unwrap_or("no OS write boundary could be armed");
@@ -1321,9 +1319,10 @@ pub(crate) fn apply_and_finish_unit(
     // it instead of denying — the deterministic layer is absent (`ungatedReason` names the
     // cause), the judge still gates. The DECLARED floor keeps its fail-closed denial: a def that
     // asked for re-verification does not get a pass on a host that cannot re-verify.
-    let refused_unsandboxed = |r: &crate::repo_checks::RepoChecksReport| {
-        !r.passed && r.checks.is_empty() && r.sandbox_error.is_some()
-    };
+    // (core#2164) Only that MISSING-BOUNDARY refusal. An environment refusal (no disk) denies with
+    // the floor's own reason, so the gate parks at `floor_not_run` (retry or stop); a stop denies
+    // too, through `denial_reason`, at the floor gate. Disclosing them let a rework whose last
+    // floor failed pass on its other layers alone.
     // (core#469) The denial carries its SOURCE beside the reason: a floor that did not FINISH (a
     // check hit its bound) is booked under `repo_checks_timeout`, never `repo_checks` — the gate
     // keys on it to offer extend / targeted / accept instead of retry-the-same-tree.
@@ -1359,7 +1358,7 @@ pub(crate) fn apply_and_finish_unit(
             && evidence
                 .repo_checks
                 .as_ref()
-                .is_some_and(refused_unsandboxed))
+                .is_some_and(crate::repo_checks::RepoChecksReport::missing_boundary_refusal))
             || carried
                 .as_ref()
                 .is_some_and(crate::repo_checks::RepoChecksReport::missing_boundary_refusal));
@@ -2363,6 +2362,13 @@ pub(crate) fn apply_and_finish_unit(
     // (core#544 / core#469) With a floor present, the note says what the floor's verdict rests
     // on when it is not a fresh full run: a carried-forward result, or waived checks.
     let rested_note: Option<String> = match (&carried, &evidence.repo_checks) {
+        // (F-7R2-005, core#2164) A changed tree whose default floor had no OS write boundary. Said
+        // here, so a pinned validator that still gates the unit (it is then not UNGATED) cannot
+        // leave the absent checks off the record.
+        (None, Some(r)) if default_floor_refused_unsandboxed => Some(format!(
+            "the unit changed the worktree tree but the repo checks could not run — {}",
+            floor_refusal_advice(Some(r))
+        )),
         (Some(r), _) => Some(format!(
             "the rework made no change to the tree; this unit's last floor result on this tree \
              stands ({}){}",
@@ -2429,11 +2435,6 @@ pub(crate) fn apply_and_finish_unit(
                  verified_evidence phase"
                     .to_string()
             }
-            (true, Some(true)) if default_floor_refused_unsandboxed => format!(
-                "no pinned validator; the unit changed the worktree tree but the repo checks \
-                 could not run — {}",
-                floor_refusal_advice(evidence.repo_checks.as_ref())
-            ),
             (true, _) => "no pinned validator and the repo checks did not run".to_string(),
         }
         })
