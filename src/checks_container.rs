@@ -77,20 +77,38 @@ const INSTALL_LOG: &str = ".wicked-install.log";
 /// a fixed, trusted command (a repository argv like `--ignore-scripts=false` never reaches it).
 const NPM_FILL: &[&str] = &["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 /// (core#2159) How the engine makes the lockfile of a package dir whose tree has a `package.json`,
-/// a declared `npm ci` and no lockfile (a generated project's acceptance install), in a pod with
-/// the network: npm reads the registry's package metadata only, unpacking no tarball and running
-/// no script (a git dependency's `prepare` runs only when npm packs it). The lockfile is the
-/// engine's: vetted like a tree's own, then copied into the fill's tree only.
+/// the acceptance floor's `npm ci` and no lockfile (a generated project), in a pod with the
+/// network. npm reads package metadata; it may also download and unpack, without running them,
+/// packages that bundle dependencies or ship a shrinkwrap, and URL tarball dependencies. No
+/// lifecycle script runs, and git is refused before any fetch (`--allow-git=none`, also pinned in
+/// [`RESOLVE_ENV`]): a git dependency's `prepare` is never reached. The lockfile is the engine's:
+/// vetted like a tree's own, then copied into the fill's tree only.
 const NPM_RESOLVE: &[&str] = &[
     "npm",
     "install",
     "--package-lock-only",
     "--ignore-scripts",
+    "--allow-git=none",
     "--no-audit",
     "--no-fund",
 ];
-/// The line before the lockfile a resolve prints.
+/// The resolve's npm settings, over any the repository's `.npmrc` names (environment values win):
+/// scripts off, git refused and its binary `/bin/false`, the programs npm may start pinned to the
+/// image's own, child `NODE_OPTIONS` fixed (an empty value would not override), and the lockfile
+/// written whatever `save` / `package-lock` say.
+const RESOLVE_ENV: &[(&str, &str)] = &[
+    ("npm_config_ignore_scripts", "true"),
+    ("npm_config_allow_git", "none"),
+    ("npm_config_git", "/bin/false"),
+    ("npm_config_script_shell", "/bin/sh"),
+    ("npm_config_shell", "/bin/sh"),
+    ("npm_config_node_options", "--no-deprecation"),
+    ("npm_config_save", "true"),
+    ("npm_config_package_lock", "true"),
+];
+/// The lines around the lockfile a resolve prints.
 const LOCK_MARK: &str = "WICKED-LOCK";
+const LOCK_END: &str = "WICKED-LOCK-END";
 /// No cargo bin dir (it holds only rustup's proxies): the image links the pinned toolchain's own
 /// binaries into the default PATH, so a repository's `rust-toolchain` file is never applied.
 pub(crate) const PATH_IN: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -594,6 +612,19 @@ fn side(tree: Tree) -> &'static str {
         Tree::Head => "head",
         Tree::Base => "base",
     }
+}
+
+/// (core#2159) The dirs of the acceptance floor's own `npm ci` install among `detected`.
+pub(crate) fn resolve_dirs(detected: &[RepoCheck]) -> Vec<String> {
+    detected
+        .iter()
+        .filter(|c| {
+            c.name == "install"
+                && c.source == crate::acceptance_floor::INSTALL_SOURCE
+                && npm_ci(c).is_some()
+        })
+        .map(|c| c.dir.clone())
+        .collect()
 }
 
 /// The argv of an `npm ci` install the container floor can fill from a lockfile, or `None` for an
@@ -1701,9 +1732,9 @@ pub(crate) struct ChecksFloor {
     run_label: String,
     leaf: PathBuf,
     dirs: Vec<String>,
-    /// (core#2159) The dirs whose declared install is an `npm ci`: one whose tree has a manifest
-    /// and no lockfile gets the lockfile the engine resolves. The repository floor declares
-    /// `npm ci` only over a lockfile, so these are the acceptance floor's.
+    /// (core#2159) The dirs of the acceptance floor's `npm ci` install
+    /// ([`crate::acceptance_floor::INSTALL_SOURCE`]): one whose head tree has a manifest and no
+    /// lockfile gets the lockfile the engine resolves. Never a repository floor's.
     resolve_dirs: Vec<String>,
     plans: Mutex<[Option<Result<SidePlan, String>>; 2]>,
     seq: AtomicU32,
@@ -1853,11 +1884,7 @@ impl ChecksFloor {
                 dirs.push(c.dir.clone());
             }
         }
-        let resolve_dirs = detected
-            .iter()
-            .filter(|c| c.name == "install" && npm_ci(c).is_some())
-            .map(|c| c.dir.clone())
-            .collect();
+        let resolve_dirs = resolve_dirs(detected);
         let runtime = format!(
             "kubernetes {} (images built by {} {server})",
             place.kube.context,
@@ -2050,15 +2077,17 @@ impl ChecksFloor {
                 }
                 // (core#2159) A declared `npm ci` over a manifest with no lockfile in the tree the
                 // pod copies: the engine resolves one, which the vet below reads as the tree's own.
-                None if manifest && self.resolve_dirs.contains(dir) => Some((
-                    self.resolve_lock(&id, &entries, dir)?,
-                    format!(
-                        "the lockfile `{}` resolved for `{}`",
-                        NPM_RESOLVE.join(" "),
-                        rel(dir, "package.json")
-                    ),
-                    true,
-                )),
+                None if manifest && tree == Tree::Head && self.resolve_dirs.contains(dir) => {
+                    Some((
+                        self.resolve_lock(&id, &entries, dir)?,
+                        format!(
+                            "the lockfile `{}` resolved for `{}`",
+                            NPM_RESOLVE.join(" "),
+                            rel(dir, "package.json")
+                        ),
+                        true,
+                    ))
+                }
                 None => None,
             };
             if let Some((lock, named, resolved)) = locked {
@@ -3105,6 +3134,9 @@ print(json.dumps({'n':len(bad),'paths':bad[:20]}))
     /// same tree reuses the lockfile, and with it the filled volume.
     fn resolve_lock(&self, tree: &str, entries: &[Entry], dir: &str) -> Result<Vec<u8>, String> {
         let key = resolve_key(&self.place.ns, &self.tag, dir, entries, tree);
+        // One resolve per key at a time: a second caller waits, then reuses the first's lockfile
+        // (its pod name is the key's: never two at once).
+        let _one = lock_volume(&key.replace('/', "-"))?;
         if let Some(lock) = resolved_lock(&key) {
             return Ok(lock);
         }
@@ -3256,7 +3288,10 @@ impl Filler<'_> {
              find . -mindepth 1 -name node_modules -prune -exec rm -rf {{}} +; \
              echo WICKED-FILL-START; \
              if ! {cmd} > /tmp/resolve.log 2>&1; then tail -n 60 /tmp/resolve.log; exit 3; fi; \
-             echo {LOCK_MARK}; cat package-lock.json"
+             if [ ! -f package-lock.json ]; then echo 'wicked-core: npm wrote no package-lock.json \
+             in this dir (a workspace member is resolved at its workspace root, which this floor \
+             does not do)'; exit 4; fi; \
+             echo {LOCK_MARK}; cat package-lock.json; echo; echo {LOCK_END}"
         );
         let name = format!("resolve-{}", key.rsplit('/').next().unwrap_or(key));
         let (got, out) = self.run_install(
@@ -3265,12 +3300,7 @@ impl Filler<'_> {
             &name,
             None,
             None,
-            &[
-                ("npm_config_ignore_scripts", "true"),
-                ("npm_config_git", "/usr/bin/git"),
-                ("npm_config_script_shell", "/bin/sh"),
-                ("npm_config_shell", "/bin/sh"),
-            ],
+            RESOLVE_ENV,
             &script,
             "https://registry.npmjs.org/",
             "the npm registry",
@@ -3286,12 +3316,16 @@ impl Filler<'_> {
                 tail(log.as_bytes(), 12)
             ));
         }
-        // The lockfile is what npm printed after the marker, up to the wrapper's OOM line.
-        out.split_once(&format!("{LOCK_MARK}\n"))
-            .and_then(|(_, rest)| rest.rsplit_once("WICKED-OOM "))
+        // The lockfile is what `cat` printed between the marker lines (the `echo` before the end
+        // line is the separator), and must be a JSON object.
+        let lock = out
+            .split_once(&format!("{LOCK_MARK}\n"))
+            .and_then(|(_, rest)| rest.rsplit_once(&format!("\n{LOCK_END}\n")))
             .map(|(lock, _)| lock.as_bytes().to_vec())
-            .filter(|lock| !lock.is_empty())
-            .ok_or_else(|| format!("`{cmd}` printed no lockfile"))
+            .ok_or_else(|| format!("`{cmd}` printed no lockfile"))?;
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&lock)
+            .map_err(|e| format!("`{cmd}` printed a lockfile that does not parse: {e}"))?;
+        Ok(lock)
     }
 
     /// Fetch `dir`'s Cargo.lock into the run's cargo home claim (once per lockfile, `marker`).
@@ -4285,7 +4319,13 @@ fn resolve_key(ns: &str, tag: &str, dir: &str, entries: &[Entry], tree: &str) ->
     let argv = NPM_RESOLVE.join("\u{1f}");
     format!(
         "{ns}/{}",
-        key16(&[tag.as_bytes(), dir.as_bytes(), argv.as_bytes(), &inputs])
+        key16(&[
+            tag.as_bytes(),
+            dir.as_bytes(),
+            argv.as_bytes(),
+            tree.as_bytes(),
+            &inputs
+        ])
     )
 }
 

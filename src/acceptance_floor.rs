@@ -193,6 +193,10 @@ pub(crate) fn pass_runner(
     }
 }
 
+/// The source of the acceptance floor's install check: the container floor resolves a lockfile
+/// only for an install of this source (core#2159).
+pub(crate) const INSTALL_SOURCE: &str = "acceptance.json dir";
+
 /// The checks the floor is prepared for: the install at the manifest's `dir`, each `prepare`, and
 /// the server (the image must hold every tool they name). The install is always `npm ci`: the
 /// floor serves it from the `node_modules` its fill made from the tree's lockfile or, with none
@@ -208,7 +212,7 @@ fn check_list(spec: &AcceptanceSpec) -> Vec<RepoCheck> {
     let mut v = vec![check(
         "install".into(),
         &["npm".into(), "ci".into()],
-        "acceptance.json dir",
+        INSTALL_SOURCE,
     )];
     for (i, argv) in spec.prepare.iter().enumerate() {
         v.push(check(
