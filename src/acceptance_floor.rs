@@ -9,9 +9,12 @@
 //! from `cases`; then each case in `cases`, with an argv the engine fixes. A passing exit counts
 //! only when kubectl and the case's own rc file agree, no container saw an OOM kill, and the case's
 //! TAP summary shows at least one test and none skipped, todo or cancelled. Once every case has run,
-//! the engine stops the server, proves its own stand-in (every request answered with the same fixed
-//! text) in its place, and runs each case that passed once more (its negative control, core#2143):
-//! the pass stands only when every one of its tests failed. No step is retried, save the pod's
+//! the engine stops the server, proves its own stand-in (every request answered `200` with the same
+//! fixed text) in its place, and runs each case that passed once more (its negative control,
+//! core#2143). A case a test of which still passed, or that exited 0, runs once more against a
+//! second stand-in (`500`, its own text), put in place as the first was. The pass stands only when
+//! a control exited non-zero, was read to its end and every test of it failed, against the first
+//! stand-in or else the second; passing against both is defective. No step is retried, save the pod's
 //! start when the run's quota refuses it (core#2149: waited out while more than [`RUN_RESERVE`] of
 //! the budget is left), and the pass has one wall budget. The pod, then the ConfigMap, go when the
 //! floor is dropped.
@@ -884,34 +887,33 @@ fn controlled(
     stop: Option<&FloorStop>,
     deadline: Instant,
 ) -> Control {
-    let ended = || {
-        Control::End(CaseOutcome::NotRun {
-            class: NotRunClass::Infra,
-            reason: format!(
-                "its negative control: the engine's {} for the server stopped",
-                if second {
-                    "second stand-in"
-                } else {
-                    "stand-in"
-                }
-            ),
-        })
-    };
-    if standin.exited().is_some() {
-        return match (
+    // The run's stop, then the budget, then the stand-in's end.
+    let ended = |when: &str| {
+        let (class, reason) = match (
             stop.and_then(FloorStop::reason),
             deadline.checked_duration_since(Instant::now()),
         ) {
-            (Some(why), _) => {
-                let (class, reason) = cancelled(why);
-                Control::End(CaseOutcome::NotRun { class, reason })
-            }
-            (None, None) => Control::End(CaseOutcome::NotRun {
-                class: NotRunClass::Budget,
-                reason: "the pass's budget ran out before this case's negative control".into(),
-            }),
-            (None, Some(_)) => ended(),
+            (Some(why), _) => cancelled(why),
+            (None, None) => (
+                NotRunClass::Budget,
+                format!("the pass's budget ran out {when} this case's negative control"),
+            ),
+            (None, Some(_)) => (
+                NotRunClass::Infra,
+                format!(
+                    "its negative control: the engine's {} for the server stopped",
+                    if second {
+                        "second stand-in"
+                    } else {
+                        "stand-in"
+                    }
+                ),
+            ),
         };
+        Control::End(CaseOutcome::NotRun { class, reason })
+    };
+    if standin.exited().is_some() {
+        return ended("before");
     }
     match control(floor, c, url, bound, second, stop, deadline) {
         Control::Held
@@ -919,7 +921,7 @@ fn controlled(
         | Control::End(CaseOutcome::NotRun {
             class: NotRunClass::Defective,
             ..
-        }) if standin.exited().is_some() => ended(),
+        }) if standin.exited().is_some() => ended("during"),
         got => got,
     }
 }
@@ -982,7 +984,8 @@ fn stand_in(
         (false, Some(c)) => return Err(infra(format!("its stop exited {c}"))),
         (false, None) => return Err(infra("its stop ended with no exit code".into())),
     }
-    let gone_by = Instant::now() + SERVE_END.min(ready()?);
+    ready()?;
+    let gone_by = (Instant::now() + SERVE_END).min(deadline);
     while occupant.exited().is_none() {
         ready()?;
         if Instant::now() >= gone_by {
@@ -1009,16 +1012,17 @@ fn stand_in(
         .and_then(|c| run_cmd(c, STOP_LIMIT.min(left), stop, None))
         .map_err(infra)?;
     let probe = ran(probe, left)?;
-    match probe.code {
-        Some(0) => Ok(held),
-        Some(NOT_STAND_IN) => Err(infra(format!(
+    match (probe.timed_out, probe.code) {
+        (false, Some(0)) => Ok(held),
+        (true, _) => Err(infra("its probe ran past its bound".into())),
+        (false, Some(NOT_STAND_IN)) => Err(infra(format!(
             "127.0.0.1:{port} never answered as the stand-in"
         ))),
-        Some(c) => Err(infra(format!(
+        (false, Some(c)) => Err(infra(format!(
             "its probe exited {c}: {}",
             clean(&tail(&probe.err, 200), 200)
         ))),
-        None => Err(infra("its probe ran past its bound".into())),
+        (false, None) => Err(infra("its probe ended with no exit code".into())),
     }
 }
 
@@ -1215,19 +1219,32 @@ fn control(
     let Some(t) = tap_summary(&String::from_utf8_lossy(&ran.out)) else {
         return defective("its output had no complete TAP summary".into());
     };
-    let got = if t.pass > 0 {
-        Control::Passed(format!("{} of its {} tests still passed", t.pass, t.tests))
-    } else if t.skipped > 0 || t.todo > 0 || t.cancelled > 0 {
+    let got = if t.skipped > 0 || t.todo > 0 || t.cancelled > 0 {
         defective("a test was skipped, todo or cancelled".into())
+    } else if t.pass > 0 {
+        Control::Passed(format!("{} of its {} tests still passed", t.pass, t.tests))
     } else if code == 0 {
         Control::Passed("it still exited 0".into())
     } else {
         Control::Held
     };
-    // A stop seen while the control's after-reads ran: nothing more stands on this pod.
-    match (got, stop.and_then(FloorStop::reason)) {
-        (Control::Held, Some(why)) => not_run(NotRunClass::Cancelled, cancelled(why).1),
-        (got, _) => got,
+    // A stop, or the budget's end, seen once the control's after-reads ran (each REAP-bounded,
+    // not by the budget): nothing more stands on this pod, and no control result is final past
+    // its budget (R-A #2155 delta).
+    match got {
+        Control::Held | Control::Passed(_) => {
+            if let Some(why) = stop.and_then(FloorStop::reason) {
+                not_run(NotRunClass::Cancelled, cancelled(why).1)
+            } else if Instant::now() >= deadline {
+                not_run(
+                    NotRunClass::Budget,
+                    "the pass's budget ran out during this case's negative control".into(),
+                )
+            } else {
+                got
+            }
+        }
+        got => got,
     }
 }
 
@@ -1984,14 +2001,28 @@ mod tests {
         let emitted = f.emitted.lock().unwrap().clone();
         for line in [
             "QE acceptance: case weak did not run: case defective: against stand-ins",
-            "QE acceptance: case strong held its negative control",
-            "QE acceptance: case health held its negative control",
-            "QE acceptance: case jsontop held its negative control",
+            "QE acceptance: case strong held its negative control: every test failed against the \
+             stand-in",
+            "QE acceptance: case health held its negative control: every test failed against the \
+             second stand-in (500)",
+            "QE acceptance: case jsontop held its negative control: every test failed against the \
+             stand-in",
         ] {
             assert!(
                 emitted.iter().any(|l| l.starts_with(line)),
                 "{line}: {emitted:#?}"
             );
+        }
+        // One line per case that passed, whichever phase ended it.
+        for name in &names[..names.len() - 1] {
+            let lines = emitted
+                .iter()
+                .filter(|l| {
+                    l.starts_with(&format!("QE acceptance: case {name} held"))
+                        || l.starts_with(&format!("QE acceptance: case {name} did not run"))
+                })
+                .count();
+            assert_eq!(lines, 1, "{name}: {emitted:#?}");
         }
     }
 
@@ -2045,6 +2076,24 @@ mod tests {
                 "ran out of memory",
             ),
             (
+                vec![
+                    ("ctltap-a.mjs", summary(1, 0, 0, 0)),
+                    ("ctlexit-a.mjs", "0".into()),
+                    ("ct2sleep-a.mjs", "20".into()),
+                ],
+                NotRunClass::Defective,
+                "with the same fixed text, it did not end within its bound (3 s)",
+            ),
+            (
+                vec![
+                    ("ctltap-a.mjs", summary(1, 0, 0, 0)),
+                    ("ctlexit-a.mjs", "0".into()),
+                    ("ct2lose-a.mjs", String::new()),
+                ],
+                NotRunClass::Infra,
+                "exec stream was lost",
+            ),
+            (
                 vec![("ctltap-a.mjs", summary(0, 0, 0, 1))],
                 NotRunClass::Defective,
                 "skipped, todo or cancelled",
@@ -2092,6 +2141,12 @@ mod tests {
             }
             let second = steers.iter().any(|(k, _)| k.starts_with("ct2"));
             assert_eq!(f.control2_runs("a.mjs"), usize::from(second), "{steers:?}");
+            let stops = f
+                .calls()
+                .iter()
+                .filter(|c| c.ends_with(" wicked-argv true"))
+                .count();
+            assert_eq!(stops, 1 + usize::from(second), "{steers:?}");
             assert_eq!(f.control2_runs("b.mjs"), 0, "{steers:?}");
             assert_eq!(f.control_runs("a.mjs"), 1, "{steers:?}");
             assert_eq!(f.control_runs("b.mjs"), 1, "{steers:?}");
@@ -2170,6 +2225,109 @@ mod tests {
             assert_eq!(class, NotRunClass::Cancelled, "{c:?}");
         }
         assert_eq!(f.control_runs("b.mjs"), 0);
+
+        // The second phase ends as the first does. Both cases pass against the first stand-in.
+        let both = |f: &Fake| {
+            for x in ["a", "b"] {
+                f.set(&format!("tap-{x}.mjs"), &tap(1, 1, 0, 0));
+                f.set(&format!("ctltap-{x}.mjs"), &tap(1, 1, 0, 0));
+                f.set(&format!("ctlexit-{x}.mjs"), "0");
+            }
+        };
+        // The second stand-in ends during the first case's control: both cases infra, and no
+        // later control runs.
+        let mut f = Fake::new(&spec, &[]);
+        both(&f);
+        f.set("standin2-gone", "2");
+        f.set("ct2sleep-a.mjs", "4");
+        let raw = f.pass(&spec);
+        for c in &raw.cases {
+            let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{c:?}");
+            assert_eq!(
+                why, "its negative control: the engine's second stand-in for the server stopped",
+                "{c:?}"
+            );
+        }
+        assert_eq!(f.control2_runs("a.mjs"), 1);
+        assert_eq!(f.control2_runs("b.mjs"), 0);
+        let emitted = f.emitted.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|l| l
+                == "QE acceptance: case b did not run: its negative control: the engine's second \
+                    stand-in for the server stopped"),
+            "{emitted:#?}"
+        );
+
+        // The run's stop during a second-phase control: cancelled, and no later control runs.
+        let mut f = Fake::new(&spec, &[]);
+        both(&f);
+        f.set("ct2sleep-a.mjs", "30");
+        let calls = f.dir.join("calls");
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            let log = std::fs::read_to_string(&calls).unwrap_or_default();
+            let (first, _) = log.match_indices(" wicked-argv true\n").nth(1)?;
+            log[first..]
+                .contains("wicked-argv node --disable-sigusr1 --test")
+                .then_some("cancelled")
+        });
+        let t0 = Instant::now();
+        let raw = f.pass_with(&spec, t0 + Duration::from_secs(1800), Some(&stop));
+        assert!(t0.elapsed() < Duration::from_secs(25), "{:?}", t0.elapsed());
+        for c in &raw.cases {
+            let (class, _) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Cancelled, "{c:?}");
+        }
+        assert_eq!(f.control2_runs("a.mjs"), 1);
+        assert_eq!(f.control2_runs("b.mjs"), 0);
+
+        // The run's stop seen while a second-phase control's after-reads hang: a control that
+        // passed again is cancelled, not defective (no result is final past a stop).
+        let mut f = Fake::new(&spec, &[]);
+        both(&f);
+        f.set("ct2tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("ct2exit-a.mjs", "0");
+        f.set("reapsleep2", "2");
+        let reaping = f.dir.join("reaping2");
+        let stop =
+            crate::repo_checks::FloorStop::new(move || reaping.exists().then_some("cancelled"));
+        let raw = f.pass_with(
+            &spec,
+            Instant::now() + Duration::from_secs(1800),
+            Some(&stop),
+        );
+        let (class, why) =
+            not_run(&raw.cases[0].outcome).unwrap_or_else(|| panic!("{:?}", raw.cases[0]));
+        assert_eq!(class, NotRunClass::Cancelled, "{why}");
+        assert_eq!(f.control2_runs("a.mjs"), 1);
+
+        // The budget cuts a second-phase control: that case and the next are `not_run` (budget).
+        let mut f = Fake::new(&spec, &[]);
+        both(&f);
+        f.set("ct2sleep-a.mjs", "300");
+        let t0 = Instant::now();
+        let raw = f.pass_until(&spec, t0 + Duration::from_secs(20));
+        assert!(t0.elapsed() < Duration::from_secs(45), "{:?}", t0.elapsed());
+        if raw.not_run.is_none() && f.control2_runs("a.mjs") == 1 {
+            for c in &raw.cases {
+                let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+                assert_eq!(class, NotRunClass::Budget, "{c:?}");
+                assert!(why.contains("negative control"), "{why}");
+            }
+            assert_eq!(f.control2_runs("b.mjs"), 0);
+        } else {
+            // Only a host too loaded to reach the second phase in 20 s ends the pass before it:
+            // still no pass a control did not hold.
+            assert!(t0.elapsed() >= Duration::from_secs(20), "{raw:?}");
+            assert!(
+                raw.not_run.is_some()
+                    || raw
+                        .cases
+                        .iter()
+                        .all(|c| not_run(&c.outcome).is_some_and(|(k, _)| k == NotRunClass::Budget)),
+                "{raw:?}"
+            );
+        }
     }
 
     /// (core#2143, C3) A stand-in that is never proven in place (the server survived its stop and

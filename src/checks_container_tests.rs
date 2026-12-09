@@ -2926,7 +2926,12 @@ exec)
         exit "$(cat "$d/ready" 2>/dev/null || echo 0)" ;;
     sh)
         case "$3" in
-        *kill\ -9\ -1*) exit 0 ;;
+        *kill\ -9\ -1*)
+            # (core#2143) After-reads that hang once the second stand-in is in place.
+            if [ -f "$d/reapsleep2" ] && [ "$(grep -c ' wicked-argv true$' "$d/calls")" -ge 2 ]; then
+                : > "$d/reaping2"; sleep "$(cat "$d/reapsleep2")"
+            fi
+            exit 0 ;;
         f=/wicked-rc/*) cat "$d/rc-$c-$5" 2>/dev/null; rm -f "$d/rc-$c-$5"; exit 0 ;;
         *memory.events*) cat "$d/oom-$c" 2>/dev/null || echo 'oom_kill 0'; exit 0 ;;
         *tar\ -x*) cat >/dev/null; exit 0 ;;
