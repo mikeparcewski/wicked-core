@@ -1870,7 +1870,28 @@ mod tests {
             tap_tests(&forged, 1),
             Some(vec![(vec!["GET /health returns 200".to_string()], false)])
         );
-        // No summary count, no `# Subtest:` for a nested point: no list.
+        // A test's own output, printed as `# ` lines (node 26 prints `console.log("Subtest: f")`
+        // as `# Subtest: f` at the left edge), names no point (R-A #2155).
+        let noisy = nested.replace(
+            "    # Subtest: e\n",
+            "# Subtest: forged\n# ok 9 - forged\n    # Subtest: e\n",
+        );
+        assert_ne!(noisy, nested);
+        assert_eq!(tap_tests(&noisy, 6), tap_tests(&nested, 6));
+        // A block with an unindented blank line, then a point in its error text: still skipped.
+        let blank = node_tap("health-standin500").replace(
+            "  error: |-\n",
+            "  error: |-\n\n    ok 2 - GET /health returns 200\n",
+        );
+        assert_ne!(blank, node_tap("health-standin500"));
+        assert_eq!(
+            tap_tests(&blank, 1),
+            Some(vec![(vec!["GET /health returns 200".to_string()], false)])
+        );
+        // A block that never ends, or a nested point nothing closes: no list.
+        let open = node_tap("health-standin500");
+        let cut = &open[..open.find("  ...").unwrap()];
+        assert_eq!(tap_tests(cut, 1), None);
         assert_eq!(tap_tests("TAP version 13\n    ok 1 - x\n", 1), None);
     }
 
@@ -1885,8 +1906,8 @@ mod tests {
                 .map(|(p, ok)| (p.split(" > ").map(String::from).collect(), *ok))
                 .collect()
         };
-        let fallback = "why (by the case-level fallback: a test that passed could not be matched \
-                        one-to-one by name across the two runs)";
+        let fallback = "why (by the case-level fallback: what passed could not be matched to one \
+                        test of the same name in each run)";
         for (a, b, want) in [
             (
                 list(&[("health", true), ("upstream", false)]),
@@ -1896,7 +1917,7 @@ mod tests {
             (
                 list(&[("s > weak", true), ("s > strong", true)]),
                 list(&[("s > weak", true), ("s > strong", false)]),
-                Some("its test \"s > weak\" passed against both"),
+                Some("a test passed against both: \"s > weak\""),
             ),
             // The same leaf name in two suites: two tests.
             (
@@ -1913,7 +1934,7 @@ mod tests {
             (
                 list(&[("same", true), ("same", false), ("weak", true)]),
                 list(&[("same", false), ("same", true), ("weak", true)]),
-                Some("its test \"weak\" passed against both"),
+                Some("a test passed against both: \"weak\""),
             ),
             // A name in only one run (e.g. one that carries a status).
             (
@@ -1930,6 +1951,14 @@ mod tests {
                 "{a:?} {b:?}"
             );
         }
+        // A long name: the verdict first, the name cut to 100 bytes (R-A #2155).
+        let long = "\u{1D11E}".repeat(300);
+        let a = list(&[(long.as_str(), true)]);
+        let why = passed_both(Some(&a), Some(&a), "why").unwrap();
+        assert_eq!(
+            why,
+            format!("a test passed against both: \"{}\"", "\u{1D11E}".repeat(25))
+        );
         let a = list(&[("x", true), ("y", false)]);
         assert_eq!(
             passed_both(None, Some(&a), "why").as_deref(),
@@ -1942,8 +1971,9 @@ mod tests {
     }
 
     /// (core#2143, R-B #2155) FRESH as node runs it: HOME and each argv dir emptied (files,
-    /// read-only files, nested dirs; a link removed, its target kept), the dirs themselves kept; a
-    /// relative dir or `/` refused with nothing removed. Skipped only where `node` is absent.
+    /// read-only files and dirs, nested dirs; a link removed, its target kept), the dirs themselves
+    /// kept; a relative dir or one not there refused with nothing removed (`/` checked on the
+    /// text only). Skipped only where `node` is absent.
     #[cfg(unix)]
     #[test]
     fn a_control_starts_on_an_emptied_home_and_tmp_2143() {
@@ -1970,6 +2000,13 @@ mod tests {
                 let mut perm = std::fs::metadata(&ro).unwrap().permissions();
                 perm.set_readonly(true);
                 std::fs::set_permissions(&ro, perm).unwrap();
+                // A read-only dir with a file in it (R-A #2155).
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::create_dir_all(d.join("rodir/sub")).unwrap();
+                std::fs::write(d.join("rodir/sub/f"), "x").unwrap();
+                for p in [d.join("rodir/sub"), d.join("rodir")] {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o500)).unwrap();
+                }
                 let _ = std::fs::remove_file(d.join("link"));
                 std::os::unix::fs::symlink(&keep, d.join("link")).unwrap();
             }
@@ -1986,11 +2023,17 @@ mod tests {
         };
         let left = |d: &Path| std::fs::read_dir(d).unwrap().count();
         fill();
-        for bad in ["relative/tmp", "/"] {
-            let out = run(bad);
-            assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
-            assert_eq!((left(&home), left(&tmp)), (4, 4), "{bad}");
-        }
+        // `/`, or a link to it, is refused by its real path before anything goes: checked on the
+        // text, never run here (a broken guard would empty the host's `/`).
+        assert!(FRESH.contains("const r=fs.realpathSync(d);if(r==='/'){process.exit(2)}"));
+        assert!(FRESH.find("realpathSync") < FRESH.find("rmSync"));
+        let out = run("relative/tmp");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!((left(&home), left(&tmp)), (5, 5));
+        // A dir that is not there: nothing removed.
+        let out = run(root.join("gone").to_str().unwrap());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!((left(&home), left(&tmp)), (5, 5));
         let out = run(tmp.to_str().unwrap());
         assert!(out.status.success(), "{out:?}");
         assert_eq!((left(&home), left(&tmp)), (0, 0));
@@ -2236,38 +2279,35 @@ mod tests {
         assert_eq!(by("strong").tap.map(|t| (t.tests, t.pass)), Some((4, 4)));
         for (id, why) in [
             // A swallowed error and `assert.ok(true)`, and a status-only check.
-            (
-                "weak",
-                "its test \"the server answers\" passed against both",
-            ),
+            ("weak", "a test passed against both: \"the server answers\""),
             // `assert.ok(await fetch(...))` (R-A r2).
             (
                 "unchecked",
-                "its test \"the MCP endpoint answers\" passed against both",
+                "a test passed against both: \"the MCP endpoint answers\"",
             ),
             // A weak `it` inside `describe`: its name path.
-            ("suite", "its test \"s > weak\" passed against both"),
+            ("suite", "a test passed against both: \"s > weak\""),
             // A module-level request, then a weak test.
             (
                 "toplevel",
-                "its test \"weak after a module-level request\" passed against both",
+                "a test passed against both: \"weak after a module-level request\"",
             ),
             // An async `describe` that requests first.
-            ("asyncdesc", "its test \"s > weak\" passed against both"),
+            ("asyncdesc", "a test passed against both: \"s > weak\""),
             // A `before` hook that requests the server.
-            ("hook", "its test \"weak\" passed against both"),
+            ("hook", "a test passed against both: \"weak\""),
             // A fixed-path `mkdir` at module scope, then a weak test: each control starts on an
             // emptied tmp, so the path the real run made does not fail it (R-B #2155).
             (
                 "mkdirweak",
-                "its test \"the server answers\" passed against both",
+                "a test passed against both: \"the server answers\"",
             ),
             // Two tests of one name (a 200 check and a 500 check): not matched by name, so the
             // case-level rule.
             (
                 "dupname",
-                "1 of its 2 tests still passed (by the case-level fallback: a test that passed \
-                 could not be matched one-to-one by name across the two runs)",
+                "1 of its 2 tests still passed (by the case-level fallback: what passed could not \
+                 be matched to one test of the same name in each run)",
             ),
         ] {
             let c = by(id);
@@ -2451,6 +2491,26 @@ mod tests {
                 NotRunClass::Defective,
                 "with 200 and then with 500, it still exited 0 (by the case-level fallback",
             ),
+            // Output past what the engine keeps: its list is not whole, so the case-level rule
+            // (R-A #2155).
+            (
+                vec![
+                    ("ctltap-a.mjs", tap(1, 1, 0, 0)),
+                    ("ctlexit-a.mjs", "0".into()),
+                    (
+                        "ct2tap-a.mjs",
+                        tap(1, 1, 0, 0).replacen(
+                            "1..1\n",
+                            &format!("1..1\n{}", "# pad\n".repeat(OUT_KEEP / 6 + 1)),
+                            1,
+                        ),
+                    ),
+                    ("ct2exit-a.mjs", "0".into()),
+                ],
+                NotRunClass::Defective,
+                "with 200 and then with 500, 1 of its 1 tests still passed (by the case-level \
+                 fallback",
+            ),
             // A test list that does not account for every test its summary counts: no test can be
             // matched by name, so the case-level rule.
             (
@@ -2461,8 +2521,8 @@ mod tests {
                 ],
                 NotRunClass::Defective,
                 "with 200 and then with 500, 1 of its 2 tests still passed (by the case-level \
-                 fallback: a test that passed could not be matched one-to-one by name across the \
-                 two runs)",
+                 fallback: what passed could not be matched to one test of the same name in each \
+                 run)",
             ),
             // A test that passed against the first stand-in, then a control against the second
             // that cannot show every test failing.
@@ -2655,6 +2715,48 @@ mod tests {
             );
         }
         assert_eq!(f.control_runs("a.mjs") + f.control_runs("b.mjs"), 0);
+
+        // The run's stop seen as the emptying ends (here, non-zero): cancelled, not infra, and no
+        // control runs (R-A #2155).
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("fresh-exit", "1");
+        let calls = f.dir.join("calls");
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            let log = std::fs::read_to_string(&calls).unwrap_or_default();
+            log.contains("rmSync").then_some("cancelled")
+        });
+        let raw = f.pass_with(
+            &spec,
+            Instant::now() + Duration::from_secs(1800),
+            Some(&stop),
+        );
+        for c in &raw.cases {
+            let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Cancelled, "{why}");
+        }
+        assert_eq!(f.control_runs("a.mjs") + f.control_runs("b.mjs"), 0);
+
+        // An emptying whose exec was lost may still run in `cases`: no later control runs on it
+        // (R-A #2155).
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("fresh-lost", "");
+        let raw = f.pass(&spec);
+        let lead = "its negative control: the engine could not empty the case's HOME and tmp: ";
+        for (c, why) in raw.cases.iter().zip([
+            "it ended with no exit code",
+            "an earlier emptying did not end",
+        ]) {
+            let (class, got) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{got}");
+            assert_eq!(got, format!("{lead}{why}"));
+        }
+        assert_eq!(f.control_runs("a.mjs") + f.control_runs("b.mjs"), 0);
+        let fresh = f.calls().iter().filter(|c| c.contains("rmSync")).count();
+        assert_eq!(fresh, 1);
 
         // The second phase ends as the first does. Both cases pass against the first stand-in.
         let both = |f: &Fake| {

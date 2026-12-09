@@ -2910,6 +2910,8 @@ exec)
         # (core#2143) The engine's emptying of HOME and tmp before a negative control: the case
         # files' fixed paths (`tmp/<file>`) go with it.
         case "$4" in *rmSync*)
+            # Once steered: its exec lost (kubectl killed by a signal, no exit code).
+            [ -f "$d/fresh-lost" ] && { rm -f "$d/fresh-lost"; kill -9 $$; }
             rm -rf "$d/tmp"; exit "$(cat "$d/fresh-exit" 2>/dev/null || echo 0)" ;;
         esac
         # (core#2143) A stand-in's probe (`$6`: the status it expects), once the server is stopped.

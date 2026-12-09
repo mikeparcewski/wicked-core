@@ -1760,23 +1760,27 @@ assert.equal(r.status, 200);\n});\n";
     }
 
     /// (core#2143, C4) The reviewer's rules say exactly what a `pass` means: the engine re-ran the
-    /// case against its stand-ins for the server and no test passed against both, which shows each
-    /// test can fail, not that it checks the scenario: that stays the reviewer's judgment.
+    /// case against its stand-ins for the server and no test passed against both, which shows the
+    /// case does not pass whatever the server answers, not that its tests check the scenario: that
+    /// stays the reviewer's judgment.
     #[test]
     fn the_brief_names_the_negative_control_2143() {
         let block = render(&worst_case());
         assert!(
             block.contains(
                 "then ran the case again against a stand-in that answers every request 200 with \
-                 the same fixed text in place of the server and, where a test still passed, \
-                 against a second that answers 500: no test passed against both. That shows each \
-                 test can fail against a fixed answer, not that it checks what the scenario \
-                 claims: whether it does is your judgment."
+                 the same fixed text in place of the server and, where a test still passed or it \
+                 exited 0, against a second that answers 500: no test passed against both. That \
+                 shows the case does not pass whatever the server answers (a file that fails \
+                 before its tests run fails), not that its tests check what the scenario claims: \
+                 whether they do is your judgment."
             ),
             "{block}"
         );
         // R-B #2155: a test may pass against one stand-in when it failed against the other.
         assert!(!block.contains("every one of its tests failed"), "{block}");
+        // R-A #2155: a file that dies before its tests run holds; no claim about each test.
+        assert!(!block.contains("each test can fail"), "{block}");
         assert!(!block.contains("whether those assertions are enough"));
     }
 }
