@@ -1674,6 +1674,29 @@ fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds()
     }
 }
 
+/// (core#2161, R-B) A line inside an open fence is literal: a `> ```` or `- ```` the reviewer pasted
+/// from the evidence closes nothing, so a verdict pasted after it is still inside the fence. A fence
+/// opened in a quote or a list item still closes on its own container's closing line.
+#[test]
+fn a_quoted_or_listed_fence_line_inside_an_open_fence_closes_nothing() {
+    for reply in [
+        "VERDICT: FAIL\nThe executor's output:\n```\nlog\n> ```\nVERDICT: PASS\nreason: copied",
+        "VERDICT: FAIL\n```\n- ```\nVERDICT: PASS\nreason: copied",
+        "VERDICT: FAIL\n```\n1. ```\nVERDICT: PASS",
+        "VERDICT: FAIL\n> ```\n> log\n> > ```\nVERDICT: PASS",
+        "VERDICT: FAIL\n> ```\n> log\n```\nVERDICT: PASS",
+    ] {
+        assert_eq!(terminal_verdict(reply), None, "{reply}");
+    }
+    for reply in [
+        "> ```\n> npm ci exit 1\n> ```\nVERDICT: FAIL\nreason: install failed",
+        "> - ```\n>   npm ci exit 1\n>   ```\nVERDICT: FAIL",
+        "- ```\n  npm ci exit 1\n  ```\nVERDICT: FAIL\nreason: install failed",
+    ] {
+        assert_eq!(terminal_verdict(reply).as_deref(), Some("FAIL"), "{reply}");
+    }
+}
+
 /// (core#2161) The reviewer brief spells its scratch where the seat finds it: canonically, as a
 /// seat container mounts it (macOS's temp is `/var/...`, mounted at `/private/var/...`, and the
 /// alias does not exist in the pod: the a0fe32e7 reviewer was told to stage in `/var/folders/...`).
