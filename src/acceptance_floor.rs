@@ -2242,6 +2242,8 @@ mod tests {
             "twostatus",
             "dupname",
             "mkdirweak",
+            "dupweak",
+            "bigout",
             "fail",
         ];
         let files: Vec<String> = names.iter().map(|n| format!("{n}.mjs")).collect();
@@ -2276,11 +2278,28 @@ mod tests {
             "twostatus",
             "dupname",
             "mkdirweak",
+            "dupweak",
         ] {
             steer(name, "", &node_tap(&format!("{name}-served")));
             steer(name, "ctl", &node_tap(&format!("{name}-standin")));
             steer(name, "ct2", &node_tap(&format!("{name}-standin500")));
         }
+        // twostatus with a test that logs past what the engine keeps of a control's output (node
+        // prints a test's own output as `# ` lines): its list against the second is not whole.
+        steer("bigout", "", &node_tap("twostatus-served"));
+        steer("bigout", "ctl", &node_tap("twostatus-standin"));
+        steer(
+            "bigout",
+            "ct2",
+            &node_tap("twostatus-standin500").replacen(
+                "TAP version 13\n",
+                &format!(
+                    "TAP version 13\n{}",
+                    "# a line the test logged\n".repeat(OUT_KEEP / 20)
+                ),
+                1,
+            ),
+        );
         steer("status", "", &tap(2, 2, 0, 0));
         steer("status", "ctl", &node_tap("status-standin"));
         steer("status", "ct2", &node_tap("status-standin500"));
@@ -2342,13 +2361,6 @@ mod tests {
                 "mkdirweak",
                 "a test passed against both: \"the server answers\"",
             ),
-            // Two tests of one name (a 200 check and a 500 check): not matched by name, so the
-            // case-level rule.
-            (
-                "dupname",
-                "1 of its 2 tests still passed (by the case-level fallback: what passed could not \
-                 be matched to one test of the same name in each run)",
-            ),
         ] {
             let c = by(id);
             let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
@@ -2364,6 +2376,29 @@ mod tests {
             // The passing run's own evidence stays on the record.
             assert_eq!(c.exit, Some(0), "{c:?}");
             assert!(c.tap.is_some_and(|t| t.pass == t.tests), "{c:?}");
+        }
+        // What passed cannot be matched to one test of the same name in each run: unproven, so
+        // `not_run` (infra, which makes a reviewer's PASS inconclusive), neither defective nor a
+        // pass (coord 2026-12-09T04:20Z): a correct case (dupname: a 200 check and a 500 check of
+        // one name; bigout: twostatus past the kept output) and a weak one (dupweak) alike.
+        for (id, cause) in [
+            ("dupname", "a duplicate test name"),
+            ("dupweak", "a duplicate test name"),
+            ("bigout", "a test list not read whole"),
+        ] {
+            let c = by(id);
+            let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{c:?}");
+            assert_eq!(
+                reason,
+                format!(
+                    "its negative control: unproven ({cause}): a test passed against each of the \
+                     engine's two stand-ins (200, then 500), and what passed could not be matched \
+                     to one test of the same name in each run; 1 of its 2 tests still passed"
+                ),
+                "{id}"
+            );
+            assert!(reason.chars().count() <= 300, "{reason}");
         }
         assert_eq!(by("fail").outcome, CaseOutcome::Fail);
         // The record shows the server as the cases saw it (running), not the engine's stop.
@@ -2384,6 +2419,8 @@ mod tests {
             "twostatus",
             "dupname",
             "mkdirweak",
+            "dupweak",
+            "bigout",
         ];
         for (file, name) in files.iter().zip(names) {
             assert_eq!(f.case_runs(file), 1, "{file}");
@@ -2528,11 +2565,13 @@ mod tests {
                     ("ct2tap-a.mjs", summary(0, 1, 0, 0)),
                     ("ct2exit-a.mjs", "0".into()),
                 ],
-                NotRunClass::Defective,
-                "with 200 and then with 500, it still exited 0 (by the case-level fallback",
+                NotRunClass::Infra,
+                "its negative control: unproven (an exit 0 with no passing test): a test passed \
+                 against each of the engine's two stand-ins (200, then 500), and what passed could \
+                 not be matched to one test of the same name in each run; it still exited 0",
             ),
-            // Output past what the engine keeps: its list is not whole, so the case-level rule
-            // (R-A #2155).
+            // Output past what the engine keeps: its list is not whole, so unproven (R-A #2155,
+            // coord 2026-12-09T04:20Z).
             (
                 vec![
                     ("ctltap-a.mjs", tap(1, 1, 0, 0)),
@@ -2547,22 +2586,25 @@ mod tests {
                     ),
                     ("ct2exit-a.mjs", "0".into()),
                 ],
-                NotRunClass::Defective,
-                "with 200 and then with 500, 1 of its 1 tests still passed (by the case-level \
-                 fallback",
+                NotRunClass::Infra,
+                "its negative control: unproven (a test list not read whole): a test passed \
+                 against each of the engine's two stand-ins (200, then 500), and what passed could \
+                 not be matched to one test of the same name in each run; 1 of its 1 tests still \
+                 passed",
             ),
             // A test list that does not account for every test its summary counts: no test can be
-            // matched by name, so the case-level rule.
+            // matched by name, so unproven.
             (
                 vec![
                     ("ctltap-a.mjs", tap(1, 1, 0, 0)),
                     ("ctlexit-a.mjs", "0".into()),
                     ("ct2tap-a.mjs", tap(2, 1, 0, 0)),
                 ],
-                NotRunClass::Defective,
-                "with 200 and then with 500, 1 of its 2 tests still passed (by the case-level \
-                 fallback: what passed could not be matched to one test of the same name in each \
-                 run)",
+                NotRunClass::Infra,
+                "its negative control: unproven (a test list not read whole): a test passed \
+                 against each of the engine's two stand-ins (200, then 500), and what passed could \
+                 not be matched to one test of the same name in each run; 1 of its 2 tests still \
+                 passed",
             ),
             // A test that passed against the first stand-in, then a control against the second
             // that cannot show every test failing.

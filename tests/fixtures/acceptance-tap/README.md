@@ -5,7 +5,7 @@ on a developer host; the `-served` runs of weak, suite, toplevel and hook withou
 `ACCEPT_URL` set to:
 
 - `node26-<case>-served.tap`: a server answering every request `200` with the JSON `{}` (health, jsontop
-  and jsondesc: `{"status":"ok"}`; twostatus, dupname and mkdirweak: `200` with `{"status":"ok"}`, except
+  and jsondesc: `{"status":"ok"}`; twostatus, dupname, dupweak and mkdirweak: `200` with `{"status":"ok"}`, except
   `/upstream-error`, `500` with `{"error":"upstream"}`);
 - `node26-<case>-standin.tap`: a server answering every request as the engine's first negative-control
   stand-in does: `200`, `text/plain`, a fixed marker line (the engine's `STAND_IN` with status `200`);
@@ -189,4 +189,20 @@ import { test, describe, it } from "node:test";
 test("parent", async (t) => { await t.test("child a", () => {}); await t.test("child b", () => {}); });
 describe("d", () => { it("x", () => {}); describe("e", () => { it("y", () => {}); }); });
 test("a # hash and \\ slash", () => {});
+```
+
+## dupweak.mjs
+
+```js
+import { test } from "node:test";
+import assert from "node:assert/strict";
+const BASE = process.env.ACCEPT_URL;
+test("the endpoint answers", async () => {
+  const res = await fetch(`${BASE}/health`);
+  assert.equal(res.status, 200);
+});
+test("the endpoint answers", async () => {
+  try { await fetch(`${BASE}/health`); } catch {}
+  assert.ok(true);
+});
 ```
