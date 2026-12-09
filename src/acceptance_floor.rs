@@ -15,8 +15,8 @@
 //! second stand-in (`500`, its own text), put in place as the first was. The pass stands only when
 //! the control against the first exited non-zero, was read to its end and every test of it failed,
 //! or no test passed against both (tests matched by their TAP name paths; where what passed cannot
-//! be matched that way, every test must fail against the second); each control starts on an
-//! emptied HOME and tmp. No step is retried, save the pod's
+//! be matched that way the case is unproven, `not_run`, unless every test failed against the
+//! second); each control starts on an emptied HOME and tmp. No step is retried, save the pod's
 //! start when the run's quota refuses it (core#2149: waited out while more than [`RUN_RESERVE`] of
 //! the budget is left), and the pass has one wall budget. The pod, then the ConfigMap, go when the
 //! floor is dropped.
@@ -489,21 +489,33 @@ fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
     (got.len() == tests as usize).then_some(got)
 }
 
-/// (core#2143, R-B #2155) After both stand-ins, why the case is defective: a test (matched by its
-/// name path, once in each run) passed against both; or a test that passed against either cannot
-/// be matched that way (a duplicate name, a name in only one run, a list not read whole, an exit 0
-/// with no passing test), so the case-level rule stands (`why`: the second control's). `None` when
-/// every test that passed against one stand-in failed against the other.
-fn passed_both(first: Option<&Tests>, second: Option<&Tests>, why: &str) -> Option<String> {
-    let fallback = format!(
-        "{why} (by the case-level fallback: what passed could not be matched to one test of the \
-         same name in each run)"
-    );
-    let (Some(a), Some(b)) = (first, second) else {
-        return Some(fallback);
+/// (core#2143, R-B #2155) After both stand-ins: `None` when every test that passed against one
+/// stand-in failed against the other. A test matched by its name path (once in each run) that passed
+/// against both makes the case defective, named. When what passed cannot be matched that way (a list
+/// not read whole, an exit 0 with no passing test, a duplicate name, a name in only one run) nothing
+/// is proven either way: `not_run` (infra), which makes a reviewer's PASS inconclusive
+/// (`cases::fold`), never defective and never a pass (coord 2026-12-09T04:20Z). `why`: the second
+/// control's.
+fn passed_both(
+    first: Option<&Tests>,
+    second: Option<&Tests>,
+    why: &str,
+) -> Option<(NotRunClass, String)> {
+    let unproven = |cause: &str| {
+        Some((
+            NotRunClass::Infra,
+            format!(
+                "its negative control: unproven ({cause}): a test passed against each of the \
+                 engine's two stand-ins (200, then 500), and what passed could not be matched to \
+                 one test of the same name in each run; {why}"
+            ),
+        ))
     };
-    let once = |l: &Tests, p: &[String]| l.iter().filter(|(q, _)| q == p).count() == 1;
-    let matched = |p: &[String]| once(a, p) && once(b, p);
+    let (Some(a), Some(b)) = (first, second) else {
+        return unproven("a test list not read whole");
+    };
+    let count = |l: &Tests, p: &[String]| l.iter().filter(|(q, _)| q == p).count();
+    let matched = |p: &[String]| count(a, p) == 1 && count(b, p) == 1;
     if let Some((p, _)) = a
         .iter()
         .find(|(p, ok)| *ok && matched(p) && b.iter().any(|(q, ok)| *ok && q == p))
@@ -515,11 +527,30 @@ fn passed_both(first: Option<&Tests>, second: Option<&Tests>, why: &str) -> Opti
         while name.len() > NAME_MAX {
             name.pop();
         }
-        return Some(format!("a test passed against both: \"{name}\""));
+        return Some((
+            NotRunClass::Defective,
+            format!(
+                "case defective: against stand-ins that answer every request with the same fixed \
+                 text, with 200 and then with 500, a test passed against both: \"{name}\""
+            ),
+        ));
     }
-    let blind =
-        |l: &Tests| !l.iter().any(|(_, ok)| *ok) || l.iter().any(|(p, ok)| *ok && !matched(p));
-    (blind(a) || blind(b)).then_some(fallback)
+    if !a.iter().any(|(_, ok)| *ok) || !b.iter().any(|(_, ok)| *ok) {
+        return unproven("an exit 0 with no passing test");
+    }
+    let blind: Vec<&Vec<String>> = a
+        .iter()
+        .chain(b)
+        .filter(|(p, ok)| *ok && !matched(p))
+        .map(|(p, _)| p)
+        .collect();
+    if blind.iter().any(|p| count(a, p) > 1 || count(b, p) > 1) {
+        return unproven("a duplicate test name");
+    }
+    if !blind.is_empty() {
+        return unproven("a test name in only one run");
+    }
+    None
 }
 
 /// The most bytes of one output line [`Points`] looks at: a test point's lead is short.
@@ -862,7 +893,8 @@ fn steps(
 /// `cases`, then each case that passed runs once more with the same argv and `ACCEPT_URL`. A case
 /// a test of which still passed (or that exited 0) runs again against a second stand-in (`500`,
 /// started and proven the same way after the first is stopped): it keeps the pass when no test
-/// passed against both ([`passed_both`]), else it is defective. Each control starts on an emptied
+/// passed against both ([`passed_both`]), is defective when a test matched by name did, and is
+/// unproven (`not_run`, infra) when what passed cannot be matched by name. Each control starts on an emptied
 /// HOME and tmp. A control that shows neither makes its case `not_run`, never `fail`. Returns the
 /// server's exit as of the stop, when the engine stopped it.
 #[allow(clippy::too_many_arguments)]
@@ -968,13 +1000,7 @@ fn controls(
         cases[i].outcome = match got {
             Control::Passed(why, tests) => {
                 match passed_both(first_tests.as_ref(), tests.as_ref(), &why) {
-                    Some(why) => CaseOutcome::NotRun {
-                        class: NotRunClass::Defective,
-                        reason: format!(
-                            "case defective: against stand-ins that answer every request with the \
-                             same fixed text, with 200 and then with 500, {why}"
-                        ),
-                    },
+                    Some((class, reason)) => CaseOutcome::NotRun { class, reason },
                     None => {
                         held = "no test passed against both stand-ins";
                         CaseOutcome::Pass
@@ -1946,8 +1972,27 @@ mod tests {
                 .map(|(p, ok)| (p.split(" > ").map(String::from).collect(), *ok))
                 .collect()
         };
-        let fallback = "why (by the case-level fallback: what passed could not be matched to one \
-                        test of the same name in each run)";
+        let defective = |name: &str| {
+            Some((
+                NotRunClass::Defective,
+                format!(
+                    "case defective: against stand-ins that answer every request with the same \
+                     fixed text, with 200 and then with 500, a test passed against both: \
+                     \"{name}\""
+                ),
+            ))
+        };
+        // Unmatched: unproven, never defective (coord 2026-12-09T04:20Z).
+        let unproven = |cause: &str| {
+            Some((
+                NotRunClass::Infra,
+                format!(
+                    "its negative control: unproven ({cause}): a test passed against each of the \
+                     engine's two stand-ins (200, then 500), and what passed could not be matched \
+                     to one test of the same name in each run; why"
+                ),
+            ))
+        };
         for (a, b, want) in [
             (
                 list(&[("health", true), ("upstream", false)]),
@@ -1957,7 +2002,7 @@ mod tests {
             (
                 list(&[("s > weak", true), ("s > strong", true)]),
                 list(&[("s > weak", true), ("s > strong", false)]),
-                Some("a test passed against both: \"s > weak\""),
+                defective("s > weak"),
             ),
             // The same leaf name in two suites: two tests.
             (
@@ -1968,46 +2013,54 @@ mod tests {
             (
                 list(&[("same", true), ("same", false)]),
                 list(&[("same", false), ("same", true)]),
-                Some(fallback),
+                unproven("a duplicate test name"),
             ),
             // A matched test passed against both even beside a duplicate: named.
             (
                 list(&[("same", true), ("same", false), ("weak", true)]),
                 list(&[("same", false), ("same", true), ("weak", true)]),
-                Some("a test passed against both: \"weak\""),
+                defective("weak"),
             ),
             // A name in only one run (e.g. one that carries a status).
             (
                 list(&[("status 200", true)]),
                 list(&[("status 500", true)]),
-                Some(fallback),
+                unproven("a test name in only one run"),
             ),
             // Exit 0 with no passing test.
-            (list(&[("x", false)]), list(&[("x", true)]), Some(fallback)),
+            (
+                list(&[("x", false)]),
+                list(&[("x", true)]),
+                unproven("an exit 0 with no passing test"),
+            ),
         ] {
-            assert_eq!(
-                passed_both(Some(&a), Some(&b), "why").as_deref(),
-                want,
-                "{a:?} {b:?}"
-            );
+            assert_eq!(passed_both(Some(&a), Some(&b), "why"), want, "{a:?} {b:?}");
         }
         // A long name: the verdict first, the name cut to 100 bytes (R-A #2155).
         let long = "\u{1D11E}".repeat(300);
         let a = list(&[(long.as_str(), true)]);
-        let why = passed_both(Some(&a), Some(&a), "why").unwrap();
         assert_eq!(
-            why,
-            format!("a test passed against both: \"{}\"", "\u{1D11E}".repeat(25))
+            passed_both(Some(&a), Some(&a), "why"),
+            defective(&"\u{1D11E}".repeat(25))
         );
         let a = list(&[("x", true), ("y", false)]);
-        assert_eq!(
-            passed_both(None, Some(&a), "why").as_deref(),
-            Some(fallback)
-        );
-        assert_eq!(
-            passed_both(Some(&a), None, "why").as_deref(),
-            Some(fallback)
-        );
+        for (first, second) in [(None, Some(&a)), (Some(&a), None)] {
+            assert_eq!(
+                passed_both(first, second, "why"),
+                unproven("a test list not read whole")
+            );
+        }
+        // Every unproven reason fits the record's 300 chars whole.
+        let why = "99 of its 99 tests still passed";
+        for (_, r) in [
+            passed_both(None, None, why),
+            passed_both(Some(&a), Some(&list(&[("z", true)])), why),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(r.chars().count() <= 300, "{r}");
+        }
     }
 
     /// (core#2143, R-B #2155) FRESH as node runs it: HOME and each argv dir emptied (files,
