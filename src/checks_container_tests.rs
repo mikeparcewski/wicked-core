@@ -3919,9 +3919,7 @@ fn a_lockless_package_reaches_the_seats_mounts_2162() {
     let git_dir = f.repo.join(".git");
     let snap = crate::worktree_guard::snapshot_through(&f.repo, &git_dir).unwrap();
     let entries = ls_tree(&git_dir, &snap.tree).unwrap();
-    let Ok(Ok((ready, t))) = seat_ready(&f.repo, &git_dir, &snap.tree, &entries) else {
-        panic!("pkg may be filled");
-    };
+    let (ready, t) = seat_ready(&f.repo, &git_dir, &snap.tree, &entries).unwrap();
     assert_eq!(
         ready.iter().map(|p| p.dir.as_str()).collect::<Vec<_>>(),
         ["pkg"]
@@ -4027,7 +4025,7 @@ fn a_lockless_packages_refusal_is_its_own_2162() {
         let snap = crate::worktree_guard::snapshot_through(root, &gd).unwrap();
         let entries = ls_tree(&gd, &snap.tree).unwrap();
         match seat_ready(root, &gd, &snap.tree, &entries) {
-            Ok(Ok((ready, t))) => (
+            Ok((ready, t)) if !ready.is_empty() => (
                 ready.into_iter().map(|p| p.dir).collect::<Vec<_>>(),
                 t.packages
                     .into_iter()
@@ -4037,7 +4035,7 @@ fn a_lockless_packages_refusal_is_its_own_2162() {
                     })
                     .collect::<Vec<_>>(),
             ),
-            Ok(Err(t)) => panic!("nothing to fill: {t:?}"),
+            Ok((_, t)) => panic!("nothing to fill: {t:?}"),
             Err(e) => panic!("{e}"),
         }
     };

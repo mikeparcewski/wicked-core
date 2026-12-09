@@ -3820,10 +3820,10 @@ pub(crate) fn seat_node_modules(
     let snap = crate::worktree_guard::snapshot_through(tree, git_dir)
         .map_err(|e| format!("the tree could not be snapshotted: {e}"))?;
     let entries = ls_tree(git_dir, &snap.tree)?;
-    let (ready, t) = match seat_ready(tree, git_dir, &snap.tree, &entries)? {
-        Ok(ready) => ready,
-        Err(done) => return Ok(done),
-    };
+    let (ready, t) = seat_ready(tree, git_dir, &snap.tree, &entries)?;
+    if ready.is_empty() {
+        return Ok(t);
+    }
     let tag = image_tag();
     let rt = crate::container_floor::runtime().map_err(|e| e.describe().to_string())?;
     if !crate::container_floor::image_present(&rt, &tag) {
@@ -3860,15 +3860,14 @@ pub(crate) fn seat_node_modules(
 }
 
 /// The packages of a seat's snapshot `tree` (its `entries`, of the worktree `worktree`) that may
-/// be filled, beside the outcomes of those that may not, before any pod starts; `Err` is the
-/// tree's whole outcome when none is to be filled.
-#[allow(clippy::type_complexity)]
+/// be filled, beside the outcomes of those that may not (the tree's whole outcome when none is to
+/// be filled), before any pod starts.
 fn seat_ready(
     worktree: &Path,
     git_dir: &Path,
     tree: &str,
     entries: &[Entry],
-) -> Result<Result<(Vec<SeatPackage>, SeatTree), SeatTree>, String> {
+) -> Result<(Vec<SeatPackage>, SeatTree), String> {
     let covered = |d: &str| crate::repo_checks::root_covers(worktree, "package.json", d);
     let (dirs, left_out) = seat_package_dirs(entries, &covered);
     let whole = |why: String| SeatTree {
@@ -3876,7 +3875,7 @@ fn seat_ready(
         left_out: Vec::new(),
     };
     if dirs.is_empty() {
-        return Ok(Err(SeatTree::default()));
+        return Ok((Vec::new(), SeatTree::default()));
     }
     let mut ready: Vec<SeatPackage> = Vec::new();
     let mut packages: Vec<(String, SeatNm)> = Vec::new();
@@ -3890,7 +3889,7 @@ fn seat_ready(
         }
     }
     if ready.is_empty() {
-        return Ok(Err(SeatTree { packages, left_out }));
+        return Ok((Vec::new(), SeatTree { packages, left_out }));
     }
     // The engine's node_modules never ride the write-back (review r1): only where the
     // repository ignores them, at each package's root and nested (core#1970: a subfolder
@@ -3909,7 +3908,7 @@ fn seat_ready(
     // A package with its own lockfile decides for the tree, as before; (core#2162) one with none
     // only for itself, so it never takes a locked package's install away.
     if ready.iter().any(|p| p.lock.is_some() && unignored(p)) {
-        return Ok(Err(whole(NOT_IGNORED.into())));
+        return Ok((Vec::new(), whole(NOT_IGNORED.into())));
     }
     let (ready, refused): (Vec<SeatPackage>, Vec<SeatPackage>) =
         ready.into_iter().partition(|p| !unignored(p));
@@ -3919,7 +3918,7 @@ fn seat_ready(
             .map(|p| (p.dir, SeatNm::Skip(NOT_IGNORED.into()))),
     );
     if ready.is_empty() {
-        return Ok(Err(SeatTree { packages, left_out }));
+        return Ok((Vec::new(), SeatTree { packages, left_out }));
     }
     // Every node_modules of the seat's tree is the engine's (B-3 review r2): one the repository
     // tracks, at any depth, would be emptied before the seat starts.
@@ -3927,11 +3926,12 @@ fn seat_ready(
         .iter()
         .any(|e| crate::k8s::seat::in_node_modules(&e.path))
     {
-        return Ok(Err(whole(
-            "the repository tracks files under a node_modules".into(),
-        )));
+        return Ok((
+            Vec::new(),
+            whole("the repository tracks files under a node_modules".into()),
+        ));
     }
-    Ok(Ok((ready, SeatTree { packages, left_out })))
+    Ok((ready, SeatTree { packages, left_out }))
 }
 
 /// Fill each of `ready` with `filler`, beside the outcomes `t` holds: the seat tree's fills.
