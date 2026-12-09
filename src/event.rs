@@ -439,7 +439,9 @@ pub enum CoreEvent {
         /// whenever `has_deterministic_floor` is `false` — judge or no judge: "repo checks could
         /// not run: no OS write boundary could be armed (…)", "the unit left the worktree tree
         /// unchanged", "an unbound run", "a def phase that delegates verification to a later
-        /// verified_evidence phase". `None` when a floor ran or the unit is a Tool.
+        /// verified_evidence phase". Also beside a pinned validator when the default floor had
+        /// no OS write boundary on a changed tree (core#2164). `None` when a floor ran or the unit
+        /// is a Tool.
         floor_note: Option<String>,
         /// (wave 6, review FL-2) WHY no agent judge was convened for a unit that WANTED one (its
         /// tree changed, no pinned validator): "no eligible judge seat distinct from creator 'x'

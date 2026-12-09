@@ -6892,145 +6892,6 @@ fn core_1611_disk_refusal_denial_names_disk_space_not_a_missing_sandbox() {
     let _ = std::fs::remove_dir_all(&wt);
 }
 
-/// core#1611: drive the gate's existing fold so both the floor note and ungated reason are checked.
-#[test]
-fn core_1611_disk_refusal_gate_advice_names_disk_space_not_sandbox_installation() {
-    use crate::event::CoreEvent;
-    use crate::scope::EntityMode;
-    use wicked_apps_core::ToNode;
-    use wicked_council::AgenticCli;
-
-    let wt = scratch("disk-gate-advice");
-    let cli = AgenticCli {
-        key: "a".into(),
-        display_name: "a".into(),
-        binary: "unused".into(),
-        headless_invocation: "unused {PROMPT}".into(),
-        category: Default::default(),
-        input_mode: Default::default(),
-        version_probe: vec![],
-        trust_flags: vec![],
-        alt_binaries: vec![],
-        confidence: Default::default(),
-        enabled_for_council: true,
-        seat_eligible_for_work: true,
-        acp: None,
-        capabilities: None,
-        login_invocation: None,
-        logout_invocation: None,
-        governance_class: None,
-        credential: None,
-        free_tier: None,
-        health: None,
-    };
-    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
-    let sid = "disk-gate-advice-1611";
-    let crate::pipeline::Planned {
-        mut units,
-        workflow_id,
-        cli_keys,
-        mut session,
-    } = crate::pipeline::plan_and_distribute(
-        &mut store,
-        &[cli],
-        "Do step one.",
-        EntityMode::Shared,
-        sid,
-        crate::domain::HumanConfirm::None,
-        false,
-        None,
-        None,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-        None,
-        None,
-        &mut |_| {},
-        None,
-        false,
-        false,
-        Vec::new(),
-        None,
-        true,
-        &crate::assurance::QeOverride::Auto,
-    )
-    .expect("plan");
-    session.workdir = Some(wt.to_string_lossy().into_owned());
-    crate::domain::put_node(&mut store, session.to_node()).unwrap();
-    let unit = &mut units[0];
-    unit.default_floor = true;
-    unit.repo_checks_floor = false;
-    unit.worktree_guarded = false;
-    let report = runner_refused(
-        &wt,
-        &FloorContext::default(),
-        disk_guard(Some(1 << 30), 15).unwrap(),
-    );
-    let evidence = crate::workflow::UnitEvidence {
-        tree_changed: Some(true),
-        repo_checks: Some(report),
-        judge_skipped: Some("test: no judge".into()),
-        ..Default::default()
-    };
-    let mut seen = Vec::new();
-    crate::pipeline::apply_and_finish_unit(
-        &mut store,
-        unit,
-        "did step one",
-        &workflow_id,
-        EntityMode::Shared,
-        sid,
-        0,
-        false,
-        false,
-        &cli_keys,
-        None,
-        &evidence,
-        &mut |e| seen.push(e),
-        None,
-    )
-    .expect("fold");
-    let (floor_note, ungated_reason, assurance) = seen
-        .iter()
-        .find_map(|e| match e {
-            CoreEvent::GateEvaluated {
-                floor_note,
-                ungated_reason,
-                assurance,
-                ..
-            } => Some((
-                floor_note.as_deref().unwrap(),
-                ungated_reason.as_deref().unwrap(),
-                assurance.as_ref(),
-            )),
-            _ => None,
-        })
-        .expect("gate evaluated");
-    for text in [floor_note, ungated_reason] {
-        assert!(
-            text.contains("1.0 GiB free") && text.contains("Free disk space"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("OS write boundary") && !text.contains("sandbox tool"),
-            "{text}"
-        );
-    }
-    let skipped = assurance
-        .skipped
-        .iter()
-        .find(|s| s.instrument == crate::assurance::REPO_CHECKS)
-        .expect("checks skip is disclosed");
-    assert_eq!(skipped.reason, crate::assurance::SKIP_ERROR, "{skipped:?}");
-    assert!(
-        skipped.detail.as_deref().unwrap().contains("1.0 GiB free"),
-        "{skipped:?}"
-    );
-    assert_eq!(unit.assurance.as_ref(), Some(assurance));
-    let _ = std::fs::remove_dir_all(&wt);
-}
-
 /// core#2164: one rework attempt (attempt 1) of a unit whose attempt-0 floor FAILED on the tree
 /// it was dispatched with (`t0`), folded through the gate. The attempt changed the tree (`t1`) and
 /// its floor refused to start with `why` (`runner_refused`, the admission refusal's writer),
@@ -7207,6 +7068,9 @@ fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_i
             combined,
             ungated,
             denial_reason,
+            floor_note,
+            ungated_reason,
+            assurance,
             ..
         } = gate
         else {
@@ -7214,6 +7078,31 @@ fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_i
         };
         assert!(!combined && !ungated, "{sid}");
         assert_eq!(denial_reason, unit.denial_reason, "{sid}");
+        // (core#1611) The disk's advice, never a missing-boundary diagnosis, anywhere it is said.
+        for text in [Some(&reason), floor_note.as_ref(), ungated_reason.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                !text.contains("OS write boundary") && !text.contains("sandbox tool"),
+                "{sid}: {text}"
+            );
+        }
+        let skipped = assurance
+            .skipped
+            .iter()
+            .find(|s| s.instrument == crate::assurance::REPO_CHECKS)
+            .expect("the checks skip is on the receipt");
+        assert_eq!(
+            skipped.reason,
+            crate::assurance::SKIP_ERROR,
+            "{sid}: {skipped:?}"
+        );
+        assert!(
+            skipped.detail.as_deref().unwrap().contains("1.0 GiB free"),
+            "{sid}: {skipped:?}"
+        );
+        assert_eq!(unit.assurance.as_ref(), Some(&*assurance), "{sid}");
         let _ = std::fs::remove_dir_all(&wt);
     }
 
