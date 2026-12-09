@@ -1814,9 +1814,12 @@ mod tests {
     /// case that passed once more with the same argv and ACCEPT_URL. A case whose every test fails
     /// keeps its pass, however few of its tests registered (a `.json()` before its tests is a
     /// content check). A case with a test that still passes runs again against a second stand-in
-    /// (`500`, its own fixed text): failing there keeps the pass (a status-200 scenario), passing
-    /// there too makes it `not_run` (defective), never `pass`. A failing case gets no control. The
-    /// TAP is node's own for each case file against each server.
+    /// (`500`, its own fixed text): it keeps the pass when no test (by its name path) passed
+    /// against both (a status-200 scenario, a 200 test beside a 500 one); a test that passed
+    /// against both, or tests that cannot be matched one-to-one by name, make it `not_run`
+    /// (defective), never `pass`. Each control starts on an emptied HOME and tmp, so a fixed path
+    /// the real run made cannot fail it (R-B #2155). A failing case gets no control. The TAP is
+    /// node's own for each case file against each server.
     #[cfg(unix)]
     #[test]
     fn a_case_that_passes_against_a_stand_in_is_defective_2143() {
@@ -1833,6 +1836,9 @@ mod tests {
             "hook",
             "jsontop",
             "jsondesc",
+            "twostatus",
+            "dupname",
+            "mkdirweak",
             "fail",
         ];
         let files: Vec<String> = names.iter().map(|n| format!("{n}.mjs")).collect();
@@ -1864,6 +1870,9 @@ mod tests {
             "asyncdesc",
             "hook",
             "health",
+            "twostatus",
+            "dupname",
+            "mkdirweak",
         ] {
             steer(name, "", &node_tap(&format!("{name}-served")));
             steer(name, "ctl", &node_tap(&format!("{name}-standin")));
@@ -1877,6 +1886,8 @@ mod tests {
             steer(name, "", &node_tap(&format!("{name}-served")));
             steer(name, "ctl", &node_tap(&format!("{name}-standin")));
         }
+        // Its module makes a fixed path in tmp: run again where the real run left it, it dies first.
+        f.set("eexist-mkdirweak.mjs", &node_tap("mkdirweak-standin-eexist"));
         f.set("tap-fail.mjs", "TAP version 13\nnot ok 1 - x\n");
         f.set("exit-fail.mjs", "1");
         let raw = f.pass(&spec);
@@ -1884,23 +1895,38 @@ mod tests {
         assert_eq!(raw.not_run, None, "{raw:?}");
         let by = |id: &str| raw.cases.iter().find(|c| c.id == id).unwrap().clone();
 
-        for id in ["strong", "status", "health", "jsontop", "jsondesc"] {
+        // twostatus: its 200 test passed only against the first stand-in, its 500 test only
+        // against the second.
+        for id in ["strong", "status", "health", "jsontop", "jsondesc", "twostatus"] {
             assert_eq!(by(id).outcome, CaseOutcome::Pass, "{:?}", by(id));
         }
         assert_eq!(by("strong").tap.map(|t| (t.tests, t.pass)), Some((4, 4)));
         for (id, why) in [
             // A swallowed error and `assert.ok(true)`, and a status-only check.
-            ("weak", "1 of its 2 tests still passed"),
+            ("weak", "its test \"the server answers\" passed against both"),
             // `assert.ok(await fetch(...))` (R-A r2).
-            ("unchecked", "1 of its 1 tests still passed"),
-            // A weak `it` inside `describe`.
-            ("suite", "1 of its 2 tests still passed"),
+            ("unchecked", "its test \"the MCP endpoint answers\" passed against both"),
+            // A weak `it` inside `describe`: its name path.
+            ("suite", "its test \"s > weak\" passed against both"),
             // A module-level request, then a weak test.
-            ("toplevel", "1 of its 1 tests still passed"),
+            (
+                "toplevel",
+                "its test \"weak after a module-level request\" passed against both",
+            ),
             // An async `describe` that requests first.
-            ("asyncdesc", "1 of its 1 tests still passed"),
+            ("asyncdesc", "its test \"s > weak\" passed against both"),
             // A `before` hook that requests the server.
-            ("hook", "1 of its 2 tests still passed"),
+            ("hook", "its test \"weak\" passed against both"),
+            // A fixed-path `mkdir` at module scope, then a weak test: each control starts on an
+            // emptied tmp, so the path the real run made does not fail it (R-B #2155).
+            ("mkdirweak", "its test \"the server answers\" passed against both"),
+            // Two tests of one name (a 200 check and a 500 check): not matched by name, so the
+            // case-level rule.
+            (
+                "dupname",
+                "1 of its 2 tests still passed (by the case-level fallback: a test that passed \
+                 could not be matched one-to-one by name across the two runs)",
+            ),
         ] {
             let c = by(id);
             let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
@@ -1933,6 +1959,9 @@ mod tests {
             "toplevel",
             "asyncdesc",
             "hook",
+            "twostatus",
+            "dupname",
+            "mkdirweak",
         ];
         for (file, name) in files.iter().zip(names) {
             assert_eq!(f.case_runs(file), 1, "{file}");
@@ -1985,7 +2014,26 @@ mod tests {
         }
         assert!(last_real < stops[0], "{calls:#?}");
         assert!(
-            run_at(&calls, "jsondesc.mjs", stops[0]) < stops[1],
+            run_at(&calls, "mkdirweak.mjs", stops[0]) < stops[1],
+            "{calls:#?}"
+        );
+        // Every control starts on an emptied HOME and tmp: one emptying in `cases` after the case
+        // exec before it (real run or control), and only for controls.
+        let fresh = |c: &str| {
+            c.starts_with("exec cases node --disable-sigusr1 -e ")
+                && c.contains("rmSync")
+                && c.ends_with(" /tmp")
+        };
+        let runs: Vec<usize> = (0..calls.len())
+            .filter(|&i| calls[i].starts_with("exec cases /bin/sh"))
+            .collect();
+        for w in runs.windows(2) {
+            let n = calls[w[0]..w[1]].iter().filter(|c| fresh(c)).count();
+            assert_eq!(n, usize::from(w[1] > stops[0]), "{}: {calls:#?}", calls[w[1]]);
+        }
+        assert_eq!(
+            calls.iter().filter(|c| fresh(c)).count(),
+            (files.len() - 1) + again.len(),
             "{calls:#?}"
         );
         // Every control ends what it left running in `cases`, as a case does.
@@ -2007,6 +2055,8 @@ mod tests {
              second stand-in (500)",
             "QE acceptance: case jsontop held its negative control: every test failed against the \
              stand-in",
+            "QE acceptance: case twostatus held its negative control: no test passed against both \
+             stand-ins",
         ] {
             assert!(
                 emitted.iter().any(|l| l.starts_with(line)),
@@ -2052,7 +2102,20 @@ mod tests {
                     ("ct2exit-a.mjs", "0".into()),
                 ],
                 NotRunClass::Defective,
-                "with 200 and then with 500, it still exited 0",
+                "with 200 and then with 500, it still exited 0 (by the case-level fallback",
+            ),
+            // A test list that does not account for every test its summary counts: no test can be
+            // matched by name, so the case-level rule.
+            (
+                vec![
+                    ("ctltap-a.mjs", tap(1, 1, 0, 0)),
+                    ("ctlexit-a.mjs", "0".into()),
+                    ("ct2tap-a.mjs", tap(2, 1, 0, 0)),
+                ],
+                NotRunClass::Defective,
+                "with 200 and then with 500, 1 of its 2 tests still passed (by the case-level \
+                 fallback: a test that passed could not be matched one-to-one by name across the \
+                 two runs)",
             ),
             // A test that passed against the first stand-in, then a control against the second
             // that cannot show every test failing.
@@ -2225,6 +2288,26 @@ mod tests {
             assert_eq!(class, NotRunClass::Cancelled, "{c:?}");
         }
         assert_eq!(f.control_runs("b.mjs"), 0);
+
+        // The engine cannot empty HOME and tmp: no control runs on what the real runs left there,
+        // and each passing case is infra (R-B #2155).
+        let mut f = Fake::new(&spec, &[]);
+        f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+        f.set("tap-b.mjs", &tap(1, 1, 0, 0));
+        f.set("fresh-exit", "1");
+        let raw = f.pass(&spec);
+        for c in &raw.cases {
+            let (class, why) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(class, NotRunClass::Infra, "{c:?}");
+            assert!(
+                why.starts_with(
+                    "its negative control: the engine could not empty the case's HOME and tmp: \
+                     it exited 1"
+                ),
+                "{why}"
+            );
+        }
+        assert_eq!(f.control_runs("a.mjs") + f.control_runs("b.mjs"), 0);
 
         // The second phase ends as the first does. Both cases pass against the first stand-in.
         let both = |f: &Fake| {

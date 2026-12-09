@@ -1754,20 +1754,24 @@ assert.equal(r.status, 200);\n});\n";
         assert!(defective_ids("showcase c1 defective").is_empty());
     }
 
-    /// (core#2143, C4) The reviewer's rules say what a `pass` now means: the engine re-ran the case
-    /// against its stand-in for the server, and every test failed; whether the assertions pin the
-    /// scenario stays the reviewer's judgment.
+    /// (core#2143, C4) The reviewer's rules say exactly what a `pass` means: the engine re-ran the
+    /// case against its stand-ins for the server and no test passed against both, which shows each
+    /// test can fail, not that it checks the scenario: that stays the reviewer's judgment.
     #[test]
     fn the_brief_names_the_negative_control_2143() {
         let block = render(&worst_case());
         assert!(
             block.contains(
-                "then put a stand-in that answers every request 200 with the same fixed text in \
-                 place of the server and ran the case again, and every one of its tests failed, \
-                 or, where one passed, every one failed against a second stand-in that answers 500"
+                "then ran the case again against a stand-in that answers every request 200 with \
+                 the same fixed text in place of the server and, where a test still passed, \
+                 against a second that answers 500: no test passed against both. That shows each \
+                 test can fail against a fixed answer, not that it checks what the scenario \
+                 claims: whether it does is your judgment."
             ),
             "{block}"
         );
+        // R-B #2155: a test may pass against one stand-in when it failed against the other.
+        assert!(!block.contains("every one of its tests failed"), "{block}");
         assert!(!block.contains("whether those assertions are enough"));
     }
 }

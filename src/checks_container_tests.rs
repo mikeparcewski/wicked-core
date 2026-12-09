@@ -2907,6 +2907,11 @@ exec)
     python3) cat >/dev/null
         if [ -f "$d/changed" ]; then echo '{"n":1,"paths":["pkg/serve.js"]}'; else echo '{"n":0,"paths":[]}'; fi ;;
     node)
+        # (core#2143) The engine's emptying of HOME and tmp before a negative control: the case
+        # files' fixed paths (`tmp/<file>`) go with it.
+        case "$4" in *rmSync*)
+            rm -rf "$d/tmp"; exit "$(cat "$d/fresh-exit" 2>/dev/null || echo 0)" ;;
+        esac
         # (core#2143) A stand-in's probe (`$6`: the status it expects), once the server is stopped.
         case "$4" in *'negative control'*)
             [ "$6" = 500 ] && exit "$(cat "$d/standin2-probe" 2>/dev/null || echo 0)"
@@ -2956,6 +2961,14 @@ exec)
         cases:*)
             f=${what##*/}
             [ -f "$d/${p}sleep-$f" ] && sleep "$(cat "$d/${p}sleep-$f")"
+            # (core#2143) A case whose module makes a fixed path in tmp: a run that finds it there
+            # dies before its tests (`EEXIST`).
+            if [ -f "$d/eexist-$f" ]; then
+                if [ -e "$d/tmp/$f" ]; then
+                    cat "$d/eexist-$f"; echo 1 > "$d/rc-$c-$id"; exit 1
+                fi
+                mkdir -p "$d/tmp/$f"
+            fi
             if [ -f "$d/${p}tap-$f" ]; then cat "$d/${p}tap-$f"
             elif [ -n "$p" ] && [ -f "$d/tap-$f" ]; then
                 # The passing run's output with every test failed.
