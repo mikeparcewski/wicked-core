@@ -7131,7 +7131,7 @@ fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_i
     let _ = std::fs::remove_dir_all(&wt);
 
     // The missing boundary, in its writer's words (`no_boundary_refusal`, the boundary probe's
-    // `None` arm in `run_floor`), on the admission writer's report.
+    // `None` arm in `run_with_sandbox_ctx`), on the admission writer's report.
     for (sid, pinned) in [
         ("boundary-2164-unit3", true),
         ("boundary-2164-unpinned", false),

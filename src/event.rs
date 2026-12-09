@@ -441,9 +441,11 @@ pub enum CoreEvent {
         /// a later verified_evidence phase". Also, floor or not, what a floor's verdict rests on
         /// when it is not a fresh full run (a carried result, waived checks), and "the unit
         /// changed the worktree tree but the repo checks could not run — no OS write boundary
-        /// could be armed (…)" for the default floor on a host with no boundary, beside a pinned
-        /// validator too (core#2164). `None` for a fresh full floor run with nothing to add, and
-        /// for a Tool unit.
+        /// could be armed for the checks (…)" for the default floor on a host with no boundary,
+        /// beside a pinned validator too (core#2164). `None` for a fresh floor verdict with
+        /// nothing to add (a floor that refused to start and denied says so in `denial_reason`).
+        /// A Tool unit has no note of its own; a deliver Tool's re-verify can still add the
+        /// floor's disclosures.
         floor_note: Option<String>,
         /// (wave 6, review FL-2) WHY no agent judge was convened for a unit that WANTED one (its
         /// tree changed, no pinned validator): "no eligible judge seat distinct from creator 'x'

@@ -1319,9 +1319,10 @@ pub(crate) fn apply_and_finish_unit(
     // it instead of denying — the deterministic layer is absent (`ungatedReason` names the
     // cause), the judge still gates. The DECLARED floor keeps its fail-closed denial: a def that
     // asked for re-verification does not get a pass on a host that cannot re-verify.
-    // (core#2164) Only that MISSING-BOUNDARY refusal. An environment refusal (no disk) or a stop
-    // denies with the floor's own reason, so the gate parks at `floor_not_run` (retry or stop):
-    // disclosing it let a rework whose last floor failed pass on its other layers alone.
+    // (core#2164) Only that MISSING-BOUNDARY refusal. An environment refusal (no disk) denies with
+    // the floor's own reason, so the gate parks at `floor_not_run` (retry or stop); a stop denies
+    // too, through `denial_reason`, at the floor gate. Disclosing them let a rework whose last
+    // floor failed pass on its other layers alone.
     // (core#469) The denial carries its SOURCE beside the reason: a floor that did not FINISH (a
     // check hit its bound) is booked under `repo_checks_timeout`, never `repo_checks` — the gate
     // keys on it to offer extend / targeted / accept instead of retry-the-same-tree.
