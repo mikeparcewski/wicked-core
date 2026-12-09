@@ -2865,6 +2865,15 @@ apply)
     n=$(ls "$d" | grep -c '^applied-')
     mv "$d/body" "$d/applied-$n-$kind.json"
     echo "apply $kind" >> "$d/calls"
+    # (core#2149) Refuse this many pod applies, then admit (headroom came back).
+    if [ "$kind" = Pod ] && [ -s "$d/quota-times" ]; then
+        k=$(cat "$d/quota-times")
+        if [ "$k" -gt 0 ]; then
+            echo $((k - 1)) > "$d/quota-times"
+            echo 'Error from server (Forbidden): error when creating "STDIN": pods "wfloor-x" is forbidden: exceeded quota: run-budget, requested: requests.memory=1280Mi, used: requests.memory=7424Mi, limited: requests.memory=8Gi' >&2
+            exit 1
+        fi
+    fi
     if [ "$kind" = Pod ] && [ -s "$d/quota" ]; then cat "$d/quota" >&2; exit 1; fi
     if [ "$kind" = Pod ] && [ -f "$d/quota" ]; then
         echo 'Error from server (Forbidden): error when creating "STDIN": pods "wfloor-x" is forbidden: exceeded quota: run-budget, requested: requests.memory=1280Mi, used: requests.memory=7424Mi, limited: requests.memory=8Gi' >&2
@@ -2877,7 +2886,16 @@ get)
     configmap) echo "get configmap $2" >> "$d/calls"; printf '{"metadata":{"name":"%s","labels":{"wicked.dev/owner":"me"}}}' "$2" ;;
     *) echo "get $*" >> "$d/calls"; echo "unexpected get $*" >&2; exit 1 ;;
     esac ;;
-delete) echo "delete $1 $2" >> "$d/calls" ;;
+delete)
+    # (core#2149) Fail this many ConfigMap deletions (the API server blinked): logged apart.
+    if [ "$1" = configmap ] && [ -s "$d/cmdel-fails" ]; then
+        k=$(cat "$d/cmdel-fails")
+        if [ "$k" -gt 0 ]; then
+            echo $((k - 1)) > "$d/cmdel-fails"; echo "delete-failed $1 $2" >> "$d/calls"
+            echo 'Unable to connect to the server' >&2; exit 1
+        fi
+    fi
+    echo "delete $1 $2" >> "$d/calls" ;;
 exec)
     [ "$1" = -i ] && shift
     [ "$1" = -c ] || { echo "exec without -c" >&2; exit 1; }
@@ -3565,7 +3583,8 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
         "limité: requests.memory=8Gi; ".repeat(20)
     );
     f.set("quota", &long);
-    let raw = f.pass(&spec);
+    // (core#2149) Less than the pass's reserve is left: no wait for headroom, refused at once.
+    let raw = f.pass_until(&spec, Instant::now() + Duration::from_secs(60));
     let calls = f.calls();
     // Each refused run deletes its own ConfigMap and runs nothing.
     assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
@@ -3602,7 +3621,7 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
     );
     let mut f = Fake::new(&spec, &[]);
     f.set("quota", "");
-    let raw = f.pass(&spec);
+    let raw = f.pass_until(&spec, Instant::now() + Duration::from_secs(60));
     let calls = f.calls();
     let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
     assert_eq!(class, NotRunClass::QuotaRefused);
@@ -3625,11 +3644,335 @@ fn a_quota_refused_acceptance_pod_is_named_on_the_stream_and_the_gate_2109() {
         .collect();
     assert_eq!(named.len(), 1, "{lines:?}");
     assert!(named[0].contains("exceeded quota: run-budget"), "{named:?}");
+    // (core#2149) No window, so no wait is named.
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.starts_with("QE acceptance is waiting")),
+        "{lines:?}"
+    );
     assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
     assert!(
         calls.iter().any(|c| c.starts_with("delete configmap acc-")),
         "{calls:#?}"
     );
+}
+
+/// The live-stream line a quota refusal that is waited out starts with (core#2149).
+#[cfg(unix)]
+const WAITING: &str =
+    "QE acceptance is waiting for quota headroom: the run's pod quota refused the acceptance pod (";
+#[cfg(unix)]
+const REFUSED: &str = "QE acceptance did not run: the run's pod quota refused the acceptance pod (";
+#[cfg(unix)]
+const ADMITTED: &str = "QE acceptance: the acceptance pod was admitted after ";
+
+/// (core#2149) The fake's lines that start with `lead`.
+#[cfg(unix)]
+fn lines_with(f: &acceptance_fake::Fake, lead: &str) -> Vec<String> {
+    f.emitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with(lead))
+        .cloned()
+        .collect()
+}
+
+/// (core#2149) Every ConfigMap and every pod an admission attempt applied, by name, has a delete
+/// the fake answered: nothing is left.
+#[cfg(unix)]
+fn assert_nothing_left(f: &acceptance_fake::Fake) {
+    let calls = f.calls();
+    let names = |kind: &str| -> Vec<String> {
+        std::fs::read_dir(&f.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("applied-") && n.ends_with(&format!("-{kind}.json")))
+            .map(|n| {
+                let list: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(f.dir.join(n)).unwrap()).unwrap();
+                list["items"][0]["metadata"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    for (kind, verb) in [("ConfigMap", "configmap"), ("Pod", "pod")] {
+        let applied = names(kind);
+        assert!(!applied.is_empty(), "{kind}: {calls:#?}");
+        for n in &applied {
+            assert!(
+                calls.contains(&format!("delete {verb} {n}")),
+                "{n}: {calls:#?}"
+            );
+        }
+    }
+}
+
+/// (core#2149) A quota refusal of the acceptance pod that clears within the window is waited
+/// out: the pod is admitted on a later attempt and the pass runs, named on the stream as waiting
+/// and then admitted, never as not run.
+#[cfg(unix)]
+#[test]
+fn a_quota_refusal_that_clears_within_the_window_runs_the_pass_2149() {
+    use crate::qe_acceptance::cases::CaseOutcome;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("tap-a.mjs", &tap(1, 1, 0, 0));
+    f.set("quota-times", "1");
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    assert_eq!(raw.not_run, None, "{raw:?}\n{calls:#?}");
+    assert_eq!(raw.cases.len(), 1);
+    assert_eq!(raw.cases[0].outcome, CaseOutcome::Pass, "{raw:?}");
+    assert_eq!(f.case_runs("a.mjs"), 1);
+    assert_eq!(
+        calls.iter().filter(|c| *c == "apply Pod").count(),
+        2,
+        "{calls:#?}"
+    );
+    let lines = f.emitted.lock().unwrap().clone();
+    let at = |lead: &str| -> Vec<usize> {
+        (0..lines.len())
+            .filter(|&i| lines[i].starts_with(lead))
+            .collect()
+    };
+    let (waiting, admitted) = (at(WAITING), at(ADMITTED));
+    assert_eq!((waiting.len(), admitted.len()), (1, 1), "{lines:?}");
+    assert!(waiting[0] < admitted[0], "{lines:?}");
+    assert!(
+        lines[waiting[0]].ends_with(
+            "exceeded quota: run-budget, requested: requests.memory=1280Mi, used: \
+             requests.memory=7424Mi, limited: requests.memory=8Gi); it retries for up to 15 min"
+        ),
+        "{lines:?}"
+    );
+    assert!(at(REFUSED).is_empty(), "{lines:?}");
+    assert_nothing_left(&f);
+}
+
+/// (core#2149) A quota refusal that outlasts the window still ends the pass `quota_refused` with
+/// the API server's text: named as waiting once, then as not run once. The gap between attempts
+/// doubles and the last attempt is at the window's end (at most one stop slice past it); nothing
+/// runs and nothing is left.
+#[cfg(unix)]
+#[test]
+fn a_quota_refusal_that_persists_ends_quota_refused_after_the_window_2149() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    let t0 = Instant::now();
+    // The window ends 9 s in (the budget less the pass's 15-minute reserve): attempts at 0, 2, 6
+    // and 9 s. A gap that never grew would make 6; a gap not cut at the window's end would make
+    // its 4th at 14 s.
+    let raw = f.pass_until(&spec, t0 + Duration::from_secs(15 * 60 + 9));
+    let took = t0.elapsed();
+    let calls = f.calls();
+    let (class, text) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::QuotaRefused);
+    assert!(
+        text.starts_with("exceeded quota: run-budget, requested: requests.memory=1280Mi"),
+        "{text}"
+    );
+    assert!(
+        text.chars().count() <= 300 && !text.chars().any(char::is_control),
+        "{text}"
+    );
+    let applies = calls.iter().filter(|c| *c == "apply Pod").count();
+    assert!((3..=4).contains(&applies), "{applies}: {calls:#?}");
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(12),
+        "{took:?}"
+    );
+    let lines = f.emitted.lock().unwrap().clone();
+    let at = |line: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        (0..lines.len()).filter(|&i| line(&lines[i])).collect()
+    };
+    let waiting = at(&|l| l.starts_with(WAITING));
+    let refused = at(&|l| l == format!("{REFUSED}{text})"));
+    assert_eq!((waiting.len(), refused.len()), (1, 1), "{lines:?}");
+    assert!(waiting[0] < refused[0], "{lines:?}");
+    assert!(
+        lines[waiting[0]].ends_with("; it retries for up to 1 min"),
+        "{lines:?}"
+    );
+    assert!(lines_with(&f, ADMITTED).is_empty(), "{lines:?}");
+    assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
+    assert_nothing_left(&f);
+}
+
+/// (core#2149) The run's stop ends a wait for quota headroom within a slice of the wait, not at
+/// the next attempt: the pass is `cancelled`, never `quota_refused`, with nothing run and nothing
+/// left.
+#[cfg(unix)]
+#[test]
+fn a_stop_while_waiting_for_quota_headroom_is_cancelled_2149() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    let log = f.dir.join("calls");
+    // The stop comes 1 s into the 4 s gap after the second refusal.
+    let fire = Arc::new(Mutex::new(None::<Instant>));
+    let at = fire.clone();
+    let stop = crate::repo_checks::FloorStop::new(move || {
+        let mut at = at.lock().unwrap();
+        if at.is_none()
+            && std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .matches("apply Pod\n")
+                .count()
+                >= 2
+        {
+            *at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        at.is_some_and(|t| Instant::now() >= t)
+            .then_some("cancelled")
+    });
+    let raw = f.pass_with(
+        &spec,
+        Instant::now() + Duration::from_secs(1800),
+        Some(&stop),
+    );
+    let ended = Instant::now();
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Cancelled, "{raw:?}");
+    let fired = fire.lock().unwrap().expect("the stop was armed");
+    assert!(
+        ended.saturating_duration_since(fired) < Duration::from_secs(1),
+        "{:?} after the stop",
+        ended.saturating_duration_since(fired)
+    );
+    let calls = f.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "apply Pod").count(),
+        2,
+        "{calls:#?}"
+    );
+    assert_eq!(lines_with(&f, WAITING).len(), 1);
+    assert!(lines_with(&f, REFUSED).is_empty());
+    assert!(lines_with(&f, ADMITTED).is_empty());
+    assert!(calls.iter().all(|c| !c.starts_with("exec ")), "{calls:#?}");
+    assert_nothing_left(&f);
+
+    // A stop that comes while a refused start is in flight is seen before any line: no wait is
+    // named and the quota is not blamed.
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    let log = f.dir.join("calls");
+    let stop = crate::repo_checks::FloorStop::new(move || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("apply Pod\n")
+            .then_some("cancelled")
+    });
+    let raw = f.pass_with(
+        &spec,
+        Instant::now() + Duration::from_secs(1800),
+        Some(&stop),
+    );
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::Cancelled, "{raw:?}");
+    assert!(f.emitted.lock().unwrap().is_empty(), "{:?}", f.emitted);
+    assert_nothing_left(&f);
+}
+
+/// (core#2149, R-A) A retry is looked at again when it is due, not only when its gap began: a
+/// waiting line that holds the pass past the window starts no further attempt (the last
+/// refusal ends it), and a stop that comes during that line is honoured.
+#[cfg(unix)]
+#[test]
+fn a_retry_due_after_the_window_or_a_stop_does_not_start_2149() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    for stop_in_line in [false, true] {
+        let mut f = Fake::new(&spec, &[]);
+        f.set("quota", "");
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = stopped.clone();
+        let emitted = f.emitted.clone();
+        // The waiting line takes 3 s to be taken (a slow stream), past the 2 s window.
+        let emit = move |l: &str| {
+            if l.starts_with(WAITING) {
+                std::thread::sleep(Duration::from_secs(3));
+                set.store(stop_in_line, std::sync::atomic::Ordering::SeqCst);
+            }
+            emitted.lock().unwrap().push(l.to_string());
+        };
+        let seen = stopped.clone();
+        let stop = crate::repo_checks::FloorStop::new(move || {
+            seen.load(std::sync::atomic::Ordering::SeqCst)
+                .then_some("cancelled")
+        });
+        let raw = crate::acceptance_floor::pass(
+            f.floor.as_ref().unwrap(),
+            &f.repo,
+            &spec,
+            Some(&stop),
+            &emit,
+            Instant::now() + Duration::from_secs(15 * 60 + 2),
+        );
+        drop(f.floor.take());
+        let calls = f.calls();
+        let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+        let want = if stop_in_line {
+            NotRunClass::Cancelled
+        } else {
+            NotRunClass::QuotaRefused
+        };
+        assert_eq!(class, want, "{raw:?}");
+        assert_eq!(
+            calls.iter().filter(|c| *c == "apply Pod").count(),
+            1,
+            "stop in line {stop_in_line}: {calls:#?}"
+        );
+        assert_nothing_left(&f);
+    }
+}
+
+/// (core#2149) A refused start whose ConfigMap the API server would not delete ends the wait (a
+/// retry would leave one each), and that ConfigMap is not forgotten: the floor deletes it again
+/// when it is dropped.
+#[cfg(unix)]
+#[test]
+fn a_refused_starts_configmap_not_deleted_ends_the_wait_and_is_deleted_at_teardown_2149() {
+    use crate::qe_acceptance::cases::NotRunClass;
+    use acceptance_fake::*;
+    let spec = spec(&["a.mjs"]);
+    let mut f = Fake::new(&spec, &[]);
+    f.set("quota", "");
+    f.set("cmdel-fails", "1");
+    let raw = f.pass(&spec);
+    let calls = f.calls();
+    let (class, _) = raw.not_run.clone().unwrap_or_else(|| panic!("{raw:?}"));
+    assert_eq!(class, NotRunClass::QuotaRefused, "{raw:?}");
+    assert_eq!(
+        calls.iter().filter(|c| *c == "apply Pod").count(),
+        1,
+        "{calls:#?}"
+    );
+    let maps: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.contains("configmap acc-") && c.starts_with("delete"))
+        .collect();
+    assert_eq!(maps.len(), 2, "{calls:#?}");
+    assert!(maps[0].starts_with("delete-failed configmap "), "{maps:?}");
+    assert_eq!(
+        maps[1].trim_start_matches("delete "),
+        maps[0].trim_start_matches("delete-failed "),
+        "{maps:?}"
+    );
+    assert!(lines_with(&f, WAITING).is_empty());
+    assert_eq!(lines_with(&f, REFUSED).len(), 1);
+    assert_nothing_left(&f);
 }
 
 /// (core#2109, T19) The TAP gate: exit 0 with no test, a skip or a todo is a defective case
