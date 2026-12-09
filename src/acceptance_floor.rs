@@ -13,8 +13,9 @@
 //! fixed text) in its place, and runs each case that passed once more (its negative control,
 //! core#2143). A case a test of which still passed, or that exited 0, runs once more against a
 //! second stand-in (`500`, its own text), put in place as the first was. The pass stands only when
-//! a control exited non-zero, was read to its end and every test of it failed, against the first
-//! stand-in or else the second; passing against both is defective. No step is retried, save the pod's
+//! the control against the first exited non-zero, was read to its end and every test of it failed,
+//! or no test (matched by its TAP name path) passed against both; each control starts on an emptied
+//! HOME and tmp. No step is retried, save the pod's
 //! start when the run's quota refuses it (core#2149: waited out while more than [`RUN_RESERVE`] of
 //! the budget is left), and the pass has one wall budget. The pod, then the ConfigMap, go when the
 //! floor is dropped.
@@ -71,6 +72,15 @@ const OUT_KEEP: usize = 64 * 1024;
 const ERR_KEEP: usize = 4 * 1024;
 /// The tails a record carries (DES v3 §3.4).
 const TAIL: usize = 256;
+/// (core#2143) Run by node in `cases` before each negative control: empties the case's HOME (node's
+/// `os.homedir()`: the container's, the one each case sees) and each argv dir, so the control does
+/// not start on what the real run, or an earlier control, left there (R-B #2155). Exit 2, nothing
+/// removed, on a relative path or `/`; a link is removed, never followed.
+const FRESH: &str = "const fs=require('node:fs'),os=require('node:os'),path=require('node:path');\
+const ds=[os.homedir(),...process.argv.slice(1)];\
+if(ds.some(d=>!path.isAbsolute(d)||path.resolve(d)==='/')){process.exit(2)}\
+for(const d of ds){for(const e of fs.readdirSync(d)){fs.rmSync(path.join(d,e),\
+{recursive:true,force:true})}}";
 /// (core#2143) The negative control's stand-ins, run by node in `checks` in place of the stopped
 /// server: listen on `127.0.0.1:<argv[1]>` and answer every request at once (its body drained, not
 /// awaited) with status `<argv[2]>` (`200`, then `500` for a second phase), `text/plain`, one fixed
@@ -404,6 +414,91 @@ fn registered_point(line: &str, path: &str) -> bool {
         .and_then(|r| r.split_once(" - "))
         .map(|(_, d)| d.split(" # ").next().unwrap_or(d).trim())
         .is_some_and(|d| d != path)
+}
+
+/// (core#2143) A control's tests, each its name path (the `# Subtest:` names it sits in, then its
+/// own) and whether it passed.
+type Tests = Vec<(Vec<String>, bool)>;
+
+/// (core#2143) The tests (not suites: a point whose YAML says `type: 'suite'`) node's TAP reporter
+/// listed in `out`. `None` unless the list accounts for exactly the `tests` its summary counts. A
+/// point's YAML block is skipped whole, so an error message cannot add a point.
+fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
+    let lines: Vec<&str> = out.lines().collect();
+    let mut open: Vec<String> = Vec::new();
+    let mut got = Tests::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        i += 1;
+        let body = l.trim_start_matches(' ');
+        let indent = l.len() - body.len();
+        if !indent.is_multiple_of(4) {
+            continue;
+        }
+        let depth = indent / 4;
+        if let Some(name) = body.strip_prefix("# Subtest: ") {
+            open.truncate(depth);
+            if open.len() != depth {
+                return None;
+            }
+            open.push(name.to_string());
+            continue;
+        }
+        let (ok, rest) = match (body.strip_prefix("ok "), body.strip_prefix("not ok ")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => continue,
+        };
+        let Some((n, name)) = rest.split_once(" - ") else {
+            continue;
+        };
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let yaml = " ".repeat(indent + 2);
+        let mut suite = false;
+        while i < lines.len() && lines[i].starts_with(&yaml) {
+            suite |= lines[i][yaml.len()..].trim_end() == "type: 'suite'";
+            i += 1;
+        }
+        let mut path = open.get(..depth)?.to_vec();
+        open.truncate(depth);
+        if !suite {
+            path.push(name.split(" # ").next().unwrap_or(name).to_string());
+            got.push((path, ok));
+        }
+    }
+    (got.len() == tests as usize).then_some(got)
+}
+
+/// (core#2143, R-B #2155) After both stand-ins, why the case is defective: a test (matched by its
+/// name path, once in each run) passed against both; or a test that passed against either cannot
+/// be matched that way (a duplicate name, a name in only one run, a list not read whole, an exit 0
+/// with no passing test), so the case-level rule stands (`why`: the second control's). `None` when
+/// every test that passed against one stand-in failed against the other.
+fn passed_both(first: Option<&Tests>, second: Option<&Tests>, why: &str) -> Option<String> {
+    let fallback = format!(
+        "{why} (by the case-level fallback: a test that passed could not be matched one-to-one by \
+         name across the two runs)"
+    );
+    let (Some(a), Some(b)) = (first, second) else {
+        return Some(fallback);
+    };
+    let once = |l: &Tests, p: &[String]| l.iter().filter(|(q, _)| q == p).count() == 1;
+    let matched = |p: &[String]| once(a, p) && once(b, p);
+    if let Some((p, _)) = a
+        .iter()
+        .find(|(p, ok)| *ok && matched(p) && b.iter().any(|(q, ok)| *ok && q == p))
+    {
+        return Some(format!(
+            "its test \"{}\" passed against both",
+            clean(&p.join(" > "), 200)
+        ));
+    }
+    let blind =
+        |l: &Tests| !l.iter().any(|(_, ok)| *ok) || l.iter().any(|(p, ok)| *ok && !matched(p));
+    (blind(a) || blind(b)).then_some(fallback)
 }
 
 /// The most bytes of one output line [`Points`] looks at: a test point's lead is short.
@@ -745,10 +840,10 @@ fn steps(
 /// stand-in (every request `200`, a fixed text) is started on its port and proven in place from
 /// `cases`, then each case that passed runs once more with the same argv and `ACCEPT_URL`. A case
 /// a test of which still passed (or that exited 0) runs again against a second stand-in (`500`,
-/// started and proven the same way after the first is stopped): failing there keeps the pass (a
-/// status-only scenario), passing there too makes it defective. A control that does not show every
-/// test failing makes its case `not_run`, never `fail`. Returns the server's exit as of the stop,
-/// when the engine stopped it.
+/// started and proven the same way after the first is stopped): it keeps the pass when no test
+/// passed against both ([`passed_both`]), else it is defective. Each control starts on an emptied
+/// HOME and tmp. A control that shows neither makes its case `not_run`, never `fail`. Returns the
+/// server's exit as of the stop, when the engine stopped it.
 #[allow(clippy::too_many_arguments)]
 fn controls(
     floor: &ChecksFloor,
@@ -767,13 +862,13 @@ fn controls(
         return None;
     }
     let before = serve.exited().flatten();
-    let say = |case: &CaseRaw, which: &str| {
+    let say = |case: &CaseRaw, held: &str| {
         emit(&format!(
             "QE acceptance: case {} {}",
             case.id,
             match &case.outcome {
                 CaseOutcome::NotRun { reason, .. } => format!("did not run: {reason}"),
-                _ => format!("held its negative control: every test failed against {which}"),
+                _ => format!("held its negative control: {held}"),
             }
         ))
     };
@@ -807,12 +902,12 @@ fn controls(
             }),
         };
         match got {
-            Control::Passed(_) => again.push(i),
+            Control::Passed(_, tests) => again.push((i, tests)),
             Control::Held => cases[i].outcome = CaseOutcome::Pass,
             Control::End(o) => cases[i].outcome = o,
         }
-        if !again.contains(&i) {
-            say(&cases[i], "the stand-in");
+        if !again.iter().any(|(j, _)| *j == i) {
+            say(&cases[i], "every test failed against the stand-in");
         }
     }
     if again.is_empty() {
@@ -830,7 +925,7 @@ fn controls(
         stop,
         deadline,
     );
-    for i in again {
+    for (i, first_tests) in again {
         let got = match &mut second {
             Ok(held) => controlled(
                 floor,
@@ -847,18 +942,27 @@ fn controls(
                 reason: reason.clone(),
             }),
         };
+        let mut held = "every test failed against the second stand-in (500)";
         cases[i].outcome = match got {
-            Control::Passed(why) => CaseOutcome::NotRun {
-                class: NotRunClass::Defective,
-                reason: format!(
-                    "case defective: against stand-ins that answer every request with the same \
-                     fixed text, with 200 and then with 500, {why}"
-                ),
-            },
+            Control::Passed(why, tests) => {
+                match passed_both(first_tests.as_ref(), tests.as_ref(), &why) {
+                    Some(why) => CaseOutcome::NotRun {
+                        class: NotRunClass::Defective,
+                        reason: format!(
+                            "case defective: against stand-ins that answer every request with the \
+                             same fixed text, with 200 and then with 500, {why}"
+                        ),
+                    },
+                    None => {
+                        held = "no test passed against both stand-ins";
+                        CaseOutcome::Pass
+                    }
+                }
+            }
             Control::Held => CaseOutcome::Pass,
             Control::End(o) => o,
         };
-        say(&cases[i], "the second stand-in (500)");
+        say(&cases[i], held);
     }
     Some(before)
 }
@@ -867,8 +971,9 @@ fn controls(
 enum Control {
     /// Every test failed, the exit was non-zero, and the gate's other rules held.
     Held,
-    /// A test passed, or the case exited 0: why, for the record.
-    Passed(String),
+    /// A test passed, or the case exited 0: why, for the record, and its tests when its output
+    /// listed every one.
+    Passed(String, Option<Tests>),
     /// Anything else: the case's outcome as it stands.
     End(CaseOutcome),
 }
@@ -917,7 +1022,7 @@ fn controlled(
     }
     match control(floor, c, url, bound, second, stop, deadline) {
         Control::Held
-        | Control::Passed(_)
+        | Control::Passed(..)
         | Control::End(CaseOutcome::NotRun {
             class: NotRunClass::Defective,
             ..
@@ -1139,10 +1244,10 @@ fn case_argv(c: &crate::qe_acceptance::cases::CaseSpec) -> Vec<String> {
 
 /// (core#2143) The negative control of case `c`, which passed: its argv, container, cwd and
 /// `ACCEPT_URL` (`url`) once more, against a stand-in (the second when `second`), bounded by
-/// `bound`. [`Control::Held`] only when it exited non-zero, its output was read to its end and
-/// every test failed: none passed, skipped, todo or cancelled. How many registered does not count:
-/// against an answering stand-in a file that dies before its tests register died on the answer's
-/// content (R-B #2155).
+/// `bound`, on an emptied HOME and tmp ([`FRESH`]). [`Control::Held`] only when it exited non-zero,
+/// its output was read to its end and every test failed: none passed, skipped, todo or cancelled.
+/// How many registered does not count: against an answering stand-in a file that dies before its
+/// tests register died on the answer's content (R-B #2155), and not on a path the real run left.
 fn control(
     floor: &ChecksFloor,
     c: &crate::qe_acceptance::cases::CaseSpec,
@@ -1173,6 +1278,38 @@ fn control(
     let infra = |why: String| not_run(NotRunClass::Infra, format!("its negative control: {why}"));
     if let Some(why) = stop.and_then(FloorStop::reason) {
         return not_run(NotRunClass::Cancelled, cancelled(why).1);
+    }
+    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+        return not_run(
+            NotRunClass::Budget,
+            "the pass's budget ran out before this case's negative control".into(),
+        );
+    };
+    // HOME and tmp emptied first: a fixed path the real run made there cannot fail the control.
+    let lead = "the engine could not empty the case's HOME and tmp";
+    let fresh = floor
+        .cases_exec(&["node", "--disable-sigusr1", "-e", FRESH, CASES_CWD])
+        .and_then(|cmd| run_cmd(cmd, STOP_LIMIT.min(left), stop, None));
+    match fresh {
+        Err(e) => return infra(format!("{lead}: {e}")),
+        Ok(r) => match (r.stopped, r.timed_out, r.code) {
+            (Some(why), _, _) => return not_run(NotRunClass::Cancelled, cancelled(why).1),
+            (None, true, _) if left < STOP_LIMIT => {
+                return not_run(
+                    NotRunClass::Budget,
+                    "the pass's budget ran out before this case's negative control".into(),
+                )
+            }
+            (None, true, _) => return infra(format!("{lead}: it ran past its bound")),
+            (None, false, Some(0)) => {}
+            (None, false, Some(c)) => {
+                return infra(format!(
+                    "{lead}: it exited {c}: {}",
+                    clean(&tail(&r.err, 200), 200)
+                ))
+            }
+            (None, false, None) => return infra(format!("{lead}: it ended with no exit code")),
+        },
     }
     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
         return not_run(
@@ -1216,15 +1353,25 @@ fn control(
     if !ran.complete {
         return infra("its output was not read to its end".into());
     }
-    let Some(t) = tap_summary(&String::from_utf8_lossy(&ran.out)) else {
+    let out = String::from_utf8_lossy(&ran.out);
+    let Some(t) = tap_summary(&out) else {
         return defective("its output had no complete TAP summary".into());
+    };
+    // Only output kept whole lists every test.
+    let tests = || {
+        (ran.out.len() < OUT_KEEP)
+            .then(|| tap_tests(&out, t.tests))
+            .flatten()
     };
     let got = if t.skipped > 0 || t.todo > 0 || t.cancelled > 0 {
         defective("a test was skipped, todo or cancelled".into())
     } else if t.pass > 0 {
-        Control::Passed(format!("{} of its {} tests still passed", t.pass, t.tests))
+        Control::Passed(
+            format!("{} of its {} tests still passed", t.pass, t.tests),
+            tests(),
+        )
     } else if code == 0 {
-        Control::Passed("it still exited 0".into())
+        Control::Passed("it still exited 0".into(), tests())
     } else {
         Control::Held
     };
@@ -1232,7 +1379,7 @@ fn control(
     // not by the budget): nothing more stands on this pod, and no control result is final past
     // its budget (R-A #2155 delta).
     match got {
-        Control::Held | Control::Passed(_) => {
+        Control::Held | Control::Passed(..) => {
             if let Some(why) = stop.and_then(FloorStop::reason) {
                 not_run(NotRunClass::Cancelled, cancelled(why).1)
             } else if Instant::now() >= deadline {
@@ -1678,6 +1825,179 @@ mod tests {
             .unwrap_or_else(|| panic!("{file} after {from}: {calls:#?}"))
     }
 
+    /// (core#2143, R-B #2155) A control's tests by name path, from node's own TAP: nested tests
+    /// and their parent test count, suites do not, an escaped `#` stays in the name; a list that
+    /// misses a counted test, or a point an error message prints, is no list.
+    #[test]
+    fn a_controls_tests_are_named_by_their_path_2143() {
+        let nested = node_tap("nested-served");
+        let t = tap_summary(&nested).unwrap();
+        let got = tap_tests(&nested, t.tests).unwrap();
+        let names: Vec<String> = got.iter().map(|(p, _)| p.join(" > ")).collect();
+        assert_eq!(
+            names,
+            [
+                "parent > child a",
+                "parent > child b",
+                "parent",
+                "d > x",
+                "d > e > y",
+                r"a \# hash and \\ slash",
+            ],
+            "{got:?}"
+        );
+        assert!(got.iter().all(|(_, ok)| *ok));
+        assert_eq!(tap_tests(&nested, t.tests + 1), None);
+        let standin = node_tap("suite-standin500");
+        let got = tap_tests(&standin, 2).unwrap();
+        assert_eq!(
+            got,
+            [
+                (vec!["s".to_string(), "strong".to_string()], false),
+                (vec!["s".to_string(), "weak".to_string()], true),
+            ]
+        );
+        // A failing test's error text that prints a point: its YAML is skipped whole.
+        let forged = node_tap("health-standin500").replace(
+            "  error: |-\n",
+            "  error: |-\n    ok 2 - GET /health returns 200\n",
+        );
+        assert!(
+            forged.contains("    ok 2 - GET /health returns 200\n"),
+            "{forged}"
+        );
+        assert_eq!(
+            tap_tests(&forged, 1),
+            Some(vec![(vec!["GET /health returns 200".to_string()], false)])
+        );
+        // No summary count, no `# Subtest:` for a nested point: no list.
+        assert_eq!(tap_tests("TAP version 13\n    ok 1 - x\n", 1), None);
+    }
+
+    /// (core#2143, R-B #2155) The verdict after both stand-ins: a test that passed against both is
+    /// named; a 200 test beside a 500 test keeps the pass; a passing test that cannot be matched
+    /// one-to-one (a duplicate name, a name in one run only, no list, no passing test) falls back
+    /// to the case-level rule, and the reason says so.
+    #[test]
+    fn a_test_that_passed_against_both_stand_ins_is_named_2143() {
+        let list = |l: &[(&str, bool)]| -> Tests {
+            l.iter()
+                .map(|(p, ok)| (p.split(" > ").map(String::from).collect(), *ok))
+                .collect()
+        };
+        let fallback = "why (by the case-level fallback: a test that passed could not be matched \
+                        one-to-one by name across the two runs)";
+        for (a, b, want) in [
+            (
+                list(&[("health", true), ("upstream", false)]),
+                list(&[("health", false), ("upstream", true)]),
+                None,
+            ),
+            (
+                list(&[("s > weak", true), ("s > strong", true)]),
+                list(&[("s > weak", true), ("s > strong", false)]),
+                Some("its test \"s > weak\" passed against both"),
+            ),
+            // The same leaf name in two suites: two tests.
+            (
+                list(&[("a > t", true), ("b > t", false)]),
+                list(&[("a > t", false), ("b > t", true)]),
+                None,
+            ),
+            (
+                list(&[("same", true), ("same", false)]),
+                list(&[("same", false), ("same", true)]),
+                Some(fallback),
+            ),
+            // A matched test passed against both even beside a duplicate: named.
+            (
+                list(&[("same", true), ("same", false), ("weak", true)]),
+                list(&[("same", false), ("same", true), ("weak", true)]),
+                Some("its test \"weak\" passed against both"),
+            ),
+            // A name in only one run (e.g. one that carries a status).
+            (
+                list(&[("status 200", true)]),
+                list(&[("status 500", true)]),
+                Some(fallback),
+            ),
+            // Exit 0 with no passing test.
+            (list(&[("x", false)]), list(&[("x", true)]), Some(fallback)),
+        ] {
+            assert_eq!(
+                passed_both(Some(&a), Some(&b), "why").as_deref(),
+                want,
+                "{a:?} {b:?}"
+            );
+        }
+        let a = list(&[("x", true), ("y", false)]);
+        assert_eq!(
+            passed_both(None, Some(&a), "why").as_deref(),
+            Some(fallback)
+        );
+        assert_eq!(
+            passed_both(Some(&a), None, "why").as_deref(),
+            Some(fallback)
+        );
+    }
+
+    /// (core#2143, R-B #2155) FRESH as node runs it: HOME and each argv dir emptied (files,
+    /// read-only files, nested dirs; a link removed, its target kept), the dirs themselves kept; a
+    /// relative dir or `/` refused with nothing removed. Skipped only where `node` is absent.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_starts_on_an_emptied_home_and_tmp_2143() {
+        use std::process::Command;
+        use wicked_apps_core::spawn::HardenedCommand;
+        let has_node = Command::new("node")
+            .hardened()
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_node {
+            eprintln!("skipped: node is not on PATH");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("wfc-fresh-{}", std::process::id()));
+        let (home, tmp, keep) = (root.join("home"), root.join("tmp"), root.join("keep"));
+        let fill = || {
+            for d in [&home, &tmp] {
+                std::fs::create_dir_all(d.join("fixture/deep")).unwrap();
+                std::fs::write(d.join("fixture/deep/f"), "x").unwrap();
+                std::fs::write(d.join(".hidden"), "x").unwrap();
+                let ro = d.join("ro");
+                std::fs::write(&ro, "x").unwrap();
+                let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+                perm.set_readonly(true);
+                std::fs::set_permissions(&ro, perm).unwrap();
+                let _ = std::fs::remove_file(d.join("link"));
+                std::os::unix::fs::symlink(&keep, d.join("link")).unwrap();
+            }
+            std::fs::create_dir_all(&keep).unwrap();
+            std::fs::write(keep.join("target"), "x").unwrap();
+        };
+        let run = |dir: &str| {
+            Command::new("node")
+                .hardened()
+                .env("HOME", &home)
+                .args(["--disable-sigusr1", "-e", FRESH, dir])
+                .output()
+                .unwrap()
+        };
+        let left = |d: &Path| std::fs::read_dir(d).unwrap().count();
+        fill();
+        for bad in ["relative/tmp", "/"] {
+            let out = run(bad);
+            assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
+            assert_eq!((left(&home), left(&tmp)), (4, 4), "{bad}");
+        }
+        let out = run(tmp.to_str().unwrap());
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!((left(&home), left(&tmp)), (0, 0));
+        assert!(keep.join("target").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// (core#2143) The stand-in and its probe carry the same marker line.
     #[test]
     fn the_stand_in_and_its_probe_agree_on_the_marker_2143() {
@@ -1887,25 +2207,44 @@ mod tests {
             steer(name, "ctl", &node_tap(&format!("{name}-standin")));
         }
         // Its module makes a fixed path in tmp: run again where the real run left it, it dies first.
-        f.set("eexist-mkdirweak.mjs", &node_tap("mkdirweak-standin-eexist"));
+        f.set(
+            "eexist-mkdirweak.mjs",
+            &node_tap("mkdirweak-standin-eexist"),
+        );
         f.set("tap-fail.mjs", "TAP version 13\nnot ok 1 - x\n");
         f.set("exit-fail.mjs", "1");
         let raw = f.pass(&spec);
+        for c in &raw.cases {
+            eprintln!("C1 {}: {:?}", c.id, c.outcome);
+        }
         let calls = f.calls();
         assert_eq!(raw.not_run, None, "{raw:?}");
         let by = |id: &str| raw.cases.iter().find(|c| c.id == id).unwrap().clone();
 
         // twostatus: its 200 test passed only against the first stand-in, its 500 test only
         // against the second.
-        for id in ["strong", "status", "health", "jsontop", "jsondesc", "twostatus"] {
+        for id in [
+            "strong",
+            "status",
+            "health",
+            "jsontop",
+            "jsondesc",
+            "twostatus",
+        ] {
             assert_eq!(by(id).outcome, CaseOutcome::Pass, "{:?}", by(id));
         }
         assert_eq!(by("strong").tap.map(|t| (t.tests, t.pass)), Some((4, 4)));
         for (id, why) in [
             // A swallowed error and `assert.ok(true)`, and a status-only check.
-            ("weak", "its test \"the server answers\" passed against both"),
+            (
+                "weak",
+                "its test \"the server answers\" passed against both",
+            ),
             // `assert.ok(await fetch(...))` (R-A r2).
-            ("unchecked", "its test \"the MCP endpoint answers\" passed against both"),
+            (
+                "unchecked",
+                "its test \"the MCP endpoint answers\" passed against both",
+            ),
             // A weak `it` inside `describe`: its name path.
             ("suite", "its test \"s > weak\" passed against both"),
             // A module-level request, then a weak test.
@@ -1919,7 +2258,10 @@ mod tests {
             ("hook", "its test \"weak\" passed against both"),
             // A fixed-path `mkdir` at module scope, then a weak test: each control starts on an
             // emptied tmp, so the path the real run made does not fail it (R-B #2155).
-            ("mkdirweak", "its test \"the server answers\" passed against both"),
+            (
+                "mkdirweak",
+                "its test \"the server answers\" passed against both",
+            ),
             // Two tests of one name (a 200 check and a 500 check): not matched by name, so the
             // case-level rule.
             (
@@ -2029,7 +2371,12 @@ mod tests {
             .collect();
         for w in runs.windows(2) {
             let n = calls[w[0]..w[1]].iter().filter(|c| fresh(c)).count();
-            assert_eq!(n, usize::from(w[1] > stops[0]), "{}: {calls:#?}", calls[w[1]]);
+            assert_eq!(
+                n,
+                usize::from(w[1] > stops[0]),
+                "{}: {calls:#?}",
+                calls[w[1]]
+            );
         }
         assert_eq!(
             calls.iter().filter(|c| fresh(c)).count(),
