@@ -1072,95 +1072,15 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
 /// ("end your reply with the reviewer's VERDICT line"): its last non-blank line, outside any code
 /// fence and not a `>` quote. `None` otherwise — a verdict quoted from the evidence, or one the
 /// reply went on past, is never recorded on the reviewer's behalf.
-/// (core#2161) One `reason:` line right after the verdict line is still its end: garden's reviewer
-/// contract ends a FAIL with `VERDICT: FAIL` and its `reason:` line (qe-acceptance-test-reviewer
-/// SKILL.md, the verdict rules), and the copilot reviewers of rig runs a0fe32e7 and 2dc25011 put
-/// it after the verdict. A quote (also behind list marks), an open fence or a verdict line indented
-/// four columns (an indented code block) still refuses it.
 pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
-    let mut last = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    // `reason:` or `**Reason:**`, behind list or emphasis marks (never a quote): the label
-    // [`parse_inconclusive`] reads, so an inconclusive reason keeps its meaning.
-    let reason_line = |l: &str| {
-        let t = l.trim_start_matches(|c: char| c.is_whitespace() || "*_-".contains(c));
-        t.get(..7)
-            .is_some_and(|h| h.eq_ignore_ascii_case("reason:"))
-    };
-    if reason_line(lines[last]) {
-        last = lines[..last].iter().rposition(|l| !l.trim().is_empty())?;
-    }
-    // (core#2161, xreview) A line past its Markdown container marks (indent, quote, list item), so
-    // a fence or a quote inside a list item or a quote is seen as one.
-    fn bare(l: &str) -> &str {
-        l.trim_start_matches(|c: char| {
-            c.is_whitespace() || "->*+.)".contains(c) || c.is_ascii_digit()
-        })
-    }
-    // A fence closes only on its own mark at its opening length or longer, and a backtick fence's
-    // info string holds no backtick (CommonMark): a ```` fence holding a ``` line is still open,
-    // and a line opening with a ```code``` span opens nothing. Inside an open fence a line is
-    // literal (core#2161 R-B): it closes the fence only at the opener's quote depth, behind no list
-    // marker and indented under four columns past the opener's list item (CommonMark), so a
-    // `> ````, `- ```` or indented ``` pasted from the evidence closes nothing.
-    fn cols(s: &str) -> usize {
-        s.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
-    }
-    fn after_quotes(prefix: &str) -> &str {
-        &prefix[prefix.rfind('>').map_or(0, |i| i + 1)..]
-    }
-    let quotes = |prefix: &str| prefix.chars().filter(|&c| c == '>').count();
-    let item = |prefix: &str| {
-        let a = after_quotes(prefix);
-        if a.chars().all(char::is_whitespace) {
-            0
-        } else {
-            cols(a)
-        }
-    };
-    let mut open: Option<(char, usize, usize, usize)> = None;
-    for l in &lines[..last] {
-        let t = bare(l);
-        let prefix = &l[..l.len() - t.len()];
-        let Some(mark @ ('`' | '~')) = t.chars().next() else {
-            continue;
-        };
-        let n = t.chars().take_while(|&c| c == mark).count();
-        if n < 3 {
-            continue;
-        }
-        let rest = &t[n..];
-        match open {
-            None if mark == '~' || !rest.contains('`') => {
-                open = Some((mark, n, quotes(prefix), item(prefix)))
-            }
-            Some((m, len, depth, indent))
-                if m == mark
-                    && n >= len
-                    && rest.trim().is_empty()
-                    && prefix.chars().all(|c| c.is_whitespace() || c == '>')
-                    && quotes(prefix) == depth
-                    && cols(after_quotes(prefix)) < indent + 4 =>
-            {
-                open = None
-            }
-            _ => {}
-        }
-    }
-    // A verdict line indented four columns is an indented code block, quoted from the evidence.
-    let lead = lines[last].len() - lines[last].trim_start().len();
-    if cols(&lines[last][..lead]) >= 4 {
-        return None;
-    }
+    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let fences = lines[..last]
+        .iter()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
     let line = lines[last].trim_start();
-    let inner = line.trim_start_matches(|c: char| {
-        c.is_whitespace() || "-*+.)".contains(c) || c.is_ascii_digit()
-    });
-    if open.is_some()
-        || inner.starts_with('>')
-        || inner.starts_with("```")
-        || inner.starts_with("~~~")
-    {
+    if fences % 2 == 1 || line.starts_with('>') || line.starts_with("```") {
         return None;
     }
     crate::validator::parse_evaluator_verdict(line).token
