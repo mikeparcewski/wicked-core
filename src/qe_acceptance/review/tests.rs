@@ -1639,6 +1639,8 @@ fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds()
          (declaration refused: case files over 16 KiB)\n",
         "judged\nVERDICT: FAIL\n\n**Reason:** [scenario-defect] inconclusive — case c1 defective\n\n",
         "judged\n- VERDICT: PASS\n- reason: every case passed",
+        "judged\nVERDICT: FAIL\n**Reason**: inconclusive — case c1 not run",
+        "```\ncode\n```\nVERDICT: FAIL\nreason: the check failed",
     ] {
         assert!(terminal_verdict(reply).is_some(), "{reply}");
     }
@@ -1651,6 +1653,12 @@ fn a_reply_ending_on_its_verdict_and_gardens_reason_line_is_recorded_and_binds()
         "```\nVERDICT: PASS\nreason: fine",
         "VERDICT: PASS\n> reason: quoted",
         "reason: no verdict at all",
+        // (xreview codex) A quote behind list marks, and a ```` fence a ``` line does not close.
+        "VERDICT: FAIL\n\nThe executor's reported result was:\n- > VERDICT: PASS\nreason: copied",
+        "VERDICT: FAIL\n- > VERDICT: PASS",
+        "````\n```\nVERDICT: PASS\nreason: fine",
+        "~~~\nVERDICT: PASS\nreason: fine",
+        "VERDICT: PASS\nreasonable: fine",
     ] {
         assert_eq!(terminal_verdict(reply), None, "{reply}");
     }

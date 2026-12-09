@@ -321,12 +321,17 @@ pub(crate) fn reviewer_unit(
     let mut u = unit.clone();
     // (core#2161) Spelled canonically, where a seat container mounts it (`/var` is `/private/var`
     // on macOS, and the alias does not exist in the pod); the host fences resolve links.
+    // Only the notes root is resolved, never the `tmp` leaf: an earlier step of the unit could
+    // plant a link there (xreview agy).
     let scratch = crate::write_posture::unit_scratch_tmp(unit).map(|t| {
-        if cfg!(unix) {
-            crate::worker_sandbox::canon_lenient(&t).unwrap_or(t)
+        let resolved = if cfg!(unix) {
+            t.parent().zip(t.file_name()).and_then(|(notes, leaf)| {
+                crate::worker_sandbox::canon_lenient(notes).map(|n| n.join(leaf))
+            })
         } else {
-            t
-        }
+            None
+        };
+        resolved.unwrap_or(t)
     });
     u.description = reviewer_brief(dir, scratch.as_deref());
     if u.assigned_cli.as_deref() != Some(seat.seat.as_str()) {
@@ -1070,24 +1075,43 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
 /// (core#2161) One `reason:` line right after the verdict line is still its end: garden's reviewer
 /// contract ends a FAIL with `VERDICT: FAIL` and its `reason:` line (qe-acceptance-test-reviewer
 /// SKILL.md, the verdict rules), and the copilot reviewers of rig runs a0fe32e7 and 2dc25011 put
-/// it after the verdict.
+/// it after the verdict. A quote (also behind list marks) or an open fence still refuses it.
 pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
     let mut last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    // `reason:`, `**Reason:**` or `**Reason**:`, behind list or emphasis marks (never a quote).
     let reason_line = |l: &str| {
         let t = l.trim_start_matches(|c: char| c.is_whitespace() || "*_-".contains(c));
-        t.get(..7)
-            .is_some_and(|h| h.eq_ignore_ascii_case("reason:"))
+        t.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("reason"))
+            && t[6..].trim_start_matches(['*', '_']).starts_with(':')
     };
     if reason_line(lines[last]) {
         last = lines[..last].iter().rposition(|l| !l.trim().is_empty())?;
     }
-    let fences = lines[..last]
-        .iter()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
+    // (core#2161, xreview codex) A fence closes only on its own mark at its opening length or
+    // longer (CommonMark), so a ```` fence holding a ``` line is still open.
+    let mut open: Option<(char, usize)> = None;
+    for l in &lines[..last] {
+        let t = l.trim_start();
+        let Some(mark @ ('`' | '~')) = t.chars().next() else {
+            continue;
+        };
+        let n = t.chars().take_while(|&c| c == mark).count();
+        if n < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((mark, n)),
+            Some((m, len)) if m == mark && n >= len && t[n..].trim().is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
     let line = lines[last].trim_start();
-    if fences % 2 == 1 || line.starts_with('>') || line.starts_with("```") {
+    // A quote behind list marks (`- > VERDICT: PASS`) is still a quote (xreview codex).
+    let quoted = line
+        .trim_start_matches(|c: char| c.is_whitespace() || "-*+".contains(c))
+        .starts_with('>');
+    if open.is_some() || quoted || line.starts_with("```") || line.starts_with("~~~") {
         return None;
     }
     crate::validator::parse_evaluator_verdict(line).token
