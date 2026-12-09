@@ -6893,7 +6893,8 @@ fn core_1611_disk_refusal_denial_names_disk_space_not_a_missing_sandbox() {
 }
 
 /// core#2164: one rework attempt (attempt 1) of a unit whose attempt-0 floor FAILED on the tree
-/// it was dispatched with (`t0`), folded through the gate. The attempt changed the tree (`t1`) and
+/// it was dispatched with (`t0`), folded through the gate; with `prior_red` false, attempt 0 with
+/// no earlier floor instead. The attempt changed the tree (`t1`) and
 /// its floor refused to start with `why` (`runner_refused`, the admission refusal's writer),
 /// stamped with `t1` as cli_runner.rs `FloorPlan::finish` stamps it. `pinned`
 /// pins the built-in evidence validator (passed, read off the actor as core#1418 reads it) with a
@@ -6904,6 +6905,7 @@ fn fold_rework_after_red(
     why: String,
     pinned: bool,
     declared: bool,
+    prior_red: bool,
 ) -> (
     bool,
     crate::event::CoreEvent,
@@ -6979,9 +6981,11 @@ fn fold_rework_after_red(
         serde_json::from_value(serde_json::json!({"head": "h0", "tree": "t0", "taken_at_ms": 0}))
             .unwrap(),
     );
-    let mut red = red_report(&["test a"], None);
-    red.tree = Some("t0".into());
-    unit.repo_checks = Some(red);
+    if prior_red {
+        let mut red = red_report(&["test a"], None);
+        red.tree = Some("t0".into());
+        unit.repo_checks = Some(red);
+    }
     let mut report = runner_refused(&wt, &FloorContext::default(), why);
     report.tree = Some("t1".into());
     let mut evidence = crate::workflow::UnitEvidence {
@@ -7019,7 +7023,7 @@ fn fold_rework_after_red(
         &workflow_id,
         EntityMode::Shared,
         sid,
-        1,
+        u32::from(prior_red),
         false,
         false,
         &cli_keys,
@@ -7040,18 +7044,21 @@ fn fold_rework_after_red(
 /// the attempt changed after its attempt-0 floor failed, is DENIED with the floor's own reason and
 /// parks at the `floor_not_run` gate (retry or stop). It never passes on the evidence validator
 /// ("the run left a change") with the failed checks never re-run. Unit 4's declared floor, which
-/// denied in the same run, is the control. Only a missing OS write boundary is disclosed instead,
-/// and the disclosure is on the gate record.
+/// denied in the same run, is the control, and so is a first attempt with no earlier floor (the
+/// core#1611 shape). A stop denies too, though not as an unrun floor. Only a missing OS write
+/// boundary on the default floor is disclosed instead, and the disclosure is on the gate record.
 #[test]
 fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_is_disclosed() {
     use crate::event::CoreEvent;
     let disk = || disk_guard(Some(1 << 30), 15).unwrap();
-    for (sid, pinned, declared) in [
-        ("env-2164-unit3", true, false),
-        ("env-2164-unpinned", false, false),
-        ("env-2164-declared", true, true),
+    for (sid, pinned, declared, prior_red) in [
+        ("env-2164-unit3", true, false, true),
+        ("env-2164-unpinned", false, false, true),
+        ("env-2164-declared", true, true, true),
+        ("env-2164-first", false, false, false),
     ] {
-        let (approved, gate, unit, wt) = fold_rework_after_red(sid, disk(), pinned, declared);
+        let (approved, gate, unit, wt) =
+            fold_rework_after_red(sid, disk(), pinned, declared, prior_red);
         assert!(!approved, "{sid}: an unrun floor never passes the gate");
         let denial = unit.denial.as_ref().expect("denied");
         assert_eq!(denial.source, crate::repo_checks::DENIAL_SOURCE, "{sid}");
@@ -7106,20 +7113,31 @@ fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_i
         let _ = std::fs::remove_dir_all(&wt);
     }
 
-    // The missing boundary: the text of the floor's own refusal when no OS sandbox can be armed
-    // (repo_checks.rs, the `None` arm of the boundary probe), on the admission writer's report.
-    let boundary = || {
-        format!(
-            "{NO_BOUNDARY_REFUSAL_PREFIX} (no OS-sandbox tool on PATH). On this host the verify \
-             floor cannot run: install `bwrap` (Linux), or set {UNSANDBOXED_OPT_IN_ENV}=1 to run \
-             the repository's own scripts with NO write boundary, disclosed on every report"
-        )
-    };
+    // A stop before the floor started (`floor_stop_text` + ": its floor does not start") denies:
+    // it is no missing boundary, and no environment refusal for `floor_not_run` to retry.
+    let (approved, _, unit, wt) = fold_rework_after_red(
+        "stop-2164",
+        "the run was cancelled: its floor does not start".into(),
+        true,
+        false,
+        true,
+    );
+    assert!(!approved, "a stopped floor never passes the gate");
+    assert_eq!(
+        unit.denial.as_ref().map(|d| d.source.as_str()),
+        Some(crate::repo_checks::DENIAL_SOURCE)
+    );
+    assert!(crate::actor::floor_not_run(&unit).is_none());
+    let _ = std::fs::remove_dir_all(&wt);
+
+    // The missing boundary, in its writer's words (`no_boundary_refusal`, the boundary probe's
+    // `None` arm in `run_floor`), on the admission writer's report.
     for (sid, pinned) in [
         ("boundary-2164-unit3", true),
         ("boundary-2164-unpinned", false),
     ] {
-        let (approved, gate, unit, wt) = fold_rework_after_red(sid, boundary(), pinned, false);
+        let (approved, gate, unit, wt) =
+            fold_rework_after_red(sid, no_boundary_refusal(None), pinned, false, true);
         assert!(
             approved,
             "{sid}: disclosed, not denied: {:?}",
@@ -7134,18 +7152,38 @@ fn core_2164_an_environment_refused_rework_floor_denies_and_a_missing_boundary_i
         else {
             unreachable!()
         };
-        // A pinned validator still gates, so the unit is not UNGATED; the absent checks are said
-        // on the floor note. With nothing else gating, the unit is UNGATED and says why.
+        // A pinned validator still gates, so the unit is not UNGATED and has no ungated reason;
+        // the floor note says what the checks lacked either way. With nothing else gating, the
+        // unit is UNGATED and says why.
         assert_eq!(ungated, !pinned, "{sid}");
-        let said = if pinned { floor_note } else { ungated_reason };
-        let said = said.unwrap_or_else(|| panic!("{sid}: the refusal is on the record"));
+        assert_eq!(ungated_reason.is_some(), !pinned, "{sid}");
         assert!(
-            said.contains("the repo checks could not run")
-                && said.contains(NO_BOUNDARY_REFUSAL_PREFIX),
-            "{sid}: {said}"
+            floor_note.is_some(),
+            "{sid}: the floor note is on the record"
         );
+        for said in [floor_note, ungated_reason].into_iter().flatten() {
+            assert!(
+                said.contains("the repo checks could not run")
+                    && said.contains(NO_BOUNDARY_REFUSAL_PREFIX),
+                "{sid}: {said}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&wt);
     }
+    // The declared floor keeps its fail-closed denial on a host with no boundary.
+    let (approved, _, unit, wt) = fold_rework_after_red(
+        "boundary-2164-declared",
+        no_boundary_refusal(None),
+        true,
+        true,
+        true,
+    );
+    assert!(!approved, "a declared floor that could not run denies");
+    assert_eq!(
+        unit.denial.as_ref().map(|d| d.source.as_str()),
+        Some(crate::repo_checks::DENIAL_SOURCE)
+    );
+    let _ = std::fs::remove_dir_all(&wt);
 }
 
 /// core#1605: ENOSPC beyond the display tail is terminal on the first run, the identical retry,
