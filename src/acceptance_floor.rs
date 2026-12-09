@@ -1865,7 +1865,9 @@ mod tests {
 
     /// (core#2143, R-B #2155) A control's tests by name path, from node's own TAP: nested tests
     /// and their parent test count, suites do not, an escaped `#` stays in the name; a list that
-    /// misses a counted test, or a point an error message prints, is no list.
+    /// misses a counted test, or a point an error message prints, is no list. Unix only, as every
+    /// row on the `node26-*.tap` fixtures: a Windows checkout ends their lines with CRLF.
+    #[cfg(unix)]
     #[test]
     fn a_controls_tests_are_named_by_their_path_2143() {
         let nested = node_tap("nested-served");
