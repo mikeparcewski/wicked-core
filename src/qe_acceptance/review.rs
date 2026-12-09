@@ -1098,10 +1098,14 @@ pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     }
     // A fence closes only on its own mark at its opening length or longer, and a backtick fence's
     // info string holds no backtick (CommonMark): a ```` fence holding a ``` line is still open,
-    // and a line opening with a ```code``` span opens nothing.
-    let mut open: Option<(char, usize)> = None;
+    // and a line opening with a ```code``` span opens nothing. Inside an open fence a line is
+    // literal (core#2161 R-B): it closes the fence only at the opener's quote depth, behind no list
+    // marker, so a `> ```` or `- ```` pasted from the evidence closes nothing.
+    let quotes = |prefix: &str| prefix.chars().filter(|&c| c == '>').count();
+    let mut open: Option<(char, usize, usize)> = None;
     for l in &lines[..last] {
         let t = bare(l);
+        let prefix = &l[..l.len() - t.len()];
         let Some(mark @ ('`' | '~')) = t.chars().next() else {
             continue;
         };
@@ -1111,8 +1115,16 @@ pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
         }
         let rest = &t[n..];
         match open {
-            None if mark == '~' || !rest.contains('`') => open = Some((mark, n)),
-            Some((m, len)) if m == mark && n >= len && rest.trim().is_empty() => open = None,
+            None if mark == '~' || !rest.contains('`') => open = Some((mark, n, quotes(prefix))),
+            Some((m, len, depth))
+                if m == mark
+                    && n >= len
+                    && rest.trim().is_empty()
+                    && prefix.chars().all(|c| c.is_whitespace() || c == '>')
+                    && quotes(prefix) == depth =>
+            {
+                open = None
+            }
             _ => {}
         }
     }
