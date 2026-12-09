@@ -1675,6 +1675,10 @@ pub(crate) struct ChecksFloor {
     /// (core#2109) The acceptance pass's case files (name to text): the head pod then carries the
     /// `cases` container and the engine's ConfigMap of these files ([`Self::set_acceptance`]).
     accept: Option<std::collections::BTreeMap<String, String>>,
+    /// (core#2149) The ConfigMap of a refused start whose deletion the API server did not take:
+    /// deleted again on drop (a start the quota refuses is retried, each with a ConfigMap of its
+    /// own, but not once one is here).
+    stray_maps: Mutex<Vec<String>>,
 }
 
 fn idx(tree: Tree) -> usize {
@@ -1852,6 +1856,7 @@ impl ChecksFloor {
                 platform_scope: Some(PLATFORM_SCOPE.to_string()),
             })),
             accept: None,
+            stray_maps: Mutex::new(Vec::new()),
         };
         // The head's caches now: what the container cannot fill is a reason to fall back; what
         // fails on the repository's own inputs is the floor's evidence (`SidePlan` keeps it).
@@ -1908,6 +1913,7 @@ impl ChecksFloor {
                 ..FloorRunner::default()
             })),
             accept: None,
+            stray_maps: Mutex::new(Vec::new()),
         };
         let head = floor.plan_side(Tree::Head)?;
         if let Ok(mut p) = floor.plans.lock() {
@@ -2272,7 +2278,7 @@ impl ChecksFloor {
             Some(files) => {
                 let cm = format!("acc-{name}");
                 self.place.config_map(&cm, files).map_err(|e| {
-                    self.place.delete_config_map(&cm);
+                    self.drop_map(&cm);
                     format!("the acceptance case files were not admitted: {e}")
                 })?;
                 pod.cases = Some(crate::k8s::render::CasesContainer {
@@ -2286,7 +2292,7 @@ impl ChecksFloor {
         };
         let drop_config_map = || {
             if let Some(cm) = &config_map {
-                self.place.delete_config_map(cm);
+                self.drop_map(cm);
             }
         };
         if let Err(e) = self.place.start(&pod) {
@@ -2498,6 +2504,22 @@ print(json.dumps({'dirs':dirs,'files':files}))
 
     fn remove(&self, name: &str) {
         self.place.delete(name);
+    }
+
+    /// (core#2149) The ConfigMap `cm` of a start that failed, deleted; kept for the drop to delete
+    /// again when the API server did not take the deletion.
+    fn drop_map(&self, cm: &str) {
+        if !self.place.delete_config_map(cm) {
+            if let Ok(mut s) = self.stray_maps.lock() {
+                s.push(cm.to_string());
+            }
+        }
+    }
+
+    /// (core#2149) Whether a failed start left a ConfigMap the API server would not delete: the
+    /// acceptance pass then stops waiting for quota headroom, so at most one is left to the drop.
+    pub(crate) fn has_stray_maps(&self) -> bool {
+        self.stray_maps.lock().map_or(true, |s| !s.is_empty())
     }
 
     /// A side's pod gone, then (core#2109) its ConfigMap of case files.
@@ -4228,6 +4250,11 @@ impl Drop for ChecksFloor {
         if let Ok(mut live) = self.live.lock() {
             for l in live.iter_mut().filter_map(Option::take) {
                 self.retire(&l);
+            }
+        }
+        if let Ok(mut stray) = self.stray_maps.lock() {
+            for cm in stray.drain(..) {
+                self.place.delete_config_map(&cm);
             }
         }
     }

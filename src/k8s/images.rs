@@ -158,6 +158,8 @@ pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
 }
 
 /// Serialize imports and remember only successful loads, once per cluster/node incarnation/id.
+/// The memo is read under its own short lock, so a start whose images are already loaded never
+/// waits behind another seat's save+load (core#2149 R-B K6).
 pub(crate) fn ensure_loaded(
     kube: &Kube,
     rt: &Runtime,
@@ -170,21 +172,41 @@ pub(crate) fn ensure_loaded(
     // (kube head, node uid, image id) of every load done.
     type Loaded = HashSet<(Vec<String>, String, String)>;
     static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+    // Held only across one save+load; never while reading the memo.
+    static LOADER: Mutex<()> = Mutex::new(());
     let refuse = |e: String| {
         (
             FloorUnarmed::ImageUnavailable,
             format!("{e}; {}", node.store.fix()),
         )
     };
-    let mut cache = LOADED
-        .lock()
-        .map_err(|_| refuse("image load lock is poisoned".into()))?;
-    let loaded = cache.get_or_insert_with(HashSet::new);
+    let memo = || {
+        LOADED
+            .lock()
+            .map_err(|_| refuse("image load lock is poisoned".into()))
+    };
+    // A transfer that panicked refuses every later start, memoized or not, as one lock did.
+    if LOADED.is_poisoned() || LOADER.is_poisoned() {
+        return Err(refuse("image load lock is poisoned".into()));
+    }
+    let done = |key: &(Vec<String>, String, String)| {
+        memo().map(|m| m.as_ref().is_some_and(|l| l.contains(key)))
+    };
+    let key_of = |tag: &str| {
+        image_id(rt, tag)
+            .map(|id| (kube.head(None), node.uid.clone(), id))
+            .ok_or_else(|| refuse(format!("cannot inspect image {tag} before loading it")))
+    };
     for tag in tags {
-        let id = image_id(rt, tag)
-            .ok_or_else(|| refuse(format!("cannot inspect image {tag} before loading it")))?;
-        let key = (kube.head(None), node.uid.clone(), id);
-        if loaded.contains(&key) {
+        if done(&key_of(tag)?)? {
+            continue;
+        }
+        let _loader = LOADER
+            .lock()
+            .map_err(|_| refuse("image load lock is poisoned".into()))?;
+        // Resolved again under the loader: the tag may have moved while this start waited.
+        let key = key_of(tag)?;
+        if done(&key)? {
             continue;
         }
         let dir = archive_dir().map_err(refuse)?;
@@ -237,7 +259,7 @@ pub(crate) fn ensure_loaded(
                 r.err_text()
             )));
         }
-        loaded.insert(key);
+        memo()?.get_or_insert_with(HashSet::new).insert(key);
     }
     Ok(())
 }
@@ -460,6 +482,133 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// Replace `dir`'s kind stub with one that logs, then holds until `release` exists. It exits 7
+    /// if never released, so a load that answered Ok was held until the test released it.
+    #[cfg(unix)]
+    fn gate_kind(dir: &std::path::Path, log: &std::path::Path) -> std::path::PathBuf {
+        let release = dir.join("release");
+        crate::test_env::install_stub(
+            &dir.join("kind"),
+            &format!(
+                "#!/bin/sh\necho \"kind $*\" >> '{}'\ni=0\nwhile [ ! -f '{}' ]; do\n  i=$((i+1)); [ $i -gt 600 ] && exit 7\n  sleep 1\ndone\n",
+                log.display(),
+                release.display()
+            ),
+        );
+        release
+    }
+
+    /// Whether `log` shows `pat` `n` times before `holder` ends or the bound passes. Never
+    /// panics, so a caller always releases and joins its threads before it asserts.
+    #[cfg(unix)]
+    fn logged<T>(
+        log: &std::path::Path,
+        pat: &str,
+        n: usize,
+        holder: &std::thread::JoinHandle<T>,
+    ) -> bool {
+        let t = std::time::Instant::now();
+        loop {
+            let seen = std::fs::read_to_string(log).unwrap_or_default();
+            if seen.matches(pat).count() >= n {
+                return true;
+            }
+            if holder.is_finished() || t.elapsed() > Duration::from_secs(120) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// core#2149 R-B K6: a start whose image is already loaded on its node never waits behind
+    /// another seat's save+load, which may hold the loader for up to two transfer timeouts.
+    #[cfg(unix)]
+    #[test]
+    fn a_memoized_load_returns_while_another_seat_holds_the_loader_2149() {
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let kind = || ImageStore::Kind {
+            cluster: "c".into(),
+        };
+        let (_done_dir, kube, rt, node, done_log) = fixture(kind(), false);
+        ensure_loaded(&kube, &rt, &node, &["seat:stable"]).unwrap();
+        let (slow_dir, slow_kube, slow_rt, slow_node, slow_log) = fixture(kind(), false);
+        let release = gate_kind(&slow_dir.0, &slow_log);
+        let holder = std::thread::spawn(move || {
+            ensure_loaded(&slow_kube, &slow_rt, &slow_node, &["seat:other"])
+        });
+        let ready = logged(&slow_log, "kind load", 1, &holder);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let memoized = std::thread::spawn(move || {
+            let _ = tx.send(ensure_loaded(&kube, &rt, &node, &["seat:stable"]));
+        });
+        // The gate opens only after this answer (or the bound), so the other load is still held.
+        let answer = ready.then(|| rx.recv_timeout(Duration::from_secs(120)));
+        let _ = std::fs::write(&release, "");
+        let held = holder.join().unwrap();
+        memoized.join().unwrap();
+        assert!(ready, "the other seat's load never started: {held:?}");
+        assert!(
+            matches!(answer, Some(Ok(Ok(())))),
+            "a memoized start waited on another seat's load: {answer:?}"
+        );
+        assert!(
+            held.is_ok(),
+            "the other load was not held to the release: {held:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&done_log)
+                .unwrap()
+                .matches("docker save -o ")
+                .count(),
+            1
+        );
+    }
+
+    /// core#2149 R-B K6: a second seat that misses the memo while the first loads the same image
+    /// re-checks it under the loader and does not transfer the image again.
+    #[cfg(unix)]
+    #[test]
+    fn two_seats_loading_one_image_transfer_it_once_2149() {
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, kube, rt, node, log) = fixture(
+            ImageStore::Kind {
+                cluster: "c".into(),
+            },
+            false,
+        );
+        let release = gate_kind(&dir.0, &log);
+        let seat = |kube: Kube, rt: Runtime, node: NodeInfo| {
+            std::thread::spawn(move || ensure_loaded(&kube, &rt, &node, &["seat:stable"]))
+        };
+        let first = seat(kube.clone(), rt.clone(), node.clone());
+        let loading = logged(&log, "kind load", 1, &first);
+        let inspected = log_count(&log, "docker image ");
+        let second = seat(kube, rt, node);
+        // The second seat's own inspect: it has missed the memo and waits on the loader.
+        let missed = loading && logged(&log, "docker image ", inspected + 1, &second);
+        let _ = std::fs::write(&release, "");
+        let (first, second) = (first.join().unwrap(), second.join().unwrap());
+        assert!(
+            loading && missed,
+            "the seats never overlapped: {first:?} {second:?}"
+        );
+        assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(log_count(&log, "docker save -o "), 1);
+        assert_eq!(log_count(&log, "kind load "), 1);
+    }
+
+    #[cfg(unix)]
+    fn log_count(log: &std::path::Path, pat: &str) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .matches(pat)
+            .count()
     }
 
     #[cfg(unix)]
