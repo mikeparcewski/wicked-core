@@ -21488,18 +21488,14 @@ mod tests {
                 .any(|w| w[0] == "--deny-tool" && w[1] == "write"),
             "the read-only lever stays: {argv:?}"
         );
-        assert!(
-            !argv
-                .iter()
-                .any(|a| WRITE_CAPABLE_TOKENS.contains(&a.as_str())),
-            "{argv:?}"
-        );
-        assert!(
-            !argv
-                .iter()
-                .any(|a| *a == "--allow-all-paths" || a.starts_with("--allow-all-paths=")),
-            "{argv:?}"
-        );
+        // The only write-capable token is copilot's own headless `--allow-all-tools`, which the
+        // lever above downgrades: the engine adds no grant (CI on 38cf8d1: the token is the seat's).
+        let grants: Vec<&str> = argv
+            .iter()
+            .map(|a| a.as_str())
+            .filter(|a| WRITE_CAPABLE_TOKENS.contains(a) || a.starts_with("--allow-all-paths="))
+            .collect();
+        assert_eq!(grants, ["--allow-all-tools"], "{argv:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
