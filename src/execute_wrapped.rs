@@ -21287,6 +21287,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// (core#2161, rig run 3bb4a318) END TO END through `run_unit` on the host floor: the copilot
+    /// QE reviewer, built by [`crate::qe_acceptance::review::reviewer_unit`] as the engine builds
+    /// it, is added (`--add-dir`) every directory its inline ledger write names: the daemon's real
+    /// `WICKED_LEDGER_PKG_DIR` (attempt 1, seq 885), its notes root, which the engine creates with
+    /// its scratch before the floor is decided (seq 880-882: "Parent directory does not exist"),
+    /// and garden's qe helper dir `<snapshot>/scripts/qe/lib` (attempt 2, seq 1050-1055: the glob
+    /// and the `ls` of it were "Denied, no one to approve"). The seat sees that same package dir.
+    /// No path-check bypass and no write grant is added.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_floor_copilot_qe_reviewer_is_added_its_ledger_package_scratch_and_qe_lib() {
+        use crate::skills_snapshot::test_support::{scratch, snapshot_root_with};
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let home = scratch("copilot-qe-host");
+        let _home = HomeGuard::pin(&home);
+        let _worker = VarGuard::set(
+            wicked_apps_core::spawn::WORKER_HOME_ENV,
+            &home.join("worker"),
+        );
+        let snapshot = snapshot_root_with(
+            &crate::skills_snapshot::test_support::gen_dir(&home.join(".wicked-crew"), "7"),
+            "7",
+            &[("qe", "wicked-garden-qe", true, &[])],
+        );
+        let qe_lib = snapshot.join("scripts").join("qe").join("lib");
+        std::fs::create_dir_all(&qe_lib).unwrap();
+        let _snap = VarGuard::set(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV, &snapshot);
+        let pkg = home.join("crew").join("node_modules").join("wicked-ledger");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let _pkg = VarGuard::set(crate::qe_acceptance::LEDGER_PKG_ENV, &pkg);
+        let ledger = home.join("ext").join(".wicked-qe");
+        std::fs::create_dir_all(&ledger).unwrap();
+        // Not created: the engine makes it (with its scratch) before the floor is decided.
+        let notes = home.join("notes").join("run-qe").join("unit-4");
+        let wt = home.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let argv_file = wt.join("argv.txt");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let copilot = bin.join("copilot");
+        std::fs::write(
+            &copilot,
+            format!(
+                "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf 'ENV \
+                 WICKED_LEDGER_PKG_DIR=%s\\n' \"${{WICKED_LEDGER_PKG_DIR:-UNSET}}\"; }} > \"{}\"\n",
+                argv_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copilot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut qe = WorkUnit::pending("run-qe:test", "run-qe", 4, "verify the build");
+        qe.role = crate::workflow::PhaseRole::Evaluator;
+        qe.repo_checks_floor = true;
+        qe.skill_ref = Some("wicked-garden-qe".to_string());
+        qe.qe_ledger_root = Some(ledger.to_string_lossy().into_owned());
+        qe.notes_root = Some(notes.to_string_lossy().into_owned());
+        let seat = crate::domain::QeReviewerSeat {
+            seat: "copilot".to_string(),
+            basis: "distinct".to_string(),
+            same_cli: false,
+            invocation: Some(format!("{} -p {{PROMPT}}", copilot.display())),
+        };
+        let evidence = ledger.join("evidence").join("qe-run-1");
+        let u = crate::qe_acceptance::review::reviewer_unit(
+            &qe,
+            &seat,
+            &evidence.to_string_lossy(),
+            Some("nonce-1"),
+        );
+        assert!(
+            crate::qe_acceptance::carries_ledger_root(&u),
+            "precondition"
+        );
+        let input = StepInput {
+            base_commit: None,
+            run_id: "run-qe".to_string(),
+            unit_ix: 0,
+            attempt: 0,
+            unit: u,
+            workflow_id: "wf-x".to_string(),
+            entity_mode: crate::scope::EntityMode::Isolated,
+            workdir: Some(wt.clone()),
+            governance: None,
+            prior_outputs: vec![],
+            elicitation_epoch: 0,
+            process_gen: None,
+            launch_seq: 0,
+            required_skills: Vec::new(),
+        };
+        let out = WrappedCliStepRunner::default().run_unit(&input);
+        assert_eq!(out.status, StepStatus::Ok, "{}", out.output);
+        let lines: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap_or_else(|e| panic!("the fake copilot ran: {e}"))
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let argv: Vec<&String> = lines
+            .iter()
+            .take_while(|l| !l.starts_with("ENV "))
+            .collect();
+        let added: Vec<&str> = argv
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].as_str())
+            .collect();
+        let canon = |p: &Path| {
+            std::fs::canonicalize(p)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert!(
+            notes.join("tmp").is_dir(),
+            "the scratch was made before the launch"
+        );
+        for want in [canon(&pkg), canon(&notes), canon(&qe_lib)] {
+            assert!(added.contains(&want.as_str()), "--add-dir {want}: {argv:?}");
+        }
+        assert!(
+            lines.contains(&format!("ENV WICKED_LEDGER_PKG_DIR={}", pkg.display())),
+            "the seat records with the daemon's own package: {lines:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| *a == "--allow-all-paths" || a.starts_with("--allow-all-paths=")),
+            "{argv:?}"
+        );
+    }
+
     /// codex-seat-path (e2e-1105 R7): a codex seat handed the skills launcher gets
     /// `<snapshot>/scripts` at the front of PATH, but codex 0.162 runs the model's commands in a
     /// LOGIN shell by default, and the seat image's `/etc/profile` resets PATH, so a bare

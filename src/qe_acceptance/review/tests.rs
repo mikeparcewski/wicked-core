@@ -556,16 +556,19 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
     assert!(reviewer_brief("/d", None).len() < 520);
     // (xreview codex r1) A dir with no plan is still judged: the brief says how.
     assert!(reviewer_brief("/d", None).contains("no plan: judge the scenario's assertions"));
-    // (core#928) The scratch line, with a realistic notes root, keeps the brief one short line.
-    let scratch = std::path::Path::new(
-        "/var/folders/4c/rvzl16px0yx907_m1rx6mwrw0000gp/T/wicked-core-notes/run-0123456789ab/unit-6/tmp",
-    );
-    let b = reviewer_brief("/d", Some(scratch));
+    // (core#2161, rig run 3bb4a318 seq 880-885) The reviewer records inline, from its ledger dir:
+    // a read-only seat's file tools are refused (copilot's `--deny-tool write`), so the brief
+    // never sends it to stage a helper file.
+    let b = reviewer_brief("/d", None);
     assert!(
-        b.contains(&format!("Stage any helper file in {}", scratch.display())),
+        b.contains("node --input-type=module -e")
+            && b.contains(&format!("cd \"${}\"", crate::qe_acceptance::LEDGER_DIR_ENV)),
         "{b}"
     );
-    assert!(b.len() < 700, "{}", b.len());
+    assert!(
+        !b.contains("Stage any helper file") && !b.contains("helper file"),
+        "{b}"
+    );
 }
 
 /// A scripted seat: every reviewer turn it is handed is recorded, and it answers per seat.
