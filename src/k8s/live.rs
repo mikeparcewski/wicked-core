@@ -50,6 +50,8 @@ mod acceptance_live {
 
     const CASE_FILE: &str = "loopback-2109.test.mjs";
     const CASE_TITLE: &str = "wicked-case-2109";
+    const QUOTA_WAIT: &str = "QE acceptance is waiting for quota headroom: the run's pod quota refused the acceptance pod (";
+    const QUOTA_ADMITTED: &str = "QE acceptance: the acceptance pod was admitted after";
     const SERVER: &str = r#"import http from 'node:http';
 const server = http.createServer(async (req, res) => {
   if (req.url !== '/roundtrip') { res.writeHead(404).end(); return; }
@@ -98,6 +100,46 @@ test('case reaches the engine server, which reaches the case stub', async t => {
   }
   assert.equal(process.title, 'wicked-case-2109');
   console.log('LOOPBACK-AND-ISOLATION-2109');
+});
+"#;
+    // A valid status-only case must pass the 200 stand-in and fail the 500 stand-in.
+    // The stub and host handshake are setup; no response-body assertion rejects phase one.
+    const STATUS_CASE: &str = r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import {randomUUID, createHash} from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
+process.title = 'wicked-case-2109';
+test('the endpoint returns status 200', async t => {
+  const nonce = randomUUID();
+  const stub = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({nonce}));
+  });
+  await new Promise((resolve, reject) => {
+    stub.once('error', reject);
+    stub.listen(18081, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => { stub.close(resolve); stub.closeAllConnections(); }));
+  const response = await fetch(new URL('/roundtrip', process.env.ACCEPT_URL));
+  const body = Buffer.from(await response.arrayBuffer());
+  console.log('STATUS_ONLY_WITNESS_2143=' + JSON.stringify({
+    status: response.status, contentType: response.headers.get('content-type'),
+    url: process.env.ACCEPT_URL, responseUrl: response.url,
+    fixtureSha256: createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),
+    bodySha256: createHash('sha256').update(body).digest('hex'),
+  }));
+  assert.equal(response.status, 200);
+  const end = Date.now() + 180000;
+  let beat = 0;
+  // Only the real JSON fixture synchronizes with the parent. Controls have fresh tmp.
+  while (response.headers.get('content-type') === 'application/json' && !fs.existsSync('/tmp/release-2109')) {
+    assert.ok(Date.now() < end, 'host did not finish the live-server observation');
+    fs.writeFileSync('/tmp/ready-new-2109', JSON.stringify({pid: process.pid, nonce, beat: ++beat}));
+    fs.renameSync('/tmp/ready-new-2109', '/tmp/ready-2109');
+    await sleep(100);
+  }
 });
 "#;
 
@@ -181,8 +223,8 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .expect("free disk is readable")
                 .free;
             assert!(
-                free >= 24 * 1024_u64.pow(3),
-                "live proof needs at least 24 GiB free, saw {free} bytes"
+                free >= 20 * 1024_u64.pow(3),
+                "live proof needs at least 20 GiB free, saw {free} bytes"
             );
             let home = temp.join(format!(
                 "wicked-accept-live-{}",
@@ -387,6 +429,92 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 .expect("list test-owned pods")
         }
 
+        fn record_quota(&self, row: &str, phase: &str, admitted: bool) {
+            let ns = self.ns();
+            // Diagnostics must leave time for the worker's go/case-release handshakes.
+            // One bounded kubectl call reads both kinds; at admission allow a short total
+            // window for quota accounting to catch up with the admitted requests.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last_snapshot = Value::Null;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "quota accounting did not catch up: {last_snapshot}"
+                );
+                let read = self.kube.call(
+                    Some(&ns),
+                    &["get", "resourcequotas,pods", "-o", "json"],
+                    None,
+                    remaining.min(Duration::from_secs(10)),
+                );
+                assert!(
+                    read.ok(),
+                    "read scratch quota snapshot: {}; last snapshot: {last_snapshot}",
+                    read.err_text()
+                );
+                let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+                let items = read["items"].as_array().expect("quota/pod list");
+                let quota = |name| {
+                    items.iter().find(|item| {
+                        item["kind"] == "ResourceQuota" && item["metadata"]["name"] == name
+                    })
+                };
+                let budget = quota("run-budget").expect("run-budget must remain present");
+                let tight = quota("acceptance-tight");
+                for field in ["hard", "used"] {
+                    budget["status"][field]["pods"]
+                        .as_str()
+                        .expect("run-budget pod quantity")
+                        .parse::<u64>()
+                        .expect("numeric run-budget pod quantity");
+                    memory_bytes(&budget["status"][field]["requests.memory"]);
+                }
+                if admitted {
+                    assert!(
+                        tight.is_none(),
+                        "only the temporary quota should be removed"
+                    );
+                } else {
+                    let tight = tight.expect("temporary quota remains");
+                    assert_eq!(tight["status"]["hard"]["pods"], "0");
+                    tight["status"]["used"]["pods"]
+                        .as_str()
+                        .expect("temporary quota used pod quantity")
+                        .parse::<u64>()
+                        .expect("numeric temporary quota used pod quantity");
+                }
+                let pods: Vec<_> = items.iter().filter(|item| item["kind"] == "Pod").collect();
+                let memory: u64 = pods.iter().map(|pod| requested_memory(pod)).sum();
+                let used_pods = budget["status"]["used"]["pods"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let used_memory = memory_bytes(&budget["status"]["used"]["requests.memory"]);
+                if admitted
+                    && (pods.is_empty() || used_pods < pods.len() as u64 || used_memory < memory)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "quota accounting is stale: {read}"
+                    );
+                    last_snapshot = read;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let requests: Vec<_> = pods.iter().map(|pod| {
+                    json!({"pod":pod["metadata"]["name"], "requestedMemoryBytes":requested_memory(pod)})
+                }).collect();
+                eprintln!(
+                    "{row} scratch quota {phase}: {}",
+                    json!({"namespace":ns, "runBudget":budget["status"],
+                        "acceptanceTight":tight.map(|q| &q["status"]), "podRequests":requests})
+                );
+                break;
+            }
+        }
+
         fn assert_no_case_maps(&self) {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
@@ -546,7 +674,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             git_dir: Some(root.join(".git")),
             ..Default::default()
         };
-        if row == "L3" {
+        if matches!(row, "L3" | "L3b") {
             // The probe cache is process-local. Warm inside this same supervised process,
             // and prove npm installation succeeded before the parent tightens pod quota.
             let warm = prepare_floor(&root, &ctx, &home.join("warm"));
@@ -579,9 +707,9 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 "warm cache fill failed"
             );
             drop(warm);
-            std::fs::write(home.join("L3-ready"), "warm install succeeded").unwrap();
+            std::fs::write(home.join(format!("{row}-ready")), "warm install succeeded").unwrap();
             let deadline = Instant::now() + Duration::from_secs(120);
-            while !home.join("L3-go").exists() {
+            while !home.join(format!("{row}-go")).exists() {
                 assert!(
                     Instant::now() < deadline,
                     "parent never installed the tight quota"
@@ -591,9 +719,36 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         }
         let lines = Arc::new(Mutex::new(Vec::new()));
         let captured = lines.clone();
-        let raw = crate::acceptance_floor::run(&root, &ctx, &Harness::spec(), None, &move |line| {
-            captured.lock().unwrap().push(line.to_string())
-        });
+        let stream = std::fs::File::create(home.join(format!("{row}-stream.jsonl"))).unwrap();
+        let emit = move |line: &str| {
+            // Serialize capture and append together: the parent can observe a complete line
+            // before the pass ends, including while the engine waits for quota headroom.
+            let mut lines = captured.lock().unwrap();
+            lines.push(line.to_string());
+            let mut buffer = serde_json::to_vec(line).unwrap();
+            buffer.push(b'\n');
+            (&stream).write_all(&buffer).unwrap();
+        };
+        let mut spec = Harness::spec();
+        match row {
+            "L1c" => {
+                spec.texts.insert(CASE_FILE.into(), STATUS_CASE.into());
+            }
+            "L1" | "L1b" | "L3" | "L3b" => {}
+            _ => panic!("unknown acceptance worker row: {row}"),
+        }
+        let raw = if row == "L3" {
+            crate::acceptance_floor::run_until(
+                &root,
+                &ctx,
+                &spec,
+                None,
+                &emit,
+                Instant::now() + crate::acceptance_floor::RUN_RESERVE + Duration::from_secs(90),
+            )
+        } else {
+            crate::acceptance_floor::run(&root, &ctx, &spec, None, &emit)
+        };
         let result = json!({"runner":raw.runner, "notRun":raw.not_run, "serve":raw.serve,
             "cases":raw.cases, "lines":*lines.lock().unwrap()});
         std::fs::write(home.join(format!("{row}-result.json")), result.to_string()).unwrap();
@@ -604,13 +759,17 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         child: Child,
         result: PathBuf,
         log: PathBuf,
+        stream: PathBuf,
         deadline: Instant,
     }
     impl Pass {
         fn start(h: &Harness, row: &str) -> Self {
             let test = match row {
                 "L1" => "k8s::live::acceptance_live::k8s_live_cases_reach_the_served_server_and_stub_over_loopback_2109",
+                "L1b" => "k8s::live::acceptance_live::k8s_live_the_engine_stops_a_running_server_before_its_negative_control_2143",
+                "L1c" => "k8s::live::acceptance_live::k8s_live_a_status_only_case_holds_the_second_negative_control_2143",
                 "L3" => "k8s::live::acceptance_live::k8s_live_a_quota_refused_acceptance_pass_is_named_2109",
+                "L3b" => "k8s::live::acceptance_live::k8s_live_an_acceptance_pass_waits_for_quota_headroom_2149",
                 _ => panic!("unknown live row"),
             };
             let job = h.home.join(format!("{row}-job.json"));
@@ -649,7 +808,40 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 child,
                 result: h.home.join(format!("{row}-result.json")),
                 log,
+                stream: h.home.join(format!("{row}-stream.jsonl")),
                 deadline: Instant::now() + Duration::from_secs(600),
+            }
+        }
+        fn progress_line(&self, prefix: &str) -> Option<String> {
+            let text = match std::fs::read_to_string(&self.stream) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => panic!("read acceptance progress: {error}"),
+            };
+            // A concurrent append may leave the final line incomplete. Only parse complete
+            // JSON lines; a malformed complete line is a failure, never missing evidence.
+            text.split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .map(|line| serde_json::from_str::<String>(line).expect("complete progress line"))
+                .find(|line| line.starts_with(prefix))
+        }
+
+        fn wait_for_line(&mut self, prefix: &str) -> String {
+            loop {
+                if let Some(line) = self.progress_line(prefix) {
+                    return line;
+                }
+                if !self.running() {
+                    // The child may have appended and exited after the first read.
+                    return self
+                        .progress_line(prefix)
+                        .unwrap_or_else(|| panic!("acceptance ended before progress {prefix:?}"));
+                }
+                assert!(
+                    Instant::now() < self.deadline,
+                    "no acceptance progress {prefix:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         fn running(&mut self) -> bool {
@@ -700,6 +892,9 @@ test('case reaches the engine server, which reaches the case stub', async t => {
                 // before Harness removes the temporary home, even if the child is still alive.
                 if let Ok(log) = std::fs::read_to_string(&self.log) {
                     eprintln!("acceptance worker log before cleanup:\n{log}");
+                }
+                if let Ok(stream) = std::fs::read_to_string(&self.stream) {
+                    eprintln!("acceptance progress before cleanup:\n{stream}");
                 }
             }
             let stopped = stop_session(self.child.id() as i32);
@@ -855,6 +1050,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             child,
             result: home.join("result.json"),
             log: home.join("worker.log"),
+            stream: home.join("stream.jsonl"),
             deadline: Instant::now() + Duration::from_secs(10),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -905,7 +1101,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
     }
 
     fn wait_case(h: &Harness, pass: &mut Pass) -> (String, Value) {
-        let start = Instant::now();
+        let deadline = pass.deadline.min(Instant::now() + Duration::from_secs(300));
         loop {
             for pod in h.pods() {
                 let has_cases = pod
@@ -925,7 +1121,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             }
             assert!(pass.running(), "acceptance pass ended before the case handshake; no live pass exists at the interface-only base");
             assert!(
-                start.elapsed() < Duration::from_secs(300),
+                Instant::now() < deadline,
                 "case never reached its server/stub handshake"
             );
             std::thread::sleep(Duration::from_millis(200));
@@ -935,7 +1131,7 @@ test('case reaches the engine server, which reaches the case stub', async t => {
     /// L1 (macOS), L2 (Linux): auto must use the container, including on Linux. The offline
     /// probe is the existing-behavior PIN; the two-container pass is absent at the base.
     #[test]
-    #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 20 GiB free"]
     fn k8s_live_cases_reach_the_served_server_and_stub_over_loopback_2109() {
         if worker_requested("L1") {
             return;
@@ -1152,21 +1348,136 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         h.finish();
     }
 
-    /// L3: an additional named quota survives Place::for_floor's default run-budget apply.
-    /// The real pass result (RawRun, consumed by the review record) must retain the API text.
+    /// L1b leaves the real server alive: the engine's stop must make room for its stand-in.
+    /// L1's separate signal-isolation attack intentionally ends the server before this step.
     #[test]
-    #[ignore = "live cluster proof; requires explicit go, existing images and 24 GiB free"]
-    fn k8s_live_a_quota_refused_acceptance_pass_is_named_2109() {
-        if worker_requested("L3") {
+    #[ignore = "live cluster proof; requires explicit go, existing images and 20 GiB free"]
+    fn k8s_live_the_engine_stops_a_running_server_before_its_negative_control_2143() {
+        running_server_control("L1b");
+    }
+
+    /// L1c's status-only case needs the second stand-in: 200 passes, then 500 fails.
+    #[test]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 20 GiB free"]
+    fn k8s_live_a_status_only_case_holds_the_second_negative_control_2143() {
+        running_server_control("L1c");
+    }
+
+    fn running_server_control(row: &str) {
+        if worker_requested(row) {
             return;
         }
         let _one = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let mut h = Harness::install();
-        let mut pass = Pass::start(&h, "L3");
+        let mut pass = Pass::start(&h, row);
+        let (pod, _) = wait_case(&h, &mut pass);
+        let identity = h
+            .pods()
+            .into_iter()
+            .find(|item| item["metadata"]["name"] == pod)
+            .expect("the observed acceptance pod must still exist");
+        let namespace = h.ns();
+        assert_eq!(
+            identity["metadata"]["namespace"].as_str(),
+            Some(namespace.as_str())
+        );
+        let uid = identity["metadata"]["uid"]
+            .as_str()
+            .expect("acceptance pod UID");
+        assert!(!uid.is_empty());
+        eprintln!(
+            "CONTROL_POD_IDENTITY_2143={}",
+            json!({
+                "row":row, "pod":&pod, "namespace":namespace, "uid":uid,
+            })
+        );
+        // Probe from cases while the real case's stub is still listening. Finish observing
+        // the probe before release: case cleanup kills other processes in cases.
+        let alive = output(h.run(&pod, "cases", r#"node --disable-sigusr1 -e '
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+(async () => {
+  const ready = JSON.parse(fs.readFileSync("/tmp/ready-2109", "utf8"));
+  const response = await fetch("http://127.0.0.1:18080/roundtrip", {signal: AbortSignal.timeout(5000)});
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {fromServer: "engine-started-2109", upstream: {nonce: ready.nonce}});
+  console.log("REAL_SERVER_ALIVE_BEFORE_ENGINE_STOP_2143");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'"#));
+        assert!(alive.contains("REAL_SERVER_ALIVE_BEFORE_ENGINE_STOP_2143"));
+        eprintln!("{alive}");
+        let released = h.run(&pod, "cases", "touch /tmp/release-2109");
+        assert!(
+            matches!(released.code, Some(0 | 137)),
+            "release exec failed: {}",
+            released.err_text()
+        );
+        // The case wrapper may kill the release exec after touch. Successful real-case
+        // completion below, not the release exec's exit, proves that the case was released.
+        let (raw, lines) = pass.finish();
+        assert_eq!(raw.not_run, None, "{raw:?}");
+        assert_eq!(
+            raw.runner.as_ref().map(|r| r.runner.as_str()),
+            Some("container")
+        );
+        assert!(raw.serve.ready);
+        assert_eq!(
+            raw.serve.exit, None,
+            "record must preserve the running server's pre-stop exit: {raw:?}"
+        );
+        assert_eq!(raw.cases.len(), 1, "{raw:?}");
+        let case = &raw.cases[0];
+        assert_eq!(case.id, "loopback");
+        assert_eq!(case.outcome, CaseOutcome::Pass, "{case:?}");
+        assert_eq!(case.exit, Some(0));
+        let tap = case.tap.expect("real case TAP summary");
+        assert_eq!(tap.tests, 1);
+        assert_eq!(tap.pass, tap.tests);
+        assert_eq!(
+            (tap.fail, tap.skipped, tap.todo, tap.cancelled),
+            (0, 0, 0, 0)
+        );
+        let which = match row {
+            "L1b" => "the stand-in",
+            "L1c" => "the second stand-in (500)",
+            _ => panic!("unknown running-server control row: {row}"),
+        };
+        let held = format!("QE acceptance: case loopback held its negative control: every test failed against {which}");
+        let case_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("QE acceptance: case loopback "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            case_lines,
+            vec!["QE acceptance: case loopback passed", held.as_str()],
+            "{lines:?}"
+        );
+        eprintln!("{row} stopped-server control record: {raw:?}; stream: {lines:?}");
+        assert!(h.pods().is_empty(), "acceptance pass left a pod");
+        h.assert_no_case_maps();
+        h.finish();
+    }
+
+    // Warm preparation before tightening only this test's separate quota. The first waiting
+    // line proves the real acceptance pod was refused, not a preparation/probe pod.
+    fn assert_quota_wait(line: &str) {
+        assert!(line.starts_with(QUOTA_WAIT));
+        assert!(
+            line.contains("exceeded quota")
+                && line.contains("acceptance-tight")
+                && line.contains("pods"),
+            "waiting line missing the test quota's API cause: {line}"
+        );
+        assert!(!line.chars().any(char::is_control));
+    }
+
+    fn quota_pass(h: &Harness, row: &str) -> Pass {
+        let mut pass = Pass::start(h, row);
         let deadline = Instant::now() + Duration::from_secs(300);
-        while !h.home.join("L3-ready").exists() {
+        while !h.home.join(format!("{row}-ready")).exists() {
             assert!(pass.running(), "warm acceptance worker failed");
             assert!(
                 Instant::now() < deadline,
@@ -1201,7 +1512,26 @@ test('case reaches the engine server, which reaches the case stub', async t => {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        std::fs::write(h.home.join("L3-go"), "quota active").unwrap();
+        h.record_quota(row, "before-pod-start", false);
+        std::fs::write(h.home.join(format!("{row}-go")), "quota active").unwrap();
+        assert_quota_wait(&pass.wait_for_line(QUOTA_WAIT));
+        h.record_quota(row, "refused-pod-start", false);
+        pass
+    }
+
+    /// L3: a persistent refusal waits inside a bounded window, then retains the API text in
+    /// the real pass result (RawRun, consumed by the review record) and the live stream.
+    #[test]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 20 GiB free"]
+    fn k8s_live_a_quota_refused_acceptance_pass_is_named_2109() {
+        if worker_requested("L3") {
+            return;
+        }
+        let _one = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut h = Harness::install();
+        let pass = quota_pass(&h, "L3");
         let (raw, lines) = pass.finish();
         assert_eq!(
             raw.runner.as_ref().map(|r| r.runner.as_str()),
@@ -1236,11 +1566,128 @@ test('case reaches the engine server, which reaches the case stub', async t => {
         assert_eq!(
             lines.iter().filter(|line| **line == expected).count(),
             1,
-            "quota cause must be visible immediately on the live stream"
+            "final quota cause must be visible once on the live stream"
         );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(QUOTA_WAIT))
+                .count(),
+            1
+        );
+        let waiting = lines
+            .iter()
+            .position(|line| line.starts_with(QUOTA_WAIT))
+            .unwrap();
+        assert_quota_wait(&lines[waiting]);
+        let refused = lines.iter().position(|line| *line == expected).unwrap();
+        assert!(
+            waiting < refused,
+            "quota waiting must precede final refusal: {lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with(QUOTA_ADMITTED)));
         assert!(h.pods().is_empty(), "quota-refused pass left a pod");
         h.assert_no_case_maps();
         eprintln!("L3 quota refusal pass record: {raw:?}");
+        h.finish();
+    }
+
+    /// L3b: real quota contention clears after the engine reports it. Use the production
+    /// window and require the same pass to be admitted and run its actual HTTP case.
+    #[test]
+    #[ignore = "live cluster proof; requires explicit go, existing images and 20 GiB free"]
+    fn k8s_live_an_acceptance_pass_waits_for_quota_headroom_2149() {
+        if worker_requested("L3b") {
+            return;
+        }
+        let _one = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut h = Harness::install();
+        let mut pass = quota_pass(&h, "L3b");
+        assert!(
+            h.pods().is_empty(),
+            "zero-pod quota admitted an acceptance pod"
+        );
+        let released = h.kube.call(
+            Some(&h.ns()),
+            &[
+                "delete",
+                "resourcequota",
+                "acceptance-tight",
+                "--wait=true",
+                "--timeout=30s",
+            ],
+            None,
+            Duration::from_secs(35),
+        );
+        assert!(
+            released.ok(),
+            "release the test-owned quota: {}",
+            released.err_text()
+        );
+        pass.wait_for_line(QUOTA_ADMITTED);
+        let (pod, ready) = wait_case(&h, &mut pass);
+        assert!(ready["beat"].as_u64().unwrap() > 0);
+        h.record_quota("L3b", "admitted-pod-start", true);
+        output(h.run(&pod, "cases", "touch /tmp/release-2109"));
+        let (raw, lines) = pass.finish();
+        assert_eq!(raw.not_run, None, "{raw:?}");
+        assert_eq!(
+            raw.runner.as_ref().map(|r| r.runner.as_str()),
+            Some("container")
+        );
+        assert!(raw.serve.ready, "admitted pass never started its server");
+        let spec = Harness::spec();
+        assert_eq!(raw.cases.len(), spec.cases.len());
+        for (case, expected) in raw.cases.iter().zip(&spec.cases) {
+            assert_eq!(
+                case.id, expected.id,
+                "result must belong to the declared case"
+            );
+            assert_eq!(case.outcome, CaseOutcome::Pass, "{case:?}");
+            assert_eq!(case.exit, Some(0));
+            let tap = case.tap.expect("engine parsed admitted case TAP");
+            assert!(tap.tests > 0);
+            assert_eq!(tap.pass, tap.tests);
+            assert_eq!(
+                (tap.fail, tap.skipped, tap.todo, tap.cancelled),
+                (0, 0, 0, 0)
+            );
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(QUOTA_WAIT))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(QUOTA_ADMITTED))
+                .count(),
+            1
+        );
+        let waiting = lines
+            .iter()
+            .position(|line| line.starts_with(QUOTA_WAIT))
+            .unwrap();
+        assert_quota_wait(&lines[waiting]);
+        let admitted = lines
+            .iter()
+            .position(|line| line.starts_with(QUOTA_ADMITTED))
+            .unwrap();
+        assert!(
+            waiting < admitted,
+            "admission must follow the observed wait: {lines:?}"
+        );
+        assert!(!lines
+            .iter()
+            .any(|line| line.starts_with(crate::qe_acceptance::cases::QUOTA_LEAD)));
+        assert!(h.pods().is_empty(), "admitted pass left a pod");
+        h.assert_no_case_maps();
+        eprintln!("L3b admitted pass record: {raw:?}; stream: {lines:?}");
         h.finish();
     }
 }
