@@ -292,6 +292,15 @@ pub(crate) fn unit_scratch_tmp(unit: &WorkUnit) -> Option<PathBuf> {
         .map(|n| Path::new(n).join("tmp"))
 }
 
+/// (core#2161, rig run 3bb4a318 seq 880-882) Create the QE unit's scratch ([`unit_scratch_tmp`])
+/// before its floor is armed, so a seat container's copy-in carries it into the pod. `None` for
+/// every other unit, or when it cannot be created.
+pub(crate) fn make_unit_scratch(unit: &WorkUnit) -> Option<PathBuf> {
+    let tmp = unit_scratch_tmp(unit)?;
+    std::fs::create_dir_all(&tmp).ok()?;
+    tmp.is_dir().then_some(tmp)
+}
+
 /// The env spelling of [`admitted_roots`] for the hook-subprocess carrier: the roots joined
 /// with the platform's PATH separator, exactly as `WICKED_WRITE_ROOTS` is. `None` when a root
 /// contains the separator and cannot be joined — the launcher then arms an EMPTY list rather than
@@ -683,6 +692,38 @@ mod tests {
         };
         assert!(write(&qe_root.join("config.json")).is_none());
         assert!(write(&wt.join("src.js")).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// (core#2161, R-B on #2168) The QE scratch reaches a seat container: the copy-in lists only
+    /// files and links under the notes root (`k8s::sync::host_plain_listing`), so an empty
+    /// `<notes>/tmp` never reached the pod (rig run 3bb4a318 seq 880-882: "Parent directory does
+    /// not exist"). The scratch the engine makes is in that listing.
+    #[cfg(unix)]
+    #[test]
+    fn the_qe_scratch_is_in_a_seat_containers_copy_in() {
+        let base = std::env::temp_dir().join(format!("wicked-2161-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let notes = base.join("unit-4");
+        std::fs::create_dir_all(&notes).unwrap();
+        let mut qe = unit(PhaseRole::Evaluator, false);
+        qe.repo_checks_floor = true;
+        qe.qe_ledger_root = Some(base.join(".wicked-qe").to_string_lossy().into_owned());
+        qe.notes_root = Some(notes.to_string_lossy().into_owned());
+        let tmp = make_unit_scratch(&qe).expect("a QE unit's scratch");
+        assert_eq!(tmp, notes.join("tmp"));
+        let listed = crate::k8s::sync::host_plain_listing(&notes, &[]).unwrap();
+        assert!(
+            listed.iter().any(|r| Path::new(r).starts_with("tmp")),
+            "the copy-in carries the scratch: {listed:?}"
+        );
+        let mut other = unit(PhaseRole::Evaluator, false);
+        other.notes_root = qe.notes_root.clone();
+        assert_eq!(
+            make_unit_scratch(&other),
+            None,
+            "no ledger root: no scratch"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

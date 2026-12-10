@@ -4303,8 +4303,7 @@ impl WrappedCliStepRunner {
             // (core#2161, rig run 3bb4a318 seq 880-882) The QE unit's scratch exists before the
             // floor is decided: a seat container copies the notes root in at its arm, so a scratch
             // made after it never reached the pod ("Parent directory does not exist").
-            let qe_scratch = crate::write_posture::unit_scratch_tmp(&input.unit)
-                .filter(|t| std::fs::create_dir_all(t).is_ok() && t.is_dir());
+            let qe_scratch = crate::write_posture::make_unit_scratch(&input.unit);
             // garden's qe helper dir, whose resolver an inline ledger write imports.
             let qe_lib = handed.map(|s| s.root.join("scripts").join("qe").join("lib"));
             let container_seat = uses_container_seat(
