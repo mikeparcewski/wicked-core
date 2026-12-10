@@ -319,7 +319,21 @@ pub(crate) fn reviewer_unit(
     nonce: Option<&str>,
 ) -> WorkUnit {
     let mut u = unit.clone();
-    u.description = reviewer_brief(dir, crate::write_posture::unit_scratch_tmp(unit).as_deref());
+    // (core#2161) Spelled canonically, where a seat container mounts it (`/var` is `/private/var`
+    // on macOS, and the alias does not exist in the pod); the host fences resolve links.
+    // Only the notes root is resolved, never the `tmp` leaf: an earlier step of the unit could
+    // plant a link there (xreview agy).
+    let scratch = crate::write_posture::unit_scratch_tmp(unit).map(|t| {
+        let resolved = if cfg!(unix) {
+            t.parent().zip(t.file_name()).and_then(|(notes, leaf)| {
+                crate::worker_sandbox::canon_lenient(notes).map(|n| n.join(leaf))
+            })
+        } else {
+            None
+        };
+        resolved.unwrap_or(t)
+    });
+    u.description = reviewer_brief(dir, scratch.as_deref());
     if u.assigned_cli.as_deref() != Some(seat.seat.as_str()) {
         u.assigned_cli = Some(seat.seat.clone());
         u.assigned_invocation = seat.invocation.clone();

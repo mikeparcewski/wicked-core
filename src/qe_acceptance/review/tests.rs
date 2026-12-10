@@ -1598,6 +1598,54 @@ fn a_quoted_verdict_is_never_recorded_for_the_reviewer() {
     assert_eq!(terminal_verdict("VERDICT: PASS\nthen more"), None);
 }
 
+/// (core#2161) The reviewer brief spells its scratch where the seat finds it: canonically, as a
+/// seat container mounts it (macOS's temp is `/var/...`, mounted at `/private/var/...`, and the
+/// alias does not exist in the pod: the a0fe32e7 reviewer was told to stage in `/var/folders/...`).
+/// The host fences resolve links, so the canonical spelling is admitted there too.
+#[cfg(unix)]
+#[test]
+fn the_reviewer_brief_spells_its_scratch_where_a_seat_container_mounts_it() {
+    let base = std::env::temp_dir().join(format!(
+        "wicked-qe-scratch-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let real = base.join("private-var");
+    std::fs::create_dir_all(real.join("unit-4")).unwrap();
+    let alias = base.join("var");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    // (xreview agy) A link an earlier step planted at the `tmp` leaf is never followed.
+    let escape = base.join("escape");
+    std::fs::create_dir_all(&escape).unwrap();
+    std::os::unix::fs::symlink(&escape, real.join("unit-4").join("tmp")).unwrap();
+    let mut u = qe_unit("pi", Path::new("/l/.wicked-qe"));
+    u.notes_root = Some(alias.join("unit-4").to_string_lossy().into_owned());
+    let r = reviewer_unit(
+        &u,
+        &seat("copilot", BASIS_DISTINCT),
+        "/l/.wicked-qe/evidence/x",
+        None,
+    );
+    let canonical = std::fs::canonicalize(&real)
+        .unwrap()
+        .join("unit-4")
+        .join("tmp");
+    assert!(
+        r.description
+            .contains(&format!("Stage any helper file in {}", canonical.display())),
+        "{}",
+        r.description
+    );
+    for wrong in [&alias, &escape] {
+        assert!(
+            !r.description.contains(&wrong.display().to_string()),
+            "{}",
+            r.description
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// (xreview agy P2) A drift marker that is not a plain file (a dangling link reads as "no marker"
 /// to wicked-ledger) is refused, and no verdict is written.
 #[cfg(unix)]
