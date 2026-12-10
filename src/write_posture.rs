@@ -292,6 +292,18 @@ pub(crate) fn unit_scratch_tmp(unit: &WorkUnit) -> Option<PathBuf> {
         .map(|n| Path::new(n).join("tmp"))
 }
 
+/// (core#2161) Create the QE unit's scratch ([`unit_scratch_tmp`]) before its floor is decided: the
+/// directory only, never a file in it. The notes root is worker-writable and survives redrives, so
+/// a file written here before the floor is armed could follow a planted link (R-B round 2 on
+/// #2168). A seat container's copy-in lists files and links only (`k8s::sync::host_plain_listing`),
+/// so an empty scratch is not carried into the pod (a known limit). `None` for every other unit,
+/// or when it cannot be created.
+pub(crate) fn make_unit_scratch(unit: &WorkUnit) -> Option<PathBuf> {
+    let tmp = unit_scratch_tmp(unit)?;
+    std::fs::create_dir_all(&tmp).ok()?;
+    tmp.is_dir().then_some(tmp)
+}
+
 /// The env spelling of [`admitted_roots`] for the hook-subprocess carrier: the roots joined
 /// with the platform's PATH separator, exactly as `WICKED_WRITE_ROOTS` is. `None` when a root
 /// contains the separator and cannot be joined — the launcher then arms an EMPTY list rather than
@@ -683,6 +695,35 @@ mod tests {
         };
         assert!(write(&qe_root.join("config.json")).is_none());
         assert!(write(&wt.join("src.js")).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// (core#2161, R-B round 2 on #2168) The engine makes the QE scratch directory and writes NO
+    /// file in it: the notes root is worker-writable and survives redrives, so a write before the
+    /// floor is armed could follow a planted link. A placeholder must not come back unnoticed.
+    #[cfg(unix)]
+    #[test]
+    fn the_qe_scratch_is_made_with_no_file_in_it() {
+        let base = std::env::temp_dir().join(format!("wicked-2161-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let notes = base.join("unit-4");
+        std::fs::create_dir_all(&notes).unwrap();
+        let mut qe = unit(PhaseRole::Evaluator, false);
+        qe.repo_checks_floor = true;
+        qe.qe_ledger_root = Some(base.join(".wicked-qe").to_string_lossy().into_owned());
+        qe.notes_root = Some(notes.to_string_lossy().into_owned());
+        let tmp = make_unit_scratch(&qe).expect("a QE unit's scratch");
+        assert_eq!(tmp, notes.join("tmp"));
+        assert!(tmp.is_dir());
+        let written: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
+        assert!(written.is_empty(), "no file in the scratch: {written:?}");
+        let mut other = unit(PhaseRole::Evaluator, false);
+        other.notes_root = qe.notes_root.clone();
+        assert_eq!(
+            make_unit_scratch(&other),
+            None,
+            "no ledger root: no scratch"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
