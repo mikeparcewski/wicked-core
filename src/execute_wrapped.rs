@@ -4301,8 +4301,8 @@ impl WrappedCliStepRunner {
                 );
             }
             // (core#2161, rig run 3bb4a318 seq 880-882) The QE unit's scratch exists before the
-            // floor is decided: a seat container copies the notes root in at its arm, so a scratch
-            // made after it never reached the pod ("Parent directory does not exist").
+            // floor is decided. An empty one is still not carried into a seat container, whose
+            // copy-in lists files only (a known limit; `make_unit_scratch` writes no file).
             let qe_scratch = crate::write_posture::make_unit_scratch(&input.unit);
             let sandbox = if uses_container_seat(
                 runs_in_seat(input),

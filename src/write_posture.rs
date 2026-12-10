@@ -292,20 +292,17 @@ pub(crate) fn unit_scratch_tmp(unit: &WorkUnit) -> Option<PathBuf> {
         .map(|n| Path::new(n).join("tmp"))
 }
 
-/// (core#2161, rig run 3bb4a318 seq 880-882) Create the QE unit's scratch ([`unit_scratch_tmp`])
-/// before its floor is armed, so a seat container's copy-in carries it into the pod. The copy-in
-/// lists files and links only (`k8s::sync::host_plain_listing`), so the scratch holds one empty
-/// placeholder ([`SCRATCH_KEEP`]); a directory alone never reached the pod (R-B on #2168). `None`
-/// for every other unit, or when it cannot be created.
+/// (core#2161) Create the QE unit's scratch ([`unit_scratch_tmp`]) before its floor is decided: the
+/// directory only, never a file in it. The notes root is worker-writable and survives redrives, so
+/// a file written here before the floor is armed could follow a planted link (R-B round 2 on
+/// #2168). A seat container's copy-in lists files and links only (`k8s::sync::host_plain_listing`),
+/// so an empty scratch is not carried into the pod (a known limit). `None` for every other unit,
+/// or when it cannot be created.
 pub(crate) fn make_unit_scratch(unit: &WorkUnit) -> Option<PathBuf> {
     let tmp = unit_scratch_tmp(unit)?;
     std::fs::create_dir_all(&tmp).ok()?;
-    std::fs::write(tmp.join(SCRATCH_KEEP), b"").ok()?;
     tmp.is_dir().then_some(tmp)
 }
-
-/// The placeholder that carries the QE scratch through a seat container's copy-in.
-pub(crate) const SCRATCH_KEEP: &str = ".wicked-keep";
 
 /// The env spelling of [`admitted_roots`] for the hook-subprocess carrier: the roots joined
 /// with the platform's PATH separator, exactly as `WICKED_WRITE_ROOTS` is. `None` when a root
@@ -701,13 +698,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// (core#2161, R-B on #2168) The QE scratch reaches a seat container: the copy-in lists only
-    /// files and links under the notes root (`k8s::sync::host_plain_listing`), so an empty
-    /// `<notes>/tmp` never reached the pod (rig run 3bb4a318 seq 880-882: "Parent directory does
-    /// not exist"). The scratch the engine makes is in that listing.
+    /// (core#2161, R-B round 2 on #2168) The engine makes the QE scratch directory and writes NO
+    /// file in it: the notes root is worker-writable and survives redrives, so a write before the
+    /// floor is armed could follow a planted link. A placeholder must not come back unnoticed.
     #[cfg(unix)]
     #[test]
-    fn the_qe_scratch_is_in_a_seat_containers_copy_in() {
+    fn the_qe_scratch_is_made_with_no_file_in_it() {
         let base = std::env::temp_dir().join(format!("wicked-2161-scratch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let notes = base.join("unit-4");
@@ -718,12 +714,9 @@ mod tests {
         qe.notes_root = Some(notes.to_string_lossy().into_owned());
         let tmp = make_unit_scratch(&qe).expect("a QE unit's scratch");
         assert_eq!(tmp, notes.join("tmp"));
-        let listed = crate::k8s::sync::host_plain_listing(&notes, &[]).unwrap();
-        assert!(
-            listed.iter().any(|r| Path::new(r).starts_with("tmp")),
-            "the copy-in carries the scratch: {listed:?}"
-        );
-        assert!(tmp.join(SCRATCH_KEEP).is_file());
+        assert!(tmp.is_dir());
+        let written: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
+        assert!(written.is_empty(), "no file in the scratch: {written:?}");
         let mut other = unit(PhaseRole::Evaluator, false);
         other.notes_root = qe.notes_root.clone();
         assert_eq!(
