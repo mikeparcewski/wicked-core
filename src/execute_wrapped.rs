@@ -9717,7 +9717,6 @@ pub(crate) fn member_view_flags(
 /// answered "Denied, no one to approve". Rig runs a0fe32e7 (seq 863-874) and 3bb4a318 lost the
 /// verdict that way: attempt 1's inline write (seq 885-887) named the ledger package, attempt 2's
 /// `ls` of garden's qe helper dir and its glob of the snapshot (seq 1050-1055) were refused.
-/// (The ledger root itself is already added, as a promoted write root.)
 /// - `ledger_pkg`, the wicked-ledger the seat records with: in a seat container `/opt` on the
 ///   engine's own image (its [`crate::qe_acceptance::SEAT_LEDGER_PKG_DIR`]; `/opt` itself, as
 ///   copilot refuses to start on a missing `--add-dir` and the image removes its ledger install
@@ -9727,6 +9726,9 @@ pub(crate) fn member_view_flags(
 ///   it ([`promoted_write_roots`] drops it on macOS, whose temp `/var/...` is `/private/var/...`).
 /// - `qe_lib`, garden's qe helper dir in the handed snapshot (`<root>/scripts/qe/lib`, the `{WT_LIB}`
 ///   its ledger snippets import the resolver from), canonical.
+/// - the QE ledger root, canonical, which holds the evidence the reviewer judges: a governed unit
+///   is also added it as a promoted write root, an ungoverned host-floor one only here (xreview
+///   codex r1).
 ///
 /// A directory that does not exist is left out: copilot would not start. An added directory widens
 /// only copilot's own path check, never the floor's write roots (the notes root already is one), and
@@ -9754,11 +9756,17 @@ pub(crate) fn copilot_qe_record_flags(
     let lib = qe_lib
         .and_then(|l| std::fs::canonicalize(l).ok())
         .filter(|l| l.is_dir());
+    let ledger = unit
+        .qe_ledger_root
+        .as_deref()
+        .and_then(|l| std::fs::canonicalize(l).ok())
+        .filter(|l| l.is_dir());
     ledger_pkg
         .map(Path::to_path_buf)
         .into_iter()
         .chain(notes)
         .chain(lib)
+        .chain(ledger)
         .flat_map(|d| ["--add-dir".to_string(), d.to_string_lossy().into_owned()])
         .collect()
 }
@@ -12393,7 +12401,8 @@ mod tests {
     /// (core#2161) The paths a copilot QE unit's inline verdict record names, added for its own path
     /// check (rig runs a0fe32e7 seq 863-874 and 3bb4a318 seq 885-887, 1050-1055): the ledger package
     /// it is handed (`/opt` in a container on the engine's own image, or the host's own), the notes
-    /// root and garden's qe helper dir, each when it is a directory, at its canonical spelling,
+    /// root, garden's qe helper dir and the QE ledger root, each when it is a directory, at its
+    /// canonical spelling,
     /// where a seat container mounts it. Nothing for any other seat or for a unit without the QE
     /// ledger root, and never a write-capable token.
     #[test]
@@ -12463,6 +12472,16 @@ mod tests {
                 "{missing:?}"
             );
         }
+        // (xreview codex r1) The ledger root, when it exists, is added last, canonical: an
+        // ungoverned host-floor reviewer gets it from nowhere else.
+        let ledger = run.join("ext").join(".wicked-qe");
+        std::fs::create_dir_all(&ledger).unwrap();
+        let mut held = u.clone();
+        held.qe_ledger_root = Some(ledger.to_string_lossy().into_owned());
+        assert_eq!(
+            copilot_qe_record_flags(SeatCli::Copilot, &held, None, None),
+            [add(&canon(&notes)), add(&canon(&ledger))].concat()
+        );
         // Not the QE unit (no ledger root, or not the floor unit): nothing.
         let mut other = u.clone();
         other.qe_ledger_root = None;
@@ -12471,6 +12490,35 @@ mod tests {
         other.repo_checks_floor = false;
         assert!(copilot_qe_record_flags(SeatCli::Copilot, &other, opt, Some(&lib)).is_empty());
         let _ = std::fs::remove_dir_all(&run);
+    }
+
+    /// (core#2161, xreview agy r1) The host floor's ledger package: the daemon's own
+    /// `WICKED_LEDGER_PKG_DIR`, canonical, only when it names a directory; unset, empty, missing or
+    /// a file gives none (copilot would not start on a missing `--add-dir`).
+    #[test]
+    fn the_host_ledger_package_is_the_daemons_own_dir_or_none() {
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let base = std::env::temp_dir().join(format!("wicked-2161-pkg-{}", std::process::id()));
+        let pkg = base.join("node_modules").join("wicked-ledger");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let file = base.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let key = crate::qe_acceptance::LEDGER_PKG_ENV;
+        {
+            let _unset = VarGuard::unset(key);
+            assert_eq!(host_ledger_pkg_dir(), None);
+        }
+        let missing = base.join("missing");
+        for none in [Path::new(""), missing.as_path(), file.as_path()] {
+            let _v = VarGuard::set(key, none);
+            assert_eq!(host_ledger_pkg_dir(), None, "{none:?}");
+        }
+        let _v = VarGuard::set(key, &pkg);
+        assert_eq!(
+            host_ledger_pkg_dir(),
+            Some(std::fs::canonicalize(&pkg).unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// (codex council-r1/r2 on #971; core#992) A one-shot session's scratch goes when the launch ends: its
@@ -21293,8 +21341,10 @@ mod tests {
     /// `WICKED_LEDGER_PKG_DIR` (attempt 1, seq 885), its notes root, which the engine creates with
     /// its scratch before the floor is decided (seq 880-882: "Parent directory does not exist"),
     /// and garden's qe helper dir `<snapshot>/scripts/qe/lib` (attempt 2, seq 1050-1055: the glob
-    /// and the `ls` of it were "Denied, no one to approve"). The seat sees that same package dir.
-    /// No path-check bypass and no write grant is added.
+    /// and the `ls` of it were "Denied, no one to approve"), and the ledger root holding the
+    /// evidence it judges, which an ungoverned unit is added nowhere else (xreview codex r1). The
+    /// seat sees that same package dir and its scratch as its temp; the read-only lever stays, and
+    /// no path-check bypass or write grant is added.
     #[cfg(unix)]
     #[test]
     fn a_host_floor_copilot_qe_reviewer_is_added_its_ledger_package_scratch_and_qe_lib() {
@@ -21302,6 +21352,8 @@ mod tests {
         let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
         let home = scratch("copilot-qe-host");
         let _home = HomeGuard::pin(&home);
+        // (xreview agy r1) The host floor whatever the job's own environment says.
+        let _floor = VarGuard::unset(crate::container_floor::SEAT_FLOOR_ENV);
         let _worker = VarGuard::set(
             wicked_apps_core::spawn::WORKER_HOME_ENV,
             &home.join("worker"),
@@ -21337,15 +21389,18 @@ mod tests {
         let wt = home.join("wt");
         std::fs::create_dir_all(&wt).unwrap();
         let argv_file = wt.join("argv.txt");
+        let env_file = wt.join("env.txt");
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let copilot = bin.join("copilot");
         std::fs::write(
             &copilot,
             format!(
-                "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf 'ENV \
-                 WICKED_LEDGER_PKG_DIR=%s\\n' \"${{WICKED_LEDGER_PKG_DIR:-UNSET}}\"; }} > \"{}\"\n",
-                argv_file.display()
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"{}\"\nprintf \
+                 'WICKED_LEDGER_PKG_DIR=%s\\nTMPDIR=%s\\n' \"${{WICKED_LEDGER_PKG_DIR:-UNSET}}\" \
+                 \"${{TMPDIR:-UNSET}}\" > \"{}\"\n",
+                argv_file.display(),
+                env_file.display()
             ),
         )
         .unwrap();
@@ -21392,15 +21447,16 @@ mod tests {
         };
         let out = WrappedCliStepRunner::default().run_unit(&input);
         assert_eq!(out.status, StepStatus::Ok, "{}", out.output);
-        let lines: Vec<String> = std::fs::read_to_string(&argv_file)
-            .unwrap_or_else(|e| panic!("the fake copilot ran: {e}"))
-            .lines()
-            .map(str::to_string)
-            .collect();
-        let argv: Vec<&String> = lines
-            .iter()
-            .take_while(|l| !l.starts_with("ENV "))
-            .collect();
+        let read_lines = |f: &Path| -> Vec<String> {
+            std::fs::read_to_string(f)
+                .unwrap_or_else(|e| panic!("the fake copilot ran: {e}"))
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let lines = read_lines(&env_file);
+        let argv_lines = read_lines(&argv_file);
+        let argv: Vec<&String> = argv_lines.iter().collect();
         let added: Vec<&str> = argv
             .windows(2)
             .filter(|w| w[0] == "--add-dir")
@@ -21416,12 +21472,27 @@ mod tests {
             notes.join("tmp").is_dir(),
             "the scratch was made before the launch"
         );
-        for want in [canon(&pkg), canon(&notes), canon(&qe_lib)] {
+        for want in [canon(&pkg), canon(&notes), canon(&qe_lib), canon(&ledger)] {
             assert!(added.contains(&want.as_str()), "--add-dir {want}: {argv:?}");
         }
         assert!(
-            lines.contains(&format!("ENV WICKED_LEDGER_PKG_DIR={}", pkg.display())),
+            lines.contains(&format!("WICKED_LEDGER_PKG_DIR={}", pkg.display())),
             "the seat records with the daemon's own package: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!("TMPDIR={}", notes.join("tmp").display())),
+            "the seat's temp is its scratch: {lines:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--deny-tool" && w[1] == "write"),
+            "the read-only lever stays: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| WRITE_CAPABLE_TOKENS.contains(&a.as_str())),
+            "{argv:?}"
         );
         assert!(
             !argv
@@ -21429,6 +21500,7 @@ mod tests {
                 .any(|a| *a == "--allow-all-paths" || a.starts_with("--allow-all-paths=")),
             "{argv:?}"
         );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// codex-seat-path (e2e-1105 R7): a codex seat handed the skills launcher gets
