@@ -21311,6 +21311,19 @@ mod tests {
             "7",
             &[("qe", "wicked-garden-qe", true, &[])],
         );
+        // The copilot view crew publishes, holding the QE skill the reviewer invokes.
+        let view_skill = snapshot
+            .join("views")
+            .join("copilot")
+            .join(".github")
+            .join("skills")
+            .join("wicked-garden-qe");
+        std::fs::create_dir_all(&view_skill).unwrap();
+        std::fs::write(
+            view_skill.join("SKILL.md"),
+            "---\nname: wicked-garden-qe\n---\n",
+        )
+        .unwrap();
         let qe_lib = snapshot.join("scripts").join("qe").join("lib");
         std::fs::create_dir_all(&qe_lib).unwrap();
         let _snap = VarGuard::set(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV, &snapshot);
