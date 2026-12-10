@@ -553,19 +553,80 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
     let mut bare = qe_unit("pi", ledger);
     bare.qe_ledger_root = None;
     assert!(super::super::unit_directive(&bare, "q").contains("accept (writer, executor, isolated"));
-    assert!(reviewer_brief("/d", None).len() < 520);
+    // (core#2161) The inline line keeps the brief one short line (core#928 budgeted 700 for the
+    // scratch line it replaces).
+    assert!(reviewer_brief("/d").len() < 700);
     // (xreview codex r1) A dir with no plan is still judged: the brief says how.
-    assert!(reviewer_brief("/d", None).contains("no plan: judge the scenario's assertions"));
-    // (core#928) The scratch line, with a realistic notes root, keeps the brief one short line.
-    let scratch = std::path::Path::new(
-        "/var/folders/4c/rvzl16px0yx907_m1rx6mwrw0000gp/T/wicked-core-notes/run-0123456789ab/unit-6/tmp",
-    );
-    let b = reviewer_brief("/d", Some(scratch));
+    assert!(reviewer_brief("/d").contains("no plan: judge the scenario's assertions"));
+    // (core#2161, rig run 3bb4a318 seq 880-885) The reviewer records inline: a read-only seat's
+    // file tools are refused (copilot's `--deny-tool write`), so the brief never sends it to stage
+    // a helper file. No `cd` either: the shell fence refuses one to a variable (see below).
+    let b = reviewer_brief("/d");
     assert!(
-        b.contains(&format!("Stage any helper file in {}", scratch.display())),
+        b.contains("node --input-type=module -e")
+            && b.contains(&format!("${}", crate::qe_acceptance::LEDGER_DIR_ENV))
+            && !b.contains("cd "),
         "{b}"
     );
-    assert!(b.len() < 700, "{}", b.len());
+    assert!(
+        !b.contains("Stage any helper file") && !b.contains("helper file"),
+        "{b}"
+    );
+}
+
+/// (core#2161, xreview codex r1) The brief's inline record, as a governed reviewer runs it from its
+/// worktree, passes the shell fence: the boundary and the QE unit's own phase scope. The same call
+/// after `cd "$WICKED_QE_LEDGER_DIR"` (the brief's first wording) is refused, as the fence cannot
+/// resolve the variable; garden's resolver reads it itself, so the brief names no `cd`.
+#[cfg(unix)]
+#[test]
+fn the_briefs_inline_record_passes_the_shell_fence() {
+    let base = std::env::temp_dir().join(format!("wicked-2161-fence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let wt = base.join("wt");
+    let ledger = base.join("evidence").join(".wicked-qe");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&ledger).unwrap();
+    let b = reviewer_brief("/d");
+    let inline = b
+        .split('`')
+        .find(|s| s.starts_with("node --input-type=module -e"))
+        .unwrap_or_else(|| panic!("{b}"))
+        .replace('…', "console.log(1)");
+    let qe = qe_unit("claude", &ledger);
+    let posture = crate::write_posture::WritePosture::of(&qe, true);
+    let admitted = crate::write_posture::unit_admitted_roots(posture, &qe, &[]);
+    let roots = crate::path_policy::AllowedRoots {
+        write: std::iter::once(wt.clone())
+            .chain(admitted.clone())
+            .collect(),
+        read: vec![],
+    };
+    let fence = |command: &str| {
+        crate::gate_hook::boundary_denial_tracked(
+            &roots,
+            &wt,
+            None,
+            None,
+            &serde_json::json!({ "command": command }),
+            "Bash",
+            None,
+            true,
+            &[],
+        )
+    };
+    assert_eq!(fence(&inline), None, "{inline}");
+    assert_eq!(
+        crate::gate_hook::bash_write_phase_scope(false, posture, &inline, &wt, None, &admitted),
+        None,
+        "{inline}"
+    );
+    let with_cd = format!(
+        "cd \"${}\" && {inline}",
+        crate::qe_acceptance::LEDGER_DIR_ENV
+    );
+    assert!(fence(&with_cd).is_some(), "{with_cd}");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A scripted seat: every reviewer turn it is handed is recorded, and it answers per seat.

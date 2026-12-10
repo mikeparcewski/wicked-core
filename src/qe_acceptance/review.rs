@@ -284,19 +284,13 @@ pub(crate) fn evidence_directive(skill: &str, dir: Result<&str, &str>) -> String
     }
 }
 
-/// The reviewer turn's whole task: the evidence path, nothing else — and (core#928) the absolute
-/// scratch dir it may stage a helper file in ([`crate::write_posture::unit_scratch_tmp`]): spelled
-/// out, because the shell fence resolves no `$TMPDIR` in a write target.
-pub(crate) fn reviewer_brief(dir: &str, scratch: Option<&Path>) -> String {
-    let stage = scratch
-        .map(|t| {
-            format!(
-                " Stage any helper file in {} (spell that absolute path; /tmp and the worktree \
-                 are refused).",
-                t.display()
-            )
-        })
-        .unwrap_or_default();
+/// The reviewer turn's whole task: the evidence path, nothing else — and (core#2161) how to record
+/// the verdict: inline, writing no file. A read-only seat's file tools are refused (copilot's
+/// `--deny-tool write`: rig run 3bb4a318 seq 884-885, after the brief sent it to stage a helper
+/// file). No `cd`: garden's resolver reads the ledger dir from its variable itself, and the shell
+/// fence refuses a `cd` to a variable it cannot resolve (xreview codex r1).
+pub(crate) fn reviewer_brief(dir: &str) -> String {
+    let ledger = crate::qe_acceptance::LEDGER_DIR_ENV;
     format!(
         "Run its accept action as the ISOLATED REVIEWER: accept --phase review --evidence {dir}. \
          wicked-core started this session for this review alone (no plan writing, no test \
@@ -304,7 +298,8 @@ pub(crate) fn reviewer_brief(dir: &str, scratch: Option<&Path>) -> String {
          evidence files in that dir (no plan: judge the scenario's assertions), record the \
          verdict in the QE ledger (stamped with ${REVIEW_SESSION_ENV} and WICKED_RUN_ID), change \
          nothing else. If a check could not run, put `{INCONCLUSIVE_MARKER} <what, why>` before \
-         VERDICT.{stage}"
+         VERDICT. Record inline, writing no file: run each ledger snippet as `node \
+         --input-type=module -e '…'` (it finds the ledger through ${ledger})."
     )
 }
 
@@ -319,7 +314,7 @@ pub(crate) fn reviewer_unit(
     nonce: Option<&str>,
 ) -> WorkUnit {
     let mut u = unit.clone();
-    u.description = reviewer_brief(dir, crate::write_posture::unit_scratch_tmp(unit).as_deref());
+    u.description = reviewer_brief(dir);
     if u.assigned_cli.as_deref() != Some(seat.seat.as_str()) {
         u.assigned_cli = Some(seat.seat.clone());
         u.assigned_invocation = seat.invocation.clone();

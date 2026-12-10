@@ -193,8 +193,14 @@ pub(crate) fn pass_runner(
     }
 }
 
+/// The source of the acceptance floor's install check: the container floor resolves a lockfile
+/// only for an install of this source (core#2159).
+pub(crate) const INSTALL_SOURCE: &str = "acceptance.json dir";
+
 /// The checks the floor is prepared for: the install at the manifest's `dir`, each `prepare`, and
-/// the server (the image must hold every tool they name).
+/// the server (the image must hold every tool they name). The install is always `npm ci`: the
+/// floor serves it from the `node_modules` its fill made from the tree's lockfile or, with none
+/// there, from the one the engine resolved (core#2159).
 fn check_list(spec: &AcceptanceSpec) -> Vec<RepoCheck> {
     let check = |name: String, argv: &[String], source: &str| RepoCheck {
         name,
@@ -206,7 +212,7 @@ fn check_list(spec: &AcceptanceSpec) -> Vec<RepoCheck> {
     let mut v = vec![check(
         "install".into(),
         &["npm".into(), "ci".into()],
-        "acceptance.json dir",
+        INSTALL_SOURCE,
     )];
     for (i, argv) in spec.prepare.iter().enumerate() {
         v.push(check(
@@ -715,7 +721,8 @@ fn steps(
             return whole((NotRunClass::Infra, format!("the {name} step: {why}")));
         }
         if ran.code != Some(0) {
-            // The install is the builder's lockfile; a prepare is the QE executor's declaration.
+            // The install is the builder's manifest (and lockfile); a prepare is the QE executor's
+            // declaration.
             // Neither is a case's evidence, so neither is a fail of the work. A step with no exit
             // code was ended from outside (its exec, not its manifest).
             let class = if name == "install" || ran.code.is_none() {
@@ -2132,6 +2139,25 @@ mod tests {
         assert_eq!((left(&home), left(&tmp)), (0, 0));
         assert!(keep.join("target").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (core#2159) The case's install stays `npm ci` at the manifest's dir, with or without a
+    /// lockfile there: the container floor supplies the lockfile the tree lacks, decided from
+    /// the tree it copies into the pod (checks_container `plan_side`).
+    #[cfg(unix)]
+    #[test]
+    fn the_install_is_npm_ci_at_the_manifest_dir_2159() {
+        let spec = crate::checks_container::tests::acceptance_fake::spec(&["a.mjs"]);
+        let install = &check_list(&spec)[0];
+        assert_eq!(
+            (
+                install.name.as_str(),
+                install.argv.clone(),
+                install.dir.as_str()
+            ),
+            ("install", vec!["npm".to_string(), "ci".to_string()], "pkg")
+        );
+        assert!(crate::checks_container::npm_ci(install).is_some());
     }
 
     /// (core#2143) The stand-in and its probe carry the same marker line.

@@ -690,7 +690,14 @@ pub(crate) fn parse(
         });
     }
     Ok(AcceptanceSpec {
-        dir: m.dir,
+        // (core#2159) The tree's own spelling (`.`, `./pkg`, `pkg/` are `""`, `pkg`, `pkg`): the
+        // floor finds the dir's manifest and lockfile by the paths git lists.
+        dir: m
+            .dir
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect::<Vec<_>>()
+            .join("/"),
         prepare: m.prepare,
         serve: Serve {
             argv: m.serve.argv,
@@ -1375,6 +1382,24 @@ assert.equal(r.status, 200);\n});\n";
         let d = Decl::new();
         std::fs::write(d.acc().join(".hidden"), "x").unwrap();
         refused_by(&d, "a name outside the rule");
+    }
+
+    /// (core#2159) `dir` is read in the tree's own spelling, the root as `""`.
+    #[test]
+    fn the_dir_is_read_as_the_tree_spells_it_2159() {
+        for (dir, want) in [
+            (".", ""),
+            ("./", ""),
+            ("./notes", "notes"),
+            ("notes/", "notes"),
+            ("a//./b/", "a/b"),
+            ("packages/srv", "packages/srv"),
+        ] {
+            let mut m = manifest();
+            m["dir"] = dir.into();
+            let spec = parse_json(&m, &[("tools.mjs", CASE)]).unwrap();
+            assert_eq!(spec.dir, want, "{dir}");
+        }
     }
 
     /// T1, the manifest and text rules (core#2109).

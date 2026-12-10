@@ -5990,6 +5990,16 @@ pub const ENVIRONMENT_REFUSAL_PREFIX: &str = "environment:";
 pub(crate) const NO_BOUNDARY_REFUSAL_PREFIX: &str =
     "no OS write boundary could be armed for the checks";
 
+/// The floor's refusal for want of an OS write boundary, with the probe's reason (`note`).
+pub(crate) fn no_boundary_refusal(note: Option<String>) -> String {
+    format!(
+        "{NO_BOUNDARY_REFUSAL_PREFIX} ({}). On this host the verify floor cannot run: install \
+         `bwrap` (Linux), or set {UNSANDBOXED_OPT_IN_ENV}=1 to run the repository's own scripts \
+         with NO write boundary, disclosed on every report",
+        note.unwrap_or_else(|| "no OS-sandbox tool on PATH".to_string())
+    )
+}
+
 /// Whether a refusal describes the environment rather than a missing OS write boundary.
 pub fn is_environment_refusal(error: &str) -> bool {
     error.starts_with(ENVIRONMENT_REFUSAL_PREFIX)
@@ -6619,13 +6629,7 @@ pub(crate) fn run_with_sandbox_ctx(
                     detect_error,
                     sandbox_level,
                     sandbox_note: sandbox_note.clone(),
-                    sandbox_error: Some(format!(
-                        "{NO_BOUNDARY_REFUSAL_PREFIX} ({}). On this host the \
-                         verify floor cannot run: install `bwrap` (Linux), or set \
-                         {UNSANDBOXED_OPT_IN_ENV}=1 to run the repository's own scripts with NO \
-                         write boundary, disclosed on every report",
-                        sandbox_note.unwrap_or_else(|| "no OS-sandbox tool on PATH".to_string())
-                    )),
+                    sandbox_error: Some(no_boundary_refusal(sandbox_note)),
                     engine_writes_removed: Vec::new(),
                     claim: None,
                     env: None,

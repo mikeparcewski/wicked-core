@@ -436,10 +436,16 @@ pub enum CoreEvent {
         /// `None` (wire `null`) when gated.
         ungated_reason: Option<String>,
         /// (wave 6, review FL-1) WHY the deterministic layer is absent on an AGENT unit, populated
-        /// whenever `has_deterministic_floor` is `false` — judge or no judge: "repo checks could
-        /// not run: no OS write boundary could be armed (…)", "the unit left the worktree tree
-        /// unchanged", "an unbound run", "a def phase that delegates verification to a later
-        /// verified_evidence phase". `None` when a floor ran or the unit is a Tool.
+        /// whenever `has_deterministic_floor` is `false` — judge or no judge: "the unit left the
+        /// worktree tree unchanged", "an unbound run", "a def phase that delegates verification to
+        /// a later verified_evidence phase". Also, floor or not, what a floor's verdict rests on
+        /// when it is not a fresh full run (a carried result, waived checks), and "the unit
+        /// changed the worktree tree but the repo checks could not run — no OS write boundary
+        /// could be armed for the checks (…)" for the default floor on a host with no boundary,
+        /// beside a pinned validator too (core#2164). `None` for a fresh floor verdict with
+        /// nothing to add (a floor that refused to start and denied says so in `denial_reason`).
+        /// A Tool unit has no note of its own; a deliver Tool's re-verify can still add the
+        /// floor's disclosures.
         floor_note: Option<String>,
         /// (wave 6, review FL-2) WHY no agent judge was convened for a unit that WANTED one (its
         /// tree changed, no pinned validator): "no eligible judge seat distinct from creator 'x'
