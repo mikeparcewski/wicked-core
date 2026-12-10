@@ -4300,10 +4300,18 @@ impl WrappedCliStepRunner {
                     crate::worker_sandbox::FloorUnarmed::NeedsContainerFloor,
                 );
             }
-            let sandbox = if uses_container_seat(
+            // (core#2161, rig run 3bb4a318 seq 880-882) The QE unit's scratch exists before the
+            // floor is decided: a seat container copies the notes root in at its arm, so a scratch
+            // made after it never reached the pod ("Parent directory does not exist").
+            let qe_scratch = crate::write_posture::unit_scratch_tmp(&input.unit)
+                .filter(|t| std::fs::create_dir_all(t).is_ok() && t.is_dir());
+            // garden's qe helper dir, whose resolver an inline ledger write imports.
+            let qe_lib = handed.map(|s| s.root.join("scripts").join("qe").join("lib"));
+            let container_seat = uses_container_seat(
                 runs_in_seat(input),
                 crate::container_floor::container_mode(),
-            ) {
+            );
+            let sandbox = if container_seat {
                 // The container floor (opt-in, WICKED_SEAT_FLOOR=container): the unit's floor —
                 // writes only to its tree and admitted roots (none of the tree under a fenced
                 // posture), git state, its seat home, secrets masked — rendered as a hardened
@@ -4607,14 +4615,18 @@ impl WrappedCliStepRunner {
                                 }
                             }
                         }
-                        // (core#2161) …and so is a copilot QE unit the image's wicked-ledger and its
-                        // scratch, after the mount pass (`/opt` is the image's, never a host path).
+                        // (core#2161) …and so is a copilot QE unit the image's wicked-ledger, its
+                        // scratch and garden's qe helper dir, after the mount pass (`/opt` is the
+                        // image's, never a host path).
                         apply_seat_posture(
                             &mut argv,
                             &copilot_qe_record_flags(
                                 seat_cli,
                                 &input.unit,
-                                crate::container_floor::image_override("copilot").is_none(),
+                                crate::container_floor::image_override("copilot")
+                                    .is_none()
+                                    .then(|| Path::new("/opt")),
+                                qe_lib.as_deref(),
                             ),
                         );
                         // Each CLI's own sandbox off inside ours (codex's cannot run in a
@@ -4734,6 +4746,20 @@ impl WrappedCliStepRunner {
                     }
                 }
             };
+            // (core#2161) On the host floor a copilot QE unit is added the daemon's own ledger
+            // package (the one it inherits), its scratch and garden's qe helper dir. A governed
+            // copilot unit never gets here (`NeedsContainerFloor` above).
+            if !container_seat {
+                apply_seat_posture(
+                    &mut argv,
+                    &copilot_qe_record_flags(
+                        seat_cli,
+                        &input.unit,
+                        host_ledger_pkg_dir().as_deref(),
+                        qe_lib.as_deref(),
+                    ),
+                );
+            }
             // (IG1-core-2) A governed unit on an `os_sandbox`-class seat: the floor armed ⇒ the
             // ARMED marker names the `os_sandbox` carrier, the write roots verbatim and the
             // launcher, BEFORE the CLI runs, and the unit is governed; not armed ⇒ today's
@@ -4926,11 +4952,9 @@ impl WrappedCliStepRunner {
             // (core#928) The QE unit's temp is its notes root, a root its fence admits (on every
             // floor): `<cwd>/tmp` and the floor's own scratch are outside its admitted roots, so
             // the reviewer's staged verdict script was refused and the verdict lost.
-            if let Some(tmp) = crate::write_posture::unit_scratch_tmp(&input.unit) {
-                if std::fs::create_dir_all(&tmp).is_ok() && tmp.is_dir() {
-                    for k in ["TMPDIR", "TMP", "TEMP"] {
-                        cmd.env(k, &tmp);
-                    }
+            if let Some(tmp) = &qe_scratch {
+                for k in ["TMPDIR", "TMP", "TEMP"] {
+                    cmd.env(k, tmp);
                 }
             }
             for (k, v) in &seat_gateway_env {
@@ -9687,52 +9711,65 @@ pub(crate) fn member_view_flags(
     }
 }
 
-/// (core#2161) The directories a copilot SEAT-CONTAINER unit carrying its run's QE ledger root is
-/// added (`--add-dir`) to record its verdict. copilot verifies every path a tool call names against
+/// (core#2161) The directories a copilot unit carrying its run's QE ledger root is added
+/// (`--add-dir`) to record its verdict inline. copilot verifies every path a tool call names against
 /// its cwd, its temp dir and its added directories, and a headless seat's approval prompt is
-/// answered "Denied, no one to approve". In rig run a0fe32e7 (seq 863-874) every refused reviewer
-/// call named the image's wicked-ledger under `/opt`, one also its staging scratch, and the
-/// reviewer lost its verdict; 2dc25011 (seq 1167-1175) lost it the same way, its refused call cut
-/// off in the stream. (The ledger root itself is already added, as a promoted write root.)
-/// - `/opt`, on the engine's own seat image (`own_image`): the image's wicked-ledger
-///   ([`crate::qe_acceptance::SEAT_LEDGER_PKG_DIR`]), which the carrier hands the unit. `/opt`
-///   itself, not the package dir: copilot refuses to start on a missing `--add-dir`, and the image
-///   removes its ledger install when that install fails (its `mkdir -p` leaves `/opt`). Never on an
-///   operator's image (`WICKED_SEAT_IMAGE_COPILOT`), which need not have `/opt`. Read only: the
-///   seat's root filesystem is read-only and its floor admits `/opt` read-only.
-/// - the unit's notes root, when it is a directory, spelled canonically where the container mounts
-///   it: the scratch the reviewer brief names. [`promoted_write_roots`] drops it on macOS, whose
-///   temp `/var/...` resolves elsewhere (`/private/var/...`).
+/// answered "Denied, no one to approve". Rig runs a0fe32e7 (seq 863-874) and 3bb4a318 lost the
+/// verdict that way: attempt 1's inline write (seq 885-887) named the ledger package, attempt 2's
+/// `ls` of garden's qe helper dir and its glob of the snapshot (seq 1050-1055) were refused.
+/// (The ledger root itself is already added, as a promoted write root.)
+/// - `ledger_pkg`, the wicked-ledger the seat records with: in a seat container `/opt` on the
+///   engine's own image (its [`crate::qe_acceptance::SEAT_LEDGER_PKG_DIR`]; `/opt` itself, as
+///   copilot refuses to start on a missing `--add-dir` and the image removes its ledger install
+///   when that install fails; none on an operator's image, which need not have `/opt`), on the
+///   host floor the daemon's own `WICKED_LEDGER_PKG_DIR` ([`host_ledger_pkg_dir`]).
+/// - the unit's notes root, which holds the scratch, spelled canonically where a container mounts
+///   it ([`promoted_write_roots`] drops it on macOS, whose temp `/var/...` is `/private/var/...`).
+/// - `qe_lib`, garden's qe helper dir in the handed snapshot (`<root>/scripts/qe/lib`, the `{WT_LIB}`
+///   its ledger snippets import the resolver from), canonical.
 ///
-/// Added AFTER the container's argv mount pass, so `/opt` is never read as a host path to mount.
-/// Nothing for another seat or a unit without the root; no [`WRITE_CAPABLE_TOKENS`] entry.
+/// A directory that does not exist is left out: copilot would not start. An added directory widens
+/// only copilot's own path check, never the floor's write roots (the notes root already is one), and
+/// `--deny-tool write` still refuses its file tools. Added AFTER a container's argv mount pass, so
+/// `/opt` is never read as a host path to mount. Nothing for another seat or a unit without the
+/// root; no [`WRITE_CAPABLE_TOKENS`] entry.
 pub(crate) fn copilot_qe_record_flags(
     cli: wicked_apps_core::spawn::SeatCli,
     unit: &WorkUnit,
-    own_image: bool,
+    ledger_pkg: Option<&Path>,
+    qe_lib: Option<&Path>,
 ) -> Vec<String> {
     if cli != wicked_apps_core::spawn::SeatCli::Copilot
         || !crate::qe_acceptance::carries_ledger_root(unit)
     {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    if own_image {
-        out.extend(["--add-dir".to_string(), "/opt".to_string()]);
-    }
-    // A notes root that is not a directory is not mounted, and copilot would not start (xreview agy).
-    if let Some(notes) = unit
+    let notes = unit
         .notes_root
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .and_then(|n| std::fs::canonicalize(n).ok())
-        .filter(|n| n.is_dir())
-    {
-        out.push("--add-dir".to_string());
-        out.push(notes.to_string_lossy().into_owned());
-    }
-    out
+        .filter(|n| n.is_dir());
+    let lib = qe_lib
+        .and_then(|l| std::fs::canonicalize(l).ok())
+        .filter(|l| l.is_dir());
+    ledger_pkg
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(notes)
+        .chain(lib)
+        .flat_map(|d| ["--add-dir".to_string(), d.to_string_lossy().into_owned()])
+        .collect()
+}
+
+/// (core#2161) The daemon's own `WICKED_LEDGER_PKG_DIR`, canonical, when it is a directory: the
+/// wicked-ledger a host-floor seat inherits and records with.
+pub(crate) fn host_ledger_pkg_dir() -> Option<PathBuf> {
+    std::env::var_os(crate::qe_acceptance::LEDGER_PKG_ENV)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| std::fs::canonicalize(v).ok())
+        .filter(|p| p.is_dir())
 }
 
 /// The unit id of a decision-council ballot (`decision::SeatBallots`), in session `council`.
@@ -12353,13 +12390,12 @@ mod tests {
         assert!(member_view_flags(SeatCli::Copilot, None).is_empty());
     }
 
-    /// (core#2161) The paths a copilot QE unit's verdict record names, added for its own path check
-    /// (rig run a0fe32e7 seq 863-874: every refused reviewer call named the image's wicked-ledger
-    /// under `/opt`, and its staging scratch is the notes root): `/opt` on the engine's own image
-    /// (the package's own dir may be missing, and copilot then refuses to start; an operator's
-    /// image need not have `/opt` at all) and the notes root, when it is a directory, at its
-    /// canonical spelling, where a seat container mounts it. Nothing for any other seat or for a
-    /// unit without the QE ledger root, and never a write-capable token.
+    /// (core#2161) The paths a copilot QE unit's inline verdict record names, added for its own path
+    /// check (rig runs a0fe32e7 seq 863-874 and 3bb4a318 seq 885-887, 1050-1055): the ledger package
+    /// it is handed (`/opt` in a container on the engine's own image, or the host's own), the notes
+    /// root and garden's qe helper dir, each when it is a directory, at its canonical spelling,
+    /// where a seat container mounts it. Nothing for any other seat or for a unit without the QE
+    /// ledger root, and never a write-capable token.
     #[test]
     fn a_copilot_qe_unit_is_added_the_ledger_package_and_its_scratch() {
         use wicked_apps_core::spawn::SeatCli;
@@ -12368,18 +12404,26 @@ mod tests {
             .join(format!("run-2161-{}", std::process::id()));
         let notes = run.join("unit-4");
         std::fs::create_dir_all(&notes).unwrap();
+        let lib = run.join("snapshot").join("scripts").join("qe").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
         let mut u = WorkUnit::pending("r:test", "r", 4, "verify the build");
         u.repo_checks_floor = true;
         u.notes_root = Some(notes.to_string_lossy().into_owned());
         u.qe_ledger_root = Some("/w/evidence/run-1/.wicked-qe".to_string());
         assert!(crate::qe_acceptance::carries_ledger_root(&u));
-        let canonical = crate::worker_sandbox::canon_lenient(&notes)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let canon = |p: &Path| {
+            crate::worker_sandbox::canon_lenient(p)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
         let add = |d: &str| vec!["--add-dir".to_string(), d.to_string()];
-        let flags = copilot_qe_record_flags(SeatCli::Copilot, &u, true);
-        assert_eq!(flags, [add("/opt"), add(&canonical)].concat());
+        let opt = Some(Path::new("/opt"));
+        let flags = copilot_qe_record_flags(SeatCli::Copilot, &u, opt, Some(&lib));
+        assert_eq!(
+            flags,
+            [add("/opt"), add(&canon(&notes)), add(&canon(&lib))].concat()
+        );
         assert!(
             crate::qe_acceptance::SEAT_LEDGER_PKG_DIR.starts_with("/opt/"),
             "the image's ledger sits under the added dir"
@@ -12390,10 +12434,11 @@ mod tests {
                 .any(|f| WRITE_CAPABLE_TOKENS.contains(&f.as_str())),
             "{flags:?}"
         );
-        // An operator's image (`WICKED_SEAT_IMAGE_COPILOT`): no `/opt`, the scratch only.
+        // An operator's image (`WICKED_SEAT_IMAGE_COPILOT`) or a host with no package: no package
+        // dir; no snapshot: no helper dir.
         assert_eq!(
-            copilot_qe_record_flags(SeatCli::Copilot, &u, false),
-            add(&canonical)
+            copilot_qe_record_flags(SeatCli::Copilot, &u, None, None),
+            add(&canon(&notes))
         );
         for cli in [
             SeatCli::Claude,
@@ -12401,31 +12446,30 @@ mod tests {
             SeatCli::Pi,
             SeatCli::Opencode,
         ] {
-            assert!(copilot_qe_record_flags(cli, &u, true).is_empty(), "{cli:?}");
+            assert!(
+                copilot_qe_record_flags(cli, &u, opt, Some(&lib)).is_empty(),
+                "{cli:?}"
+            );
         }
-        // No notes root, one that is missing, or one that is a file: the ledger package alone.
+        // No notes root or helper dir, one that is missing, or one that is a file: left out.
         let file = run.join("unit-5");
         std::fs::write(&file, "x").unwrap();
-        for notes in [
-            None,
-            Some(run.join("unit-9").to_string_lossy().into_owned()),
-            Some(file.to_string_lossy().into_owned()),
-        ] {
+        for missing in [None, Some(run.join("unit-9")), Some(file.clone())] {
             let mut bare = u.clone();
-            bare.notes_root = notes.clone();
+            bare.notes_root = missing.as_ref().map(|p| p.to_string_lossy().into_owned());
             assert_eq!(
-                copilot_qe_record_flags(SeatCli::Copilot, &bare, true),
+                copilot_qe_record_flags(SeatCli::Copilot, &bare, opt, missing.as_deref()),
                 add("/opt"),
-                "{notes:?}"
+                "{missing:?}"
             );
         }
         // Not the QE unit (no ledger root, or not the floor unit): nothing.
         let mut other = u.clone();
         other.qe_ledger_root = None;
-        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other, true).is_empty());
+        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other, opt, Some(&lib)).is_empty());
         let mut other = u.clone();
         other.repo_checks_floor = false;
-        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other, true).is_empty());
+        assert!(copilot_qe_record_flags(SeatCli::Copilot, &other, opt, Some(&lib)).is_empty());
         let _ = std::fs::remove_dir_all(&run);
     }
 
@@ -13837,50 +13881,6 @@ mod tests {
             )
             .is_none(),
             "a heredoc into the scratch is admitted too"
-        );
-        // (codex r1) The shell fence resolves no `$TMPDIR`, so the reviewer's brief spells the
-        // scratch as the absolute path the worker was handed.
-        let brief = crate::qe_acceptance::review::reviewer_brief(
-            "/d",
-            crate::write_posture::unit_scratch_tmp(&u).as_deref(),
-        );
-        assert!(
-            brief.contains(&format!("Stage any helper file in {tmp}")),
-            "{brief}"
-        );
-        // (core#2161) The reviewer unit spells it canonically, where a seat container mounts it
-        // (macOS: `/private/var/...` for `/var/...`); the host fences resolve links, so that
-        // spelling is admitted here too.
-        let canonical = crate::worker_sandbox::canon_lenient(std::path::Path::new(&tmp))
-            .expect("the scratch resolves");
-        let staged = canonical
-            .join("qe_verdict_2.mjs")
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            crate::gate_hook::phase_scope_denial(
-                false,
-                posture,
-                &serde_json::json!({ "path": staged }),
-                "Write",
-                &wt,
-                None,
-                &roots,
-            )
-            .is_none(),
-            "{staged}"
-        );
-        assert!(
-            crate::gate_hook::bash_write_phase_scope(
-                false,
-                posture,
-                &format!("cat > \"{staged}\" <<'EOF'\n// verdict writer\nEOF"),
-                &wt,
-                None,
-                &roots
-            )
-            .is_none(),
-            "{staged}"
         );
         // The tree stays refused.
         assert!(crate::gate_hook::phase_scope_denial(

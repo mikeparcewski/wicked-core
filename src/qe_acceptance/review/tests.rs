@@ -553,13 +553,15 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
     let mut bare = qe_unit("pi", ledger);
     bare.qe_ledger_root = None;
     assert!(super::super::unit_directive(&bare, "q").contains("accept (writer, executor, isolated"));
-    assert!(reviewer_brief("/d", None).len() < 520);
+    // (core#2161) The inline line keeps the brief one short line (core#928 budgeted 700 for the
+    // scratch line it replaces).
+    assert!(reviewer_brief("/d").len() < 700);
     // (xreview codex r1) A dir with no plan is still judged: the brief says how.
-    assert!(reviewer_brief("/d", None).contains("no plan: judge the scenario's assertions"));
+    assert!(reviewer_brief("/d").contains("no plan: judge the scenario's assertions"));
     // (core#2161, rig run 3bb4a318 seq 880-885) The reviewer records inline, from its ledger dir:
     // a read-only seat's file tools are refused (copilot's `--deny-tool write`), so the brief
     // never sends it to stage a helper file.
-    let b = reviewer_brief("/d", None);
+    let b = reviewer_brief("/d");
     assert!(
         b.contains("node --input-type=module -e")
             && b.contains(&format!("cd \"${}\"", crate::qe_acceptance::LEDGER_DIR_ENV)),
@@ -1599,54 +1601,6 @@ fn a_quoted_verdict_is_never_recorded_for_the_reviewer() {
     );
     assert_eq!(terminal_verdict("```\nVERDICT: PASS\n"), None);
     assert_eq!(terminal_verdict("VERDICT: PASS\nthen more"), None);
-}
-
-/// (core#2161) The reviewer brief spells its scratch where the seat finds it: canonically, as a
-/// seat container mounts it (macOS's temp is `/var/...`, mounted at `/private/var/...`, and the
-/// alias does not exist in the pod: the a0fe32e7 reviewer was told to stage in `/var/folders/...`).
-/// The host fences resolve links, so the canonical spelling is admitted there too.
-#[cfg(unix)]
-#[test]
-fn the_reviewer_brief_spells_its_scratch_where_a_seat_container_mounts_it() {
-    let base = std::env::temp_dir().join(format!(
-        "wicked-qe-scratch-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    let real = base.join("private-var");
-    std::fs::create_dir_all(real.join("unit-4")).unwrap();
-    let alias = base.join("var");
-    std::os::unix::fs::symlink(&real, &alias).unwrap();
-    // (xreview agy) A link an earlier step planted at the `tmp` leaf is never followed.
-    let escape = base.join("escape");
-    std::fs::create_dir_all(&escape).unwrap();
-    std::os::unix::fs::symlink(&escape, real.join("unit-4").join("tmp")).unwrap();
-    let mut u = qe_unit("pi", Path::new("/l/.wicked-qe"));
-    u.notes_root = Some(alias.join("unit-4").to_string_lossy().into_owned());
-    let r = reviewer_unit(
-        &u,
-        &seat("copilot", BASIS_DISTINCT),
-        "/l/.wicked-qe/evidence/x",
-        None,
-    );
-    let canonical = std::fs::canonicalize(&real)
-        .unwrap()
-        .join("unit-4")
-        .join("tmp");
-    assert!(
-        r.description
-            .contains(&format!("Stage any helper file in {}", canonical.display())),
-        "{}",
-        r.description
-    );
-    for wrong in [&alias, &escape] {
-        assert!(
-            !r.description.contains(&wrong.display().to_string()),
-            "{}",
-            r.description
-        );
-    }
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// (xreview agy P2) A drift marker that is not a plain file (a dangling link reads as "no marker"
