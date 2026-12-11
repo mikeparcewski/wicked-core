@@ -808,6 +808,29 @@ pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> 
     )
 }
 
+/// (core#2182) [`lock_team_graph`], waiting in the lock's queue (behind every writer already
+/// waiting, never ahead of one) for at most `wait`: `Ok(None)` when the wait ran out because a
+/// writer still holds it. Postgres ends the wait (`lock_timeout`, SQLSTATE 55P03) and the
+/// connection closes. An error for a spec that is not a team graph of this daemon.
+pub fn lock_team_graph_within(
+    spec: &str,
+    wait: std::time::Duration,
+) -> anyhow::Result<Option<TeamGraphLock>> {
+    if !is_pg_spec(spec) || TeamStore::from_env().map_err(anyhow::Error::msg)?.is_none() {
+        anyhow::bail!(
+            "{:?} is not a team graph of this daemon",
+            wicked_estate_store::display_spec(spec)
+        );
+    }
+    hold_team_lock_within(
+        spec,
+        |schema| format!("wicked-core.graph-write:{schema}"),
+        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        true,
+        Some(wait),
+    )
+}
+
 /// (core#2173, coord ruling on round 2) A run's lease on this daemon's team graph `spec` at `base`:
 /// a SHARED lock on (schema, base), held until the guard drops (the run's release, or the daemon's
 /// death). While any daemon holds one, no daemon moves the graph off `base`
@@ -842,6 +865,17 @@ fn hold_team_lock(
     sql: &str,
     wait: bool,
 ) -> anyhow::Result<Option<TeamGraphLock>> {
+    hold_team_lock_within(spec, key, sql, wait, None)
+}
+
+/// [`hold_team_lock`], a waiting `sql` given up after `lock_timeout` (`Ok(None)`).
+fn hold_team_lock_within(
+    spec: &str,
+    key: impl FnOnce(&str) -> String,
+    sql: &str,
+    wait: bool,
+    lock_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<Option<TeamGraphLock>> {
     let team = TeamStore::from_env()
         .map_err(anyhow::Error::msg)?
         .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
@@ -861,8 +895,34 @@ fn hold_team_lock(
         let pool = shared_pool(&url).map_err(|e| failed(&e))?;
         let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
         let key = key(schema.name());
+        // core#2182: a bounded wait is Postgres's own `lock_timeout` on this connection.
+        let set_lock_timeout = |conn: &mut sqlx::PgConnection, ms: u128| {
+            rt_block(
+                sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
+                    .bind(format!("{ms}ms"))
+                    .execute(conn),
+            )
+        };
+        if let Some(t) = lock_timeout {
+            if let Err(e) = set_lock_timeout(&mut conn, t.as_millis().max(1)) {
+                let _ = rt_block(sqlx::Connection::close(conn));
+                return Err(failed(&e));
+            }
+        }
         let granted = if wait {
-            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true)
+            let waited = rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true);
+            match waited {
+                Err(sqlx::Error::Database(e))
+                    if lock_timeout.is_some() && e.code().as_deref() == Some("55P03") =>
+                {
+                    Ok(false)
+                }
+                Ok(true) if lock_timeout.is_some() => {
+                    // The lock is held now; the connection keeps no wait bound.
+                    set_lock_timeout(&mut conn, 0).map(|_| true)
+                }
+                other => other,
+            }
         } else {
             rt_block(
                 sqlx::query_scalar::<_, bool>(sql)
@@ -883,7 +943,7 @@ fn hold_team_lock(
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (url, schema, key, sql, wait);
+        let _ = (url, schema, key, sql, wait, lock_timeout);
         anyhow::bail!(
             "{:?} is a team graph, but this binary was built without the `postgres` feature",
             wicked_estate_store::display_spec(spec)
@@ -958,6 +1018,24 @@ pub fn open_graph_ro_if_indexed(spec: &str) -> anyhow::Result<Option<AnyStore>> 
     }
 }
 
+/// (core#2182) [`open_graph_ro_if_indexed`], every statement on a team graph bounded by
+/// `statement_timeout` on the server (the read opens on a pool of its own whose connections carry
+/// it), so a store that does not answer ends the read with an error and its connection goes back
+/// to that pool. A file graph opens as [`open_graph_ro_if_indexed`] does.
+pub fn open_graph_ro_if_indexed_within(
+    spec: &str,
+    statement_timeout: std::time::Duration,
+) -> anyhow::Result<Option<AnyStore>> {
+    if !is_pg_spec(spec) {
+        return open_graph_ro_if_indexed(spec);
+    }
+    match open_graph_bounded(spec, false, Some(statement_timeout)) {
+        Ok(store) => Ok(Some(store)),
+        Err(OpenFailure { absent: true, .. }) => Ok(None),
+        Err(f) => Err(f.error),
+    }
+}
+
 /// (core#2173) [`open_graph_ro`] for writing: a file path as [`open_store`] does; a team spec with
 /// estate's writable open (which creates the repo's schema if it is missing).
 pub fn open_graph_rw(spec: &str) -> anyhow::Result<AnyStore> {
@@ -980,6 +1058,15 @@ impl From<anyhow::Error> for OpenFailure {
 }
 
 fn open_graph(spec: &str, write: bool) -> Result<AnyStore, OpenFailure> {
+    open_graph_bounded(spec, write, None)
+}
+
+/// [`open_graph`], a team graph's statements bounded by `statement_timeout` when it is `Some`.
+fn open_graph_bounded(
+    spec: &str,
+    write: bool,
+    statement_timeout: Option<std::time::Duration>,
+) -> Result<AnyStore, OpenFailure> {
     if spec.trim().is_empty() {
         return Err(anyhow::anyhow!("no code graph handle to open (the repo has no graph)").into());
     }
@@ -1000,6 +1087,15 @@ fn open_graph(spec: &str, write: bool) -> Result<AnyStore, OpenFailure> {
         None => wicked_estate_store::split_pg_spec(spec).map_err(anyhow::Error::from),
     }
     .map_err(|e| shown_open_error(what, spec, &e))?;
+    // sqlx reads `options[NAME]=VALUE` as a server setting on every connection of the pool.
+    let url = match statement_timeout {
+        Some(t) => format!(
+            "{url}{}options[statement_timeout]={}",
+            if url.contains('?') { '&' } else { '?' },
+            t.as_millis().max(1)
+        ),
+        None => url,
+    };
     #[cfg(feature = "postgres")]
     {
         let store = if write {
@@ -1022,7 +1118,7 @@ fn open_graph(spec: &str, write: bool) -> Result<AnyStore, OpenFailure> {
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (url, schema, write);
+        let _ = (url, schema, write, statement_timeout);
         Err(anyhow::anyhow!(
             "{what} {:?}: this binary was built without the `postgres` feature",
             wicked_estate_store::display_spec(spec)

@@ -1678,6 +1678,20 @@ pub enum CoreEvent {
         waited_secs: u64,
         window_secs: u64,
     },
+    /// (core#2182) A mapping run's team graph lease re-take waits for a writer (a bound Tool step
+    /// or a base index, on this or another daemon) to release the graph's write lock; the run's
+    /// units wait meanwhile, and the run is not failed. `phase`: `waiting` (when the wait starts,
+    /// and again after each bounded slice in the lock's queue, so a wait is never mistaken for a
+    /// stuck run), `held` (the lease is taken; the run goes on). `sinceMs` is when the wait began
+    /// (epoch ms), `waitedSecs` how long it has waited. A refused re-take fails the run instead
+    /// (`SessionFailed`). Additive: a new frame.
+    TeamGraphLeaseWait {
+        session: String,
+        phase: String,
+        since_ms: i64,
+        waited_secs: u64,
+        message: String,
+    },
     /// (core#500) A late `ApplyStepResult` from a killed or superseded tool attempt was silently
     /// discarded with no state change. Fires in two cases: (1) the run is already terminal when the
     /// result arrives — the killed attempt posted back AFTER `RunCancelled`; (2) the session's
@@ -2806,6 +2820,20 @@ impl CoreEvent {
                 "phase": phase,
                 "waitedSecs": waited_secs,
                 "windowSecs": window_secs,
+            }),
+            CoreEvent::TeamGraphLeaseWait {
+                session,
+                phase,
+                since_ms,
+                waited_secs,
+                message,
+            } => json!({
+                "type": "teamGraphLeaseWait",
+                "session": session,
+                "phase": phase,
+                "sinceMs": since_ms,
+                "waitedSecs": waited_secs,
+                "message": message,
             }),
             CoreEvent::ToolResultDiscarded {
                 session,

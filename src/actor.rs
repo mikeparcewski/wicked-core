@@ -1263,7 +1263,7 @@ pub(crate) fn run(
             pins_restored = true;
             let mut refused = Vec::new();
             for session in &sessions {
-                match claim_run_graph(&store, session) {
+                match claim_run_graph(&store, session, &self_tx) {
                     Ok(None) => {}
                     Ok(Some(why)) => refused.push((session.id.clone(), why)),
                     Err(e) => {
@@ -2569,7 +2569,7 @@ pub(crate) fn run(
                 );
                 let mut lease_refused = None;
                 match crate::domain::get_session(&store, &run_id) {
-                    Ok(Some(session)) => match claim_run_graph(&store, &session) {
+                    Ok(Some(session)) => match claim_run_graph(&store, &session, &self_tx) {
                         Ok(None) => {}
                         Ok(Some(why)) => lease_refused = Some(why),
                         Err(e) => {
@@ -2911,6 +2911,19 @@ pub(crate) fn run(
                     ),
                 }
             }
+            Command::TeamLeaseSettled { run_id, refused } => settle_team_lease(
+                &mut store,
+                &mut subscribers,
+                &runner,
+                &self_tx,
+                &mut in_flight,
+                &run_id,
+                refused,
+                &lifecycle_maps,
+                &actor_maps,
+                process_gen,
+                is_acp,
+            ),
             Command::ResumeRun { run_id, reply } => {
                 let res = resume_run_inner(
                     &mut store,
@@ -7062,7 +7075,7 @@ pub(crate) fn resume_run_inner(
         s.status = SessionStatus::Executing;
         // core#2093: its failure gave up its base pin; back to live, it pins it again. core#2173
         // (W20): a mapping run whose team graph lease cannot be restored is not resumed.
-        match claim_run_graph(&*store, &s) {
+        match claim_run_graph(&*store, &s, self_tx) {
             Ok(None) => {}
             Ok(Some(why)) => anyhow::bail!("run {} is not resumed: {why}", s.id),
             Err(e) => tracing::warn!(run_id = %s.id, "graph claims not restored on resume: {e}"),
@@ -12203,11 +12216,16 @@ fn reap_terminal_worktree(store: &dyn GraphStore, session: &crate::domain::Agent
 /// read, so the caller knows the pins are incomplete.
 ///
 /// core#2173 (coord R-B r1, W20): `Ok(Some(why))` when a mapping run's lease on its TEAM graph could
-/// not be restored (the graph moved off its base, or is being moved): the run must not keep
-/// mapping, and every caller stops it ([`lease_refused`]).
+/// not be restored (the graph moved off its base, is dirty, is being moved, or cannot be read):
+/// the run must not keep mapping, and every caller stops it ([`lease_refused`]).
+///
+/// core#2182: a re-take that finds a writer holding the graph's write lock is not refused: it
+/// waits off the actor thread ([`spawn_team_lease_wait`]), the run's next dispatch is parked
+/// until it settles ([`settle_team_lease`]), and `Ok(None)` is returned.
 fn claim_run_graph(
     store: &dyn GraphRead,
     session: &AgentSession,
+    self_tx: &Sender<Command>,
 ) -> Result<Option<String>, String> {
     if matches!(
         session.status,
@@ -12243,9 +12261,23 @@ fn claim_run_graph(
         crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
         // core#2173: on a team graph the hold is seen by every daemon.
         if let Some(base) = session.base_commit.as_deref() {
-            if let Err(why) = crate::code_graph::lease_team_graph(db, &session.id, base) {
-                crate::code_graph::release_graph_lease(&session.id);
-                return Ok(Some(lease_refused(&why)));
+            match crate::code_graph::retake_team_graph(db, &session.id, base) {
+                Ok(()) => {}
+                // core#2182: a writer (a bound Tool step, a base index, on any daemon) holds the
+                // graph's write lock right now. The run is not refused: the re-take waits for
+                // the lock off the actor thread, and the run's units wait for its lease.
+                Err(crate::code_graph::LeaseRefusal::Busy) => {
+                    if crate::code_graph::begin_team_lease_wait(&session.id) {
+                        if let Err(why) = spawn_team_lease_wait(db, &session.id, base, self_tx) {
+                            crate::code_graph::release_graph_lease(&session.id);
+                            return Ok(Some(lease_refused(&why)));
+                        }
+                    }
+                }
+                Err(crate::code_graph::LeaseRefusal::Refused(why)) => {
+                    crate::code_graph::release_graph_lease(&session.id);
+                    return Ok(Some(lease_refused(&why)));
+                }
             }
         }
     }
@@ -12285,9 +12317,174 @@ fn check_run_lease(store: &dyn GraphRead, session: &AgentSession) -> Result<(), 
     crate::code_graph::check_run_team_lease(&session.id)
 }
 
+/// core#2182: the unit each run waiting for its team graph lease would have dispatched next.
+static TEAM_LEASE_PARKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// core#2182: park `run_id`'s dispatch of `unit_ix` until its lease wait settles.
+fn park_for_team_lease(run_id: &str, unit_ix: usize) {
+    TEAM_LEASE_PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.to_string(), unit_ix);
+}
+
+/// core#2182: wait, off the actor thread, for a writer to release `db`'s write lock, then take the
+/// run's lease under it ([`crate::code_graph::wait_team_lease`]): each wait stands in the lock's
+/// queue for a bounded time and is asked again while the run still waits. The outcome reaches the
+/// actor as [`Command::TeamLeaseSettled`]. A run released meanwhile ends the wait.
+fn spawn_team_lease_wait(
+    db: &std::path::Path,
+    run_id: &str,
+    base: &str,
+    self_tx: &Sender<Command>,
+) -> Result<(), String> {
+    let (db, run, base, tx) = (
+        db.to_path_buf(),
+        run_id.to_string(),
+        base.to_string(),
+        self_tx.clone(),
+    );
+    std::thread::Builder::new()
+        .name("team-lease-wait".into())
+        .spawn(move || {
+            let since = crate::interaction::now_millis();
+            let started = std::time::Instant::now();
+            let shown = |phase: &str| {
+                let waited = started.elapsed().as_secs();
+                let message = if phase == "held" {
+                    format!(
+                        "run {run}: its team graph lease is held again after {waited} s; it goes on"
+                    )
+                } else {
+                    format!(
+                        "run {run} is waiting for its team graph's write lock, held by a writer \
+                         on this or another daemon, for {waited} s; its units wait, and it is \
+                         not failed for it"
+                    )
+                };
+                let _ = tx.send(Command::EmitEvent(CoreEvent::TeamGraphLeaseWait {
+                    session: run.clone(),
+                    phase: phase.to_string(),
+                    since_ms: since,
+                    waited_secs: waited,
+                    message,
+                }));
+            };
+            shown("waiting");
+            while crate::code_graph::team_lease_pending(&run) {
+                let refused = match crate::code_graph::wait_team_lease(&db, &run, &base) {
+                    Err(crate::code_graph::LeaseRefusal::Busy) => {
+                        shown("waiting");
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        continue;
+                    }
+                    Ok(()) => {
+                        shown("held");
+                        None
+                    }
+                    Err(crate::code_graph::LeaseRefusal::Refused(why)) => Some(why),
+                };
+                let _ = tx.send(Command::TeamLeaseSettled {
+                    run_id: run.clone(),
+                    refused,
+                });
+                return;
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "run {run_id}'s team graph lease could not wait for the graph's write lock: {e}"
+            )
+        })
+}
+
+/// core#2182: a mapping run's lease re-take settled ([`Command::TeamLeaseSettled`]).
+#[allow(clippy::too_many_arguments)]
+fn settle_team_lease(
+    store: &mut dyn GraphStore,
+    subscribers: &mut crate::event_log::EventSink,
+    runner: &Arc<dyn StepRunner>,
+    self_tx: &Sender<Command>,
+    in_flight: &mut HashSet<String>,
+    run_id: &str,
+    refused: Option<String>,
+    lifecycle_maps: &Option<Arc<std::sync::Mutex<ElicitationMaps>>>,
+    actor_maps: &Option<Arc<std::sync::Mutex<ElicitationMaps>>>,
+    process_gen: uuid::Uuid,
+    is_acp: bool,
+) {
+    crate::code_graph::end_team_lease_wait(run_id);
+    let parked = TEAM_LEASE_PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(run_id);
+    let live = crate::domain::get_session(store, run_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| {
+            !matches!(
+                s.status,
+                SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
+            )
+        });
+    if !live {
+        // Ended while it waited: a lease the wait took goes with it.
+        crate::code_graph::release_graph_lease(run_id);
+        return;
+    }
+    if let Some(why) = refused {
+        crate::code_graph::release_graph_lease(run_id);
+        in_flight.remove(run_id);
+        eprintln!("wicked-core: run {run_id}: {}", lease_refused(&why));
+        fail_run_by_id(
+            store,
+            subscribers,
+            runner,
+            self_tx,
+            run_id,
+            anyhow::anyhow!("{}", lease_refused(&why)),
+        );
+        return;
+    }
+    let Some(unit_ix) = parked else {
+        return;
+    };
+    match dispatch_unit(
+        store,
+        subscribers,
+        runner,
+        self_tx,
+        run_id,
+        unit_ix,
+        lifecycle_maps,
+        actor_maps,
+        process_gen,
+        is_acp,
+    ) {
+        Ok(true) => {
+            in_flight.insert(run_id.to_string());
+        }
+        Ok(false) => {
+            in_flight.remove(run_id);
+            if let Err(e) = finalize_run(store, subscribers, runner, self_tx, run_id) {
+                emit_run_error(subscribers, run_id, e);
+            }
+        }
+        Err(e) if e.downcast_ref::<team_gate::DispatchHeld>().is_some() => {
+            eprintln!("wicked-core: run {run_id}: the dispatch of unit {unit_ix} waits: {e}");
+        }
+        Err(e) => {
+            in_flight.remove(run_id);
+            fail_run_by_id(store, subscribers, runner, self_tx, run_id, e);
+        }
+    }
+}
+
 /// core#2173 (coord R-B r1, W20): why a mapping run stops when its team graph lease is refused.
 fn lease_refused(why: &str) -> String {
-    format!("the run's code graph is no longer held at its base, so it stops mapping: {why}")
+    format!("the run stops mapping its code graph: {why}")
 }
 
 /// The run's registered repository, when it has one that still resolves.
@@ -13246,6 +13443,12 @@ fn advance_or_pause_with(
         session.status = SessionStatus::Executing;
         put_node(store, session.to_node())?;
     }
+    // core#2182: a run whose team graph lease waits for a writer stays in flight, its unit parked
+    // until the wait settles ([`settle_team_lease`]).
+    if crate::code_graph::team_lease_pending(run_id) {
+        park_for_team_lease(run_id, unit_ix);
+        return Ok(Progress::Deferred);
+    }
     dispatch_unit(
         store,
         subscribers,
@@ -14157,6 +14360,14 @@ fn dispatch_unit_with(
     // of the accepted rev's `plan.accepted` on a teamed run — whichever path asked.
     if let Some(why) = team_gate::dispatch_blocked(&session) {
         return Err(team_gate::DispatchHeld(why).into());
+    }
+    // core#2182: a mapping run waiting for its team graph lease dispatches once the wait settles.
+    if crate::code_graph::team_lease_pending(run_id) {
+        park_for_team_lease(run_id, unit_ix);
+        return Err(team_gate::DispatchHeld(format!(
+            "run {run_id} waits for its team graph's write lock to take its lease"
+        ))
+        .into());
     }
     // core#2173 (coord R-B r2, W20): a mapping run's unit starts only while its team graph lease is
     // live and the graph at its base (checked again before its result folds). The run fails here,
@@ -41851,7 +42062,338 @@ mod seat_failover_tests {
             status: SessionStatus::Executing,
             ..after
         };
-        assert_eq!(claim_run_graph(&store, &live), Ok(None));
+        assert_eq!(
+            claim_run_graph(&store, &live, &channel::<Command>().0),
+            Ok(None)
+        );
+        crate::code_graph::release_graph_lease(&run_id);
+    }
+
+    /// core#2182 (T26): a mapping run's lease re-take while a bound Tool step (another run's, on
+    /// this daemon) holds the team graph's write lock. At boot the run is not failed, and its
+    /// lease is taken once the step ends. On resume the run is resumed, its unit waits, and it
+    /// dispatches once the step ends. A graph moved off the run's base while it waited is still
+    /// refused, and the run fails.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_re_take_waits_for_a_writer_and_the_run_goes_on() {
+        const TEST: &str =
+            "actor::seat_failover_tests::team_pg_a_re_take_waits_for_a_writer_and_the_run_goes_on";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const Y: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        let team = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(url) => crate::test_env::in_team_child(TEST, &url),
+            Err(_) => crate::test_env::in_team_child_already(TEST),
+        };
+        if !team {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let run_id = format!("t26-{}", std::process::id());
+        let repo_key = format!("test/core-t26-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let repo = crate::repo::RepoEntry {
+            id: "t26".into(),
+            name: "t26".into(),
+            graph_key: crate::code_graph::mint_repo_graph_key("t26"),
+            root_path: "/srv/t26".into(),
+            default_branch: "main".into(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            git_url: Some(format!("https://{repo_key}.git")),
+            repo_key: Some(repo_key.clone()),
+        };
+        put_node(&mut store, repo.to_node()).unwrap();
+        let spec = crate::repo::get_repo(&store, "t26")
+            .unwrap()
+            .unwrap()
+            .code_graph_db;
+        assert!(wicked_apps_core::is_pg_spec(&spec), "{spec}");
+        let index_at = |commit: &str| {
+            wicked_apps_core::open_graph_rw(&spec)
+                .unwrap()
+                .set_repo_info(&wicked_estate_core::RepoInfo {
+                    commit: Some(commit.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        index_at(X);
+        seed_session(
+            &mut store,
+            &run_id,
+            &["agy", "claude"],
+            SessionStatus::Failed,
+            0,
+        );
+        let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
+        u.assigned_cli = Some("agy".to_string());
+        u.worker_failed_clis = vec!["agy".to_string()];
+        u.denial_reason = Some("Worker FAILED on unit 1: (cli `agy` exited 1)".into());
+        u.status = UnitStatus::Rejected;
+        put_node(&mut store, u.to_node()).unwrap();
+        let mut s = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        s.repo_ref = Some("t26".into());
+        s.base_commit = Some(X.into());
+        s.team_plan = Some(crate::plan_gate::TeamPlanState {
+            preset: Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID.into()),
+            ..Default::default()
+        });
+        put_node(&mut store, s.to_node()).unwrap();
+        let (tx, rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let mut in_flight = HashSet::new();
+        // A bound Tool step of another run on this daemon: it holds the write lock for its life.
+        let step = || {
+            let held = crate::code_graph::lock_tool_step_graph(
+                "t26-writer",
+                &["domain-build".to_string(), spec.clone()],
+            )
+            .expect("the step holds the graph");
+            assert_eq!(held.len(), 1);
+            held
+        };
+        // The wait's settle for this run, off the actor thread (anything else on the channel is
+        // kept for the caller).
+        // One deadline for the whole wait: the run's `waiting` frames arrive every slice, so a
+        // per-message timeout would never fire on a starved run.
+        let settled = |rx: &std::sync::mpsc::Receiver<Command>, others: &mut Vec<Command>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(Command::TeamLeaseSettled { run_id: r, refused }) if r == run_id => {
+                        break refused;
+                    }
+                    Ok(other) => others.push(other),
+                    Err(e) => panic!("the run's lease wait never settled within 90 s: {e}"),
+                }
+            }
+        };
+        let mut others = Vec::new();
+
+        // Boot: the run (live) re-takes its lease while the step writes. It is not failed.
+        let writer = step();
+        let live = AgentSession {
+            status: SessionStatus::Executing,
+            ..crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap()
+        };
+        let at_boot = claim_run_graph(&store, &live, &tx);
+        assert_eq!(
+            at_boot,
+            Ok(None),
+            "boot failed a healthy run behind a writer"
+        );
+        assert!(crate::code_graph::team_lease_pending(&run_id));
+        drop(writer);
+        assert_eq!(settled(&rx, &mut others), None);
+        assert!(crate::code_graph::holds_team_lease(&run_id));
+        settle_team_lease(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            None,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        );
+        assert!(!crate::code_graph::team_lease_pending(&run_id));
+        crate::code_graph::release_graph_lease(&run_id);
+
+        // Starvation (coord condition C): two bound Tool steps hold the lock back to back. The
+        // second asks for it while the run waits; the run's wait is ahead of it in the lock's
+        // queue, so the run's lease is taken while the second step still waits, and the wait is
+        // visible on the stream (condition A).
+        others.clear();
+        let writer = step();
+        assert_eq!(claim_run_graph(&store, &live, &tx), Ok(None));
+        let waiting = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(Command::EmitEvent(CoreEvent::TeamGraphLeaseWait {
+                    session,
+                    phase,
+                    message,
+                    ..
+                })) if session == run_id => break (phase, message),
+                Ok(other) => others.push(other),
+                Err(e) => panic!("the run's wait was never shown: {e}"),
+            }
+        };
+        assert_eq!(waiting.0, "waiting");
+        assert!(
+            waiting.1.contains("this or another daemon"),
+            "{}",
+            waiting.1
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+        let second = {
+            let spec = spec.clone();
+            std::thread::spawn(move || {
+                let held = crate::code_graph::lock_tool_step_graph(
+                    "t26-writer-2",
+                    &["domain-build".to_string(), spec],
+                )
+                .expect("the second step holds the graph");
+                let _ = got_tx.send(());
+                let _ = stop_rx.recv();
+                drop(held);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(writer);
+        let refused = settled(&rx, &mut others);
+        let second_held = got_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .is_ok();
+        let _ = stop_tx.send(());
+        second.join().unwrap();
+        assert_eq!(
+            refused, None,
+            "a waiting run was starved by a second writer"
+        );
+        assert!(second_held, "the second step never ran");
+        others.extend(rx.try_iter());
+        assert!(
+            others.iter().any(|c| matches!(
+                c,
+                Command::EmitEvent(CoreEvent::TeamGraphLeaseWait { session, phase, .. })
+                    if *session == run_id && phase == "held"
+            )),
+            "the run's wait never showed its lease held"
+        );
+        settle_team_lease(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            None,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        );
+        crate::code_graph::release_graph_lease(&run_id);
+
+        // Resume: the failed run comes back while the step writes. It is resumed, its unit waits,
+        // and it dispatches once the step ends.
+        let writer = step();
+        let resumed = resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .map_err(|e| e.to_string());
+        assert_eq!(
+            resumed,
+            Ok(SessionStatus::Executing),
+            "a healthy run's resume was refused behind a writer"
+        );
+        assert!(crate::code_graph::team_lease_pending(&run_id));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        others.extend(rx.try_iter());
+        assert!(
+            !others
+                .iter()
+                .any(|c| matches!(c, Command::ApplyStepResult { .. })),
+            "a unit ran before its run held its lease"
+        );
+        drop(writer);
+        assert_eq!(settled(&rx, &mut others), None);
+        settle_team_lease(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            None,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        );
+        let ran = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Command::ApplyStepResult { output, .. }) if output.run_id == run_id => {
+                    break true
+                }
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        assert!(
+            ran,
+            "the parked unit never dispatched after the lease was taken"
+        );
+        assert_eq!(
+            crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            SessionStatus::Executing
+        );
+        crate::code_graph::release_graph_lease(&run_id);
+
+        // A graph moved off the run's base while it waited is still refused: the run fails.
+        let writer = step();
+        let live = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim_run_graph(&store, &live, &tx), Ok(None));
+        index_at(Y);
+        drop(writer);
+        let refused = settled(&rx, &mut others);
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|why| why.contains("not its base")),
+            "{refused:?}"
+        );
+        settle_team_lease(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            refused,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        );
+        assert_eq!(
+            crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            SessionStatus::Failed
+        );
         crate::code_graph::release_graph_lease(&run_id);
     }
 
@@ -41932,7 +42474,10 @@ mod seat_failover_tests {
                 ..Default::default()
             });
             put_node(&mut store, s.to_node()).unwrap();
-            assert_eq!(claim_run_graph(&store, &s), Ok(None));
+            assert_eq!(
+                claim_run_graph(&store, &s, &channel::<Command>().0),
+                Ok(None)
+            );
         }
         // The store ends both lease sessions, and another daemon moves the graph X -> Y.
         let schema = crate::test_env::schema_of(&spec);
@@ -42097,7 +42642,10 @@ mod seat_failover_tests {
             status: SessionStatus::Executing,
             ..crate::domain::get_session(&store, &a).unwrap().unwrap()
         };
-        assert_eq!(claim_run_graph(&store, &live), Ok(None));
+        assert_eq!(
+            claim_run_graph(&store, &live, &channel::<Command>().0),
+            Ok(None)
+        );
         let schema = crate::test_env::schema_of(&spec);
         assert_eq!(
             crate::test_env::lease_sessions(&url, &schema, X, true).len(),
@@ -51989,7 +52537,10 @@ mod base_snapshot_boot_tests {
             base_commit: Some("a".repeat(40)),
             ..super::sessions_detail_fold_tests::session(&id)
         };
-        assert_eq!(claim_run_graph(&store, &ended), Ok(None));
+        assert_eq!(
+            claim_run_graph(&store, &ended, &std::sync::mpsc::channel::<Command>().0),
+            Ok(None)
+        );
         assert!(
             crate::code_graph::base_pin_holders(&db).is_empty(),
             "an ended run kept its base pin"

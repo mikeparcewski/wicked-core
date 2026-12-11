@@ -5203,6 +5203,24 @@ mod tests {
             ],
         );
         check(
+            CoreEvent::TeamGraphLeaseWait {
+                session: s(),
+                phase: "waiting".to_string(),
+                since_ms: 1,
+                waited_secs: 30,
+                message: s(),
+            },
+            "teamGraphLeaseWait",
+            &[
+                "type",
+                "session",
+                "phase",
+                "sinceMs",
+                "waitedSecs",
+                "message",
+            ],
+        );
+        check(
             CoreEvent::ToolResultDiscarded {
                 session: s(),
                 unit_ix: 0,
