@@ -796,6 +796,18 @@ pub fn lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> {
     )
 }
 
+/// (core#2173, coord R-B r2 fold) [`lock_team_graph`] without the wait: `Ok(None)` while another
+/// session holds it (a daemon writing the graph right now). For a caller that must not stall on
+/// another daemon's index.
+pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> {
+    hold_team_lock(
+        spec,
+        |schema| format!("wicked-core.graph-write:{schema}"),
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        false,
+    )
+}
+
 /// (core#2173, coord ruling on round 2) A run's lease on this daemon's team graph `spec` at `base`:
 /// a SHARED lock on (schema, base), held until the guard drops (the run's release, or the daemon's
 /// death). While any daemon holds one, no daemon moves the graph off `base`
@@ -1539,6 +1551,49 @@ mod tests {
         );
         assert!(late.expect("granted once the first was dropped").unwrap());
         assert!(lock_team_graph("/srv/a.db").unwrap().is_none());
+    }
+
+    /// wicked-core#2173 (coord R-B r2 fold, F6): a guard whose own session is open but no longer
+    /// holds its lock is not live, and never reads live again.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_lock_its_open_session_gave_up_is_not_live() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-live-{}", std::process::id()))
+            .unwrap();
+        let mut held = lease_team_graph(&spec, "c0ffee").unwrap().expect("a lease");
+        let live = held.is_live();
+        // The session stays open and gives the lock up.
+        let key = held.key.clone();
+        let unlocked = wicked_estate_store::postgres::rt_block(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_catalog.pg_advisory_unlock_shared(pg_catalog.hashtextextended($1, 0))",
+            )
+            .bind(&key)
+            .fetch_one(held.conn.as_mut().expect("its session")),
+        )
+        .ok();
+        let after = [held.is_live(), held.is_live()];
+        drop(held);
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(live, "a held lease read as lost");
+        assert_eq!(unlocked, Some(true));
+        assert_eq!(
+            after,
+            [false, false],
+            "a session that gave its lock up read as live"
+        );
     }
 
     /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a
