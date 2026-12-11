@@ -43762,7 +43762,7 @@ mod live_output_stream_tests {
         let tail = "z".repeat(256);
         send_chunk(&core, run_id, 1, 0, &format!("lost line\n{tail}"));
         core.ping();
-        assert!(crate::event_log::flush());
+        assert!(crate::event_log::flush_for_test());
         std::fs::remove_file(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         // The writer remembers a failed open until its handle cache turns over: fill it.
@@ -43778,7 +43778,7 @@ mod live_output_stream_tests {
         }
         send_chunk(&core, run_id, 2, 0, &format!("written line\n{tail}"));
         core.ping();
-        assert!(crate::event_log::flush());
+        assert!(crate::event_log::flush_for_test());
         let log = std::fs::read_to_string(crate::event_log::run_log_path(&root, run_id)).unwrap();
         assert!(
             log.contains(crate::event_log::GAP_TYPE) && !log.contains("lost line"),
