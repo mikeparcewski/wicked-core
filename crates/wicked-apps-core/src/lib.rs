@@ -1523,6 +1523,54 @@ mod tests {
         }
     }
 
+    /// core#2174: a memory/knowledge/xedge pin that names a Postgres store never reaches a child
+    /// (`hardened()`), credentialed or not; a local pin still does, and the marker check sees it.
+    #[test]
+    fn a_postgres_domain_store_pin_never_reaches_a_child() {
+        // It sets the environment: no test may connect meanwhile (glibc's resolver reads it).
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
+        let prior: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let removed = |cmd: &std::process::Command, key: &str| {
+            cmd.get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new(key) && v.is_none())
+        };
+        std::env::set_var(
+            "WICKED_MEMORY_DB",
+            "postgres://wicked:s3cret@db:5432/team?schema=estate_memory", // ggignore: made-up test value
+        );
+        std::env::set_var(
+            "WICKED_KNOWLEDGE_DB",
+            "postgresql://wicked@db:5432/team?schema=estate_knowledge",
+        );
+        std::env::set_var("WICKED_XEDGE_DB", "/srv/state/xedge.db");
+        let mut cmd = std::process::Command::new("true");
+        cmd.hardened();
+        let team = crate::spawn::domain_pins_on_postgres();
+        std::env::set_var("WICKED_MEMORY_DB", "/srv/state/memory.db");
+        std::env::remove_var("WICKED_KNOWLEDGE_DB");
+        let local = crate::spawn::domain_pins_on_postgres();
+        for (key, value) in keys.iter().zip(prior) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert!(
+            removed(&cmd, "WICKED_MEMORY_DB"),
+            "a credentialed Postgres pin"
+        );
+        assert!(
+            removed(&cmd, "WICKED_KNOWLEDGE_DB"),
+            "a credential-free Postgres pin"
+        );
+        assert!(
+            !removed(&cmd, "WICKED_XEDGE_DB"),
+            "a local pin is inherited"
+        );
+        assert!(team && !local);
+    }
+
     /// The cause is scrubbed too (review on #2176): a driver error that repeats the spec, or the
     /// URL estate split off it (schema removed, password kept), never reaches the message; estate
     /// withholds a cause that still holds a credential. A plain path is shown as it is.

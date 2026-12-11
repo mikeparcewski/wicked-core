@@ -14,6 +14,11 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a Postgres memory, knowledge or xedge pin never reaches a seat.** `WICKED_MEMORY_DB`,
+  `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` are removed from every child the engine starts when the
+  daemon's value is a `postgres://` spec, so no seat inherits the team database's password. A governed
+  seat with its MCP channel to crew armed gets `WICKED_ESTATE_BROKER=1` instead, so garden's estate shim
+  relays those reads to crew. A local SQLite pin is inherited as before (core#2174).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate

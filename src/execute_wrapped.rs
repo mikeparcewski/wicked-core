@@ -5203,7 +5203,12 @@ impl WrappedCliStepRunner {
                 .governance
                 .as_ref()
                 .and_then(|g| g.code_graph_db.as_deref());
-            arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some());
+            arm_worker_estate_relay(
+                &mut cmd,
+                run_graph,
+                wicked_apps_core::spawn::domain_pins_on_postgres(),
+                mcp_channel.is_some(),
+            );
             cmd.envs(ask_config.env.iter().cloned());
             // A container seat reaches the broker only through its gateway's MCP route (the
             // daemon's loopback URL names the seat's own loopback); no route, no broker URL.
@@ -6449,9 +6454,18 @@ fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
 /// them to the run. With no broker channel, or on any other graph, the marker is removed, so a seat
 /// never carries a relay it cannot reach, and a marker in the daemon's own environment never reaches
 /// a seat. A container seat's gateway route decides its marker after this ([`container_mcp_env`]).
-fn arm_worker_estate_relay(cmd: &mut Command, code_graph_db: Option<&str>, broker_armed: bool) {
+///
+/// core#2174: the same marker when the daemon pins its memory, knowledge or xedge store on Postgres
+/// (`team_domain_stores`): `hardened()` removed those pins from the seat, and without the marker
+/// garden's shim would read the local stores `WICKED_HOME` names instead of the team's.
+fn arm_worker_estate_relay(
+    cmd: &mut Command,
+    code_graph_db: Option<&str>,
+    team_domain_stores: bool,
+    broker_armed: bool,
+) {
     let team_graph = code_graph_db.is_some_and(wicked_apps_core::is_pg_spec);
-    if team_graph && broker_armed {
+    if (team_graph || team_domain_stores) && broker_armed {
         cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
     } else {
         cmd.env_remove(crate::gate_hook::ESTATE_BROKER_ENV);
@@ -16938,7 +16952,7 @@ mod tests {
             let mut cmd = Command::new("true");
             cmd.hardened();
             arm_worker_estate_channel(&mut cmd, gov);
-            arm_worker_estate_relay(&mut cmd, gov.code_graph_db.as_deref(), broker_armed);
+            arm_worker_estate_relay(&mut cmd, gov.code_graph_db.as_deref(), false, broker_armed);
             cmd.get_envs()
                 .map(|(k, v)| {
                     (
@@ -16983,6 +16997,21 @@ mod tests {
             );
         }
 
+        // core#2174: a daemon whose memory/knowledge/xedge pins are on Postgres marks every
+        // governed seat with a broker channel, whatever its graph; never one without a channel.
+        for graph in [Some("/abs/state/repo-graphs/k/estate.db"), None] {
+            for (broker_armed, want) in [(true, Some("1".to_string())), (false, None)] {
+                let mut cmd = Command::new("true");
+                cmd.hardened();
+                arm_worker_estate_relay(&mut cmd, graph, true, broker_armed);
+                let got = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == std::ffi::OsStr::new(marker))
+                    .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+                assert_eq!(got, want, "{graph:?} broker {broker_armed}");
+            }
+        }
+
         // The launcher decides the marker after the broker channel and before the container
         // route (which sets or removes it for a container seat). Production code only, as in
         // `the_launcher_wires_the_worker_estate_channel`.
@@ -16997,7 +17026,7 @@ mod tests {
         // `gov_env`, so a governed codex host seat is decided the same way.
         let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
         let graph = at("let run_graph = input");
-        let relay = at("arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some())");
+        let relay = at("wicked_apps_core::spawn::domain_pins_on_postgres(),");
         let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
         assert!(
             channel < graph && graph < relay && relay < route,

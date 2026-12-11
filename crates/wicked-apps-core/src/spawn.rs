@@ -115,6 +115,22 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     "PGPASSWORD",
 ];
 
+/// (core#2174) The memory, knowledge and xedge store pins garden's `mem` backend reads on a seat.
+/// A local (SQLite) pin reaches a host seat by plain inheritance, on purpose. A POSTGRES pin never
+/// reaches any child: in team mode it names the shared team database (with its password when the
+/// spec carries one), and a seat holds no `PGPASSWORD` to use a credential-free one anyway. A seat
+/// reads those stores through crew's estate relay instead (`execute_wrapped::arm_worker_estate_relay`).
+pub const DOMAIN_STORE_PIN_ENV: &[&str] =
+    &["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
+
+/// (core#2174) Whether this process pins a memory, knowledge or xedge store on Postgres
+/// ([`DOMAIN_STORE_PIN_ENV`]): the pins [`HardenedCommand::hardened`] removes from every child.
+pub fn domain_pins_on_postgres() -> bool {
+    DOMAIN_STORE_PIN_ENV
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| crate::is_pg_spec(&v)))
+}
+
 /// The env var the engine's ACP spawn path resolves the persistent worker config home from
 /// (`wicked-core`'s `worker_config_home`): unset ⇒ `<home>/.wicked-worker`, set ⇒ that base.
 /// Owned HERE (below the root in the dependency graph) so the root's runtime resolution and the
@@ -1804,7 +1820,8 @@ pub fn hermetic_test_worker_home() -> std::path::PathBuf {
 /// each of the ~30 call sites to be restructured, and a migration that requires rewriting the call
 /// site is a migration that gets skipped.
 pub trait HardenedCommand {
-    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit.
+    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit, and every
+    /// [`DOMAIN_STORE_PIN_ENV`] pin whose value in this process is a Postgres spec (core#2174).
     ///
     /// Unconditional by design — it does not check whether the parent actually has them set. Whether
     /// the daemon's environment is clean today is an accident of how the operator started it, and
@@ -1816,6 +1833,12 @@ impl HardenedCommand for Command {
     fn hardened(&mut self) -> &mut Command {
         for key in ENGINE_INTERNAL_ENV {
             self.env_remove(key);
+        }
+        // core#2174: a Postgres memory/knowledge/xedge pin, by the daemon's value at spawn.
+        for key in DOMAIN_STORE_PIN_ENV {
+            if std::env::var(key).is_ok_and(|v| crate::is_pg_spec(&v)) {
+                self.env_remove(key);
+            }
         }
         if is_git(self) {
             harden_git(self);
