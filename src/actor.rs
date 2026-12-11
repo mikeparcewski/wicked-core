@@ -48484,6 +48484,38 @@ mod tool_cmd_tests {
         assert!(out.starts_with("reached\n"), "{out}");
     }
 
+    /// core#2172: a Tool step (onboarding's index, `domain-graph`, deliver) is an engine child like a
+    /// seat: in a team daemon it must not inherit the daemon's store URL (password included) or
+    /// crew's auth profile. A real child reports what it saw.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_step_inherits_neither_the_team_store_url_nor_the_crew_runtime() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        std::env::set_var(
+            "WICKED_STORE_URL",
+            "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph", // ggignore: made-up test value
+        );
+        std::env::set_var("WICKED_RUNTIME", "team");
+        let (out, st, _) = run_tool_cmd(
+            &sh("printf 'URL=[%s] RUNTIME=[%s]' \"${WICKED_STORE_URL-UNSET}\" \"${WICKED_RUNTIME-UNSET}\""),
+            None,
+            &[],
+            &never,
+            &noop_spawn,
+            &noop_done,
+        );
+        std::env::remove_var("WICKED_STORE_URL");
+        std::env::remove_var("WICKED_RUNTIME");
+        assert_eq!(st, StepStatus::Ok);
+        assert!(
+            out.starts_with("URL=[UNSET] RUNTIME=[UNSET]"),
+            "{}",
+            out.replace("s3cret", "<password>")
+        );
+    }
+
     /// Review on #511: a tool that writes MORE than the retained cap must still exit on its own
     /// terms — the drain keeps reading (and discarding) past the cap, so the child never sees
     /// EPIPE. 9 MiB of stdout → exit 0, `Ok`, the retained text capped and marked.

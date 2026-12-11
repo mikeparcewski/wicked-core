@@ -228,6 +228,13 @@ pub(crate) fn spawn_pty(
     };
     builder.cwd(cwd.as_os_str());
     builder.env("TERM", "xterm-256color");
+    // core#2172: `CommandBuilder` starts from the daemon's whole environment and never goes through
+    // `hardened()`, so a PTY child (an operator terminal, or a session runner's seat) would
+    // otherwise inherit every engine-internal variable, the team store URL with its password and
+    // crew's runtime included. The same list, removed here.
+    for key in wicked_apps_core::spawn::ENGINE_INTERNAL_ENV {
+        builder.env_remove(key);
+    }
 
     let mut child = pair
         .slave

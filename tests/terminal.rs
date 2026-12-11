@@ -358,3 +358,56 @@ fn stuck_write_does_not_block_other_terminals() {
 fn arm_hermetic_emit_spool() {
     wicked_apps_core::emit::hermetic_test_spool();
 }
+
+/// core#2172 (review on #2175): a PTY child is built by `portable_pty::CommandBuilder`, which copies
+/// the daemon's whole environment and never passes through `hardened()`. In a team daemon it must
+/// still see neither the store URL (password included) nor crew's runtime. A real PTY child through
+/// `Core::open_terminal` prints what it saw; `${VAR-UNSET}` reads an empty value as set.
+#[test]
+fn a_pty_child_inherits_neither_the_team_store_url_nor_the_crew_runtime() {
+    if wicked_core::test_sandbox::skip(
+        wicked_core::test_sandbox::Need::Pty,
+        "a_pty_child_inherits_neither_the_team_store_url_nor_the_crew_runtime",
+    ) {
+        return;
+    }
+    std::env::set_var("WICKED_MEMORY_EMBEDDER", "hash");
+    // No other test in this binary reads these two names.
+    std::env::set_var(
+        "WICKED_STORE_URL",
+        "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph", // ggignore: made-up test value
+    );
+    std::env::set_var("WICKED_RUNTIME", "team");
+    let core = Core::spawn(unique_db());
+    let events = core.subscribe();
+    let id = open_retry(
+        &core,
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'SEEN URL=[%s] RUNTIME=[%s] END\\n' \"${WICKED_STORE_URL-UNSET}\" \"${WICKED_RUNTIME-UNSET}\"; sleep 2".to_string(),
+        ],
+    );
+    let mut seen = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !seen.contains(" END") {
+        match events.recv_timeout(Duration::from_millis(200)) {
+            Ok(CoreEvent::TerminalOutput {
+                id: i, bytes_b64, ..
+            }) if i == id => {
+                if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(&bytes_b64) {
+                    seen.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            _ => continue,
+        }
+    }
+    let _ = core.close_terminal(&id);
+    std::env::remove_var("WICKED_STORE_URL");
+    std::env::remove_var("WICKED_RUNTIME");
+    assert!(
+        seen.contains("SEEN URL=[UNSET] RUNTIME=[UNSET] END"),
+        "the PTY child must inherit neither; saw: {}",
+        seen.replace("s3cret", "<password>")
+    );
+}
