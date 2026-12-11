@@ -885,6 +885,21 @@ fn indexed_team_graph(id: &GraphId) -> Option<Result<Option<PathBuf>, String>> {
     )
 }
 
+/// (core#2173, crew PR C) Whether `id`'s code graph has been indexed, by [`existing_code_graph`]'s
+/// rule, telling "never indexed" from "cannot tell": `Ok(false)` for a graph never indexed; `Err`
+/// when a team graph cannot be read (a connection, password or build failure) and when a team-mode
+/// repo has no graph handle (no remote, or a store URL the engine refuses: the gap's finding text),
+/// since indexing it would fail the same way. A local graph answers exactly as
+/// [`existing_code_graph`] (a regular file under the live root, never a link). An out-of-process
+/// caller asks this instead of testing the handle as a file, which a team spec never is.
+pub(crate) fn code_graph_indexed(id: &GraphId) -> Result<bool, String> {
+    match team_graph(id) {
+        None => Ok(existing_code_graph(id).is_some()),
+        Some(Err(gap)) => Err(gap.message),
+        Some(Ok(_)) => indexed_team_graph(id).map_or(Ok(false), |found| found.map(|g| g.is_some())),
+    }
+}
+
 /// [`existing_code_graph`] with the root injected — the pure core tests drive.
 /// A team graph exists when its schema opens read-only and holds an indexed repo.
 fn existing_code_graph_at(id: &GraphId, root: Option<&Path>) -> Option<PathBuf> {
@@ -1328,14 +1343,22 @@ fn team_graph_commit(spec: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// How long a lease check waits for a team graph's provenance (coord R-B r2 fold, F3).
+/// How long each statement of a lease check's provenance read may run on the server
+/// (coord R-B r2 fold, F3; core#2182: `statement_timeout`, so the read itself ends).
 const LEASE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a lease check waits for its read's thread: past [`LEASE_READ_TIMEOUT`], so a store that
+/// answers nothing is refused here while the thread's own statement still ends on the server.
+const LEASE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// core#2173 (coord R-B r2 fold, F1): `Ok` when the team graph `spec` stands at `base` as a base
 /// ([`crate::review_scale::graph_age`] is `Current`). A graph at `base` marked not-a-base (an
 /// index that did not finish, a re-index from a dirty tree) is refused like one at another commit.
-/// The read runs on a thread of its own and is given up after [`LEASE_READ_TIMEOUT`] (F3): a store
-/// that does not answer is a refusal.
+/// The read runs on a thread of its own, each statement bounded on the server by
+/// [`LEASE_READ_TIMEOUT`] (core#2182), and is given up after [`LEASE_READ_WAIT`] (F3): a store that
+/// does not answer is a refusal. The thread runs on until its statements end on the server (each
+/// within [`LEASE_READ_TIMEOUT`]); a server that stops answering altogether is not bounded on the
+/// client (a known limit, core#2182).
 fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), String> {
     use crate::review_scale::GraphAge;
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
@@ -1344,7 +1367,10 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
     std::thread::Builder::new()
         .name("team-lease-read".into())
         .spawn(move || {
-            let age = match wicked_apps_core::open_graph_ro_if_indexed(&spec_owned) {
+            let age = match wicked_apps_core::open_graph_ro_if_indexed_within(
+                &spec_owned,
+                LEASE_READ_TIMEOUT,
+            ) {
                 Ok(Some(store)) => Ok(crate::review_scale::graph_age(&store, &base_owned)),
                 Ok(None) => Ok(GraphAge::Missing("it was never indexed".into())),
                 Err(e) => Err(format!("{e:#}")),
@@ -1352,21 +1378,21 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
             let _ = tx.send(age);
         })
         .map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))?;
-    let age = rx.recv_timeout(LEASE_READ_TIMEOUT).unwrap_or_else(|_| {
+    let age = rx.recv_timeout(LEASE_READ_WAIT).unwrap_or_else(|_| {
         Err(format!(
             "the store did not answer within {} s",
-            LEASE_READ_TIMEOUT.as_secs()
+            LEASE_READ_WAIT.as_secs()
         ))
     });
     match age.map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))? {
         GraphAge::Current => Ok(()),
         GraphAge::Dirty { .. } => Err(format!(
             "run {run_id}'s team graph at its base {} is marked not-a-base (an index that did not \
-             finish, or one from a dirty tree): another daemon wrote it",
+             finish, or one from a dirty tree): this or another daemon wrote it",
             short(base)
         )),
         GraphAge::Stale { indexed, .. } => Err(format!(
-            "run {run_id}'s team graph is at {}, not its base {}: another daemon moved it",
+            "run {run_id}'s team graph is at {}, not its base {}: this or another daemon moved it",
             short(&indexed),
             short(base)
         )),
@@ -1374,6 +1400,30 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
             "run {run_id}'s team graph is not at its base {}: {why}",
             short(base)
         )),
+    }
+}
+
+/// core#2182: why a [`retake_team_graph`] re-take did not hold the graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeaseRefusal {
+    /// A writer (this daemon's or another's: a bound Tool step, a base index) holds the graph's
+    /// write lock right now. Not a refusal of the run: its dispatch is held and the re-take is
+    /// tried again on the actor's dispatch tick.
+    Busy,
+    /// The run must not map the graph: it moved off the base, it is dirty, or it cannot be read.
+    Refused(String),
+}
+
+impl LeaseRefusal {
+    fn message(self, run_id: &str, base: &str) -> String {
+        match self {
+            LeaseRefusal::Busy => format!(
+                "run {run_id}'s team graph is being written by this or another daemon right now, \
+                 so its hold at its base {} is not taken yet",
+                base.get(..12).unwrap_or(base)
+            ),
+            LeaseRefusal::Refused(why) => why,
+        }
     }
 }
 
@@ -1391,19 +1441,21 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
 /// the server still grants it to the run's session ([`wicked_apps_core::TeamGraphLock::is_live`])
 /// and the graph is `Current` at `base`. A hold the server ended (a restart, a terminated or
 /// dropped session) is taken again under the graph's write lock, so an index in progress (estate
-/// records the new provenance before it rewrites the rows) is never read; the write lock is only
-/// tried, and a daemon writing the graph right now is a refusal, not a wait.
+/// records the new provenance before it rewrites the rows) is never read. Here the write lock is
+/// only tried: a writer holding it right now (this daemon's or another's) is
+/// [`LeaseRefusal::Busy`], and the actor holds the run's dispatch and tries again on its dispatch
+/// tick (core#2182) instead of refusing the run. Nothing waits for the lock.
 ///
-/// `Err` when the hold cannot be taken (the store is out of reach, or another daemon is moving or
-/// writing the graph right now) or the graph does not stand at `base` (another daemon moved it,
-/// or wrote it from a dirty tree, while the run held nothing): the run must not map it.
-pub(crate) fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
+/// [`LeaseRefusal::Refused`] when the hold cannot be taken (the store is out of reach, or a mover
+/// holds the base) or the graph does not stand at `base` (it moved, or was written from a dirty
+/// tree, while the run held nothing): the run must not map it.
+pub(crate) fn retake_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), LeaseRefusal> {
     lease_team_graph_with(db, run_id, base, false)
 }
 
-/// [`lease_team_graph`] by a writer that holds the graph's write lock already (D8's base index).
+/// [`retake_team_graph`] by a writer that holds the graph's write lock already (D8's base index).
 fn lease_team_graph_under_write_lock(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
-    lease_team_graph_with(db, run_id, base, true)
+    lease_team_graph_with(db, run_id, base, true).map_err(|e| e.message(run_id, base))
 }
 
 fn lease_team_graph_with(
@@ -1411,20 +1463,28 @@ fn lease_team_graph_with(
     run_id: &str,
     base: &str,
     write_locked: bool,
-) -> Result<(), String> {
+) -> Result<(), LeaseRefusal> {
+    let refused = LeaseRefusal::Refused;
     if !is_team_graph(db) {
         return Ok(());
     }
     let spec = db.to_string_lossy().into_owned();
     if let Some(shared) = run_lease(run_id) {
         let mut lease = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if lease.spec == spec && lease.base == base && lease.held.is_live() {
-            let at_base = graph_at_lease_base(run_id, &spec, base);
-            drop(lease);
-            if at_base.is_err() {
-                forget_team_lease(run_id, &shared);
+        if lease.spec == spec && lease.base == base {
+            if lease.held.is_live() {
+                let at_base = graph_at_lease_base(run_id, &spec, base);
+                drop(lease);
+                if at_base.is_err() {
+                    forget_team_lease(run_id, &shared);
+                }
+                return at_base.map_err(refused);
             }
-            return at_base;
+            // core#2182 (R-A r1): a hold the store ended holds nothing. It goes before the lock is
+            // tried, so a run that finds a writer (Busy) holds no lease and its dispatch takes one,
+            // instead of failing its lease check on the dead hold.
+            drop(lease);
+            forget_team_lease(run_id, &shared);
         }
     }
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
@@ -1433,27 +1493,30 @@ fn lease_team_graph_with(
     } else {
         match wicked_apps_core::try_lock_team_graph(&spec) {
             Ok(Some(writer)) => Some(writer),
-            Ok(None) => {
-                return Err(format!(
-                    "run {run_id}'s team graph is being written by another daemon right now, so \
-                     its hold at its base {} is not taken",
-                    short(base)
-                ))
+            Ok(None) => return Err(LeaseRefusal::Busy),
+            Err(e) => {
+                return Err(refused(format!(
+                    "run {run_id} could not hold its team graph: {e:#}"
+                )))
             }
-            Err(e) => return Err(format!("run {run_id} could not hold its team graph: {e:#}")),
         }
     };
     let held = match wicked_apps_core::lease_team_graph(&spec, base) {
         Ok(Some(held)) => held,
         Ok(None) => {
-            return Err(format!(
-                "run {run_id}'s team graph is being moved off its base {} by another daemon",
+            return Err(refused(format!(
+                "run {run_id}'s team graph is being moved off its base {} by this or another \
+                 daemon",
                 short(base)
-            ))
+            )))
         }
-        Err(e) => return Err(format!("run {run_id} could not hold its team graph: {e:#}")),
+        Err(e) => {
+            return Err(refused(format!(
+                "run {run_id} could not hold its team graph: {e:#}"
+            )))
+        }
     };
-    graph_at_lease_base(run_id, &spec, base)?;
+    graph_at_lease_base(run_id, &spec, base).map_err(refused)?;
     // The new hold is in place before the old one (if any) drops, after the map's lock.
     let old = TEAM_LEASES
         .lock()
@@ -1479,7 +1542,7 @@ fn lease_team_graph_with(
 ///
 /// `Err` when the server ended the hold or the graph does not stand at the run's base: the run
 /// must stop. The lease stays as it is, so every later check is refused too; only a re-lease
-/// ([`lease_team_graph`]) or the run's release replaces it. Only this run's lease is locked while
+/// ([`retake_team_graph`]) or the run's release replaces it. Only this run's lease is locked while
 /// the store is asked (coord R-B r2 fold, F3).
 pub(crate) fn check_run_team_lease(run_id: &str) -> Result<(), String> {
     let Some(shared) = run_lease(run_id) else {
@@ -1491,7 +1554,7 @@ pub(crate) fn check_run_team_lease(run_id: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "run {run_id} lost its hold on its team graph (the store ended the session that \
-             held it), so another daemon may have moved the graph off its base {}",
+             held it), so this or another daemon may have moved the graph off its base {}",
             lease.base.get(..12).unwrap_or(&lease.base)
         ))
     }
@@ -2549,6 +2612,12 @@ mod tests {
     use super::*;
     use wicked_apps_core::open_store;
 
+    /// The run's lease re-take, a refusal as the message the run is failed with.
+    #[cfg(all(unix, feature = "postgres"))]
+    fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
+        retake_team_graph(db, run_id, base).map_err(|e| e.message(run_id, base))
+    }
+
     /// A fresh scratch dir, keyed per test name + pid + thread (never reused across the pooled
     /// test threads).
     fn scratch(name: &str) -> PathBuf {
@@ -3126,17 +3195,115 @@ mod tests {
         let fast_took = t.elapsed();
         let (slow_result, slow_took) = slow_check.join().unwrap();
         release_graph_lease("run-t25-slow");
+        // core#2182 (W6): the check's read itself ended on the server (`statement_timeout`), so no
+        // thread is left waiting on the store with a pooled connection while the blocker holds.
+        std::thread::sleep(Duration::from_secs(1));
+        let left_waiting = in_app(&format!(
+            "SELECT (SELECT count(*) FROM pg_catalog.pg_locks l WHERE NOT l.granted AND \
+             l.relation = '\"{schema}\".meta'::regclass) AS waiting, count(*) AS blocker"
+        ));
         let _ = in_app("SELECT count(pg_catalog.pg_terminate_backend(pid))");
         let _ = blocker.wait();
         assert!(
             fast_check.is_ok() && fast_took < Duration::from_secs(5),
             "another run's check waited on a slow store: {fast_check:?} after {fast_took:?}"
         );
+        assert_eq!(
+            left_waiting.split('|').next().map(str::trim),
+            Some("0"),
+            "a check that gave up left its read waiting on the store: {left_waiting}"
+        );
         assert!(
             slow_result.is_err() && slow_took < Duration::from_secs(20),
             "a check on a store that did not answer was not bounded: {slow_result:?} after \
              {slow_took:?}"
         );
+    }
+
+    /// core#2173 (crew PR C): `code_graph_indexed` tells a team graph never indexed (`Ok(false)`)
+    /// from one indexed (`Ok(true)`), so crew can ask the engine instead of testing the spec as a
+    /// file.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_tells_a_new_team_graph_from_an_indexed_one() {
+        if !in_team_child(
+            "code_graph::tests::team_pg_code_graph_indexed_tells_a_new_team_graph_from_an_indexed_one",
+        ) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let id = GraphId {
+            key: "indexed".into(),
+            repo_key: Some(format!("test/core-indexed-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        assert_eq!(code_graph_indexed(&id), Ok(false), "a schema never indexed");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some("3071a7632882ade840e3c73772eaf44288c6b4c3".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(code_graph_indexed(&id), Ok(true), "an indexed schema");
+        let no_remote = GraphId {
+            key: "indexed".into(),
+            repo_key: None,
+        };
+        let gap = code_graph_indexed(&no_remote).expect_err("no handle is not \"never indexed\"");
+        assert!(
+            gap.contains("registered without its remote"),
+            "the gap's finding: {gap}"
+        );
+    }
+
+    /// core#2173 (crew PR C, review r1): a team store URL the engine refuses (no port) leaves a
+    /// repo with no graph handle; that is "cannot tell" with the finding's text, never "not
+    /// indexed", and the error does not carry the password.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_cannot_tell_on_a_store_url_it_refuses() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_code_graph_indexed_cannot_tell_on_a_store_url_it_refuses";
+        const PASSWORD: &str = "n0t-a-real-secret"; // ggignore: made-up test value
+        if !crate::test_env::in_team_child(
+            TEST,
+            &format!("postgres://wicked:{PASSWORD}@127.0.0.1/wicked"),
+        ) {
+            return;
+        }
+        let id = GraphId {
+            key: "refused".into(),
+            repo_key: Some("test/core-refused".into()),
+        };
+        assert!(
+            matches!(team_graph(&id), Some(Err(_))),
+            "the URL is refused, so the repo has no handle"
+        );
+        let why = code_graph_indexed(&id).expect_err("a refused store URL cannot tell");
+        assert!(!why.contains(PASSWORD), "the error carries the password");
+    }
+
+    /// core#2173 (crew PR C): a team store the daemon cannot reach is "cannot tell" (`Err`), never
+    /// "not indexed", and the error does not carry the store's password.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_cannot_tell_on_a_store_it_cannot_reach() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_code_graph_indexed_cannot_tell_on_a_store_it_cannot_reach";
+        const PASSWORD: &str = "n0t-a-real-secret"; // ggignore: made-up test value
+        if !crate::test_env::in_team_child(
+            TEST,
+            &format!("postgres://wicked:{PASSWORD}@127.0.0.1:1/wicked"),
+        ) {
+            return;
+        }
+        let id = GraphId {
+            key: "unreachable".into(),
+            repo_key: Some("test/core-unreachable".into()),
+        };
+        let why = code_graph_indexed(&id).expect_err("an unreachable store cannot tell");
+        assert!(!why.contains(PASSWORD), "the error carries the password");
     }
 
     /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it

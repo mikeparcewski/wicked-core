@@ -1681,6 +1681,24 @@ pub(crate) fn partial_clone_start_refusal(
     ))
 }
 
+/// (core#2173, crew PR C) Whether ONE registered repo's code graph has been indexed, by the engine's
+/// own rule ([`crate::code_graph::existing_code_graph`]: a local graph is a regular file under the
+/// live root, never a link; a team graph is a schema that opens and holds an indexed repo). A caller
+/// out of process asks this instead of testing `code_graph_db` as a file, which a team spec never is.
+/// `Ok(false)`: never indexed. `Err`: an unknown `repo_ref`, a team graph that cannot be read, or a
+/// team-mode repo with no graph handle (its finding's text): "cannot tell", never "not indexed".
+/// `daemon_db` binds the state home exactly as in [`coverage_report_for_repo`].
+pub fn repo_graph_indexed(
+    daemon: &dyn GraphRead,
+    daemon_db: &str,
+    repo_ref: &str,
+) -> anyhow::Result<bool> {
+    let _state_home = crate::code_graph::StateHomeScope::for_store(daemon_db);
+    let repo = get_repo(daemon, repo_ref)?
+        .ok_or_else(|| anyhow::anyhow!("no registered repo '{repo_ref}'"))?;
+    crate::code_graph::code_graph_indexed(&repo.graph_id()).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// A summary of ONE registered repo's code graph — node counts by kind — read over that repo's OWN
 /// graph store (its engine-resolved `code_graph_db`), never the daemon store (same discipline as
 /// [`coverage_report_for_repo`]; FINDING-009/067/122). This is the read half of #122's web surface:
@@ -4559,6 +4577,70 @@ mod tests {
             "an unknown repo_ref must error, not return an empty summary"
         );
 
+        rm_repo(&root);
+        rm_repo(&state_home);
+    }
+
+    /// core#2173 (crew PR C): `repo_graph_indexed` answers by the engine's own existence rule for a
+    /// local graph: false before the graph file exists, true once it does, false for a graph that
+    /// is a link (never read), and an error, not `false`, for an unknown repo.
+    #[test]
+    fn repo_graph_indexed_answers_by_the_engines_rule_for_a_local_graph() {
+        let _env = crate::code_graph::REPO_GRAPH_ROOT_ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let root = git_repo("indexed2173");
+        let state_home = scratch_state_home("indexed2173");
+        let daemon_path = state_home.join("daemon-store.db");
+        let daemon_db = daemon_path.to_str().unwrap();
+        let sh = crate::code_graph::StateHomeScope::for_store(daemon_db);
+        let mut daemon = wicked_apps_core::open_store(Some(daemon_db)).unwrap();
+        let entry = register_repo(
+            &mut daemon,
+            RepoSpec {
+                name: "Indexed 2173".into(),
+                root_path: root.to_str().unwrap().into(),
+                registered_at: 0,
+                git_url: None,
+                repo_key: None,
+            },
+        )
+        .unwrap();
+        // The calls below run unbound, as a napi call on a libuv thread does: the function binds
+        // the daemon's state home itself (review r1).
+        drop(sh);
+        let graph = PathBuf::from(&entry.code_graph_db);
+        assert!(
+            !repo_graph_indexed(&daemon, daemon_db, &entry.id).unwrap(),
+            "a graph never built is not indexed"
+        );
+        std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+        drop(wicked_apps_core::open_store(Some(&entry.code_graph_db)).unwrap());
+        assert!(
+            repo_graph_indexed(&daemon, daemon_db, &entry.id).unwrap(),
+            "a built graph file is indexed"
+        );
+        {
+            let _sh = crate::code_graph::StateHomeScope::for_store(daemon_db);
+            assert!(
+                crate::code_graph::existing_code_graph(&entry.graph_id()).is_some(),
+                "the engine reads the same graph"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let real = state_home.join("elsewhere.db");
+            std::fs::rename(&graph, &real).unwrap();
+            std::os::unix::fs::symlink(&real, &graph).unwrap();
+            assert!(
+                !repo_graph_indexed(&daemon, daemon_db, &entry.id).unwrap(),
+                "a graph that is a link is not one the engine reads"
+            );
+        }
+        assert!(
+            repo_graph_indexed(&daemon, daemon_db, "no-such-repo").is_err(),
+            "an unknown repo_ref must error, never answer false"
+        );
         rm_repo(&root);
         rm_repo(&state_home);
     }
