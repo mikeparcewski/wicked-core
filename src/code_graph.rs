@@ -1274,7 +1274,7 @@ pub(crate) fn lease_graph(db: &Path, run_id: &str, base: Option<&str>) {
 struct TeamLease {
     spec: String,
     base: String,
-    _held: wicked_apps_core::TeamGraphLock,
+    held: wicked_apps_core::TeamGraphLock,
 }
 
 /// core#2173 (coord ruling on round 2): each leased run's hold on its TEAM graph at its base, seen
@@ -1305,6 +1305,11 @@ fn team_graph_commit(spec: &str) -> Result<Option<String>, String> {
 /// `base` while it is held: once held, no daemon can move the graph off `base`, so a graph found
 /// at `base` stays there for the run.
 ///
+/// core#2173 (coord R-B r2, W20): a hold the run already has is kept only while the server still
+/// grants it to the run's session ([`wicked_apps_core::TeamGraphLock::is_live`]) and the graph is
+/// at `base`. A hold the server ended (a restart, a terminated or dropped session) is dropped and
+/// taken again, and that fails when another daemon moved the graph meanwhile.
+///
 /// `Err` when the hold cannot be taken (the store is out of reach, or another daemon is moving the
 /// graph off `base` right now) or the graph is not at `base` (another daemon moved it while the run
 /// held nothing): the run must not map it.
@@ -1314,11 +1319,18 @@ pub(crate) fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<()
     }
     let spec = db.to_string_lossy().into_owned();
     let mut leases = TEAM_LEASES.lock().unwrap_or_else(|e| e.into_inner());
-    if leases
-        .get(run_id)
-        .is_some_and(|held| held.spec == spec && held.base == base)
+    if let Some(lease) = leases
+        .get_mut(run_id)
+        .filter(|held| held.spec == spec && held.base == base)
     {
-        return Ok(());
+        if lease.held.is_live() {
+            let at_base = lease_at_base(run_id, lease);
+            if at_base.is_err() {
+                leases.remove(run_id);
+            }
+            return at_base;
+        }
+        leases.remove(run_id);
     }
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
     let held = match wicked_apps_core::lease_team_graph(&spec, base) {
@@ -1347,10 +1359,48 @@ pub(crate) fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<()
         TeamLease {
             spec,
             base: base.to_string(),
-            _held: held,
+            held,
         },
     );
     Ok(())
+}
+
+/// `Ok` when the graph `lease` holds is at the lease's base.
+fn lease_at_base(run_id: &str, lease: &TeamLease) -> Result<(), String> {
+    match team_graph_commit(&lease.spec)? {
+        Some(at) if at == lease.base => Ok(()),
+        at => Err(format!(
+            "run {run_id}'s team graph is at {}, not its base {}",
+            at.as_deref()
+                .map_or("no commit", |c| c.get(..12).unwrap_or(c)),
+            lease.base.get(..12).unwrap_or(&lease.base)
+        )),
+    }
+}
+
+/// core#2173 (coord R-B r2, W20): whether a run that leases its TEAM graph still holds it, on the
+/// same server session, with the graph at its base. A unit's reads happen between two of these
+/// checks (its dispatch and its result), and a Tool step bound to the graph is checked under the
+/// graph's write lock: a session that held the lock at both checks held it throughout, and a lost
+/// one is never taken again here. `Ok` for a run with no team lease (a file graph, a run that does not map).
+///
+/// `Err` when the server ended the hold or the graph is off the run's base: the run must stop. The
+/// lease stays as it is, so every later check is refused too (a run with no lease reads as one
+/// that does not map); only a re-lease ([`lease_team_graph`]) or the run's release replaces it.
+pub(crate) fn check_run_team_lease(run_id: &str) -> Result<(), String> {
+    let mut leases = TEAM_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(lease) = leases.get_mut(run_id) else {
+        return Ok(());
+    };
+    if lease.held.is_live() {
+        lease_at_base(run_id, lease)
+    } else {
+        Err(format!(
+            "run {run_id} lost its hold on its team graph (the store ended the session that \
+             held it), so another daemon may have moved the graph off its base {}",
+            lease.base.get(..12).unwrap_or(&lease.base)
+        ))
+    }
 }
 
 /// What a writer about to move a TEAM graph off the commit it holds found
@@ -1393,7 +1443,12 @@ fn claim_team_graph_commit(db: &Path, moving_run: Option<&str>) -> Result<MoveCl
 /// write lock (the step may write it: the onboarding index, a domain build) and, for an index (it
 /// moves the graph), the claim on the graph's commit, refused while a run on any daemon leases it.
 /// Empty for a step bound to no team graph.
+///
+/// core#2173 (coord R-B r2, W20): with the write lock held no daemon moves the graph, so a step of
+/// run `run_id` that leases it runs only when [`check_run_team_lease`] finds the lease live and the
+/// graph at its base then.
 pub(crate) fn lock_tool_step_graph(
+    run_id: &str,
     cmd: &[String],
 ) -> Result<Vec<wicked_apps_core::TeamGraphLock>, String> {
     let Some(spec) = wicked_apps_core::bound_team_graph(cmd) else {
@@ -1403,6 +1458,7 @@ pub(crate) fn lock_tool_step_graph(
         .map_err(|e| format!("{e:#}"))?
         .into_iter()
         .collect();
+    check_run_team_lease(run_id)?;
     let indexes = cmd
         .first()
         .and_then(|c| Path::new(c).file_name())
@@ -2774,6 +2830,125 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// core#2173 (T21, coord R-B r2 W20): a lease whose server session ended (a restart, a terminated
+    /// backend, a dropped connection) is never taken as live. The store ends the session, another
+    /// daemon moves the graph X -> Y, and then the run's next read and its re-lease are refused.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_lease_whose_session_died_is_never_taken_as_live() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_a_lease_whose_session_died_is_never_taken_as_live";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const Y: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        if !in_team_child(TEST) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let id = GraphId {
+            key: "t21".into(),
+            repo_key: Some(format!("test/core-t21-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        let at = |commit: &str| {
+            wicked_apps_core::open_graph_rw(&spec)
+                .unwrap()
+                .set_repo_info(&wicked_estate_core::RepoInfo {
+                    commit: Some(commit.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        at(X);
+        let db = PathBuf::from(&spec);
+        lease_team_graph(&db, "run-t21", X).expect("the first lease");
+        let schema = crate::test_env::schema_of(&spec);
+        assert_eq!(
+            crate::test_env::lease_sessions(&url, &schema, X, true).len(),
+            1,
+            "the store ends the lease's session"
+        );
+        // Another daemon moves the graph X -> Y: with the lease gone, its claim on X is granted.
+        let claim = wicked_apps_core::claim_team_graph_base(&spec, X)
+            .unwrap()
+            .expect("no lease holds the graph at X any more");
+        at(Y);
+        drop(claim);
+        // The next read: a Tool step bound to the graph, and the check before a unit or a result.
+        let step =
+            lock_tool_step_graph("run-t21", &["domain-build".into(), spec.clone()]).map(|_| ());
+        let reads = [
+            check_run_team_lease("run-t21"),
+            check_run_team_lease("run-t21"),
+        ];
+        let relet = lease_team_graph(&db, "run-t21", X);
+        release_graph_lease("run-t21");
+        assert!(
+            step.as_ref().is_err_and(|e| e.contains("lost its hold")),
+            "a Tool step read the graph on a lease whose session died: {step:?}"
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|r| r.as_ref().is_err_and(|e| e.contains("lost its hold"))),
+            "a lease whose session died was taken as live: {reads:?}"
+        );
+        assert!(
+            relet.as_ref().is_err_and(|e| e.contains("not its base")),
+            "a lease whose session died was taken as live: {relet:?}"
+        );
+    }
+
+    /// core#2173 (T22, coord R-B r2): a healthy lease still reads. Re-leases and read checks keep
+    /// the same server session (the hold is never taken again), and a Tool step bound to the graph
+    /// runs.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_live_lease_passes_its_checks_on_the_same_session() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_a_live_lease_passes_its_checks_on_the_same_session";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        if !in_team_child(TEST) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let id = GraphId {
+            key: "t22".into(),
+            repo_key: Some(format!("test/core-t22-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(X.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = PathBuf::from(&spec);
+        let schema = crate::test_env::schema_of(&spec);
+        lease_team_graph(&db, "run-t22", X).expect("the first lease");
+        let before = crate::test_env::lease_sessions(&url, &schema, X, false);
+        let checks: Vec<_> = (0..3)
+            .flat_map(|_| {
+                [
+                    lease_team_graph(&db, "run-t22", X),
+                    check_run_team_lease("run-t22"),
+                ]
+            })
+            .collect();
+        let step = lock_tool_step_graph("run-t22", &["domain-build".into(), spec.clone()])
+            .map(|held| held.len());
+        let after = crate::test_env::lease_sessions(&url, &schema, X, false);
+        release_graph_lease("run-t22");
+        let released = crate::test_env::lease_sessions(&url, &schema, X, false);
+        assert!(checks.iter().all(Result::is_ok), "{checks:?}");
+        assert_eq!(step, Ok(1), "the step runs under the graph's write lock");
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before, after, "the hold was taken again on another session");
+        assert!(released.is_empty(), "{released:?}");
     }
 
     /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it

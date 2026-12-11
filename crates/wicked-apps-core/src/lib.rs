@@ -716,9 +716,58 @@ pub fn is_pg_spec(spec: &str) -> bool {
 /// once (the engine's own lock holds one process only). The lock lives on a connection of its
 /// own, taken out of the pool before the lock is asked for; dropping the guard closes that
 /// connection, which releases it, and so does a failed ask or a daemon that dies.
+///
+/// The server ends the lock with the session (a restart, a terminated backend, a dropped
+/// connection), and nothing tells the guard: [`TeamGraphLock::is_live`] asks.
 pub struct TeamGraphLock {
     #[cfg(feature = "postgres")]
     conn: Option<sqlx::PgConnection>,
+    /// The lock's key, as [`hold_team_lock`] asked for it.
+    #[cfg(feature = "postgres")]
+    key: String,
+}
+
+/// How long [`TeamGraphLock::is_live`] waits for the server before it takes the lock as lost.
+#[cfg(feature = "postgres")]
+const LOCK_LIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether this session holds the advisory lock on key `$1`: a bigint key sits in `pg_locks` as
+/// its high and low 32 bits (`classid`, `objid`) with `objsubid` 1.
+#[cfg(feature = "postgres")]
+const LOCK_HELD_SQL: &str = "WITH k AS (SELECT pg_catalog.hashtextextended($1, 0) AS h) \
+     SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
+     AND l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.objsubid = 1 \
+     AND l.classid = ((k.h >> 32) & 4294967295)::oid AND l.objid = (k.h & 4294967295)::oid)";
+
+impl TeamGraphLock {
+    /// (core#2173, coord R-B r2) Whether the server still grants this lock to this guard's own
+    /// session, asked on that session. A session the server ended, a connection that broke or an
+    /// answer later than [`LOCK_LIVE_TIMEOUT`] is a lost lock: its connection is dropped, and the
+    /// guard never answers live again.
+    pub fn is_live(&mut self) -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            let Some(conn) = self.conn.as_mut() else {
+                return false;
+            };
+            let ask = sqlx::query_scalar::<_, bool>(LOCK_HELD_SQL)
+                .bind(&self.key)
+                .fetch_one(conn);
+            let held = wicked_estate_store::postgres::rt_block(async {
+                tokio::time::timeout(LOCK_LIVE_TIMEOUT, ask).await
+            });
+            if matches!(held, Ok(Ok(true))) {
+                return true;
+            }
+            if let Some(conn) = self.conn.take() {
+                // Not closed: a close would wait on the same broken connection.
+                wicked_estate_store::postgres::rt_block(async move { drop(conn) });
+            }
+            false
+        }
+        #[cfg(not(feature = "postgres"))]
+        false
+    }
 }
 
 impl Drop for TeamGraphLock {
@@ -810,7 +859,10 @@ fn hold_team_lock(
             )
         };
         match granted {
-            Ok(true) => Ok(Some(TeamGraphLock { conn: Some(conn) })),
+            Ok(true) => Ok(Some(TeamGraphLock {
+                conn: Some(conn),
+                key,
+            })),
             other => {
                 let _ = rt_block(sqlx::Connection::close(conn));
                 other.map(|_| None).map_err(|e| failed(&e))
