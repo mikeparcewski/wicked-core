@@ -27,10 +27,14 @@ Two release tracks share this file, newest entry first regardless of track:
     (`statement_timeout`, 10 s). A check stops waiting for the read after 12 s; the read's thread
     can run on until its statements end on the server, and a server that stops answering
     altogether is not bounded on the client.
-  - Each store ask of a lease check is bounded: a lock ask 10 s (its pooled connection included),
-    a hold's liveness 5 s, a provenance read 12 s. They run on the actor thread. A retry that finds
-    the writer still there makes one lock ask; a dispatch that takes the lease makes at most five
-    asks (about 50 s, only on a store that slow); the fold check makes two (about 17 s).
+  - Each store ask of a lease check is bounded: a lock ask 10 s once the team store's pool is open
+    (taking a connection from it included), a hold's liveness 5 s, a provenance read 12 s. They run
+    on the actor thread. Two waits fall outside the 10 s: the first ask in a process opens the pool,
+    which can take up to the pool's 30 s connection wait; and a refused or failed ask closes its
+    connection gracefully after the deadline, which a server that stops answering can hold up. A
+    retry that finds the writer still there makes one lock ask; a dispatch that takes the lease
+    makes at most five asks (about 50 s, only on a store that slow); the fold check makes two
+    (about 17 s).
   - Refusals name "this or another daemon" (core#2182).
 - **Team mode: each repo's code graph is a schema on the team store.** When `WICKED_STORE_URL` is a
   `postgres://` URL, a registered repo's `code_graph_db` is the store URL without its password plus
