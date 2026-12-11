@@ -815,14 +815,11 @@ const LOCK_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 
 /// (core#2182) [`lock_team_graph`], for a caller that must be able to stop waiting: one request in
 /// the lock's queue for the whole wait (behind every writer already waiting, ahead of every writer
-/// that comes later), and `keep_waiting` asked every `poll` (and between the setup steps).
-/// `Ok(None)` once it answers `false`: the request is cancelled on the server from a connection of
-/// its own (bounded at 10 s, best effort), and the wait's connection is dropped. A request the
-/// cancel did not reach stays queued until it is granted, and the dropped connection then gives
-/// the lock up at once. The wait's connection runs with no `statement_timeout`, `lock_timeout` or
-/// `transaction_timeout` (where the server has one), whatever the role or database sets, so only
+/// that comes later), and `keep_waiting` asked every `poll`. `Ok(None)` once it answers `false`:
+/// the request is cancelled on the server and its connection dropped. The wait's connection runs
+/// with no `statement_timeout` and no `lock_timeout`, whatever the role or database sets, so only
 /// the caller ends a wait. An error for a spec that is not a team graph of this daemon, or a store
-/// that does not set the wait up within 10 s for each step.
+/// that does not set the wait up within 10 s.
 pub fn lock_team_graph_until(
     spec: &str,
     poll: std::time::Duration,
@@ -862,32 +859,21 @@ pub fn lock_team_graph_until(
             Ok(Err(e)) => return Err(failed(&e)),
             Err(_) => return Err(late()),
         };
-        if !keep_waiting() {
-            rt_block(async move { drop(conn) });
-            return Ok(None);
-        }
         let key = format!("wicked-core.graph-write:{}", schema.name());
-        // Every timeout the server has that could end the wait, set to none (a server without
-        // `transaction_timeout`, before Postgres 17, has no row for it).
         let setup = rt_block(async {
             tokio::time::timeout(
                 LOCK_SETUP_TIMEOUT,
-                sqlx::query_as::<_, (i64, i32)>(
-                    "WITH s AS (SELECT pg_catalog.set_config(name, '0', false) \
-                     FROM pg_catalog.pg_settings WHERE name IN \
-                     ('statement_timeout', 'lock_timeout', 'transaction_timeout')) \
-                     SELECT (SELECT count(*) FROM s), pg_catalog.pg_backend_pid()",
+                sqlx::query_as::<_, (String, String, i32)>(
+                    "SELECT pg_catalog.set_config('statement_timeout', '0', false), \
+                     pg_catalog.set_config('lock_timeout', '0', false), \
+                     pg_catalog.pg_backend_pid()",
                 )
                 .fetch_one(&mut conn),
             )
             .await
         });
         let pid = match setup {
-            Ok(Ok((_, pid))) if keep_waiting() => pid,
-            Ok(Ok(_)) => {
-                rt_block(async move { drop(conn) });
-                return Ok(None);
-            }
+            Ok(Ok((_, _, pid))) => pid,
             other => {
                 rt_block(async move { drop(conn) });
                 return Err(match other {
@@ -918,21 +904,14 @@ pub fn lock_team_graph_until(
             })),
             other => {
                 if other.is_none() {
-                    // Out of the lock's queue now, not when the request would be granted: on a
-                    // connection of its own, so a busy pool never holds the cancel up.
+                    // Out of the lock's queue now, not when the request would be granted.
                     let _ = rt_block(async {
-                        tokio::time::timeout(LOCK_SETUP_TIMEOUT, async {
-                            use sqlx::Connection as _;
-                            let mut control = sqlx::PgConnection::connect(&url).await?;
-                            let cancelled = sqlx::query_scalar::<_, bool>(
-                                "SELECT pg_catalog.pg_cancel_backend($1)",
-                            )
-                            .bind(pid)
-                            .fetch_one(&mut control)
-                            .await;
-                            drop(control);
-                            cancelled
-                        })
+                        tokio::time::timeout(
+                            LOCK_SETUP_TIMEOUT,
+                            sqlx::query("SELECT pg_catalog.pg_cancel_backend($1)")
+                                .bind(pid)
+                                .execute(&pool),
+                        )
                         .await
                     });
                 }
@@ -1005,40 +984,17 @@ fn hold_team_lock(
             };
             anyhow::anyhow!("lock the team graph {shown}: {said}")
         };
-        let late = || {
-            failed(&format!(
-                "the store did not answer within {} s",
-                LOCK_SETUP_TIMEOUT.as_secs()
-            ))
-        };
         let pool = shared_pool(&url).map_err(|e| failed(&e))?;
-        // core#2182: a store that does not answer never holds a caller here for good (a waiting
-        // `sql` itself waits as long as the lock is held).
-        let mut conn = match rt_block(async {
-            tokio::time::timeout(LOCK_SETUP_TIMEOUT, pool.acquire()).await
-        }) {
-            Ok(Ok(c)) => c.detach(),
-            Ok(Err(e)) => return Err(failed(&e)),
-            Err(_) => return Err(late()),
-        };
+        let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
         let key = key(schema.name());
         let granted = if wait {
-            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn))
-                .map(|_| true)
-                .map_err(|e| failed(&e))
+            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true)
         } else {
-            match rt_block(async {
-                tokio::time::timeout(
-                    LOCK_SETUP_TIMEOUT,
-                    sqlx::query_scalar::<_, bool>(sql)
-                        .bind(&key)
-                        .fetch_one(&mut conn),
-                )
-                .await
-            }) {
-                Ok(answer) => answer.map_err(|e| failed(&e)),
-                Err(_) => Err(late()),
-            }
+            rt_block(
+                sqlx::query_scalar::<_, bool>(sql)
+                    .bind(&key)
+                    .fetch_one(&mut conn),
+            )
         };
         match granted {
             Ok(true) => Ok(Some(TeamGraphLock {
@@ -1046,9 +1002,8 @@ fn hold_team_lock(
                 key,
             })),
             other => {
-                // Not closed: a close would wait on a connection that may not answer.
-                rt_block(async move { drop(conn) });
-                other.map(|_| None)
+                let _ = rt_block(sqlx::Connection::close(conn));
+                other.map(|_| None).map_err(|e| failed(&e))
             }
         }
     }
@@ -1785,22 +1740,9 @@ mod tests {
         )
         .unwrap();
         if !exists {
-            if let Err(e) = rt_block(sqlx::query(&format!("CREATE DATABASE {db}")).execute(&admin))
-            {
-                eprintln!("skipping: this role cannot create the scratch database: {e}");
-                return;
-            }
+            let _ = rt_block(sqlx::query(&format!("CREATE DATABASE {db}")).execute(&admin));
         }
-        // Each timeout the server has (no `transaction_timeout` before Postgres 17).
-        let settings: Vec<String> = rt_block(
-            sqlx::query_scalar(
-                "SELECT name FROM pg_catalog.pg_settings WHERE name IN \
-                 ('statement_timeout', 'lock_timeout', 'transaction_timeout')",
-            )
-            .fetch_all(&admin),
-        )
-        .unwrap();
-        for setting in &settings {
+        for setting in ["statement_timeout", "lock_timeout"] {
             rt_block(
                 sqlx::query(&format!("ALTER DATABASE {db} SET {setting} = '150ms'"))
                     .execute(&admin),
@@ -1813,17 +1755,7 @@ mod tests {
         };
         let scratch = format!("{}/{db}{query}", head.rsplit_once('/').unwrap().0);
         let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // The store URL is put back however the test ends.
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(STORE_URL_ENV, v),
-                    None => std::env::remove_var(STORE_URL_ENV),
-                }
-            }
-        }
-        let _restore = Restore(std::env::var_os(STORE_URL_ENV));
+        let prev = std::env::var_os(STORE_URL_ENV);
         std::env::set_var(STORE_URL_ENV, &scratch);
         let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
         let spec = team
@@ -1848,7 +1780,7 @@ mod tests {
             .unwrap()
         };
         let first = lock_team_graph(&spec).unwrap().expect("the lock");
-        // Told to stop at its third poll (well past each 150 ms timeout), while still queued.
+        // Told to stop at its fifth poll (well past both 150 ms timeouts), while still queued.
         let stopping = {
             let spec = spec.clone();
             std::thread::spawn(move || {
@@ -1865,18 +1797,12 @@ mod tests {
         };
         let t = Instant::now();
         let mut queued = 0;
-        while queued == 0 && t.elapsed() < Duration::from_secs(10) {
+        while queued == 0 && t.elapsed() < Duration::from_secs(1) {
             queued = waiting();
             std::thread::sleep(Duration::from_millis(50));
         }
         let (stopped, asked, took) = stopping.join().unwrap();
-        // The cancel is a signal: the backend leaves the queue shortly after.
-        let t = Instant::now();
-        let mut left_queued = waiting();
-        while left_queued != 0 && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(50));
-            left_queued = waiting();
-        }
+        let left_queued = waiting();
         // Granted once the holder lets go.
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = {
@@ -1892,10 +1818,13 @@ mod tests {
         drop(first);
         let late = rx.recv_timeout(Duration::from_secs(30));
         waiter.join().unwrap();
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
         assert_eq!(stopped, Ok(true), "a wait ended on an inherited timeout");
-        // Once after the connection, once after the setup, then once per poll.
         assert_eq!(asked, 5);
-        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took >= Duration::from_millis(1500), "{took:?}");
         assert_eq!(queued, 1, "the wait was never in the lock's queue");
         assert_eq!(left_queued, 0, "a stopped wait stayed in the lock's queue");
         assert!(early.is_err(), "a wait was granted while the lock was held");
