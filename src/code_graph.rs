@@ -1360,10 +1360,30 @@ const LEASE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 /// within [`LEASE_READ_TIMEOUT`]); a server that stops answering altogether is not bounded on the
 /// client (a known limit, core#2182).
 fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), String> {
+    graph_at_lease_check(run_id, spec, base).map_err(LeaseRefusal::why)
+}
+
+/// [`graph_at_lease_base`], saying which kind of refusal it is (core#2191): a read that failed with
+/// an error is [`LeaseRefusal::Unreachable`]; a graph that does not stand at `base`, or a read that
+/// did not answer within [`LEASE_READ_WAIT`] (coord R-B r1: a silent store stalls the actor once
+/// per run, never once per tick), is [`LeaseRefusal::Refused`].
+fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), LeaseRefusal> {
     use crate::review_scale::GraphAge;
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     let (spec_owned, base_owned) = (spec.to_string(), base.to_string());
+    #[cfg(test)]
+    let run_owned = run_id.to_string();
+    // A test's silent store: the read answers after a wait that is shortened for the test.
+    #[cfg(test)]
+    let silent = lease_faults::take(run_id, lease_faults::Point::Silent);
+    #[cfg(not(test))]
+    let silent = false;
+    let wait = if silent {
+        std::time::Duration::from_millis(200)
+    } else {
+        LEASE_READ_WAIT
+    };
     std::thread::Builder::new()
         .name("team-lease-read".into())
         .spawn(move || {
@@ -1371,35 +1391,111 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
                 &spec_owned,
                 LEASE_READ_TIMEOUT,
             ) {
-                Ok(Some(store)) => Ok(crate::review_scale::graph_age(&store, &base_owned)),
+                // core#2191: the repo info read failing is the store's, not the graph's.
+                Ok(Some(store)) => {
+                    let info = store.repo_info().map_err(|e| e.to_string());
+                    #[cfg(test)]
+                    let info = if lease_faults::take(&run_owned, lease_faults::Point::Read) {
+                        Err("an injected store error".to_string())
+                    } else {
+                        info
+                    };
+                    crate::review_scale::graph_age_of(info, &base_owned)
+                        .map_err(|e| format!("repo info unreadable: {e}"))
+                }
                 Ok(None) => Ok(GraphAge::Missing("it was never indexed".into())),
                 Err(e) => Err(format!("{e:#}")),
             };
+            if silent {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             let _ = tx.send(age);
         })
-        .map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))?;
-    let age = rx.recv_timeout(LEASE_READ_WAIT).unwrap_or_else(|_| {
-        Err(format!(
-            "the store did not answer within {} s",
-            LEASE_READ_WAIT.as_secs()
-        ))
-    });
-    match age.map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))? {
+        .map_err(|e| {
+            LeaseRefusal::Unreachable(format!("run {run_id}'s team graph could not be read: {e}"))
+        })?;
+    let unread = |e: String| format!("run {run_id}'s team graph could not be read: {e}");
+    let age = match rx.recv_timeout(wait) {
+        Ok(age) => age.map_err(|e| LeaseRefusal::Unreachable(unread(e)))?,
+        // coord R-B r1: no answer is not a store error that came back. The run is refused, as
+        // before core#2191, so a silent store is waited out once per run, not on every tick.
+        Err(_) => {
+            return Err(LeaseRefusal::Refused(unread(format!(
+                "the store did not answer within {} s",
+                LEASE_READ_WAIT.as_secs()
+            ))))
+        }
+    };
+    let refused = |why: String| Err(LeaseRefusal::Refused(why));
+    match age {
         GraphAge::Current => Ok(()),
-        GraphAge::Dirty { .. } => Err(format!(
+        GraphAge::Dirty { .. } => refused(format!(
             "run {run_id}'s team graph at its base {} is marked not-a-base (an index that did not \
              finish, or one from a dirty tree): this or another daemon wrote it",
             short(base)
         )),
-        GraphAge::Stale { indexed, .. } => Err(format!(
+        GraphAge::Stale { indexed, .. } => refused(format!(
             "run {run_id}'s team graph is at {}, not its base {}: this or another daemon moved it",
             short(&indexed),
             short(base)
         )),
-        GraphAge::Missing(why) => Err(format!(
+        GraphAge::Missing(why) => refused(format!(
             "run {run_id}'s team graph is not at its base {}: {why}",
             short(base)
         )),
+    }
+}
+
+/// core#2191: store errors a test injects into one run's lease checks: at the write lock's ask, at
+/// the provenance read's repo info (after the graph opened), or at the new hold's liveness. Keyed by run id, so parallel tests
+/// never share one; each injected entry is taken once.
+#[cfg(test)]
+pub(crate) mod lease_faults {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Point {
+        TryLock,
+        Read,
+        /// The new hold's liveness, asked after the read: an injected entry reads it as ended.
+        Live,
+        /// The provenance read answers only after the lease check stopped waiting for it.
+        Silent,
+        /// The write lock's ask is not answered in time (apps-core's `LockAskUnanswered`).
+        TryLockSilent,
+    }
+
+    /// Per run and point, in order: `true` fails that reach of the point, `false` lets it pass.
+    static FAULTS: Mutex<Vec<(String, Point, bool)>> = Mutex::new(Vec::new());
+
+    /// The next reaches of `point` by `run_id`, in order: `true` fails one, `false` lets one pass.
+    // Only the team-mode tests (unix, `postgres`) inject.
+    #[cfg_attr(not(all(unix, feature = "postgres")), allow(dead_code))]
+    pub(crate) fn inject(run_id: &str, point: Point, fails: &[bool]) {
+        let mut faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+        faults.extend(fails.iter().map(|f| (run_id.to_string(), point, *f)));
+    }
+
+    /// Whether this reach of `point` by `run_id` fails (each injected entry is taken once).
+    pub(crate) fn take(run_id: &str, point: Point) -> bool {
+        let mut faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+        match faults
+            .iter()
+            .position(|(r, p, _)| r == run_id && *p == point)
+        {
+            Some(ix) => faults.remove(ix).2,
+            None => false,
+        }
+    }
+
+    /// Every injected error of `run_id` goes.
+    // Only the team-mode tests (unix, `postgres`) inject.
+    #[cfg_attr(not(all(unix, feature = "postgres")), allow(dead_code))]
+    pub(crate) fn clear(run_id: &str) {
+        FAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(r, _, _)| r != run_id);
     }
 }
 
@@ -1410,8 +1506,13 @@ pub(crate) enum LeaseRefusal {
     /// write lock right now. Not a refusal of the run: its dispatch is held and the re-take is
     /// tried again on the actor's dispatch tick.
     Busy,
-    /// The run must not map the graph: it moved off the base, it is dirty, or it cannot be read.
+    /// The run must not map the graph: it moved off the base, it is dirty, or a mover holds it.
     Refused(String),
+    /// core#2191: the team store returned an error (the write lock's or the lease's ask, or the
+    /// provenance read, failed). A dispatch already held for its lease is held again, for a bounded
+    /// time; anywhere else it is refused like [`LeaseRefusal::Refused`]. An ask or a read the store
+    /// did not answer in time is [`LeaseRefusal::Refused`] (coord R-B r1).
+    Unreachable(String),
 }
 
 impl LeaseRefusal {
@@ -1422,7 +1523,15 @@ impl LeaseRefusal {
                  so its hold at its base {} is not taken yet",
                 base.get(..12).unwrap_or(base)
             ),
-            LeaseRefusal::Refused(why) => why,
+            LeaseRefusal::Refused(why) | LeaseRefusal::Unreachable(why) => why,
+        }
+    }
+
+    /// Why a refusal or an unreachable store stopped the hold (never [`LeaseRefusal::Busy`]).
+    fn why(self) -> String {
+        match self {
+            LeaseRefusal::Busy => "the team graph is being written right now".to_string(),
+            LeaseRefusal::Refused(why) | LeaseRefusal::Unreachable(why) => why,
         }
     }
 }
@@ -1446,9 +1555,13 @@ impl LeaseRefusal {
 /// [`LeaseRefusal::Busy`], and the actor holds the run's dispatch and tries again on its dispatch
 /// tick (core#2182) instead of refusing the run. Nothing waits for the lock.
 ///
-/// [`LeaseRefusal::Refused`] when the hold cannot be taken (the store is out of reach, or a mover
-/// holds the base) or the graph does not stand at `base` (it moved, or was written from a dirty
-/// tree, while the run held nothing): the run must not map it.
+/// [`LeaseRefusal::Refused`] when a mover holds the base or the graph does not stand at `base` (it
+/// moved, or was written from a dirty tree, while the run held nothing): the run must not map it.
+/// [`LeaseRefusal::Unreachable`] (core#2191) when the store returned an error: the write lock's or
+/// the lease's ask failed, or the provenance read did. The actor holds a dispatch that is held
+/// already again for a bounded time, and refuses the run anywhere else. An ask or a read the store
+/// did not answer in time is [`LeaseRefusal::Refused`] (coord R-B r1), so a silent store costs a
+/// held run one wait, never one on every dispatch tick.
 pub(crate) fn retake_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), LeaseRefusal> {
     lease_team_graph_with(db, run_id, base, false)
 }
@@ -1473,12 +1586,12 @@ fn lease_team_graph_with(
         let mut lease = shared.lock().unwrap_or_else(|e| e.into_inner());
         if lease.spec == spec && lease.base == base {
             if lease.held.is_live() {
-                let at_base = graph_at_lease_base(run_id, &spec, base);
+                let at_base = graph_at_lease_check(run_id, &spec, base);
                 drop(lease);
                 if at_base.is_err() {
                     forget_team_lease(run_id, &shared);
                 }
-                return at_base.map_err(refused);
+                return at_base;
             }
             // core#2182 (R-A r1): a hold the store ended holds nothing. It goes before the lock is
             // tried, so a run that finds a writer (Busy) holds no lease and its dispatch takes one,
@@ -1488,20 +1601,36 @@ fn lease_team_graph_with(
         }
     }
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
+    let unreachable = |e: anyhow::Error| {
+        let why = format!("run {run_id} could not hold its team graph: {e:#}");
+        if e.downcast_ref::<wicked_apps_core::LockAskUnanswered>()
+            .is_some()
+        {
+            LeaseRefusal::Refused(why)
+        } else {
+            LeaseRefusal::Unreachable(why)
+        }
+    };
+    #[cfg(test)]
+    if lease_faults::take(run_id, lease_faults::Point::TryLock) {
+        return Err(unreachable(anyhow::anyhow!("an injected store error")));
+    }
+    #[cfg(test)]
+    if lease_faults::take(run_id, lease_faults::Point::TryLockSilent) {
+        return Err(unreachable(
+            anyhow::Error::new(wicked_apps_core::LockAskUnanswered).context("an injected ask"),
+        ));
+    }
     let _writer = if write_locked {
         None
     } else {
         match wicked_apps_core::try_lock_team_graph(&spec) {
             Ok(Some(writer)) => Some(writer),
             Ok(None) => return Err(LeaseRefusal::Busy),
-            Err(e) => {
-                return Err(refused(format!(
-                    "run {run_id} could not hold its team graph: {e:#}"
-                )))
-            }
+            Err(e) => return Err(unreachable(e)),
         }
     };
-    let held = match wicked_apps_core::lease_team_graph(&spec, base) {
+    let mut held = match wicked_apps_core::lease_team_graph(&spec, base) {
         Ok(Some(held)) => held,
         Ok(None) => {
             return Err(refused(format!(
@@ -1510,13 +1639,22 @@ fn lease_team_graph_with(
                 short(base)
             )))
         }
-        Err(e) => {
-            return Err(refused(format!(
-                "run {run_id} could not hold its team graph: {e:#}"
-            )))
-        }
+        Err(e) => return Err(unreachable(e)),
     };
-    graph_at_lease_base(run_id, &spec, base).map_err(refused)?;
+    // core#2191: a read that fails here returns before the new hold is kept: `held` drops with it.
+    graph_at_lease_check(run_id, &spec, base)?;
+    // core#2191 (R-A r1b): the read ran on another connection, so the new hold is asked once more
+    // whether the server still grants it: a hold ended during the read (a terminated backend) is
+    // never kept, and the caller's dispatch never starts on it.
+    let live = held.is_live();
+    #[cfg(test)]
+    let live = live && !lease_faults::take(run_id, lease_faults::Point::Live);
+    if !live {
+        return Err(LeaseRefusal::Unreachable(format!(
+            "run {run_id} lost the hold on its team graph it had just taken (the store ended the \
+             session that held it)"
+        )));
+    }
     // The new hold is in place before the old one (if any) drops, after the map's lock.
     let old = TEAM_LEASES
         .lock()
