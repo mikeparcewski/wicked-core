@@ -1349,6 +1349,16 @@ export declare class Core {
    */
   domainRuling(repoRef: string, request: string): Promise<string>
   /**
+   * (core#2173) Whether ONE registered repo's code graph has been indexed, by the engine's own
+   * rule: a local graph is a regular file under the live root (never a link); a team graph is a
+   * schema that opens and holds an indexed repo. Resolves to the JSON literal `true` or `false`
+   * (`false` also for a repo with no graph handle; its finding says why). REJECTS for an unknown
+   * `repo_ref`, and when a team graph cannot be read (a connection, password or build failure):
+   * a rejection means "cannot tell", never "not indexed". crew asks this for a team spec, which
+   * is never a file.
+   */
+  repoGraphIndexed(repoRef: string): Promise<string>
+  /**
    * Node-count-by-kind summary of ONE registered repo's code graph, over that repo's OWN store
    * (#122). Resolves to a JSON string: an array of `{ "kind": string, "count": number }`,
    * kind-sorted. An unknown `repo_ref` REJECTS — never a silent empty summary.

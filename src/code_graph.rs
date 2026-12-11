@@ -885,6 +885,18 @@ fn indexed_team_graph(id: &GraphId) -> Option<Result<Option<PathBuf>, String>> {
     )
 }
 
+/// (core#2173, crew PR C) Whether `id`'s code graph has been indexed, by [`existing_code_graph`]'s
+/// rule, telling "never indexed" from "cannot tell": `Ok(false)` for a graph never indexed, or for
+/// a repo with no graph handle in team mode (its finding says why); `Err` when a team graph cannot
+/// be read (a connection, password or build failure). An out-of-process caller asks this instead of
+/// testing the handle as a file, which a team spec never is.
+pub(crate) fn code_graph_indexed(id: &GraphId) -> Result<bool, String> {
+    if team_graph(id).is_some() {
+        return indexed_team_graph(id).map_or(Ok(false), |found| found.map(|g| g.is_some()));
+    }
+    Ok(existing_code_graph(id).is_some())
+}
+
 /// [`existing_code_graph`] with the root injected — the pure core tests drive.
 /// A team graph exists when its schema opens read-only and holds an indexed repo.
 fn existing_code_graph_at(id: &GraphId, root: Option<&Path>) -> Option<PathBuf> {
@@ -3137,6 +3149,65 @@ mod tests {
             "a check on a store that did not answer was not bounded: {slow_result:?} after \
              {slow_took:?}"
         );
+    }
+
+    /// core#2173 (crew PR C): `code_graph_indexed` tells a team graph never indexed (`Ok(false)`)
+    /// from one indexed (`Ok(true)`), so crew can ask the engine instead of testing the spec as a
+    /// file.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_tells_a_new_team_graph_from_an_indexed_one() {
+        if !in_team_child(
+            "code_graph::tests::team_pg_code_graph_indexed_tells_a_new_team_graph_from_an_indexed_one",
+        ) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let id = GraphId {
+            key: "indexed".into(),
+            repo_key: Some(format!("test/core-indexed-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        assert_eq!(code_graph_indexed(&id), Ok(false), "a schema never indexed");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some("3071a7632882ade840e3c73772eaf44288c6b4c3".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(code_graph_indexed(&id), Ok(true), "an indexed schema");
+        let no_remote = GraphId {
+            key: "indexed".into(),
+            repo_key: None,
+        };
+        assert_eq!(
+            code_graph_indexed(&no_remote),
+            Ok(false),
+            "a repo with no team graph handle has no graph"
+        );
+    }
+
+    /// core#2173 (crew PR C): a team store the daemon cannot reach is "cannot tell" (`Err`), never
+    /// "not indexed", and the error does not carry the store's password.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_cannot_tell_on_a_store_it_cannot_reach() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_code_graph_indexed_cannot_tell_on_a_store_it_cannot_reach";
+        const PASSWORD: &str = "n0t-a-real-secret"; // ggignore: made-up test value
+        if !crate::test_env::in_team_child(
+            TEST,
+            &format!("postgres://wicked:{PASSWORD}@127.0.0.1:1/wicked"),
+        ) {
+            return;
+        }
+        let id = GraphId {
+            key: "unreachable".into(),
+            repo_key: Some("test/core-unreachable".into()),
+        };
+        let why = code_graph_indexed(&id).expect_err("an unreachable store cannot tell");
+        assert!(!why.contains(PASSWORD), "the error carries the password");
     }
 
     /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it

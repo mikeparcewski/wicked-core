@@ -14,6 +14,12 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts `repoGraphIndexed(repoRef)`: whether a repo's code graph has been indexed, by the
+  engine's own rule.** It resolves to `true` or `false`: a local graph is a regular file under the live
+  root, and a team graph is a schema that opens and holds an indexed repo. It rejects for an unknown
+  repo, and when a team graph cannot be read (a connection, password or build failure), so a
+  rejection means "cannot tell", never "not indexed". Crew asks this for a team spec instead of testing
+  it as a file, which a team spec never is (core#2173).
 - **Team mode: each repo's code graph is a schema on the team store.** When `WICKED_STORE_URL` is a
   `postgres://` URL, a registered repo's `code_graph_db` is the store URL without its password plus
   `schema=`, named from the repo's `repo_key`, so every daemon on that database shares one graph per
