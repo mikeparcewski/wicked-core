@@ -2264,8 +2264,25 @@ mod tests {
 
         assert_eq!(super::sweep_member_views(&root, day), 0);
         assert!(held.join("src/lib.rs").exists(), "the held view is kept");
+        // A spawn on another test thread that takes std's fork path (a `pre_exec` hook) copies
+        // `live`'s descriptor into its child until the child execs, and the lock lives on that
+        // shared open file: the release can show a moment late. Stand in for that child with a
+        // duplicate let go shortly after.
+        let forked = live.try_clone().unwrap();
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(forked);
+        });
         drop(live);
-        assert_eq!(super::sweep_member_views(&root, day), 1);
+        // Sweep again until the release shows (bounded): the skipped view waits for the next sweep.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut removed = super::sweep_member_views(&root, day);
+        while removed == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            removed = super::sweep_member_views(&root, day);
+        }
+        child.join().unwrap();
+        assert_eq!(removed, 1);
         assert!(!held.exists(), "released, it is a leftover");
         std::fs::remove_dir_all(&root).unwrap();
     }
