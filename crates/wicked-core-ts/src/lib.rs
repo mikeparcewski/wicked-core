@@ -3624,11 +3624,12 @@ fn interaction_requests_json(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     /// wicked-core#2173 (PR 3): the addon is the engine crew runs in-process, and a team daemon
-    /// hands it a Postgres store spec. Built as the addon is built (this crate's default features),
-    /// the opener must reach estate's Postgres backend: a closed port fails to connect, never with
-    /// "built without the `postgres` feature".
+    /// hands it a Postgres store spec. Built as the addon is built, the opener must reach estate's
+    /// Postgres backend: the spec splits, the connect to a closed loopback port fails, and the error
+    /// is the Postgres opener's, never the "built without the `postgres` feature" refusal.
     #[test]
     fn the_addon_opens_a_postgres_spec_with_the_postgres_backend() {
         let spec = "postgres://wicked@127.0.0.1:1/wicked?schema=estate_graph__x_1234abcd";
@@ -3640,9 +3641,11 @@ mod tests {
             !err.contains("without the `postgres` feature"),
             "the addon was built without the Postgres backend: {err}"
         );
+        assert!(
+            err.starts_with("open estate Postgres store at \"postgres://…\": "),
+            "the Postgres opener tried and failed: {err}"
+        );
     }
-
-    use super::*;
 
     /// (crew#1950, t23) `Core.interactionRequests` is the `record` part of every
     /// `GET /runs/:id/gate`, and it opened the store file afresh on each call. Under endpoint load a
