@@ -2715,8 +2715,9 @@ mod tests {
             .expect("a schema");
         let app = format!("core-t19-{}", std::process::id());
         let psql = |sql: &str| {
+            use wicked_apps_core::HardenedCommand;
             let mut c = std::process::Command::new("psql");
-            c.args([
+            c.hardened().args([
                 "-X",
                 "-q",
                 "-t",
