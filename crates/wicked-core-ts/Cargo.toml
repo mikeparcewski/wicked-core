@@ -8,7 +8,8 @@ publish = false
 
 # Standalone napi cdylib — deliberately NOT a cargo workspace member (mirrors the archived
 # wicked-memory-ts pattern). It path-depends on wicked-core (../..), a standalone package that
-# now pulls wicked-estate from crates.io; keeping this crate out of any workspace preserves its
+# pulls wicked-estate by crates.io requirement (patched to one estate commit below, the same one
+# the root manifest names); keeping this crate out of any workspace preserves its
 # own [profile.release] + lockfile. Build from THIS directory: `cargo build -p wicked-core-ts`.
 
 [lib]
@@ -24,7 +25,7 @@ wicked-apps-core = { path = "../wicked-apps-core" }
 # Policy / ConformanceRule / claim_from_node / recall_rules.
 wicked-governance = { path = "../wicked-governance" }
 # SymbolQuery — not re-exported by wicked-apps-core; needed by the governance read methods.
-wicked-estate-core = "0.36.2"
+wicked-estate-core = "0.40.0"
 # The governance crate's error vocabulary — the steering-import per-entry results carry its
 # messages verbatim (already in the tree via wicked-governance; this only makes it nameable).
 anyhow = "1"
@@ -39,3 +40,21 @@ napi-build = "2"
 [profile.release]
 lto = true
 strip = "symbols"
+
+# wicked-estate from its main branch, pinned to one commit (wicked-core#2173): the team-mode
+# store API (`PgSchema`, `split_pg_spec`, `PostgresStore::open(url, &PgSchema)`) is not on
+# crates.io yet. RELEASE: estate publishes first; then delete this block (here AND in the
+# root Cargo.toml), keep the requirements at the published version and run `cargo update`
+# with a `-p` for each of the ten crates below, in both trees. Both blocks must name the same
+# rev.
+[patch.crates-io]
+wicked-estate-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-knowledge = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory-api = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-observe = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-overlay = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-rank = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-retrieve = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-store = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }

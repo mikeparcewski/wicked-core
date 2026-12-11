@@ -53,15 +53,17 @@ wicked-apps-core = { path = "crates/wicked-apps-core" }
 wicked-governance = { path = "crates/wicked-governance" }
 wicked-orchestration = { path = "crates/wicked-orchestration" }
 wicked-council = { path = "crates/wicked-council" }
-# wicked-estate — published crates.io semver deps. No sibling checkout: CI/local/operator all
-# resolve the SAME registry release, killing the path-dep coupling + napi artifact drift.
-wicked-estate-core = "0.36.2"
-wicked-estate-rank = "0.36.2"
-wicked-estate-retrieve = { version = "0.36.2", features = ["model2vec"] }
+# wicked-estate — crates.io semver requirements. No sibling checkout: CI/local/operator all
+# resolve the SAME source, killing the path-dep coupling + napi artifact drift. Until estate
+# 0.40.0 is published, the [patch.crates-io] block at the end of this file pins them to one
+# estate main commit (wicked-core#2173).
+wicked-estate-core = "0.40.0"
+wicked-estate-rank = "0.40.0"
+wicked-estate-retrieve = { version = "0.40.0", features = ["model2vec"] }
 # Memory + knowledge migrated off tombstone wicked-memory/-core/knowledge-mcp onto estate.
-wicked-estate-memory = "0.36.2"
-wicked-estate-memory-core = "0.36.2"
-wicked-estate-knowledge = "0.36.2"
+wicked-estate-memory = "0.40.0"
+wicked-estate-memory-core = "0.40.0"
+wicked-estate-knowledge = "0.40.0"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -137,3 +139,21 @@ wicked-council = { path = "crates/wicked-council" }
 # override is set before any test thread can emit — a per-test arming call can never guarantee
 # that (a parallel unarmed test could spool first). Enforced by `tests/harness_hygiene.rs`.
 ctor = "1.0.13"
+
+# wicked-estate from its main branch, pinned to one commit (wicked-core#2173): the team-mode
+# store API (`PgSchema`, `split_pg_spec`, `PostgresStore::open(url, &PgSchema)`) is not on
+# crates.io yet. RELEASE: estate publishes first; then delete this block (here AND in
+# crates/wicked-core-ts/Cargo.toml), keep the requirements at the published version and run
+# `cargo update` with a `-p` for each of the ten crates below, in both trees. Both blocks must
+# name the same rev.
+[patch.crates-io]
+wicked-estate-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-knowledge = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory-api = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-memory-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-observe = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-overlay = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-rank = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-retrieve = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-store = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
