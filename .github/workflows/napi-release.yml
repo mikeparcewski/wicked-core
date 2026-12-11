@@ -324,6 +324,9 @@ jobs:
       # A MAINTENANCE release (a version below npm's current `latest`, e.g. 0.8.5 after 0.9.0) cannot
       # take the implicit `latest` tag — npm refuses it — and must not move `latest` backwards.
       # It publishes under `release-<major>.<minor>`; a range pin (`^0.8.5`) resolves it either way.
+      # A PRERELEASE (`core-ts-v0.19.0-rc.1`) publishes under `next` and never moves `latest`:
+      # `sort -V` ranks 0.19.0-rc.1 above 0.18.11 (and 0.18.11-rc.1 above 0.18.11), so without this
+      # branch an RC would become what `npm install wicked-core-ts` and the installer resolve.
       - name: Choose the npm dist-tag
         shell: bash
         run: |
@@ -331,7 +334,9 @@ jobs:
           VERSION="${GITHUB_REF_NAME#core-ts-v}"
           LATEST="$(npm view wicked-core-ts dist-tags.latest 2>/dev/null || true)"
           TAG=latest
-          if [ -n "$LATEST" ] && [ "$(printf '%s\n%s\n' "$VERSION" "$LATEST" | sort -V | tail -n1)" != "$VERSION" ]; then
+          if [[ "$VERSION" == *-* ]]; then
+            TAG=next
+          elif [ -n "$LATEST" ] && [ "$(printf '%s\n%s\n' "$VERSION" "$LATEST" | sort -V | tail -n1)" != "$VERSION" ]; then
             TAG="release-$(echo "$VERSION" | cut -d. -f1,2)"
           fi
           echo "wicked-core-ts@$VERSION publishes under dist-tag '$TAG' (npm latest: ${LATEST:-none})"
