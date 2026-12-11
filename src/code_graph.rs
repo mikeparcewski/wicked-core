@@ -1371,6 +1371,8 @@ fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), Leas
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     let (spec_owned, base_owned) = (spec.to_string(), base.to_string());
+    #[cfg(test)]
+    let run_owned = run_id.to_string();
     std::thread::Builder::new()
         .name("team-lease-read".into())
         .spawn(move || {
@@ -1378,7 +1380,18 @@ fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), Leas
                 &spec_owned,
                 LEASE_READ_TIMEOUT,
             ) {
-                Ok(Some(store)) => Ok(crate::review_scale::graph_age(&store, &base_owned)),
+                // core#2191: the repo info read failing is the store's, not the graph's.
+                Ok(Some(store)) => {
+                    let info = store.repo_info().map_err(|e| e.to_string());
+                    #[cfg(test)]
+                    let info = if lease_faults::take(&run_owned, lease_faults::Point::Read) {
+                        Err("an injected store error".to_string())
+                    } else {
+                        info
+                    };
+                    crate::review_scale::graph_age_of(info, &base_owned)
+                        .map_err(|e| format!("repo info unreadable: {e}"))
+                }
                 Ok(None) => Ok(GraphAge::Missing("it was never indexed".into())),
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -1387,12 +1400,6 @@ fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), Leas
         .map_err(|e| {
             LeaseRefusal::Unreachable(format!("run {run_id}'s team graph could not be read: {e}"))
         })?;
-    #[cfg(test)]
-    if lease_faults::take(run_id, lease_faults::Point::Read) {
-        return Err(LeaseRefusal::Unreachable(format!(
-            "run {run_id}'s team graph could not be read: an injected store error"
-        )));
-    }
     let age = rx.recv_timeout(LEASE_READ_WAIT).unwrap_or_else(|_| {
         Err(format!(
             "the store did not answer within {} s",
@@ -1422,9 +1429,9 @@ fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), Leas
     }
 }
 
-/// core#2191: store errors a test injects into one run's lease re-take, at the write lock's ask or
-/// at the provenance read (after the lease is taken). Keyed by run id, so parallel tests never
-/// share one; each injected error is taken once.
+/// core#2191: store errors a test injects into one run's lease checks: at the write lock's ask, or
+/// at the provenance read's repo info (after the graph opened). Keyed by run id, so parallel tests
+/// never share one; each injected entry is taken once.
 #[cfg(test)]
 pub(crate) mod lease_faults {
     use std::sync::Mutex;
@@ -1435,24 +1442,25 @@ pub(crate) mod lease_faults {
         Read,
     }
 
-    static FAULTS: Mutex<Vec<(String, Point)>> = Mutex::new(Vec::new());
+    /// Per run and point, in order: `true` fails that reach of the point, `false` lets it pass.
+    static FAULTS: Mutex<Vec<(String, Point, bool)>> = Mutex::new(Vec::new());
 
-    /// The next `times` re-takes of `run_id` that reach `point` fail there.
+    /// The next reaches of `point` by `run_id`, in order: `true` fails one, `false` lets one pass.
     // Only the team-mode tests (unix, `postgres`) inject.
     #[cfg_attr(not(all(unix, feature = "postgres")), allow(dead_code))]
-    pub(crate) fn inject(run_id: &str, point: Point, times: usize) {
+    pub(crate) fn inject(run_id: &str, point: Point, fails: &[bool]) {
         let mut faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-        faults.extend(std::iter::repeat_n((run_id.to_string(), point), times));
+        faults.extend(fails.iter().map(|f| (run_id.to_string(), point, *f)));
     }
 
-    /// Whether one injected error of `run_id` at `point` is due (and takes it).
+    /// Whether this reach of `point` by `run_id` fails (each injected entry is taken once).
     pub(crate) fn take(run_id: &str, point: Point) -> bool {
         let mut faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-        match faults.iter().position(|(r, p)| r == run_id && *p == point) {
-            Some(ix) => {
-                faults.remove(ix);
-                true
-            }
+        match faults
+            .iter()
+            .position(|(r, p, _)| r == run_id && *p == point)
+        {
+            Some(ix) => faults.remove(ix).2,
             None => false,
         }
     }
@@ -1464,7 +1472,7 @@ pub(crate) mod lease_faults {
         FAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(r, _)| r != run_id);
+            .retain(|(r, _, _)| r != run_id);
     }
 }
 
@@ -1523,9 +1531,11 @@ impl LeaseRefusal {
 /// [`LeaseRefusal::Busy`], and the actor holds the run's dispatch and tries again on its dispatch
 /// tick (core#2182) instead of refusing the run. Nothing waits for the lock.
 ///
-/// [`LeaseRefusal::Refused`] when the hold cannot be taken (the store is out of reach, or a mover
-/// holds the base) or the graph does not stand at `base` (it moved, or was written from a dirty
-/// tree, while the run held nothing): the run must not map it.
+/// [`LeaseRefusal::Refused`] when a mover holds the base or the graph does not stand at `base` (it
+/// moved, or was written from a dirty tree, while the run held nothing): the run must not map it.
+/// [`LeaseRefusal::Unreachable`] (core#2191) when the store did not answer: the write lock's or
+/// the lease's ask failed, or the provenance read failed or timed out. The actor holds a dispatch
+/// that is held already again for a bounded time, and refuses the run anywhere else.
 pub(crate) fn retake_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), LeaseRefusal> {
     lease_team_graph_with(db, run_id, base, false)
 }

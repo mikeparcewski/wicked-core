@@ -12355,9 +12355,10 @@ struct LeaseHeld {
     attempt: u32,
     since_ms: i64,
     shown: std::time::Instant,
-    /// core#2191: since when (ms) every re-take of this held dispatch found the store not answering;
-    /// `None` once one finds a writer or takes the lease.
-    erroring_since: Option<i64>,
+    /// core#2191: since when every re-take of this held dispatch found the store not answering
+    /// (monotonic: a clock change neither stretches nor cuts the bound); `None` once one finds a
+    /// writer or takes the lease.
+    erroring_since: Option<std::time::Instant>,
 }
 
 /// Keyed by the actor's generation, the run and the unit: each held dispatch is tried again on
@@ -12491,16 +12492,14 @@ fn hold_while_unreachable(
     session: &AgentSession,
 ) -> bool {
     let now = std::time::Instant::now();
-    let now_ms = crate::interaction::now_millis();
-    let bound = i64::try_from(LEASE_UNREACHABLE_FOR.as_millis()).unwrap_or(i64::MAX);
     let (since_ms, show) = {
         let mut held = lease_held();
         let Some(hold) = held.get_mut(&(generation, run_id.to_string(), unit_ix)) else {
             return false;
         };
         let first = hold.erroring_since.is_none();
-        let erroring_since = *hold.erroring_since.get_or_insert(now_ms);
-        if now_ms.saturating_sub(erroring_since) >= bound {
+        let erroring_since = *hold.erroring_since.get_or_insert(now);
+        if now.duration_since(erroring_since) >= LEASE_UNREACHABLE_FOR {
             return false;
         }
         let show = first || now.duration_since(hold.shown) >= LEASE_WAIT_SHOWN_EVERY;
@@ -14505,9 +14504,10 @@ fn dispatch_unit_with(
     // dispatch counts as under way (as on a probe's first pass), so no caller (a resume, a
     // reassign) takes it for a failure. A graph that moved or is dirty fails the run, as below. A
     // repo that cannot be read is refused by the lease check below.
+    let mut retook = false;
     if let Ok(Some((db, base))) = unleased_team_graph(&*store, &session) {
         match crate::code_graph::retake_team_graph(&db, run_id, &base) {
-            Ok(()) => {}
+            Ok(()) => retook = true,
             Err(crate::code_graph::LeaseRefusal::Busy) => {
                 hold_for_lease(subscribers, process_gen, run_id, unit_ix, &session);
                 return Ok(true);
@@ -14540,8 +14540,15 @@ fn dispatch_unit_with(
     }
     // core#2173 (coord R-B r2, W20): a mapping run's unit starts only while its team graph lease is
     // live and the graph at its base (checked again before its result folds). The run fails here,
-    // visibly, whichever path dispatched.
-    if let Err(why) = check_run_lease(&*store, &session) {
+    // visibly, whichever path dispatched. core#2191 (R-A r1): a lease this dispatch just took was
+    // checked as it was taken (held, then the graph read at its base, `retake_team_graph`), so it
+    // is not read a second time: one store error there would fail a held run the re-take rides out.
+    let checked = if retook {
+        Ok(())
+    } else {
+        check_run_lease(&*store, &session)
+    };
+    if let Err(why) = checked {
         unhold(process_gen, run_id, unit_ix);
         let why = lease_refused(&why);
         fail_run_by_id(
@@ -42779,25 +42786,36 @@ mod seat_failover_tests {
         let short = std::time::Duration::from_millis(500);
         let patient = std::time::Duration::from_secs(60);
 
-        // One store error at the write lock's ask, on a held dispatch: held again, shown waiting
-        // without the store's name; the next re-take runs the unit.
+        let erroring = || {
+            lease_held()
+                .get(&(gen, run_id.clone(), 0))
+                .and_then(|h| h.erroring_since)
+        };
+
+        // One store error at the write lock's ask, on a held dispatch: held again and shown
+        // waiting, without the store's name; its outage timer starts.
         reset(&mut store);
         let writer = step();
         assert_eq!(dispatch!(), Ok(true));
         assert!(held(&run_id));
         drop(writer);
         let _ = seen(short);
-        lease_faults::inject(&run_id, Point::TryLock, 1);
+        lease_faults::inject(&run_id, Point::TryLock, &[true]);
         tick!();
         let (frames, ran) = seen(short);
         let one_error_held = held(&run_id);
         let one_error_status = status(&store);
+        let started = erroring();
         assert!(!ran, "a unit ran on a re-take the store did not answer");
         assert!(one_error_held, "one store error dropped the held dispatch");
         assert_eq!(
             one_error_status,
             SessionStatus::Executing,
             "one store error failed the run"
+        );
+        assert!(
+            started.is_some(),
+            "the first store error started no outage timer"
         );
         let store_frame = frames
             .iter()
@@ -42813,18 +42831,37 @@ mod seat_failover_tests {
                 "the frame names the store: {message}"
             );
         }
+        // A second error in a row keeps the timer where it started.
+        lease_faults::inject(&run_id, Point::TryLock, &[true]);
+        tick!();
+        assert!(held(&run_id));
+        assert_eq!(
+            erroring(),
+            started,
+            "a second error restarted the outage timer"
+        );
+        // A writer answers: the store does, and the timer stops.
+        let writer = step();
+        tick!();
+        assert!(held(&run_id));
+        assert_eq!(
+            erroring(),
+            None,
+            "a re-take that found a writer kept the outage timer"
+        );
+        drop(writer);
         tick!();
         assert!(seen(patient).1, "the answered re-take never ran the unit");
         assert!(!held(&run_id));
 
-        // A store error at the provenance read, after the lease was taken: held again, and the
-        // lease is dropped (a mover can claim the base, and the run holds no lease).
+        // A store error at the provenance read, after the graph opened: held again, and the lease
+        // it took is dropped (a mover can claim the base, and the run holds no lease).
         reset(&mut store);
         let writer = step();
         assert_eq!(dispatch!(), Ok(true));
         drop(writer);
         let _ = seen(short);
-        lease_faults::inject(&run_id, Point::Read, 1);
+        lease_faults::inject(&run_id, Point::Read, &[true]);
         tick!();
         let read_error_held = held(&run_id);
         let leased = crate::code_graph::holds_team_lease(&run_id);
@@ -42839,21 +42876,22 @@ mod seat_failover_tests {
         assert_eq!(status(&store), SessionStatus::Executing);
 
         // The store stays down past the bound: the run fails, as at a first re-take, and its
-        // dispatch is no longer held.
-        let past = crate::interaction::now_millis()
-            - i64::try_from(LEASE_UNREACHABLE_FOR.as_millis()).unwrap()
-            - 1_000;
+        // dispatch is no longer held. (The timer is moved back, not waited out.)
+        let past = std::time::Instant::now()
+            .checked_sub(LEASE_UNREACHABLE_FOR + std::time::Duration::from_secs(1))
+            .expect("the host has been up longer than the bound");
         if let Some(h) = lease_held().get_mut(&(gen, run_id.clone(), 0)) {
+            assert!(
+                h.erroring_since.is_some(),
+                "the read error started no outage timer"
+            );
             h.erroring_since = Some(past);
         }
-        lease_faults::inject(&run_id, Point::TryLock, 1);
+        lease_faults::inject(&run_id, Point::TryLock, &[true]);
         tick!();
         let (_, ran) = seen(short);
         let outage_held = held(&run_id);
         let outage_status = status(&store);
-        lease_faults::clear(&run_id);
-        end_lease_holds_here(gen);
-        crate::code_graph::release_graph_lease(&run_id);
         assert!(!ran, "a unit ran through an outage");
         assert!(
             !outage_held,
@@ -42863,6 +42901,27 @@ mod seat_failover_tests {
             outage_status,
             SessionStatus::Failed,
             "an outage past the bound did not fail the run"
+        );
+
+        // R-A r1: the re-take's own read answers, and the store fails the very next read. The
+        // lease the dispatch just took is not read again, so the unit runs.
+        reset(&mut store);
+        let writer = step();
+        assert_eq!(dispatch!(), Ok(true));
+        drop(writer);
+        let _ = seen(short);
+        lease_faults::inject(&run_id, Point::Read, &[false, true]);
+        tick!();
+        let (_, ran) = seen(patient);
+        let next_read_status = status(&store);
+        lease_faults::clear(&run_id);
+        end_lease_holds_here(gen);
+        crate::code_graph::release_graph_lease(&run_id);
+        assert!(ran, "the dispatch that took its lease never ran the unit");
+        assert_eq!(
+            next_read_status,
+            SessionStatus::Executing,
+            "a store error after the re-take's own read failed the run"
         );
     }
 
