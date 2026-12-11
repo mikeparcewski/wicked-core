@@ -14,6 +14,10 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a relaunched run is never finished by its earlier life's held dispatch.** A mapping
+  run held for its team graph's write lock, cancelled, and launched again under the same id before
+  the next retry tick could be marked Completed with no work. The launch now drops this daemon's
+  held dispatches of that id, as it drops the earlier life's dispatch probes (core#2190).
 - **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
   takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
   writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a
