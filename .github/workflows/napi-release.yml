@@ -155,12 +155,14 @@ jobs:
         working-directory: wicked-core
         run: |
           set -euo pipefail
-          pins() { awk '/^name = "wicked-estate/ { n=$3 } /^version = / && n != "" { print n, $3; n="" }' "$1" | sort -u; }
+          # Name, version AND source: under a [patch.crates-io] git pin two lockfiles can agree on
+          # 0.40.0 and still name two estate commits.
+          pins() { awk '/^name = / { n = ($3 ~ /^"wicked-estate/) ? $3 : "" } /^version = / && n != "" { v = $3 } /^source = / && n != "" { print n, v, $3; n = "" }' "$1" | sort -u; }
           root="$(pins Cargo.lock)"; ts="$(pins crates/wicked-core-ts/Cargo.lock)"
           echo "root:"; echo "$root"; echo "core-ts:"; echo "$ts"
           [ -n "$root" ] || { echo "::error::no wicked-estate* pins found in the root Cargo.lock"; exit 1; }
           if [ "$root" != "$ts" ]; then
-            echo "::error::the root Cargo.lock and crates/wicked-core-ts/Cargo.lock pin different wicked-estate* versions — the hook binary and the addon would embed two estates. Align them (cargo update -p wicked-estate… in the lagging tree) before tagging."
+            echo "::error::the root Cargo.lock and crates/wicked-core-ts/Cargo.lock pin different wicked-estate* versions or sources — the hook binary and the addon would embed two estates. Align them (cargo update -p wicked-estate… in the lagging tree) before tagging."
             exit 1
           fi
 

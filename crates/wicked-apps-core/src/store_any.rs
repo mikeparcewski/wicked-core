@@ -500,8 +500,12 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let tag = format!("n1-pid{}-{nanos}", std::process::id());
+        // Estate refuses a Postgres spec without `?schema=` before it connects (one team database
+        // holds a schema per store and repo); this test's store gets its own.
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let spec = format!("{url}{sep}schema=estate_graph__core_parity");
         let mut store =
-            open_store_any(Some(&url)).expect("open postgres AnyStore via TEST_POSTGRES_URL");
+            open_store_any(Some(&spec)).expect("open postgres AnyStore via TEST_POSTGRES_URL");
         seed_via_generic(&mut store, &tag);
         assert!(
             reads_back_via_dyn(&store, &tag),
