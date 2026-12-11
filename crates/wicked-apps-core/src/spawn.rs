@@ -109,6 +109,10 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     // (D-6), yet estate builds that still read it pick `WICKED_STORE_URL` over the graph the engine
     // pinned, and wicked-ledger / wicked-vault refuse to run under `team`.
     "WICKED_RUNTIME",
+    // (core#2173) The team store's password, which the engine sets on the one child handed a team
+    // graph (`crate::team_child_env`). Any other child, a seat above all, never holds it: not the
+    // daemon's own value, and not one the engine set for another child.
+    "PGPASSWORD",
 ];
 
 /// The env var the engine's ACP spawn path resolves the persistent worker config home from
@@ -1910,7 +1914,8 @@ mod tests {
     }
 
     /// core#2172: a team daemon's store URL (with its password) and crew's auth profile never reach
-    /// a child, named here so dropping either from the list fails this test.
+    /// a child, named here so dropping either from the list fails this test. core#2173: nor does
+    /// `PGPASSWORD`, which the engine sets only on a child handed a team graph.
     #[test]
     fn hardened_strips_the_team_store_url_and_the_crew_runtime() {
         let mut cmd = Command::new("true");
@@ -1918,9 +1923,10 @@ mod tests {
             "WICKED_STORE_URL",
             "postgres://u:secret@h/db?schema=estate_graph",
         )
-        .env("WICKED_RUNTIME", "team");
+        .env("WICKED_RUNTIME", "team")
+        .env("PGPASSWORD", "secret");
         cmd.hardened();
-        for key in ["WICKED_STORE_URL", "WICKED_RUNTIME"] {
+        for key in ["WICKED_STORE_URL", "WICKED_RUNTIME", "PGPASSWORD"] {
             assert!(
                 cmd.get_envs()
                     .any(|(k, v)| k == std::ffi::OsStr::new(key) && v.is_none()),

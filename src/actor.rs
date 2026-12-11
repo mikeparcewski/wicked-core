@@ -15671,6 +15671,10 @@ fn dispatch_unit_with(
                         let mut run_vars =
                             run_env.as_ref().map(ToolRunEnv::vars).unwrap_or_default();
                         run_vars.extend(apps_env.iter().cloned());
+                        // core#2173 (D5): a step bound to a team graph (`--db {code_graph_db}`)
+                        // gets the team store's password as `PGPASSWORD`; a step naming any other
+                        // host, user or file gets nothing.
+                        run_vars.extend(wicked_apps_core::team_child_env(&cmd[..]));
                         // (DES-j6-build D1, C0) The model-call channel lives until the command
                         // exits (this scope); a channel that could not be armed leaves the
                         // variables unset, and the client says so.

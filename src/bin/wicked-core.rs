@@ -1278,7 +1278,7 @@ fn domain_graph_v3(
         return;
     };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
-    let mut store = match wicked_apps_core::open_store(Some(&store_path(args))) {
+    let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("domain-graph: open store failed: {e}"));
@@ -1357,7 +1357,7 @@ fn domain_graph_retire(args: &[String], target: &str) {
         return;
     };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
-    let mut store = match wicked_apps_core::open_store(Some(&store_path(args))) {
+    let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("domain-graph: open store failed: {e}"));

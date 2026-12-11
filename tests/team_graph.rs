@@ -5,7 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wicked_core::{Core, RepoEntry, RepoSpec};
+use wicked_core::{Core, GraphId, RepoEntry, RepoSpec};
+
+/// The tests here set process-wide variables; one runs at a time.
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const TEAM_URL: &str = "postgres://wicked:s3cret@db.example:5432/estate?schema=estate_graph"; // ggignore: made-up test value
 
@@ -59,6 +62,7 @@ fn register(core: &Core, name: &str, root: &Path, remote: Option<(&str, &str)>) 
 
 #[test]
 fn team_mode_gives_each_remote_its_own_schema_and_never_shows_the_password() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let graphs = scratch("graphs");
     std::env::set_var("WICKED_ESTATE_REPO_GRAPH_ROOT", &graphs);
     std::env::set_var("WICKED_STORE_URL", TEAM_URL);
@@ -149,4 +153,45 @@ fn team_mode_gives_each_remote_its_own_schema_and_never_shows_the_password() {
     assert!(listed.iter().all(|r| r.code_graph_db.is_empty()
         && r.findings.iter().any(|f| f.code == "team_store_unusable")));
     assert!(!serde_json::to_string(&listed).unwrap().contains("s3cret"));
+}
+
+/// T12 (D5, D7): the indexer for a team graph is handed the team store's password as `PGPASSWORD`,
+/// never the daemon's own `PGPASSWORD`.
+#[cfg(unix)]
+#[test]
+fn a_team_graphs_indexer_gets_the_team_password_and_nothing_else() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("t12");
+    let seen = dir.join("seen");
+    let stub = dir.join("wicked-estate");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"${{PGPASSWORD-UNSET}}\" > '{}'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("WICKED_ESTATE_BIN", &stub);
+    std::env::set_var("WICKED_ESTATE_REPO_GRAPH_ROOT", dir.join("graphs"));
+    std::env::set_var("WICKED_STORE_URL", TEAM_URL);
+    std::env::set_var("PGPASSWORD", "the-daemons-own"); // ggignore: made-up test value
+    let repo = git_repo("t12");
+    let id = GraphId {
+        key: "t12".into(),
+        repo_key: Some("github.com/o/t12".into()),
+    };
+    let spec = wicked_core::index_repo(&repo, &id);
+    std::env::remove_var("PGPASSWORD");
+    std::env::remove_var("WICKED_ESTATE_BIN");
+    let spec = spec.unwrap();
+    assert!(
+        spec.starts_with(
+            "postgres://wicked@db.example:5432/estate?schema=estate_graph__github_com_o_t12_"
+        ),
+        "{spec}"
+    );
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "s3cret");
 }

@@ -69,13 +69,19 @@ pub struct RepoEntry {
     /// root resolves at all (no override, no state home, no `HOME`), which crew's `codeGraphDb()`
     /// turns into a loud error rather than a hand-joined path.
     ///
+    /// In team mode (core#2173, the ADR's TEAM MODE section) it is the repo's schema on the team
+    /// store instead: the store URL without its password, plus `schema=` named from `repo_key`.
+    /// Empty, with a [`FINDING_TEAM_GRAPH_NO_REMOTE`] or [`FINDING_TEAM_STORE_UNUSABLE`] finding,
+    /// when the repo has no team graph.
+    ///
     /// [`findings`]: RepoEntry::findings
     #[serde(default)]
     pub code_graph_db: String,
     /// Diagnostics about the checkout the engine wants the operator to see on the repo card —
     /// **derived on every read like `code_graph_db`**, never authoritative in the record. Empty for
     /// a clean checkout; always serialized (an array, possibly empty) so consumers see one shape.
-    /// Today's codes: [`FINDING_IN_TREE_CODE_GRAPH_IGNORED`], [`FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE`].
+    /// Today's codes: [`FINDING_IN_TREE_CODE_GRAPH_IGNORED`], [`FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE`],
+    /// [`FINDING_TEAM_GRAPH_NO_REMOTE`], [`FINDING_TEAM_STORE_UNUSABLE`].
     #[serde(default)]
     pub findings: Vec<RepoFinding>,
     /// (core#1043 part 2) The toolchain layers this repo's seats get, for the repo card: the

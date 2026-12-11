@@ -85,6 +85,29 @@
 //! in-tree shape classifies as NOTHING (no grant — the graph is never there). Note the trade: a
 //! graph's file paths still anchor to the repo root the indexer ran over, but the per-key grant
 //! does not include that root — a worker reads source from its own worktree instead.
+//!
+//! # TEAM MODE: A REPO'S GRAPH ON THE TEAM STORE (core#2173, 2026-12)
+//!
+//! When the daemon's `WICKED_STORE_URL` is a lowercase `postgres://` or `postgresql://` URL, a
+//! repo's graph is not a file. It is a schema on that database, named by the repo's remote:
+//! estate's `PgSchema::for_store(Graph, repo_key)`, where `repo_key` is the key crew's
+//! `estateRepoKey` gives the remote the repo registered with ([`team_graph`], [`GraphId`]). Every
+//! daemon on that database that registers the same remote reads and writes the same graph.
+//!
+//! - The handle (the record's `code_graph_db`, a bound `--db`, a seat's scope) is the store URL
+//!   without its password, plus `schema=`. A repo registered without a remote has no graph and a
+//!   `team_graph_no_remote` finding; a URL crew and the seats would refuse gives
+//!   `team_store_unusable`. Neither falls back to a file.
+//! - The daemon opens a handle only when its URL is its own store's, credential-free
+//!   (`wicked_apps_core::open_graph_ro` / `open_graph_rw`), so a stale or foreign handle never
+//!   gets the password. An engine child (the indexer, a Tool step) gets the password as
+//!   `PGPASSWORD`, and only when its argv holds one of the store's handles
+//!   (`wicked_apps_core::team_child_env`); `hardened()` strips `PGPASSWORD` from every other child.
+//! - A team graph keeps no snapshot at a run's base (core#2093's snapshots are files): a run based
+//!   off the graph's commit scores as with no graph, and says so. The boot migration does not run,
+//!   nothing is written under the repo-graph root, and unregistering a repo leaves its schema to the
+//!   other daemons.
+//! - Local mode (no such URL) is unchanged.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1769,6 +1792,8 @@ fn run_indexer(
         .arg(tree)
         .arg("--db")
         .arg(db)
+        // core#2173 (D5): a team graph's indexer gets the team store's password, nothing else.
+        .envs(wicked_apps_core::team_child_env(&[db.to_string_lossy()]))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1995,6 +2020,8 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
         .arg(repo)
         .arg("--db")
         .arg(&graph_str)
+        // core#2173 (D5): a team graph's indexer gets the team store's password, nothing else.
+        .envs(wicked_apps_core::team_child_env(&[graph_str.as_str()]))
         .output()
         .map_err(|e| {
             anyhow::anyhow!(
@@ -2149,6 +2176,144 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    /// core#2173: team mode is process-wide (`WICKED_STORE_URL`), so a live team-graph test runs
+    /// its body in a child of this test binary with the variable set to `TEST_POSTGRES_URL`,
+    /// never beside the tests sharing this process. `true` in that child (run the body); in the
+    /// parent `false` once the child passed (or with no `TEST_POSTGRES_URL`: skipped).
+    #[cfg(all(unix, feature = "postgres"))]
+    fn in_team_child(test: &str) -> bool {
+        const CHILD: &str = "WICKED_CORE_TEAM_PG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping {test}: TEST_POSTGRES_URL is not set");
+            return false;
+        };
+        let out = Command::new(std::env::current_exe().unwrap())
+            .hardened()
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env(wicked_apps_core::STORE_URL_ENV, url)
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{test} in team mode:\n{said}"
+        );
+        false
+    }
+
+    /// core#2173 (T11, D8): a team graph's index killed at its budget leaves the graph marked
+    /// not-a-base on its schema (`repo_info.dirty`), so every later check fails closed.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_killed_index_leaves_the_team_graph_dirty() {
+        if !in_team_child("code_graph::tests::team_pg_a_killed_index_leaves_the_team_graph_dirty") {
+            return;
+        }
+        use wicked_apps_core::{GraphRead, GraphWrite};
+        const OLD: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const BASE: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        let dir = scratch("team-pg-t11");
+        let (repo, wt) = (dir.join("repo"), dir.join("wt"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let id = GraphId {
+            key: "t11".into(),
+            repo_key: Some(format!("test/core-t11-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(OLD.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let hangs = dir.join("hangs");
+        crate::test_env::install_stub(&hangs, "#!/bin/sh\nsleep 600\n");
+        let err = index_at_base_with(
+            &hangs.to_string_lossy(),
+            &repo,
+            &id,
+            &wt,
+            BASE,
+            None,
+            Some(std::time::Duration::from_secs(1)),
+            "launch",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeded its budget of 1s"), "{err}");
+        let info = wicked_apps_core::open_graph_ro(&spec)
+            .unwrap()
+            .repo_info()
+            .unwrap()
+            .expect("repo info");
+        assert!(info.dirty, "{info:?}");
+        assert_eq!(info.commit.as_deref(), Some(OLD));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it
+    /// holds it is the run's graph; a run based elsewhere scores as with no graph (100), saying
+    /// there is no snapshot.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_team_graph_off_the_run_base_scores_without_a_graph() {
+        if !in_team_child(
+            "code_graph::tests::team_pg_a_team_graph_off_the_run_base_scores_without_a_graph",
+        ) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        const A: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const B: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        let id = GraphId {
+            key: "t10".into(),
+            repo_key: Some(format!("test/core-t10-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(A.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(existing_code_graph(&id), Some(PathBuf::from(&spec)));
+        assert_eq!(graph_at_base(Path::new(&spec), A), Ok(PathBuf::from(&spec)));
+        let why = graph_at_base(Path::new(&spec), B).unwrap_err();
+        assert!(why.contains("no snapshot"), "{why}");
+        let plan = crate::plan::PlanSteps {
+            steps: vec![crate::plan::PlanStep {
+                catalog: "build".into(),
+                id: "build".into(),
+                ..Default::default()
+            }],
+            touch: Some(vec!["src/lib.rs".into()]),
+            ..Default::default()
+        };
+        let scored = crate::plan_gate::intent_score_for_run(&plan, Some(&id), Some(B));
+        assert_eq!(scored.assessment.score, 100);
+        assert!(scored.assessment.signals.is_none());
+        assert!(
+            scored
+                .assessment
+                .reasons
+                .iter()
+                .any(|r| r.contains("no snapshot")),
+            "{:?}",
+            scored.assessment.reasons
+        );
     }
 
     #[cfg(unix)]
