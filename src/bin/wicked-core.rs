@@ -1277,6 +1277,15 @@ fn domain_graph_v3(
         fail("domain-graph: --repo-root is required: the model is judged against the checkout");
         return;
     };
+    // core#2173: run by hand on a team daemon's graph, it takes the graph's lock (an engine child
+    // has no team store: its Tool step holds the lock for it).
+    let _other_daemons = match wicked_apps_core::lock_team_graph(&store_path(args)) {
+        Ok(held) => held,
+        Err(e) => {
+            fail(&format!("domain-graph: {e:#}"));
+            return;
+        }
+    };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
     let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {
         Ok(s) => s,
@@ -1355,6 +1364,15 @@ fn domain_graph_retire(args: &[String], target: &str) {
             "domain-graph: --retire takes <domain>::<REQ-NNN> (as the requirements page names it), not {target:?}"
         ));
         return;
+    };
+    // core#2173: run by hand on a team daemon's graph, it takes the graph's lock (an engine child
+    // has no team store: its Tool step holds the lock for it).
+    let _other_daemons = match wicked_apps_core::lock_team_graph(&store_path(args)) {
+        Ok(held) => held,
+        Err(e) => {
+            fail(&format!("domain-graph: {e:#}"));
+            return;
+        }
     };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
     let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {

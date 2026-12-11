@@ -12183,6 +12183,10 @@ fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) -> Result<(), 
         == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
     {
         crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
+        // core#2173: on a team graph the hold is seen by every daemon.
+        if let Some(base) = session.base_commit.as_deref() {
+            crate::code_graph::lease_team_graph(db, &session.id, base)?;
+        }
     }
     Ok(())
 }
@@ -15500,6 +15504,9 @@ fn dispatch_unit_with(
                 }
             };
             let mut killed: Option<ToolKilled> = None;
+            // core#2173 (D5): the team store password this step is handed, read once: the env it
+            // runs with and the scrub of what it prints use this one value.
+            let handed = wicked_apps_core::team_child_env(&cmd[..]);
             // core#396 (codex round 6): the run-wide EXISTENCE admission runs before the FIRST
             // unit of ANY kind. A tool command spawns no worker, so neither runner would ever
             // judge this run's skill set — the command executed, and could mutate state, before
@@ -15674,7 +15681,7 @@ fn dispatch_unit_with(
                         // core#2173 (D5): a step bound to a team graph (`--db {code_graph_db}`)
                         // gets the team store's password as `PGPASSWORD`; a step naming any other
                         // host, user or file gets nothing.
-                        run_vars.extend(wicked_apps_core::team_child_env(&cmd[..]));
+                        run_vars.extend(handed.clone());
                         // (DES-j6-build D1, C0) The model-call channel lives until the command
                         // exits (this scope); a channel that could not be armed leaves the
                         // variables unset, and the client says so.
@@ -15729,6 +15736,10 @@ fn dispatch_unit_with(
                                 ));
                             }
                         }
+                        // core#2173 (coord ruling 2): a step bound to a team graph may write it
+                        // (the onboarding index, a domain build), so it runs while this daemon
+                        // holds the graph's lock; no other daemon writes the graph meanwhile.
+                        let graph_writer = crate::code_graph::lock_tool_step_graph(&cmd);
                         let lifted = lift_ctx.as_ref().map(|ctx| {
                             crate::deliver_lift::lift_and_reverify(
                                 ctx,
@@ -15738,10 +15749,14 @@ fn dispatch_unit_with(
                                 &emit_ev,
                             )
                         });
-                        match lifted {
+                        match (graph_writer, lifted) {
+                            (Err(e), _) => (
+                                format!("wicked-core: the step's team graph is not locked: {e}\n"),
+                                crate::workflow::StepStatus::Failed,
+                            ),
                             // (crew#739) The engine's own refusal is sealed with the script's
                             // trusted sentinel, so the strand classifier reads one rule.
-                            Some(Err(refusal)) => {
+                            (Ok(_held), Some(Err(refusal))) => {
                                 // (deliver honors an override) A failed re-verify's report rides
                                 // as the unit's evidence: the refusal arm records it, and the
                                 // gate offers the operator's judgment over exactly that result.
@@ -15751,7 +15766,7 @@ fn dispatch_unit_with(
                                     crate::workflow::StepStatus::Failed,
                                 )
                             }
-                            Some(Ok(clearance)) => {
+                            (Ok(_held), Some(Ok(clearance))) => {
                                 lift_checks = clearance.checks;
                                 lift_verified_tree = clearance.verified_tree;
                                 lift_cleared = Some(clearance.verified_base.clone());
@@ -15789,7 +15804,7 @@ fn dispatch_unit_with(
                                 killed = k;
                                 (o, st)
                             }
-                            None => {
+                            (Ok(_held), None) => {
                                 let mut env = run_vars.clone();
                                 env.extend(text_env.clone());
                                 let (o, st, k) = run_tool_cmd(
@@ -15846,7 +15861,7 @@ fn dispatch_unit_with(
                     .unwrap_or(output_str);
             // core#2173 (D5): a step handed the team store's password never echoes it into the
             // transcript, the step result or an event.
-            let output_str = wicked_apps_core::without_team_password(cmd.as_slice(), output_str);
+            let output_str = wicked_apps_core::without_handed_password(handed.as_ref(), output_str);
             // core#500: say what was stopped BEFORE the result posts — one channel, so this frame
             // lands after whatever the actor emitted when it flipped the identity (`runCancelled`
             // on a cancel; `unitReassigned` → `toolExecutorDispatched` on a supersede). Nothing

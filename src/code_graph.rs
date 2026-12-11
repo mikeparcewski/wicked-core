@@ -104,9 +104,15 @@
 //!   gets the password. An engine child (the indexer, a Tool step) gets the password as
 //!   `PGPASSWORD`, and only when its argv holds one of the store's handles
 //!   (`wicked_apps_core::team_child_env`); `hardened()` strips `PGPASSWORD` from every other child.
-//! - Every writer (D8's base index, the checkout re-index and its not-a-base mark, onboarding's
-//!   index) holds the graph's advisory lock on the team store while it writes
-//!   ([`team_graph_writer`]): `BASE_INDEX_LOCK` holds one process, the lock holds every daemon.
+//! - Every writer holds the graph's advisory lock on the team store while it writes
+//!   (`wicked_apps_core::lock_team_graph`): D8's base index, the checkout re-index and its
+//!   not-a-base mark, `index_repo`, a domain ruling, `wicked-core domain-graph` run by hand, and a
+//!   Tool step bound to the graph (the onboarding index, a domain build), for the child's life.
+//!   `BASE_INDEX_LOCK` holds one process; the lock holds every daemon, and is taken first.
+//! - A mapping run's lease holds every daemon too: it is a shared lock on (schema, base) in the team
+//!   store, held from the lease to the run's release (or the daemon's death), and a writer moving
+//!   the graph off commit C (D8, the checkout re-index, an index Tool step, `index_repo`) first
+//!   takes (schema, C) exclusive, and answers Held when a run on any daemon leases it there.
 //! - A team graph keeps no snapshot at a run's base (core#2093's snapshots are files): a run based
 //!   off the graph's commit scores as with no graph, and says so. The boot migration does not run,
 //!   nothing is written under the repo-graph root, and unregistering a repo leaves its schema to the
@@ -862,28 +868,28 @@ pub(crate) fn existing_code_graph(id: &GraphId) -> Option<PathBuf> {
     existing_code_graph_at(id, repo_graph_root().as_deref())
 }
 
-/// (core#2173) Why `id`'s team graph cannot be read, when that is not because it was never
-/// indexed: a connection, password or build failure. `None` in local mode, for a repo with no team
-/// graph, and for a graph that reads or was never indexed. D8 and the checkout re-index fail on it
-/// instead of reading "never indexed" ([`existing_code_graph`] says only whether a graph exists).
-pub(crate) fn team_graph_unreadable(id: &GraphId) -> Option<String> {
+/// (core#2173) `id`'s team graph if it has been indexed, in one fallible lookup: `None` in local
+/// mode or for a repo with no team graph; `Some(Ok(None))` for a graph never indexed;
+/// `Some(Err)` when it cannot be read (a connection, password or build failure), which D8 and the
+/// checkout re-index fail on instead of reading "never indexed".
+fn indexed_team_graph(id: &GraphId) -> Option<Result<Option<PathBuf>, String>> {
     let spec = team_graph(id)?.ok()?;
-    wicked_apps_core::open_graph_ro_if_indexed(&spec)
-        .err()
-        .map(|e| format!("the team graph could not be read: {e:#}"))
+    let unreadable = |e: &dyn std::fmt::Display| format!("the team graph could not be read: {e:#}");
+    Some(
+        match wicked_apps_core::open_graph_ro_if_indexed(&spec) {
+            Ok(Some(store)) => store.repo_info().map_err(|e| unreadable(&e)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(unreadable(&e)),
+        }
+        .map(|info| info.map(|_| PathBuf::from(&spec))),
+    )
 }
 
 /// [`existing_code_graph`] with the root injected — the pure core tests drive.
 /// A team graph exists when its schema opens read-only and holds an indexed repo.
 fn existing_code_graph_at(id: &GraphId, root: Option<&Path>) -> Option<PathBuf> {
-    if let Some(team) = team_graph(id) {
-        let spec = team.ok()?;
-        let store = wicked_apps_core::open_graph_ro_if_indexed(&spec).ok()??;
-        return store
-            .repo_info()
-            .ok()
-            .flatten()
-            .map(|_| PathBuf::from(spec));
+    if team_graph(id).is_some() {
+        return indexed_team_graph(id).and_then(|found| found.ok().flatten());
     }
     resolved_code_graph_db_at(id, root).filter(|g| {
         refuse_linked_graph(g).is_ok() && std::fs::symlink_metadata(g).is_ok_and(|m| m.is_file())
@@ -1240,17 +1246,15 @@ fn budget_for(tree: &Path, fixed: IndexBound) -> crate::index_budget::IndexBudge
 /// once, and concurrent indexers never stack up on the host.
 static BASE_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// core#2173 (coord ruling 2): beside [`BASE_INDEX_LOCK`], the lock that holds every OTHER daemon
-/// on the team store off a team graph while this one writes it ([`wicked_apps_core::TeamGraphLock`]).
-/// `None` for a file graph; `Err` when the team store cannot be locked, and then the graph is not
-/// written.
-fn team_graph_writer(db: &Path) -> Result<Option<wicked_apps_core::TeamGraphLock>, String> {
-    if !is_team_graph(db) {
-        return Ok(None);
+/// core#2173 (coord ruling 2, review r2): a writer of `id`'s TEAM graph takes the graph's lock on
+/// the team store first (it holds every other daemon off: [`BASE_INDEX_LOCK`] holds one process),
+/// before it looks the graph up and before [`BASE_INDEX_LOCK`], so a wait on another daemon never
+/// stalls this daemon's other repos. `Ok(None)` for a file graph or a repo with no team graph.
+fn lock_team_graph_of(id: &GraphId) -> Result<Option<wicked_apps_core::TeamGraphLock>, String> {
+    match team_graph(id) {
+        Some(Ok(spec)) => wicked_apps_core::lock_team_graph(&spec).map_err(|e| format!("{e:#}")),
+        _ => Ok(None),
     }
-    wicked_apps_core::lock_team_graph(&db.to_string_lossy())
-        .map(Some)
-        .map_err(|e| format!("{e:#}"))
 }
 
 /// Mapping consumers hold one graph at their base for the lifetime of the run.
@@ -1266,6 +1270,116 @@ pub(crate) fn lease_graph(db: &Path, run_id: &str, base: Option<&str>) {
         .insert(run_id.to_string(), base.map(str::to_string));
 }
 
+/// core#2173 (coord ruling on round 2): each leased run's hold on its TEAM graph at its base, seen
+/// by every daemon ([`wicked_apps_core::lease_team_graph`]); dropped by [`release_graph_lease`].
+static TEAM_LEASES: LazyLock<Mutex<HashMap<String, wicked_apps_core::TeamGraphLock>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// [`lease_graph`] on a TEAM graph, seen by every daemon: the run holds `db` at `base` until its
+/// release. A no-op for a file graph. `Err` when the hold cannot be taken: the store is out of
+/// reach, or another daemon is moving the graph off `base` right now.
+pub(crate) fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
+    if !is_team_graph(db) {
+        return Ok(());
+    }
+    let mut leases = TEAM_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    leases.remove(run_id);
+    match wicked_apps_core::lease_team_graph(&db.to_string_lossy(), base) {
+        Ok(Some(held)) => {
+            leases.insert(run_id.to_string(), held);
+            Ok(())
+        }
+        Ok(None) => Err(format!(
+            "run {run_id}'s team graph is being moved off its base {} by another daemon",
+            base.get(..12).unwrap_or(base)
+        )),
+        Err(e) => Err(format!("run {run_id} could not hold its team graph: {e:#}")),
+    }
+}
+
+/// What a writer about to move a TEAM graph off the commit it holds found
+/// ([`claim_team_graph_commit`]).
+enum MoveClaim {
+    /// Free: the claim (none for a file graph or a graph with no commit) is kept through the move.
+    Free(Option<wicked_apps_core::TeamGraphLock>),
+    /// A run on some daemon leases the graph at its commit.
+    Held,
+}
+
+/// The run a [`MoveClaim::Held`] names: it may be on any daemon.
+const HELD_ELSEWHERE: &str = "a run on another daemon";
+
+/// core#2173 (coord ruling on round 2): before a writer moves `db` (a team graph) off the commit it
+/// holds, no run on any daemon may lease it there. Taken under the graph's write lock. `moving_run`
+/// is the run a launch indexes for: its own lease would hold its own move off, so it goes first.
+fn claim_team_graph_commit(db: &Path, moving_run: Option<&str>) -> Result<MoveClaim, String> {
+    if !is_team_graph(db) {
+        return Ok(MoveClaim::Free(None));
+    }
+    if let Some(run) = moving_run {
+        TEAM_LEASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run);
+    }
+    let spec = db.to_string_lossy();
+    let unreadable = |e: &dyn std::fmt::Display| format!("the team graph could not be read: {e:#}");
+    let commit = match wicked_apps_core::open_graph_ro_if_indexed(&spec) {
+        Ok(Some(store)) => store
+            .repo_info()
+            .map_err(|e| unreadable(&e))?
+            .and_then(|i| i.commit),
+        Ok(None) => None,
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let Some(commit) = commit else {
+        return Ok(MoveClaim::Free(None));
+    };
+    match wicked_apps_core::claim_team_graph_base(&spec, &commit) {
+        Ok(Some(claim)) => Ok(MoveClaim::Free(Some(claim))),
+        Ok(None) => Ok(MoveClaim::Held),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// core#2173: the locks a Tool step bound to a team graph runs under, until it exits: the graph's
+/// write lock (the step may write it: the onboarding index, a domain build) and, for an index (it
+/// moves the graph), the claim on the graph's commit, refused while a run on any daemon leases it.
+/// Empty for a step bound to no team graph.
+pub(crate) fn lock_tool_step_graph(
+    cmd: &[String],
+) -> Result<Vec<wicked_apps_core::TeamGraphLock>, String> {
+    let Some(spec) = wicked_apps_core::bound_team_graph(cmd) else {
+        return Ok(Vec::new());
+    };
+    let mut held: Vec<_> = wicked_apps_core::lock_team_graph(&spec)
+        .map_err(|e| format!("{e:#}"))?
+        .into_iter()
+        .collect();
+    let indexes = cmd
+        .first()
+        .and_then(|c| Path::new(c).file_name())
+        .is_some_and(|n| n == "wicked-estate")
+        && cmd.iter().any(|a| a == "index");
+    if indexes {
+        match claim_team_graph_commit(Path::new(&spec), None)? {
+            // First, so it drops before the write lock (a Vec drops front to back).
+            MoveClaim::Free(claim) => {
+                if let Some(claim) = claim {
+                    held.insert(0, claim);
+                }
+            }
+            MoveClaim::Held => {
+                return Err(format!(
+                    "the repo's code graph is held at its commit by {HELD_ELSEWHERE}; index it \
+                     again once that run ends"
+                ))
+            }
+        };
+    }
+    Ok(held)
+}
+
 /// Every run holding this graph, regardless of its base or persisted session status.
 pub(crate) fn graph_lease_holders(db: &Path) -> Vec<String> {
     GRAPH_LEASES
@@ -1279,6 +1393,10 @@ pub(crate) fn graph_lease_holders(db: &Path) -> Vec<String> {
 /// The run has ended (or its launch failed): its mapping lease and its base pin
 /// ([`pin_run_base`]) go.
 pub(crate) fn release_graph_lease(run_id: &str) {
+    TEAM_LEASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(run_id);
     GRAPH_LEASES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1744,18 +1862,19 @@ fn index_at_base_with(
     run_id: &str,
     mapping: bool,
 ) -> Result<BaseIndex, String> {
+    // Held from the lookup through the age check, the index and its not-a-base mark.
+    let _other_daemons = lock_team_graph_of(id)?;
     let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(db) = resolved_code_graph_db_at(id, root).filter(|db| !is_team_graph(db)) {
         refuse_linked_graph(&db).map_err(|e| e.to_string())?;
     }
-    if let Some(why) = team_graph_unreadable(id) {
-        return Err(why);
-    }
-    let Some(db) = existing_code_graph_at(id, root) else {
+    let found = match indexed_team_graph(id) {
+        Some(found) => found?,
+        None => existing_code_graph_at(id, root),
+    };
+    let Some(db) = found else {
         return Ok(BaseIndex::NoGraph);
     };
-    // Held from the age check through the index and its not-a-base mark.
-    let _other_daemons = team_graph_writer(&db)?;
     // core#2093: a later writer moving the graph off this run's base snapshots it there first.
     pin_run_base(&db, run_id, base_commit);
     let current = wicked_apps_core::open_graph_ro(&db.to_string_lossy())
@@ -1764,6 +1883,7 @@ fn index_at_base_with(
     if current {
         if mapping {
             lease_graph(&db, run_id, Some(base_commit));
+            lease_team_graph(&db, run_id, base_commit)?;
         }
         return Ok(BaseIndex::Current);
     }
@@ -1771,6 +1891,10 @@ fn index_at_base_with(
     if !held.is_empty() {
         return Ok(BaseIndex::Held(held));
     }
+    let _claim = match claim_team_graph_commit(&db, Some(run_id))? {
+        MoveClaim::Free(claim) => claim,
+        MoveClaim::Held => return Ok(BaseIndex::Held(vec![(HELD_ELSEWHERE.to_string(), None)])),
+    };
     snapshot_before_move(&db, None);
     if let Err(e) = run_indexer(bin, worktree, &db, &budget_for(worktree, bound)) {
         mark_not_a_base(&db, "a launch's base index did not finish");
@@ -1779,6 +1903,8 @@ fn index_at_base_with(
     record_registered_root(&db, repo, worktree);
     if mapping {
         lease_graph(&db, run_id, Some(base_commit));
+        drop(_claim);
+        lease_team_graph(&db, run_id, base_commit)?;
     }
     Ok(BaseIndex::Indexed)
 }
@@ -1900,18 +2026,19 @@ fn index_checkout_with(
     bound: IndexBound,
     held_by: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Result<CheckoutIndex, String> {
+    // Declared before the guard, so the guard's not-a-base mark drops while it is still held.
+    let _other_daemons = lock_team_graph_of(id)?;
     let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(db) = resolved_code_graph_db_at(id, root).filter(|db| !is_team_graph(db)) {
         refuse_linked_graph(&db).map_err(|e| e.to_string())?;
     }
-    if let Some(why) = team_graph_unreadable(id) {
-        return Err(why);
-    }
-    let Some(db) = existing_code_graph_at(id, root) else {
+    let found = match indexed_team_graph(id) {
+        Some(found) => found?,
+        None => existing_code_graph_at(id, root),
+    };
+    let Some(db) = found else {
         return Ok(CheckoutIndex::NoGraph);
     };
-    // Declared before the guard, so the guard's not-a-base mark drops while it is still held.
-    let _other_daemons = team_graph_writer(&db)?;
     // Set before held_by reads the store. A dispatch seeing no marker precedes this insert:
     // its run is already persisted Executing, so held_by sees it and answers Held.
     let mut indexing = CheckoutIndexGuard::begin(&db);
@@ -1919,6 +2046,10 @@ fn index_checkout_with(
     if !held.is_empty() {
         return Ok(CheckoutIndex::Held(held));
     }
+    let _claim = match claim_team_graph_commit(&db, None)? {
+        MoveClaim::Free(claim) => claim,
+        MoveClaim::Held => return Ok(CheckoutIndex::Held(vec![HELD_ELSEWHERE.to_string()])),
+    };
     let before = clean_head(repo);
     // A clean checkout at the graph's own commit leaves it there (proved again below): no copy.
     snapshot_before_move(&db, before.as_deref());
@@ -2051,7 +2182,18 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
     let graph = code_graph_path_for_write(id)?;
     let graph_str = graph.to_string_lossy().to_string();
     let _settle = RepoGraphWrite::begin(&graph);
-    let _other_daemons = team_graph_writer(&graph).map_err(anyhow::Error::msg)?;
+    let _other_daemons = lock_team_graph_of(id).map_err(anyhow::Error::msg)?;
+    // core#2173 (review r2): estate records the new provenance before it rewrites the graph, so a
+    // failed re-index of a team graph that was there is marked not-a-base, under the lock.
+    let existed = is_team_graph(&graph) && existing_code_graph(id).is_some();
+    let _claim = match claim_team_graph_commit(&graph, None).map_err(anyhow::Error::msg)? {
+        MoveClaim::Free(claim) => claim,
+        MoveClaim::Held => anyhow::bail!(
+            "the repo's code graph is held at its commit by {HELD_ELSEWHERE}; index it again once \
+             that run ends"
+        ),
+    };
+    let handed = wicked_apps_core::team_child_env(&[graph_str.as_str()]);
     let bin = indexer_bin();
     let out = Command::new(&bin)
         .hardened()
@@ -2060,7 +2202,7 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
         .arg("--db")
         .arg(&graph_str)
         // core#2173 (D5): a team graph's indexer gets the team store's password, nothing else.
-        .envs(wicked_apps_core::team_child_env(&[graph_str.as_str()]))
+        .envs(handed.clone())
         .output()
         .map_err(|e| {
             anyhow::anyhow!(
@@ -2069,11 +2211,14 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
             )
         })?;
     if !out.status.success() {
-        let said = wicked_apps_core::without_team_password(
-            &[graph_str.as_str()],
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        if existed {
+            mark_not_a_base(&graph, "an onboarding index did not finish");
+        }
+        let said = wicked_apps_core::without_handed_password(
+            handed.as_ref(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
         );
-        anyhow::bail!("code indexer failed: {said}");
+        anyhow::bail!("code indexer failed: {}", said.trim());
     }
     Ok(graph_str)
 }
@@ -2081,7 +2226,13 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
 /// Rank the top-`n` most central code symbols in an indexed graph (global PageRank over CALLS/IMPORTS).
 pub fn rank_symbols(graph_path: &str, n: usize) -> anyhow::Result<Vec<RankedSymbol>> {
     let _settle = RepoGraphWrite::begin(Path::new(graph_path));
-    let store = wicked_apps_core::open_graph_rw(graph_path).map_err(|e| {
+    // It only reads: a team graph opens read-only (a writable open would bring up a schema).
+    let open = if is_team_graph(Path::new(graph_path)) {
+        wicked_apps_core::open_graph_ro
+    } else {
+        wicked_apps_core::open_graph_rw
+    };
+    let store = open(graph_path).map_err(|e| {
         anyhow::anyhow!(
             "open code graph {}: {e}",
             wicked_apps_core::display_spec(graph_path)
@@ -2365,6 +2516,119 @@ mod tests {
         let overlap = dir.join("overlap").exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!overlap, "two daemons indexed one team graph at once");
+    }
+
+    /// core#2173 (T18, coord ruling on round 2): a mapping run's lease on one daemon holds the team
+    /// graph against every other: daemon B's launch at another base answers Held, and its indexer
+    /// never runs while daemon A's run holds the graph at its base.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_lease_on_one_daemon_holds_the_graph_against_another() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_a_lease_on_one_daemon_holds_the_graph_against_another";
+        const ROLE: &str = "WICKED_CORE_TEST_DAEMON_ROLE";
+        const DIR: &str = "WICKED_CORE_TEST_DAEMON_DIR";
+        const KEY: &str = "WICKED_CORE_TEST_DAEMON_REPO_KEY";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const Y: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        if !in_team_child(TEST) {
+            return;
+        }
+        let id = |key: String| GraphId {
+            key: "t18".into(),
+            repo_key: Some(key),
+        };
+        let wait_for = |p: &Path| {
+            let since = std::time::Instant::now();
+            while !p.exists() && since.elapsed() < std::time::Duration::from_secs(120) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(p.exists(), "{}", p.display());
+        };
+        if let (Ok(role), Some(dir), Ok(key)) = (
+            std::env::var(ROLE),
+            std::env::var_os(DIR),
+            std::env::var(KEY),
+        ) {
+            let dir = PathBuf::from(dir);
+            let repo = dir.join("repo");
+            let at = |base: &str, run: &str, mapping: bool| {
+                index_at_base_with(
+                    &dir.join("indexer").to_string_lossy(),
+                    &repo,
+                    &id(key.clone()),
+                    &repo,
+                    base,
+                    None,
+                    Some(crate::test_env::PATIENT),
+                    run,
+                    mapping,
+                )
+            };
+            if role == "a" {
+                // Daemon A: a mapping run based at X holds the graph until B has tried.
+                let got = at(X, "run-a", true);
+                assert_eq!(got, Ok(BaseIndex::Current));
+                std::fs::write(dir.join("leased"), "").unwrap();
+                wait_for(&dir.join("tried"));
+                release_graph_lease("run-a");
+            } else {
+                // Daemon B: a launch based at Y.
+                wait_for(&dir.join("leased"));
+                let got = at(Y, "run-b", false);
+                std::fs::write(dir.join("tried"), format!("{got:?}")).unwrap();
+            }
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let dir = scratch("team-pg-t18");
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let key = format!("test/core-t18-{}", std::process::id());
+        let spec = team_graph(&id(key.clone()))
+            .expect("team mode")
+            .expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(X.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        crate::test_env::install_stub(
+            &dir.join("indexer"),
+            &format!("#!/bin/sh\ntouch '{}/indexed'\nexit 0\n", dir.display()),
+        );
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let daemons: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|role| {
+                crate::test_env::team_child(TEST, &url)
+                    .env(ROLE, role)
+                    .env(DIR, &dir)
+                    .env(KEY, &key)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for daemon in daemons {
+            let out = daemon.wait_with_output().unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+        let tried = std::fs::read_to_string(dir.join("tried")).unwrap();
+        let indexed = dir.join("indexed").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !indexed,
+            "daemon B re-indexed a graph a run on daemon A holds ({tried})"
+        );
+        assert!(tried.starts_with("Ok(Held("), "{tried}");
     }
 
     /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it

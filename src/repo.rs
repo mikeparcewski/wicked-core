@@ -662,14 +662,22 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
                 (None, None),
             ),
         };
-    // core#2173: a run reads the graph its repo's remote names. A new remote under a run that
-    // holds the repo would hand it another remote's graph at its next read: refused until it ends.
-    if let (Some((_, new)), Some(old)) = (&remote, &stored_remote.1) {
-        if new != old {
-            let held = active_runs_on_repo(&*store, &id)?;
+    // core#2173: a run reads the graph its repo's remote names. A new remote (or a first one) under
+    // a run that is not over, paused ones included, would hand it another graph at its next read:
+    // refused until it ends.
+    if let Some((_, new)) = &remote {
+        if stored_remote.1.as_deref() != Some(new.as_str()) {
+            use crate::domain::SessionStatus as S;
+            let mut held: Vec<String> = crate::domain::all_sessions(&*store)?
+                .into_iter()
+                .filter(|s| s.repo_ref.as_deref() == Some(id.as_str()))
+                .filter(|s| !matches!(s.status, S::Completed | S::Cancelled | S::Failed))
+                .map(|s| s.id)
+                .collect();
+            held.sort();
             if !held.is_empty() {
                 anyhow::bail!(
-                    "this repo's remote cannot change while runs hold its code graph ({}); \
+                    "this repo's remote cannot change while runs on it are not over ({}); \
                      register it again once they end",
                     held.join(", ")
                 );
@@ -959,15 +967,18 @@ pub(crate) fn active_runs_on_repo(
     let domain = crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID;
     // Runs on every registration sharing this graph hold it too, including legacy aliases.
     let repos = list_repos(store)?;
-    // core#2173: in team mode two registrations of one remote share its schema; their derived
-    // `code_graph_db` is the same handle (locally it is the same file only for the same key).
+    // core#2173: in team mode two registrations of one remote share its schema (the same derived
+    // `code_graph_db` handle), and a shared local key with another remote shares nothing.
     let target = repos.iter().find(|r| r.id == repo_ref);
     let mut aliases: std::collections::HashSet<String> = repos
         .iter()
         .filter(|r| {
             target.is_some_and(|t| {
-                r.graph_key == t.graph_key
-                    || (!t.code_graph_db.is_empty() && r.code_graph_db == t.code_graph_db)
+                if wicked_apps_core::is_pg_spec(&t.code_graph_db) {
+                    r.code_graph_db == t.code_graph_db
+                } else {
+                    r.graph_key == t.graph_key
+                }
             })
         })
         .map(|r| r.id.clone())
@@ -1155,6 +1166,14 @@ pub fn domain_ruling(
             "message": "this repository has no domain model yet"});
         return (v.to_string(), 2);
     }
+    // core#2173 (coord ruling 2): a ruling writes the graph, under its team lock.
+    let _other_daemons = match wicked_apps_core::lock_team_graph(&db.to_string_lossy()) {
+        Ok(held) => held,
+        Err(e) => {
+            let v = serde_json::json!({"ok": false, "code": "store", "message": format!("{e:#}")});
+            return (v.to_string(), 1);
+        }
+    };
     let _settle = crate::RepoGraphWrite::begin(db);
     let mut store = match wicked_apps_core::open_graph_rw(&db.to_string_lossy()) {
         Ok(s) => s,

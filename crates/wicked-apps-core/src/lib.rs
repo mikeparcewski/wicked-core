@@ -498,15 +498,17 @@ impl TeamStore {
             Some((user, password)) => (user, Some(password)),
             None => (userinfo, None),
         };
-        if !is_url_part(user, b"-._~") {
-            return refuse("the user is 1+ of `A-Z a-z 0-9 - . _ ~` or `%XX`");
+        if !is_url_part(user, b"-._~") || percent_decoded(user).is_none() {
+            return refuse(
+                "the user is 1+ of `A-Z a-z 0-9 - . _ ~` or `%XX`, decoding to UTF-8 with no NUL",
+            );
         }
         let password =
             match password {
                 None => None,
                 Some(p) if is_url_part(p, b"-._~!$&'()*+,;=") => match percent_decoded(p) {
                     Some(decoded) => Some(decoded),
-                    None => return refuse("the password does not decode to UTF-8"),
+                    None => return refuse("the password does not decode to UTF-8 with no NUL"),
                 },
                 Some(_) => return refuse(
                     "the password is 1+ of `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; =` or `%XX` \
@@ -579,6 +581,9 @@ impl TeamStore {
                 return refuse(PARAMETERS);
             }
         }
+        if schema.is_some_and(|s: &str| s.starts_with(&repo_graph_schema_prefix())) {
+            return refuse("its `schema=` names a repo graph's schema, not the daemon's own store");
+        }
         let tail = sslmode.map_or(String::new(), |mode| format!("?sslmode={mode}"));
         Ok(Some(Self {
             base: format!("{scheme}://{userinfo}@{authority}/{db}{tail}"),
@@ -618,13 +623,8 @@ impl TeamStore {
     /// exactly, so a stale or foreign spec never receives this daemon's password (D5).
     fn connect_for(&self, spec: &str) -> anyhow::Result<(String, wicked_estate_store::PgSchema)> {
         let (url, schema) = wicked_estate_store::split_pg_spec(spec)?;
-        // Only a repo graph's schema (`estate_graph__<repo>`, as `PgSchema::for_store` names it),
-        // never the daemon's own store.
-        let graph = format!(
-            "estate_{}__",
-            wicked_estate_store::PgStoreKind::Graph.as_str()
-        );
-        if !schema.name().starts_with(&graph) {
+        // Only a repo graph's schema, never the daemon's own store (which `parse` keeps off it).
+        if !schema.name().starts_with(&repo_graph_schema_prefix()) {
             anyhow::bail!(
                 "{:?} does not name a repo graph schema, so it is not opened with this daemon's \
                  team store password",
@@ -649,9 +649,20 @@ impl TeamStore {
 /// `! $ & ' ( ) * + , ; =` or `%XX`, decoding to UTF-8: the only place a password may sit. HOST is
 /// one name of `A-Z a-z 0-9 - .` or a bracketed IPv6 address. PORT is 1-65535, and is required
 /// (without it the driver takes `PGPORT`). DB is 1+ of `A-Z a-z 0-9 - . _`. The parameters are
-/// `schema=` (`a-z 0-9 _`) and `sslmode=` (a libpq mode), each at most once, with literal keys.
+/// `schema=` (`a-z 0-9 _`, never a repo graph's `estate_graph__…`) and `sslmode=` (a libpq mode),
+/// each at most once, with literal keys. A URL with no password authenticates the daemon by its
+/// own environment (`PGPASSWORD`, `.pgpass`) and an engine child by nothing, so the child's opens
+/// fail closed.
 pub const TEAM_STORE_URL_SHAPE: &str =
     "postgres://USER[:PASSWORD]@HOST:PORT/DB[?schema=SCHEMA][&sslmode=MODE], or postgresql://";
+
+/// How every repo graph's schema starts (`estate_graph__<repo>`, as `PgSchema::for_store` names it).
+fn repo_graph_schema_prefix() -> String {
+    format!(
+        "estate_{}__",
+        wicked_estate_store::PgStoreKind::Graph.as_str()
+    )
+}
 
 /// Whether `s` is 1+ of `A-Z a-z 0-9`, the bytes in `extra`, or well-formed `%XX` escapes.
 fn is_url_part(s: &str, extra: &[u8]) -> bool {
@@ -672,7 +683,8 @@ fn is_url_part(s: &str, extra: &[u8]) -> bool {
     !b.is_empty()
 }
 
-/// A URL part [`is_url_part`] accepted, its `%XX` escapes decoded; `None` when that is not UTF-8.
+/// A URL part [`is_url_part`] accepted, its `%XX` escapes decoded; `None` when that is not UTF-8
+/// or holds a NUL (no process environment can carry one).
 fn percent_decoded(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -686,11 +698,13 @@ fn percent_decoded(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
 }
 
-/// (core#2173) Whether a graph handle is a Postgres spec rather than a file path.
+/// (core#2173) Whether a graph handle is a Postgres spec rather than a file path (in any letter
+/// case, after any leading whitespace).
 pub fn is_pg_spec(spec: &str) -> bool {
+    let spec = spec.trim_start();
     ["postgres://", "postgresql://"].iter().any(|p| {
         spec.get(..p.len())
             .is_some_and(|h| h.eq_ignore_ascii_case(p))
@@ -698,57 +712,133 @@ pub fn is_pg_spec(spec: &str) -> bool {
 }
 
 /// (core#2173, coord ruling 2) Held while this daemon writes one team graph: a Postgres advisory
-/// lock keyed by the graph's schema, so two daemons on one team store never index one graph, or
-/// mark it not a base, at once (the engine's own lock holds one process only). The lock lives on
-/// one connection taken out of the pool for the hold; dropping the guard closes that connection,
-/// which releases it, and a daemon that dies releases it with its session.
+/// lock keyed by the graph's schema, so two daemons on one team store never write one graph at
+/// once (the engine's own lock holds one process only). The lock lives on a connection of its
+/// own, taken out of the pool before the lock is asked for; dropping the guard closes that
+/// connection, which releases it, and so does a failed ask or a daemon that dies.
 pub struct TeamGraphLock {
     #[cfg(feature = "postgres")]
-    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    conn: Option<sqlx::PgConnection>,
 }
 
 impl Drop for TeamGraphLock {
     fn drop(&mut self) {
         #[cfg(feature = "postgres")]
         if let Some(conn) = self.conn.take() {
-            let _ = wicked_estate_store::postgres::rt_block(sqlx::Connection::close(conn.detach()));
+            let _ = wicked_estate_store::postgres::rt_block(sqlx::Connection::close(conn));
         }
     }
 }
 
 /// (core#2173) Wait for and take [`TeamGraphLock`] on `spec`, one of this daemon's team graph
-/// handles ([`TeamStore::connect_for`]). `Err` (showing no password) when this daemon has no team
-/// store, `spec` is not one of its graphs, or the store cannot be reached: the caller does not
-/// write the graph then.
-pub fn lock_team_graph(spec: &str) -> anyhow::Result<TeamGraphLock> {
+/// handles ([`TeamStore::connect_for`]). `Ok(None)` when `spec` is not a Postgres spec, or this
+/// process has no team store: an engine child, whose parent holds the lock for the child's life (a
+/// Tool step bound to the graph, [`bound_team_graph`]). `Err` (showing no password) when `spec` is
+/// not one of this store's graphs or the store cannot be reached: the caller does not write then.
+pub fn lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> {
+    if !is_pg_spec(spec) || TeamStore::from_env().map_err(anyhow::Error::msg)?.is_none() {
+        return Ok(None);
+    }
+    hold_team_lock(
+        spec,
+        |schema| format!("wicked-core.graph-write:{schema}"),
+        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        true,
+    )
+}
+
+/// (core#2173, coord ruling on round 2) A run's lease on this daemon's team graph `spec` at `base`:
+/// a SHARED lock on (schema, base), held until the guard drops (the run's release, or the daemon's
+/// death). While any daemon holds one, no daemon moves the graph off `base`
+/// ([`claim_team_graph_base`]). `Ok(None)` when a writer is moving the graph off `base` right now.
+pub fn lease_team_graph(spec: &str, base: &str) -> anyhow::Result<Option<TeamGraphLock>> {
+    hold_team_lock(
+        spec,
+        |schema| format!("wicked-core.graph-lease:{schema}:{base}"),
+        "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended($1, 0))",
+        false,
+    )
+}
+
+/// (core#2173) What a writer about to move the team graph `spec` off the commit it holds (`base`)
+/// takes first, and keeps through the move: (schema, base) EXCLUSIVE, granted only while no run on
+/// any daemon leases the graph there ([`lease_team_graph`]). `Ok(None)` when one does.
+pub fn claim_team_graph_base(spec: &str, base: &str) -> anyhow::Result<Option<TeamGraphLock>> {
+    hold_team_lock(
+        spec,
+        |schema| format!("wicked-core.graph-lease:{schema}:{base}"),
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        false,
+    )
+}
+
+/// One advisory lock on `spec`'s schema, on a connection of its own taken out of the pool first:
+/// `sql` waits for it (`wait`) or answers whether it was granted. A refusal or an error closes the
+/// connection; errors show no password.
+fn hold_team_lock(
+    spec: &str,
+    key: impl FnOnce(&str) -> String,
+    sql: &str,
+    wait: bool,
+) -> anyhow::Result<Option<TeamGraphLock>> {
     let team = TeamStore::from_env()
         .map_err(anyhow::Error::msg)?
-        .ok_or_else(|| anyhow::anyhow!("this daemon has no team store ({STORE_URL_ENV})"))?;
+        .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
     let (url, schema) = team.connect_for(spec)?;
     #[cfg(feature = "postgres")]
     {
         use wicked_estate_store::postgres::{rt_block, shared_pool};
         let shown = wicked_estate_store::display_spec(spec);
-        let failed =
-            |e: &dyn std::fmt::Display| anyhow::anyhow!("lock the team graph {shown}: {e}");
+        let failed = |e: &dyn std::fmt::Display| {
+            let said = wicked_estate_store::scrub_spec(&e.to_string(), &url);
+            let said = match team.password() {
+                Some(p) if !p.is_empty() => said.replace(p, "[redacted]"),
+                _ => said,
+            };
+            anyhow::anyhow!("lock the team graph {shown}: {said}")
+        };
         let pool = shared_pool(&url).map_err(|e| failed(&e))?;
-        let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?;
-        rt_block(
-            sqlx::query("SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))")
-                .bind(format!("wicked-core.graph-write:{}", schema.name()))
-                .execute(&mut *conn),
-        )
-        .map_err(|e| failed(&e))?;
-        Ok(TeamGraphLock { conn: Some(conn) })
+        let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
+        let key = key(schema.name());
+        let granted = if wait {
+            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true)
+        } else {
+            rt_block(
+                sqlx::query_scalar::<_, bool>(sql)
+                    .bind(&key)
+                    .fetch_one(&mut conn),
+            )
+        };
+        match granted {
+            Ok(true) => Ok(Some(TeamGraphLock { conn: Some(conn) })),
+            other => {
+                let _ = rt_block(sqlx::Connection::close(conn));
+                other.map(|_| None).map_err(|e| failed(&e))
+            }
+        }
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (url, schema);
+        let _ = (url, schema, key, sql, wait);
         anyhow::bail!(
             "{:?} is a team graph, but this binary was built without the `postgres` feature",
             wicked_estate_store::display_spec(spec)
         )
     }
+}
+
+/// (core#2173) The first argument of `argv` that is one of this daemon's team graph handles, whole
+/// (a Tool step bound to `{code_graph_db}`): the graph the engine locks for the step's life.
+pub fn bound_team_graph<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+    let team = TeamStore::from_env().ok()??;
+    bound_in(&team, argv).map(str::to_string)
+}
+
+/// The first argument of `argv` that is one of `team`'s graph handles, whole.
+fn bound_in<'a, S: AsRef<str>>(team: &TeamStore, argv: &'a [S]) -> Option<&'a str> {
+    argv.iter()
+        .map(AsRef::as_ref)
+        .find(|a| is_pg_spec(a) && team.connect_for(a).is_ok())
 }
 
 /// (core#2173) Where an engine child opening a credential-free team graph spec reads the password
@@ -764,18 +854,17 @@ pub const PGPASSWORD_ENV: &str = "PGPASSWORD";
 pub fn team_child_env<S: AsRef<str>>(argv: &[S]) -> Option<(String, String)> {
     let team = TeamStore::from_env().ok()??;
     let password = team.password()?;
-    argv.iter()
-        .map(AsRef::as_ref)
-        .any(|a| is_pg_spec(a) && team.connect_for(a).is_ok())
-        .then(|| (PGPASSWORD_ENV.to_string(), password.to_string()))
+    bound_in(&team, argv)?;
+    Some((PGPASSWORD_ENV.to_string(), password.to_string()))
 }
 
-/// (core#2173) `text` (a child's output or error) with the password [`team_child_env`] hands a
-/// child of this `argv` replaced, so what the child printed never carries it into an error, an
-/// event or a stored result. Unchanged when that child gets no password.
-pub fn without_team_password<S: AsRef<str>>(argv: &[S], text: String) -> String {
-    match team_child_env(argv) {
-        Some((_, password)) if !password.is_empty() => text.replace(&password, "[redacted]"),
+/// (core#2173) `text` (a child's output or error, untrimmed) with the password the child was
+/// handed (`handed`: what [`team_child_env`] returned at its spawn, never read again, so a store
+/// URL changed while it ran does not change what is scrubbed) replaced, so what the child printed
+/// never carries it into an error, an event or a stored result.
+pub fn without_handed_password(handed: Option<&(String, String)>, text: String) -> String {
+    match handed {
+        Some((_, password)) if !password.is_empty() => text.replace(password, "[redacted]"),
         _ => text,
     }
 }
@@ -790,7 +879,8 @@ pub fn open_graph_ro(spec: &str) -> anyhow::Result<AnyStore> {
 }
 
 /// (core#2173) [`open_graph_ro`], telling a graph never indexed apart from one that cannot be read:
-/// `Ok(None)` for a team schema that holds no estate store (estate's `Invalid` refusal) or a file
+/// `Ok(None)` for a team schema that holds no estate store (estate's "holds no complete estate
+/// store" refusal) or a file
 /// that does not exist; `Err` for anything else (connection, password, a build without the
 /// `postgres` feature), so a caller fails closed instead of reading "never indexed".
 pub fn open_graph_ro_if_indexed(spec: &str) -> anyhow::Result<Option<AnyStore>> {
@@ -837,6 +927,9 @@ fn open_graph(spec: &str, write: bool) -> Result<AnyStore, OpenFailure> {
         }));
     }
     let what = "open team code graph at";
+    if spec.trim() != spec {
+        return Err(anyhow::anyhow!("{what} a handle with whitespace around it: refused").into());
+    }
     let team = TeamStore::from_env().map_err(|e| anyhow::anyhow!(e))?;
     let (url, schema) = match &team {
         Some(team) => team.connect_for(spec),
@@ -851,7 +944,10 @@ fn open_graph(spec: &str, write: bool) -> Result<AnyStore, OpenFailure> {
             PostgresStore::open_readonly(&url, &schema)
         }
         .map_err(|e| OpenFailure {
-            absent: matches!(e, wicked_estate_core::Error::Invalid(_)),
+            // Only estate's "no store here" refusal; any other `Invalid` (a store at another
+            // DDL, for one) is an error the caller must see.
+            absent: matches!(&e, wicked_estate_core::Error::Invalid(m)
+                if m.contains("holds no complete estate store")),
             error: shown_open_error(
                 what,
                 spec,
@@ -1080,17 +1176,22 @@ mod tests {
             "postgres://h:5432/db?x=s3cret",    // ggignore: made-up test value
             "postgres://:s3cret@h:5432/db",     // ggignore: made-up test value
             "postgres://u:@h:5432/db?x=s3cret", // ggignore: made-up test value
-            "postgres://u:s3cret@h:5432",       // ggignore: made-up test value
-            "postgres://u:s3cret@h:5432/",      // ggignore: made-up test value
-            "postgres://u:s3cret@h:5432/db/x",  // ggignore: made-up test value
-            "postgres://u:s3/cret@h:5432/db",   // ggignore: made-up test value
-            "postgres://u:s3?cret@h:5432/db",   // ggignore: made-up test value
-            "postgres://u:s3@cret@h:5432/db",   // ggignore: made-up test value
-            "postgres://u:s3#cret@h:5432/db",   // ggignore: made-up test value
-            "postgres://u:s3 cret@h:5432/db",   // ggignore: made-up test value
+            "postgres://u:@h:5432/db",
+            "postgres://u:s3%00cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u%ff:s3cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u%00:s3cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u:s3cret@h:5432/db?schema=estate_graph__s3_1a2b3c4d", // ggignore: made-up test value
+            "postgres://u:s3cret@h:5432", // ggignore: made-up test value
+            "postgres://u:s3cret@h:5432/", // ggignore: made-up test value
+            "postgres://u:s3cret@h:5432/db/x", // ggignore: made-up test value
+            "postgres://u:s3/cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u:s3?cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u:s3@cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u:s3#cret@h:5432/db", // ggignore: made-up test value
+            "postgres://u:s3 cret@h:5432/db", // ggignore: made-up test value
             "postgres://u:s3%zzcret@h:5432/db", // ggignore: made-up test value
             "postgres://u:s3%ffcret@h:5432/db", // ggignore: made-up test value
-            "postgres://u%:s3cret@h:5432/db",   // ggignore: made-up test value
+            "postgres://u%:s3cret@h:5432/db", // ggignore: made-up test value
             "postgres://u@h:5432/db?password=s3cret", // ggignore: made-up test value
             "postgres://u@h:5432/db?pass%77ord=s3cret", // ggignore: made-up test value
             "postgres://u@h:5432/db?user=s3cret", // ggignore: made-up test value
@@ -1122,7 +1223,31 @@ mod tests {
     /// in any letter case goes the Postgres way (its error hides the password).
     #[test]
     fn a_blank_or_uppercase_handle_never_opens_a_file() {
+        // It connects: no test may set the environment meanwhile (glibc's resolver reads it).
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(open_graph_ro("").is_err() && open_graph_rw("  ").is_err());
+        // A Postgres spec with whitespace around it is refused, never a file path (which would be
+        // made relative to this directory, starting ` postgres:`).
+        let spaced = format!(
+            " postgres://u:s3cret@{}:1/db?schema=estate_graph__x_1234abcd", // ggignore: made-up test value
+            "127.0.0.1"
+        );
+        let errs = [
+            open_graph_rw(&spaced).err().map(|e| format!("{e:#}")),
+            open_graph_ro(&spaced).err().map(|e| format!("{e:#}")),
+            open_graph_ro_if_indexed(&spaced)
+                .err()
+                .map(|e| format!("{e:#}")),
+        ];
+        assert!(
+            !std::path::Path::new(" postgres:").exists(),
+            "a file was made for a Postgres spec"
+        );
+        for err in errs {
+            let err = err.expect("refused");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        assert!(is_pg_spec(" postgres://h:1/db"));
         assert!(is_pg_spec("POSTGRES://h/db") && is_pg_spec("PostgreSQL://h/db"));
         let err =
             open_graph_ro("POSTGRES://u:s3cret@127.0.0.1:1/db?schema=estate_graph__x_1234abcd") // ggignore: made-up test value
@@ -1132,8 +1257,9 @@ mod tests {
         assert!(!err.contains("s3cret"), "{err}");
     }
 
-    /// wicked-core#2173 (PR 5a, review r1): what a child handed the password prints is scrubbed
-    /// of it before it reaches an error, an event or a stored result.
+    /// wicked-core#2173 (PR 5a, review r1-r2): what a child handed the password prints is scrubbed
+    /// of it before it reaches an error, an event or a stored result, with the password it was
+    /// handed even when the store URL changed while it ran.
     #[test]
     fn a_childs_output_never_carries_the_team_password() {
         let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1147,14 +1273,21 @@ mod tests {
             .unwrap()
             .graph_spec("github.com/o/a")
             .unwrap();
-        let said = "auth Zq9vLm2x failed".to_string(); // ggignore: made-up test value
-        let mine = without_team_password(&["x", "--db", &spec], said.clone());
-        let other = without_team_password(&["x", "--db", "/srv/a.db"], said.clone());
+        let handed = team_child_env(&["x", "--db", &spec]);
+        let none = team_child_env(&["x", "--db", "/srv/a.db"]);
+        // Rotated while the child ran.
+        std::env::set_var(
+            STORE_URL_ENV,
+            "postgres://wicked:Nw4pRt7k@db.internal:5432/team", // ggignore: made-up test value
+        );
+        let said = "auth Zq9vLm2x failed \n".to_string(); // ggignore: made-up test value
+        let mine = without_handed_password(handed.as_ref(), said.clone());
+        let other = without_handed_password(none.as_ref(), said.clone());
         match prev {
             Some(v) => std::env::set_var(STORE_URL_ENV, v),
             None => std::env::remove_var(STORE_URL_ENV),
         }
-        assert_eq!(mine, "auth [redacted] failed");
+        assert_eq!(mine, "auth [redacted] failed \n");
         assert_eq!(other, said);
     }
 
@@ -1270,15 +1403,16 @@ mod tests {
             .unwrap();
         let rw = open_graph_rw(&spec).map(|_| ());
         let ro = open_graph_ro(&spec).map(|_| ());
-        // A wrong password however the test URL spells its own: the last query password wins.
-        let sep = if team.shown_base().contains('?') {
-            '&'
-        } else {
-            '?'
-        };
+        // A store at another DDL is an error, not "never indexed".
+        open_graph_rw(&spec)
+            .unwrap()
+            .meta_set("schema_ddl_sha1", "0000")
+            .unwrap();
+        let other_ddl = open_graph_ro_if_indexed(&spec).map(|s| s.is_some());
+        // A wrong password, in the accepted shape (a new URL, so a new pool that must log in).
         std::env::set_var(
             STORE_URL_ENV,
-            format!("{}{sep}password=n0tth3pw", team.shown_base()), // ggignore: made-up test value
+            team.shown_base().replacen('@', ":n0tth3pw@", 1), // ggignore: made-up test value
         );
         let wrong = open_graph_ro(&spec).err().map(|e| format!("{e:#}"));
         match prev {
@@ -1287,8 +1421,72 @@ mod tests {
         }
         rw.expect("writable open");
         ro.expect("read-only open");
+        // (Its detail is hidden: estate's message names the schema, part of the spec.)
+        other_ddl.expect_err("a store at another DDL is not read as absent");
         let wrong = wrong.expect("a wrong password is refused");
+        // The daemon hides a driver error that repeats its URL; it is a connect failure, not a
+        // refusal of the URL's shape.
+        assert!(
+            wrong.contains("open team code graph") && !wrong.contains("team graphs are off"),
+            "{wrong}"
+        );
         assert!(!wrong.contains("n0tth3pw"), "{wrong}");
+    }
+
+    /// wicked-core#2173 (PR 5a, coord ruling 2, review r2): a team graph's lock holds every other
+    /// connection off it until it is dropped, and a Tool step's argv names the graph it locks.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_team_graph_lock_holds_others_off_until_it_is_dropped() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-lock-{}", std::process::id()))
+            .unwrap();
+        let bound = bound_team_graph(&["wicked-estate", "index", ".", "--db", &spec]);
+        let unbound = bound_team_graph(&["wicked-estate", "index", ".", "--db", "/srv/a.db"]);
+        let first = lock_team_graph(&spec);
+        // A lease at a base holds a claim there off, and two leases share it.
+        let lease = lease_team_graph(&spec, "c0ffee").map(|l| l.is_some());
+        let lease2 = lease_team_graph(&spec, "c0ffee").map(|l| l.is_some());
+        let held = lease_team_graph(&spec, "c0ffee").unwrap();
+        let claim_held = claim_team_graph_base(&spec, "c0ffee").map(|c| c.is_some());
+        let claim_other = claim_team_graph_base(&spec, "beef").map(|c| c.is_some());
+        drop(held);
+        let claim_free = claim_team_graph_base(&spec, "c0ffee").map(|c| c.is_some());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let spec = spec.clone();
+            std::thread::spawn(move || {
+                let second = lock_team_graph(&spec).map(|l| l.is_some());
+                tx.send(second).unwrap();
+            })
+        };
+        let early = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(first);
+        let late = rx.recv_timeout(std::time::Duration::from_secs(30));
+        waiter.join().unwrap();
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert_eq!(bound.as_deref(), Some(spec.as_str()));
+        assert!(unbound.is_none());
+        assert!(lease.unwrap() && lease2.unwrap());
+        assert!(!claim_held.unwrap(), "a claim was granted under a lease");
+        assert!(claim_other.unwrap() && claim_free.unwrap());
+        assert!(
+            early.is_err(),
+            "a second lock was granted while the first was held"
+        );
+        assert!(late.expect("granted once the first was dropped").unwrap());
+        assert!(lock_team_graph("/srv/a.db").unwrap().is_none());
     }
 
     /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a
@@ -1297,6 +1495,8 @@ mod tests {
     /// openers at the file open. None of the messages may contain the password.
     #[test]
     fn opener_errors_never_repeat_a_postgres_password() {
+        // It connects: no test may set the environment meanwhile (glibc's resolver reads it).
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph__x_1234abcd"; // ggignore: made-up test value
         let any = open_store_any(Some(spec))
             .err()

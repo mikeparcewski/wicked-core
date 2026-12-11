@@ -46,7 +46,24 @@ fn arm() {
     std::fs::create_dir_all(&bin).expect("fixture bin dir");
     std::fs::create_dir_all(root.join("repo-graphs")).expect("fixture repo-graph root");
     std::fs::create_dir_all(root.join("home")).expect("fixture WICKED_HOME");
-    std::os::unix::fs::symlink(&estate, bin.join("wicked-estate")).expect("link wicked-estate");
+    // The estate the onboarding Tool steps run by name: a wrapper that marks when a step starts,
+    // waits a moment, runs the real estate and marks when it ended (the lock check below).
+    let marks = root.join("marks");
+    std::fs::create_dir_all(&marks).expect("fixture marks dir");
+    std::fs::write(
+        bin.join("wicked-estate"),
+        format!(
+            "#!/bin/sh\ntouch '{m}/started'\nsleep 3\n'{e}' \"$@\"\nrc=$?\ntouch '{m}/ended'\nexit $rc\n",
+            m = marks.display(),
+            e = estate
+        ),
+    )
+    .expect("write the estate wrapper");
+    std::fs::set_permissions(
+        bin.join("wicked-estate"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make the estate wrapper executable");
     let mut paths = vec![bin];
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -194,6 +211,26 @@ fn onboarding_a_team_repo_indexes_it_into_its_own_schema() {
 
     core.launch_run(launch("t9", entry.id.clone()))
         .expect("onboarding launches");
+    // Coord ruling 2: the onboarding index (a Tool step bound to the graph) runs under the graph's
+    // lock. Asked for once the step started, the lock is granted only after the step ended.
+    let marks = fixture_root().join("marks");
+    let started = Instant::now();
+    while !marks.join("started").exists() && started.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        marks.join("started").exists(),
+        "no onboarding Tool step started"
+    );
+    let held = wicked_apps_core::lock_team_graph(&entry.code_graph_db)
+        .expect("lock")
+        .expect("a team graph");
+    let ended_first = marks.join("ended").exists();
+    drop(held);
+    assert!(
+        ended_first,
+        "the lock was granted while the onboarding index ran"
+    );
     let seen = until_terminal(&events, "t9");
     assert!(
         seen.iter()

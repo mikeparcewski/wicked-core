@@ -3130,25 +3130,39 @@ mod tests {
             status: SessionStatus::Executing,
             ..sample_session()
         };
+        let under_a = AgentSession {
+            id: "under-a".to_string(),
+            repo_ref: Some("a".to_string()),
+            status: SessionStatus::Executing,
+            ..sample_session()
+        };
         let nodes = vec![
             repo("a", "a", "github.com/o/r").to_node(),
             repo("b", "b", "github.com/o/r").to_node(),
             repo("c", "c", "github.com/o/other").to_node(),
+            // The same local key as `a`, another remote: another graph (review r2).
+            repo("d", "a", "github.com/o/third").to_node(),
             run.to_node(),
+            under_a.to_node(),
         ];
         put_nodes(&mut store, &nodes).expect("put");
         assert_eq!(
-            crate::repo::active_runs_on_repo(&store, "a").expect("read"),
-            vec!["under-b".to_string()]
+            crate::repo::active_runs_on_repo(&store, "b").expect("read"),
+            vec!["under-a".to_string(), "under-b".to_string()]
         );
-        assert!(crate::repo::active_runs_on_repo(&store, "c")
-            .expect("read")
-            .is_empty());
+        for other in ["c", "d"] {
+            assert!(
+                crate::repo::active_runs_on_repo(&store, other)
+                    .expect("read")
+                    .is_empty(),
+                "{other}"
+            );
+        }
     }
 
-    /// core#2173 (review r1): a run reads the graph its repo's remote names, so the remote does
-    /// not change under it: a new `repo_key` is refused while a run holds the repo, and accepted
-    /// with the same one or once nothing holds it.
+    /// core#2173 (review r1-r2): a run reads the graph its repo's remote names, so the remote does
+    /// not change under it: a first or a new `repo_key` is refused while a run on the repo is not
+    /// over (paused at a human gate included), and accepted with the same one or once it ends.
     #[cfg(unix)]
     #[test]
     fn a_repo_remote_does_not_change_under_a_run() {
@@ -3194,7 +3208,24 @@ mod tests {
             git_url: key.map(|k| format!("https://{k}.git")),
             repo_key: key.map(str::to_string),
         };
-        let entry = crate::repo::register_repo(&mut store, spec(Some("github.com/o/a"))).unwrap();
+        let entry = crate::repo::register_repo(&mut store, spec(None)).unwrap();
+        let paused = AgentSession {
+            id: "paused".to_string(),
+            repo_ref: Some(entry.id.clone()),
+            status: SessionStatus::AwaitingHuman,
+            ..sample_session()
+        };
+        put_nodes(&mut store, &[paused.to_node()]).expect("put");
+        let first = crate::repo::register_repo(&mut store, spec(Some("github.com/o/a")))
+            .expect_err("a first remote under a paused run")
+            .to_string();
+        assert!(first.contains("paused"), "{first}");
+        let over = AgentSession {
+            status: SessionStatus::Cancelled,
+            ..paused
+        };
+        put_nodes(&mut store, &[over.to_node()]).expect("put");
+        crate::repo::register_repo(&mut store, spec(Some("github.com/o/a"))).unwrap();
         let run = AgentSession {
             id: "holding".to_string(),
             repo_ref: Some(entry.id.clone()),
