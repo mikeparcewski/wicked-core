@@ -14,6 +14,12 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a read of a team graph is bounded on the server.** The estate crates now build from
+  estate main 2b679442 (was 1824c6ee); requirements stay 0.40.0. Each read-only Postgres store
+  statement now runs at most 30 s (or less if the connection sets a lower `statement_timeout`), so
+  a team graph read that stalls (crew's `repoGraphIndexed` and `getRequirementsGraphForRepo`, through
+  `open_graph(spec, write=false)`) ends with an error, not a worker held forever. Writers keep the
+  connection's default (estate#753, for wicked-crew#2131).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate

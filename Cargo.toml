@@ -147,13 +147,13 @@ ctor = "1.0.13"
 # `cargo update` with a `-p` for each of the ten crates below, in both trees. Both blocks must
 # name the same rev.
 [patch.crates-io]
-wicked-estate-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-knowledge = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-memory = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-memory-api = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-memory-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-observe = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-overlay = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-rank = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-retrieve = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
-wicked-estate-store = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
+wicked-estate-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-knowledge = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-memory = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-memory-api = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-memory-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-observe = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-overlay = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-rank = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-retrieve = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
+wicked-estate-store = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "2b6794429876f25f110c13221b785b79de7d6f79" }
