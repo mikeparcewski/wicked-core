@@ -437,6 +437,8 @@ fn rig(name: &str, fixture_tree: bool) -> Rig {
             name: name.into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register repo");
     std::fs::create_dir_all(std::path::Path::new(&entry.code_graph_db).parent().unwrap()).unwrap();

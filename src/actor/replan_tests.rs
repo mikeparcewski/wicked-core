@@ -1668,6 +1668,8 @@ fn t8_r3_the_preview_scores_against_the_launch_repo_graph() {
             name: "r3repo".into(),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     // The repo's code graph, where the engine reads it, indexed at HEAD: `f` in src/lib.rs.
@@ -1832,6 +1834,8 @@ fn t8_r4_the_preview_does_not_fetch_the_remote() {
             name: "r4fetch".into(),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     let started = Instant::now();

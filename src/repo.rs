@@ -106,6 +106,20 @@ pub struct RepoEntry {
     /// (`GovernanceContext::seat_memory`). Kept by a re-registration. Absent on the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_memory: Option<String>,
+    /// (core#2173) The repo's remote as the registering caller gave it, with any credential
+    /// removed before it is stored. Only a remote crew can key is kept (an https or ssh URL, or
+    /// `login@host:path`); a URL loses its query, fragment and userinfo (an ssh URL keeps a plain
+    /// login), and any other form is refused. The engine does not read the checkout's remote itself: the caller
+    /// owns the one remote-identity rule. Persisted; kept by a re-registration that gives none.
+    /// Absent on the wire when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    /// (core#2173) The caller's canonical key for that remote (crew: `estateRepoKey(gitUrl)`), the
+    /// same for every clone of the repository: in team mode it names the repo's code-graph schema,
+    /// which every daemon on that remote shares. Stored as given once checked (non-blank, no
+    /// control character, at most 512 bytes). Persisted with `git_url`; absent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
 }
 
 /// (core#1043 part 2) One toolchain layer a repo's seats get ([`RepoEntry::seat_layers`]).
@@ -332,6 +346,10 @@ pub struct RepoSpec {
     pub name: String,
     pub root_path: String,
     pub registered_at: i64,
+    /// (core#2173) The repo's remote, given with `repo_key` or not at all ([`RepoEntry::git_url`]).
+    pub git_url: Option<String>,
+    /// (core#2173) The canonical key of `git_url` ([`RepoEntry::repo_key`]).
+    pub repo_key: Option<String>,
 }
 
 /// A 4-word kebab slug of `name` (mirrors the UI's slug, minus the timestamp suffix).
@@ -392,6 +410,179 @@ pub fn validate_git_repo(root: &str) -> anyhow::Result<String> {
     })
 }
 
+/// (core#2173) The most bytes a [`RepoEntry::repo_key`] may have.
+const REPO_KEY_MAX_BYTES: usize = 512;
+
+/// (core#2173) The transports a registered remote may use: the ones crew keys (`readGitUrl`:
+/// https and ssh, with git's two other spellings of ssh). A remote crew cannot key gets no key, so
+/// it is never registered with one.
+const REMOTE_SCHEMES: &[&str] = &["https", "ssh", "git+ssh", "ssh+git"];
+
+/// (core#2173) An ssh login, and a host name, as crew's scp rule spells them: a letter or digit,
+/// then letters, digits, `.`, `_` or `-`. No credential delimiter (`:`, `@`, `%`, `;`) fits.
+fn is_ssh_login(user: &str) -> bool {
+    user.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// (core#2173) A URL's host: a host name or an IPv6 address in brackets, then optionally `:` and a
+/// port (1-65535, no leading zero).
+fn is_url_host(host: &str) -> bool {
+    let (name_ok, port) = match host.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((addr, rest)) => (addr.parse::<std::net::Ipv6Addr>().is_ok(), rest),
+            None => return false,
+        },
+        None => {
+            let end = host.find(':').unwrap_or(host.len());
+            (is_ssh_login(&host[..end]), &host[end..])
+        }
+    };
+    name_ok
+        && (port.is_empty()
+            || port.strip_prefix(':').is_some_and(|p| {
+                !p.starts_with('0')
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok()
+            }))
+}
+
+/// (core#2173) A URL path: `/`, then RFC 3986 path characters, with no `:`, `@` or `%40` (an `@`
+/// in a path is where a mistyped userinfo would land).
+fn is_url_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() < 2 || b[0] != b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = b
+                    .get(i + 1..i + 3)
+                    .filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+                if hex.is_none_or(|h| h == b"40") {
+                    return false;
+                }
+                i += 3;
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=".contains(&c) => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// (core#2173) The remote a caller registers, made safe to persist and show. Only a remote crew
+/// can key is kept: an `https://` or `ssh://` (`git+ssh`, `ssh+git`) URL, and crew's scp-style
+/// `login@host:path`. An https URL loses its whole userinfo; an ssh URL loses only the password
+/// after its login. Every URL loses its query and fragment, and its host and path must be a host
+/// and a path. A login is never altered or dropped: an ssh login outside the login charset
+/// (`[A-Za-z0-9][A-Za-z0-9._-]*`, one `@`) refuses the whole remote. Anything else is refused.
+///
+/// What this promises: no credential syntax (userinfo, a query, a fragment, a helper address)
+/// survives. A secret typed into a host, port or path position looks the same as an address, and
+/// no parser can tell them apart. Errors never repeat the value.
+fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        anyhow::bail!("git_url is blank");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("git_url contains whitespace or a control character");
+    }
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "git_url is not a remote crew can key ({why}); give an https:// or ssh:// clone URL \
+             or a scp-style login@host:path"
+        )
+    };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        // crew's scp shape: `login@host:path`, the path relative (no leading `/`) and plain.
+        let scp = url.split_once('@').is_some_and(|(login, rest)| {
+            rest.split_once(':').is_some_and(|(host, path)| {
+                is_ssh_login(login)
+                    && is_ssh_login(host)
+                    && !path.is_empty()
+                    && !path.starts_with('/')
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b))
+            })
+        });
+        return if scp {
+            Ok(url.to_string())
+        } else {
+            Err(refuse("not a URL or login@host:path"))
+        };
+    };
+    if !REMOTE_SCHEMES
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return Err(refuse("its transport"));
+    }
+    // The authority ends at the first `/`, `?` or `#` (RFC 3986). An `@` after it may sit in a
+    // password or in a query; which one cannot be told.
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if tail.contains('@') {
+        return Err(refuse("an @ after the host"));
+    }
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (Some(userinfo), host),
+        None => (None, authority),
+    };
+    if !is_url_host(host) {
+        return Err(refuse("its host"));
+    }
+    let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+    if !is_url_path(path) {
+        return Err(refuse("its path"));
+    }
+    let login = match userinfo {
+        None => None,
+        // An https username is often a token: the whole userinfo goes.
+        Some(_) if scheme.eq_ignore_ascii_case("https") => None,
+        // An ssh login is part of the remote's identity (crew's key keeps it): kept verbatim, with
+        // only its password stripped, or the whole remote is refused. Never a silently changed
+        // identity (coord on #2179).
+        Some(u) => {
+            let login = u.split(':').next().unwrap_or_default();
+            if u.contains('@') || !is_ssh_login(login) {
+                return Err(refuse("an ssh login core cannot keep as given"));
+            }
+            Some(login)
+        }
+    };
+    Ok(match login {
+        Some(login) => format!("{scheme}://{login}@{host}{path}"),
+        None => format!("{scheme}://{host}{path}"),
+    })
+}
+
+/// (core#2173) A caller's [`RepoEntry::repo_key`], checked and stored as given.
+fn checked_repo_key(key: &str) -> anyhow::Result<String> {
+    if key.trim().is_empty() {
+        anyhow::bail!("repo_key is blank");
+    }
+    // Crew's keys keep an ssh account and a decoded space or `#` (an Azure DevOps project name):
+    // only a control character, which no key holds, is refused.
+    if key.chars().any(char::is_control) {
+        anyhow::bail!("repo_key contains a control character");
+    }
+    if key.len() > REPO_KEY_MAX_BYTES {
+        anyhow::bail!(
+            "repo_key is {} bytes; the most is {REPO_KEY_MAX_BYTES}",
+            key.len()
+        );
+    }
+    Ok(key.to_string())
+}
+
 /// Register a repository: validate it, resolve its id + default branch, persist the [`RepoEntry`].
 pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Result<RepoEntry> {
     // Resolve the root to an ABSOLUTE path before persisting. A caller may register with a relative
@@ -407,6 +598,12 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
     // the path absolute and lexically normalises it WITHOUT touching the filesystem, so an already-
     // absolute root is preserved while a relative one is anchored to the cwd, on every platform.
     // validate_git_repo still runs first for its friendly "not a git repository" error.
+    // (core#2173) The remote and its key are one fact: both, or neither.
+    let remote = match (spec.git_url.as_deref(), spec.repo_key.as_deref()) {
+        (None, None) => None,
+        (Some(url), Some(key)) => Some((credential_free_git_url(url)?, checked_repo_key(key)?)),
+        _ => anyhow::bail!("git_url and repo_key are given together or not at all"),
+    };
     let default_branch = validate_git_repo(&spec.root_path)?;
     let root_path = std::path::absolute(&spec.root_path)
         .map_err(|e| {
@@ -418,21 +615,28 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
         .to_string_lossy()
         .into_owned();
     let id = slug(&spec.name);
-    // A re-registration keeps the repo's graph identity, the layers a person turned off and its
-    // own seat base image.
-    let (graph_key, seat_layers_off, seat_base_image, seat_memory) = match get_repo(store, &id)? {
-        Some(entry) => (
-            entry.graph_key,
-            entry.seat_layers_off,
-            entry.seat_base_image,
-            entry.seat_memory,
-        ),
-        None => (
-            crate::code_graph::mint_repo_graph_key(&id),
-            Vec::new(),
-            None,
-            None,
-        ),
+    // A re-registration keeps the repo's graph identity, the layers a person turned off, its
+    // own seat base image and, unless it gives a new one, its remote (core#2173).
+    let (graph_key, seat_layers_off, seat_base_image, seat_memory, stored_remote) =
+        match get_repo(store, &id)? {
+            Some(entry) => (
+                entry.graph_key,
+                entry.seat_layers_off,
+                entry.seat_base_image,
+                entry.seat_memory,
+                (entry.git_url, entry.repo_key),
+            ),
+            None => (
+                crate::code_graph::mint_repo_graph_key(&id),
+                Vec::new(),
+                None,
+                None,
+                (None, None),
+            ),
+        };
+    let (git_url, repo_key) = match remote {
+        Some((url, key)) => (Some(url), Some(key)),
+        None => stored_remote,
     };
     let (code_graph_db, mut findings) = code_graph_db_and_findings(&id, &root_path, &graph_key);
     // (core#2001) A partial clone whose recent history a seat cannot copy is warned about here
@@ -453,6 +657,8 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
         seat_layers_off,
         seat_base_image,
         seat_memory,
+        git_url,
+        repo_key,
     };
     // Once, at registration (the record re-derives on every read; logging there would repeat the
     // same line once a step): the daemon log names what the repo card shows.
@@ -3441,6 +3647,156 @@ fn project_children(dir: &Path) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
+mod remote_tests {
+    use super::credential_free_git_url as strip;
+
+    /// core#2173 (PR 4): a remote is kept only in a shape crew keys (`readGitUrl`: an https or ssh
+    /// URL, or `login@host:path`), with its userinfo (an ssh login aside), query and fragment
+    /// removed. Every other shape is refused, and the refusal never repeats the value.
+    #[test]
+    fn a_remote_is_stored_without_its_credential() {
+        for (given, stored) in [
+            (
+                "https://x-access-token:tok3n@github.com/o/r.git", // ggignore: made-up test value
+                "https://github.com/o/r.git",
+            ),
+            (
+                "https://tok3n@github.com/o/r", // ggignore: made-up test value
+                "https://github.com/o/r",
+            ),
+            (
+                "HTTPS://u:tok3n@host:8080/o/r.git?x=1", // ggignore: made-up test value
+                "HTTPS://host:8080/o/r.git",
+            ),
+            (
+                "https://github.com/o/r.git?access_token=tok3n", // ggignore: made-up test value
+                "https://github.com/o/r.git",
+            ),
+            (
+                "https://github.com/o/r.git#tok3n", // ggignore: made-up test value
+                "https://github.com/o/r.git",
+            ),
+            (
+                "ssh://git:tok3n@host:22/o/r.git", // ggignore: made-up test value
+                "ssh://git@host:22/o/r.git",
+            ),
+            (
+                "git+ssh://git:tok3n@host/o/r.git", // ggignore: made-up test value
+                "git+ssh://git@host/o/r.git",
+            ),
+            (
+                "ssh://git@host/o/r.git", // ggignore: made-up test value
+                "ssh://git@host/o/r.git",
+            ),
+            // coord R-B r1 on #2179: a valid login is kept verbatim (its sibling below is refused).
+            (
+                "ssh://git@corp.example/~/r.git", // ggignore: made-up test value
+                "ssh://git@corp.example/~/r.git",
+            ),
+            (
+                "ssh://git@[::1]:22/o/r.git", // ggignore: made-up test value
+                "ssh://git@[::1]:22/o/r.git",
+            ),
+            (
+                "https://[2001:db8::1]:8443/o/r.git",
+                "https://[2001:db8::1]:8443/o/r.git",
+            ),
+            ("https://github.com/o/r.git", "https://github.com/o/r.git"),
+            (
+                "https://dev.azure.com/org/My%20Project/_git/r",
+                "https://dev.azure.com/org/My%20Project/_git/r",
+            ),
+            (
+                "https://dev.azure.com/org/a%23b/_git/r",
+                "https://dev.azure.com/org/a%23b/_git/r",
+            ),
+            ("https://git.sr.ht/~user/r", "https://git.sr.ht/~user/r"),
+            (
+                "git@github.com:o/r.git", // ggignore: made-up test value
+                "git@github.com:o/r.git",
+            ),
+            (
+                "git@corp.example:org/r.git", // ggignore: made-up test value
+                "git@corp.example:org/r.git",
+            ),
+        ] {
+            assert_eq!(strip(given).unwrap(), stored, "{given:?}");
+        }
+        for refused in [
+            "",
+            "   ",
+            "https://u:tok3n@github.com/o/r\u{7}.git", // ggignore: made-up test value
+            "https://u:tok3n@github.com/o r.git",      // ggignore: made-up test value
+            "https://u:tok3n@github.com\\o\\r.git",    // ggignore: made-up test value
+            "http://github.com/o/r.git",
+            "git://host/o/tok3n.git",        // ggignore: made-up test value
+            "/srv/mirrors/tok3n.git",        // ggignore: made-up test value
+            "file:///srv/mirrors/tok3n.git", // ggignore: made-up test value
+            "ext://git-upload-pack/tok3n",   // ggignore: made-up test value
+            "my-helper://tok3n/o/r.git",     // ggignore: made-up test value
+            "s3://bucket/tok3n",             // ggignore: made-up test value
+            "https::https://tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "ext::sh-c-tok3n",               // ggignore: made-up test value
+            "x::tok3n",                      // ggignore: made-up test value
+            "my_helper::user:tok3n/o/r.git", // ggignore: made-up test value
+            "9p::user:tok3n/o/r.git",        // ggignore: made-up test value
+            "git@ext::user:tok3n/o/r.git",   // ggignore: made-up test value
+            "git@[::1]::tok3n",              // ggignore: made-up test value
+            "foo:bar::tok3n",                // ggignore: made-up test value
+            "https:tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "https:user:tok3n/o/r.git",      // ggignore: made-up test value
+            "user:tok3n",                    // ggignore: made-up test value
+            "user:tok3n%40github.com:o/r.git", // ggignore: made-up test value
+            "x-access-token:tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "github.com:o/tok3n.git",        // ggignore: made-up test value
+            "user:tok3n@host:o/r.git",       // ggignore: made-up test value
+            "a@b@host:o/tok3n.git",          // ggignore: made-up test value
+            "git+ssh:host/o/r?token=tok3n",  // ggignore: made-up test value
+            "https:github.com/o/r.git?token=tok3n", // ggignore: made-up test value
+            "git@github.com:o/r.git?access_token=tok3n", // ggignore: made-up test value
+            "git@github.com:o/r.git#tok3n",  // ggignore: made-up test value
+            "git@github.com:/o/tok3n.git",   // ggignore: made-up test value
+            "git@:o/tok3n.git",              // ggignore: made-up test value
+            "//tok3n@github.com:443/o/r.git", // ggignore: made-up test value
+            "https://u:tok/3n@github.com/o/r.git", // ggignore: made-up test value
+            "https://u:tok#3n@github.com/o/r.git", // ggignore: made-up test value
+            "https://u:tok3n?x@host/o/r",    // ggignore: made-up test value
+            "ssh://git?access_token=tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "ssh://git@host?access_token=tok3n@mirror/r.git", // ggignore: made-up test value
+            "https://github.com?email=tok@b.com", // ggignore: made-up test value
+            "https://x-access-token:tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://user:tok3n/o/r.git",    // ggignore: made-up test value
+            "https://u:tok3n:443/o/r.git",   // ggignore: made-up test value
+            "https://[u:tok3n]/o/r.git",     // ggignore: made-up test value
+            "https://[a:deadbeef]/o/tok3n.git", // ggignore: made-up test value
+            "https://x-access-token:12345678901234567890/o/r.git", // ggignore: made-up test value
+            "ssh://host:tok3n/o/r.git",      // ggignore: made-up test value
+            // An ssh login core cannot keep as given refuses the remote; it is never dropped or
+            // stored altered (coord R-B r1 on #2179: `_git` would leave `~/r.git` another account's).
+            "ssh://_git@corp.example/~/r.git", // ggignore: made-up test value
+            "ssh://git%3Atok3n@host/o/r.git",  // ggignore: made-up test value
+            "ssh://:tok3n@host/o/r.git",       // ggignore: made-up test value
+            "ssh://tok1@tok2@host/o/r.git",    // ggignore: made-up test value
+            "ssh://tok1:tok2@tok3@host/o/r.git", // ggignore: made-up test value
+            "ssh://git;x=tok3n@host/o/r.git",  // ggignore: made-up test value
+            "https://:443/o/tok3n.git",        // ggignore: made-up test value
+            "https:///o/tok3n.git",            // ggignore: made-up test value
+            "https://u:1234/tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://u/tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://host/o/tok3n:x.git",      // ggignore: made-up test value
+            "https://github.com",
+            "https://github.com/",
+        ] {
+            let err = strip(refused).expect_err(refused).to_string();
+            assert!(
+                !err.contains("tok") && !err.contains("1234") && !err.contains("deadbeef"),
+                "the refusal repeated the value: {err}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3674,6 +4030,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         assert_eq!(RepoEntry::from_node(&e.to_node()).unwrap(), e);
     }
@@ -3703,6 +4061,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         }
         .to_node();
         node.metadata.remove("graph_key");
@@ -3793,6 +4153,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let notice = boot_notice(&entry).expect("in-tree graph + no live graph ⇒ a boot notice");
         assert!(
@@ -3835,6 +4197,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         }
         .to_node();
         node.metadata.remove("findings");
@@ -3871,6 +4235,8 @@ mod tests {
                 seat_layers_off: Vec::new(),
                 seat_base_image: None,
                 seat_memory: None,
+                git_url: None,
+                repo_key: None,
             }),
             None,
             "a clean checkout gets no boot notice"
@@ -3978,6 +4344,8 @@ mod tests {
                 name: "Cov 009".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4039,6 +4407,8 @@ mod tests {
                 name: "Kinds 122".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4117,6 +4487,8 @@ mod tests {
                 name: "tiny-math".into(),
                 root_path: p.into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4280,6 +4652,8 @@ mod tests {
                 name: "Req drift".into(),
                 root_path: p.into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4383,6 +4757,8 @@ mod tests {
                 name: "Req graph".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4539,6 +4915,8 @@ mod tests {
                 name: "Moved Repo".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4666,6 +5044,8 @@ mod tests {
             name: "Same Repo".into(),
             root_path: a.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let first = register_repo(&mut store, spec.clone()).unwrap();
         spec.root_path = b.to_string_lossy().into_owned();
@@ -4688,6 +5068,8 @@ mod tests {
             name: "Repo X".into(),
             root_path: a.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let first = register_repo(&mut store, spec.clone()).unwrap();
         spec.root_path = b.to_string_lossy().into_owned();
@@ -4715,6 +5097,8 @@ mod tests {
                 name: "Forged".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4816,6 +5200,8 @@ mod tests {
                 name: "Partial 2001".into(),
                 root_path: part.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .expect("registration still succeeds");
@@ -4845,6 +5231,8 @@ mod tests {
                 name: "Partial 2047".into(),
                 root_path: part.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .expect("registration succeeds");
@@ -4941,6 +5329,8 @@ mod tests {
                     name: "Complete 2001".into(),
                     root_path: root.to_string_lossy().into_owned(),
                     registered_at: 0,
+                    git_url: None,
+                    repo_key: None,
                 },
             )
             .unwrap();
@@ -4983,6 +5373,8 @@ mod tests {
                 name: "Core 214 Repo".into(),
                 root_path: messy.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5039,6 +5431,8 @@ mod tests {
             name: "Unregister Idle".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec.clone()).unwrap();
         let db = Path::new(&entry.code_graph_db);
@@ -5075,6 +5469,8 @@ mod tests {
                 name: "Unregister Live".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5116,6 +5512,8 @@ mod tests {
                 name: "Unregister Terminal".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5152,6 +5550,8 @@ mod tests {
                 name: "Unregister Leased".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5183,6 +5583,8 @@ mod tests {
                 name: "Unregister Project".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5257,6 +5659,8 @@ mod tests {
                 name: "In Tree Ignored".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5338,6 +5742,8 @@ mod tests {
                 name: "Estate Reg".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -6143,6 +6549,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let live: HashSet<String> = ["run-old-live".to_string(), "run-new".to_string()]
             .into_iter()
@@ -6334,6 +6742,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         reap_orphan_worktrees(&[repo], &HashSet::new(), &HashSet::new(), Some("daemon-me"));
         assert!(
@@ -6374,6 +6784,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let live: HashSet<String> = ["run-live".to_string()].into_iter().collect();
         let terminal: HashSet<String> = ["run-done".to_string(), "run-dirty".to_string()]
@@ -7123,6 +7535,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         // A daemon with no id owns nothing: nothing is removed on an unknown id.
@@ -7229,6 +7643,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         reap_orphan_worktrees(std::slice::from_ref(&repo), &none, &none, Some("daemon-a"));
@@ -7286,6 +7702,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         let terminal: HashSet<String> = ["camp:old:a0".to_string()].into_iter().collect();
@@ -7677,6 +8095,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         // The store holds RAW ids — matching happens across spellings inside the reaper.
         let live: HashSet<String> = ["camp:live:a0".to_string()].into_iter().collect();
@@ -7865,6 +8285,8 @@ mod tests {
                 name: "dm3".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -7979,6 +8401,8 @@ mod discard_minted_tests {
                 name: "Scan 1933".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -8052,6 +8476,8 @@ mod discard_minted_tests {
             name: "Layers 1043".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let rows = |e: &RepoEntry| {
             e.seat_layers
@@ -8129,6 +8555,8 @@ mod discard_minted_tests {
             name: "Base 1043".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec()).unwrap();
         assert_eq!(entry.seat_base_image, None);
@@ -8228,6 +8656,8 @@ mod discard_minted_tests {
             name: "Mem 2024".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec()).unwrap();
         assert_eq!(entry.seat_memory, None);
@@ -8313,6 +8743,8 @@ mod discard_minted_tests {
                 name: "Seat Img 2024".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();

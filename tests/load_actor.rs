@@ -359,6 +359,8 @@ fn actor_latency_under_concurrent_runs() {
             name: "load".into(),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register repo");
 

@@ -43549,6 +43549,8 @@ mod terminal_worktree_reap_tests {
                 name: format!("reap-{name}"),
                 root_path: root.to_string_lossy().to_string(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -44782,6 +44784,8 @@ mod worker_code_graph_tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         crate::domain::put_node(store, entry.to_node()).unwrap();
         assert_eq!(entry.to_node().kind, NodeKind::Other(REPO_ENTRY.into()));
@@ -45248,6 +45252,8 @@ mod project_graph_binding_tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         crate::domain::put_node(store, entry.to_node()).unwrap();
         assert_eq!(entry.to_node().kind, NodeKind::Other(REPO_ENTRY.into()));
@@ -51368,6 +51374,8 @@ mod base_snapshot_boot_tests {
                 seat_layers_off: Vec::new(),
                 seat_base_image: None,
                 seat_memory: None,
+                git_url: None,
+                repo_key: None,
             };
             let run = |id: &str, status: SessionStatus, base: &str| AgentSession {
                 repo_ref: Some(tag.clone()),

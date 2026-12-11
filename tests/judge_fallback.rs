@@ -243,6 +243,8 @@ fn run_59232ebc_judge_unavailable_today_and_a_disclosed_fallback_judge_after() {
             name: "tiny-tip".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();

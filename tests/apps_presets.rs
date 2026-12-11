@@ -403,6 +403,8 @@ fn core_rig(
             name: name.into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     (core, ran, inputs, entry.id)

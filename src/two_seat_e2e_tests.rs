@@ -255,6 +255,8 @@ fn two_seats_complete_a_bug_run_and_a_self_grade_never_passes() {
                 name: format!("tiny-tip-{sid}"),
                 root_path: repo.to_str().unwrap().into(),
                 registered_at: 1,
+                git_url: None,
+                repo_key: None,
             })
             .expect("register");
         let events = core.subscribe();

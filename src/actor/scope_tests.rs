@@ -84,6 +84,8 @@ fn repo(e: &Engine, name: &str) -> (String, String) {
             name: name.into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     (entry.id, head)
@@ -1337,6 +1339,8 @@ fn the_repo_list_a_person_sees_shows_the_seat_layers_1933() {
             name: "layers-list".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     e.core
@@ -1369,6 +1373,8 @@ fn the_actor_replies_with_the_engine_repo_list_and_the_core_shows_it_2047() {
             name: "engine-list".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     let (reply, rx) = std::sync::mpsc::channel();

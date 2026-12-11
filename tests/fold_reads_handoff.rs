@@ -228,6 +228,8 @@ fn a_result_whose_run_was_relaunched_while_its_validator_ran_never_folds() {
             name: "handoff".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     let wt = run_tree(&repo, "r-handoff");

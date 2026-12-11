@@ -1665,6 +1665,8 @@ mod held_pause_tests {
                 name: format!("pw-1709-{}", std::process::id()),
                 root_path: dir.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();

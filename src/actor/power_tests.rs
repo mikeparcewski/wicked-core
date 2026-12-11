@@ -101,6 +101,8 @@ fn a_power_build_runs_many_turns_of_one_unit_with_checkpoints_and_the_operator_m
             name: "pw1".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power(&e, "pw", &repo.id);
@@ -185,6 +187,8 @@ fn a_phased_launch_carries_no_power_record_and_keeps_its_preset_steps() {
             name: "pw2".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     e.core
@@ -251,6 +255,8 @@ fn a_power_learn_launch_keeps_its_walkthrough_stop_and_runs_its_scope_step_first
             name: "pwl".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power_workflow(&e, "pl", &repo.id, "learn", None);
@@ -340,6 +346,8 @@ fn a_hand_off_not_pass_goes_back_to_the_orchestrator_on_its_own() {
             name: "pw3".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power(&e, "ps", &repo.id);
@@ -437,6 +445,8 @@ fn only_the_orchestrator_hears_the_voice_never_the_pa_reviewers_or_judges() {
             name: "pwv".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     let voice = format!("## Voice\n\n- {MARK}.\n- Keep it short.\n");
@@ -504,6 +514,8 @@ fn an_oversized_voice_refuses_the_launch() {
             name: "pwvx".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     let err = e
@@ -559,6 +571,8 @@ fn power_engine(name: &str, w: Arc<Worker>, run: &str) -> Engine {
             name: name.into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power(&e, run, &repo.id);
@@ -872,6 +886,8 @@ fn an_unmarked_turn_hands_off_once_with_its_failed_test_count() {
             name: "unmarked".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power(&e, "unmarked", &repo.id);
@@ -929,6 +945,8 @@ fn the_intake_qe_plan_adds_architecture_to_a_light_plan() {
             name: "intake-architecture".into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power(&e, "architecture", &repo.id);
@@ -1607,6 +1625,8 @@ fn real_fold_of_the_reviews_fail(
             name: name.into(),
             root_path: path.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
     launch_power_workflow(&e, "pj1", &repo.id, "analyze-codebase", None);

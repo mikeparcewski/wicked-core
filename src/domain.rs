@@ -3123,6 +3123,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let run = AgentSession {
             id: "under-b".to_string(),

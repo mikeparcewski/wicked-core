@@ -55,7 +55,7 @@ use napi::bindgen_prelude::{AsyncTask, Buffer};
 use napi::threadsafe_function::{
     ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
-use napi::{Env, JsFunction, Task};
+use napi::{Env, JsFunction, JsUnknown, Task, ValueType};
 use napi_derive::napi;
 
 /// Bound on the live-event [`ThreadsafeFunction`] queue (NIT: backpressure). In napi `0` means an
@@ -749,6 +749,40 @@ pub struct ProjectGraphOptions {
     /// worker will edit, and refuses the binding (falling back to the per-repo graph) when it
     /// cannot. Omit only for a repo-less run.
     pub repo_label: Option<String>,
+}
+
+/// (core#2173) A repository's remote and its canonical key, given to [`Core::register_repo`]
+/// together: the key names the repo's code graph in team mode, so the two are one fact.
+#[napi(object)]
+pub struct RepoRemote {
+    /// The remote (crew: the clone URL, or the checkout's `origin`). Any credential in it is
+    /// removed before it is stored.
+    pub git_url: String,
+    /// The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no control
+    /// character, at most 512 bytes; stored as given.
+    pub repo_key: String,
+}
+
+/// (core#2173) `registerRepo`'s `remote`, read field by field. napi's own conversion error quotes
+/// the value it could not convert, so a `gitUrl` given as a `URL` object or a boxed string would
+/// carry its credential into the error; this one names the expected shape only.
+fn repo_remote(remote: JsUnknown) -> napi::Result<RepoRemote> {
+    let shape = || napi::Error::from_reason("remote must be { gitUrl: string, repoKey: string }");
+    if remote.get_type()? != ValueType::Object {
+        return Err(shape());
+    }
+    let remote = remote.coerce_to_object()?;
+    let field = |name: &str| -> napi::Result<String> {
+        let value: JsUnknown = remote.get_named_property_unchecked(name)?;
+        if value.get_type()? != ValueType::String {
+            return Err(shape());
+        }
+        value.coerce_to_string()?.into_utf8()?.into_owned()
+    };
+    Ok(RepoRemote {
+        git_url: field("gitUrl")?,
+        repo_key: field("repoKey")?,
+    })
 }
 
 /// Options for [`Core::launch_run`]. `clisJson` is a JSON array of `AgenticCli` seats (the council
@@ -2041,19 +2075,36 @@ impl Core {
     }
 
     /// Register a git repository the orchestrator can run within. Validates it is a git repo with
-    /// ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object.
-    #[napi(ts_return_type = "Promise<string>")]
-    pub fn register_repo(&self, name: String, root_path: String) -> AsyncTask<CoreTask> {
+    /// ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object. `remote` records the
+    /// repo's remote and its canonical key (credential removed); a re-registration without one
+    /// keeps the stored pair.
+    #[napi(
+        ts_args_type = "name: string, rootPath: string, remote?: RepoRemote | undefined | null",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn register_repo(
+        &self,
+        name: String,
+        root_path: String,
+        remote: Option<JsUnknown>,
+    ) -> napi::Result<AsyncTask<CoreTask>> {
+        let remote = remote.map(repo_remote).transpose()?;
         let core = self.inner.clone();
-        task(move || {
+        Ok(task(move || {
+            let (git_url, repo_key) = match remote {
+                Some(r) => (Some(r.git_url), Some(r.repo_key)),
+                None => (None, None),
+            };
             let spec = RepoSpec {
                 name,
                 root_path,
                 registered_at: now_secs(),
+                git_url,
+                repo_key,
             };
             let entry = core.register_repo(spec).map_err(err)?;
             serde_json::to_string(&entry).map_err(err)
-        })
+        }))
     }
 
     /// Unregister a repository; resolves to the JSON literal `true`, or `false` for an unknown id.

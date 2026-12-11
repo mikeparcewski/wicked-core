@@ -254,6 +254,8 @@ fn the_seeded_onboarding_workflow_launched_with_no_seats_runs_both_tool_units() 
             name: "fe2e011 onboarding".into(),
             root_path: repo_str.clone(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register the repo");
     let sid = "fe2e011-onboarding";
@@ -637,6 +639,8 @@ fn a_generic_tool_phase_is_handed_the_run_variables() {
             name: "core776".into(),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register the repo");
     let ev = core.subscribe();
