@@ -14512,8 +14512,10 @@ fn dispatch_unit_with(
                 hold_for_lease(subscribers, process_gen, run_id, unit_ix, &session);
                 return Ok(true);
             }
-            // core#2191: a store that did not answer holds a dispatch that is held already, for a
-            // bounded time; past it, or on a first re-take, the run is refused as below.
+            // core#2191: a store error that came back holds a dispatch that is held already, for a
+            // bounded time; past it, or on a first re-take, the run is refused as below. An ask or
+            // a read the store did not answer in time is Refused (coord R-B r1): the actor waits
+            // for a silent store once per run, never on every tick.
             Err(crate::code_graph::LeaseRefusal::Unreachable(_))
                 if hold_while_unreachable(subscribers, process_gen, run_id, unit_ix, &session) =>
             {
@@ -42635,7 +42637,8 @@ mod seat_failover_tests {
     /// again and shows it waiting, never naming the store; the next re-take that is answered takes
     /// the lease and the unit runs. A lease taken whose read then fails is dropped, so the run
     /// holds nothing on the base. An outage past [`LEASE_UNREACHABLE_FOR`] fails the run, as a
-    /// first re-take's store error does.
+    /// first re-take's store error does, and so does a read or a lock ask the store does not
+    /// answer in time (coord R-B r1).
     #[cfg(all(unix, feature = "postgres"))]
     #[test]
     fn team_pg_a_held_re_take_rides_out_a_store_error_and_fails_on_an_outage() {
@@ -42903,6 +42906,40 @@ mod seat_failover_tests {
             SessionStatus::Failed,
             "an outage past the bound did not fail the run"
         );
+
+        // coord R-B r1: a re-take whose provenance read, or whose write lock's ask, the store does
+        // not answer in time fails the run, as before core#2191, and is never held again: a silent
+        // store stalls the actor once per run, not on every tick.
+        for (point, what) in [(Point::Silent, "read"), (Point::TryLockSilent, "lock ask")] {
+            reset(&mut store);
+            let writer = step();
+            assert_eq!(dispatch!(), Ok(true));
+            drop(writer);
+            let _ = seen(short);
+            lease_faults::inject(&run_id, point, &[true]);
+            tick!();
+            let (_, ran) = seen(short);
+            let silent_held = held(&run_id);
+            let silent_leased = crate::code_graph::holds_team_lease(&run_id);
+            let silent_status = status(&store);
+            assert!(
+                !ran,
+                "a unit ran on a re-take whose {what} was not answered"
+            );
+            assert!(
+                !silent_held,
+                "a re-take whose {what} was not answered was held again"
+            );
+            assert!(
+                !silent_leased,
+                "a re-take whose {what} was not answered kept its lease"
+            );
+            assert_eq!(
+                silent_status,
+                SessionStatus::Failed,
+                "a re-take whose {what} was not answered did not fail the run"
+            );
+        }
 
         // R-A r1b: the server ends the new hold while its provenance is read on another
         // connection. The re-take never keeps a dead hold: the dispatch is held again, holds no

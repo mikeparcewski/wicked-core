@@ -15,11 +15,13 @@ Two release tracks share this file, newest entry first regardless of track:
 ## [Unreleased]
 
 - **Team mode: a mapping run held for its graph rides out a store error.** While a run's dispatch
-  is held for its team graph's write lock, a re-take that finds the team store not answering (the
-  lock or lease ask, or the provenance read, failing or timing out) holds it again instead of
-  failing the run, and shows it waiting for its store (the frame never names the store). If the
-  store has not answered for 60 s, the run fails as before. A lease taken whose read then fails is
-  dropped. A first re-take's store error still refuses the run (core#2191).
+  is held for its team graph's write lock, a re-take that gets an error back from the team store
+  (the lock or lease ask, or the provenance read, failing) holds it again instead of failing the
+  run, and shows it waiting for its store (the frame never names the store). If the store has not
+  answered for 60 s, the run fails as before. An ask or a read the store does not answer in time
+  (10 s for an ask, 12 s for the read) still fails the run, so a silent store holds up the engine
+  once per run, not every few seconds. A lease taken whose read then fails is dropped. A first
+  re-take's store error still refuses the run (core#2191).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
