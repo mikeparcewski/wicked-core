@@ -14,6 +14,12 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a mapping run held for its graph rides out a store error.** While a run's dispatch
+  is held for its team graph's write lock, a re-take that finds the team store not answering (the
+  lock or lease ask, or the provenance read, failing or timing out) holds it again instead of
+  failing the run, and shows it waiting for its store (the frame never names the store). If the
+  store has not answered for 60 s, the run fails as before. A lease taken whose read then fails is
+  dropped. A first re-take's store error still refuses the run (core#2191).
 - **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
   takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
   writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a
