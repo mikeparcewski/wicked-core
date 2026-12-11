@@ -100,6 +100,15 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     // from the run's checked scope. Inherited instead, a step whose scope could not be handed
     // would read the daemon's value, another run's scope, instead of refusing.
     "WICKED_DOMAIN_SCOPE",
+    // (core#2172) The daemon's team store: in team mode a `postgres://` URL that carries the shared
+    // database's password. No child needs the daemon's own URL; a child that must open a team graph
+    // is handed what it needs deliberately, after `hardened()`. Inherited, it puts the team database
+    // credential in every seat's environment, and garden's estate shim reads it as the seat's graph.
+    "WICKED_STORE_URL",
+    // (core#2172) Crew's auth profile (`team` forces auth on). It selects no store for any child
+    // (D-6), yet estate builds that still read it pick `WICKED_STORE_URL` over the graph the engine
+    // pinned, and wicked-ledger / wicked-vault refuse to run under `team`.
+    "WICKED_RUNTIME",
 ];
 
 /// The env var the engine's ACP spawn path resolves the persistent worker config home from
@@ -1898,6 +1907,26 @@ mod tests {
             surviving.is_empty(),
             "hardened() left engine-internal variables set: {surviving:?}"
         );
+    }
+
+    /// core#2172: a team daemon's store URL (with its password) and crew's auth profile never reach
+    /// a child, named here so dropping either from the list fails this test.
+    #[test]
+    fn hardened_strips_the_team_store_url_and_the_crew_runtime() {
+        let mut cmd = Command::new("true");
+        cmd.env(
+            "WICKED_STORE_URL",
+            "postgres://u:secret@h/db?schema=estate_graph",
+        )
+        .env("WICKED_RUNTIME", "team");
+        cmd.hardened();
+        for key in ["WICKED_STORE_URL", "WICKED_RUNTIME"] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == std::ffi::OsStr::new(key) && v.is_none()),
+                "hardened() must remove {key}"
+            );
+        }
     }
 
     /// core#585: an agy seat's isolated `HOME` must not cost it its sanctioned credentials. Every
