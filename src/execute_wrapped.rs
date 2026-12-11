@@ -17094,7 +17094,8 @@ mod tests {
         // The launcher decides the marker after the broker channel and before the container
         // route (which sets or removes it for a container seat). Production code only, as in
         // `the_launcher_wires_the_worker_estate_channel`.
-        let src = include_str!("execute_wrapped.rs");
+        // Its needles span lines: a Windows checkout ends them with CRLF.
+        let src = include_str!("execute_wrapped.rs").replace("\r\n", "\n");
         let production = src.split("#[cfg(test)]").next().expect("production prefix");
         let at = |needle: &str| {
             production

@@ -4614,6 +4614,8 @@ mod tests {
             "postgres://wicked:s3cret@127.0.0.1:1/w?schema=estate_xedge", // ggignore: made-up test value
         );
         std::env::set_var("WICKED_KNOWLEDGE_DB", "/srv/state/knowledge.db");
+        // spawn-audit: test-only — never spawned: the test reads the environment
+        // `apply_minimal_env` builds (an env_clear and its allowlist).
         let mut cmd = Command::new("true");
         apply_minimal_env(&mut cmd);
         for (key, value) in prior {
