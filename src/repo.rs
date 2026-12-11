@@ -1685,8 +1685,8 @@ pub(crate) fn partial_clone_start_refusal(
 /// own rule ([`crate::code_graph::existing_code_graph`]: a local graph is a regular file under the
 /// live root, never a link; a team graph is a schema that opens and holds an indexed repo). A caller
 /// out of process asks this instead of testing `code_graph_db` as a file, which a team spec never is.
-/// `Ok(false)`: never indexed, or no graph handle (the repo's finding says why). `Err`: an unknown
-/// `repo_ref`, or a team graph that cannot be read: "cannot tell", never "not indexed".
+/// `Ok(false)`: never indexed. `Err`: an unknown `repo_ref`, a team graph that cannot be read, or a
+/// team-mode repo with no graph handle (its finding's text): "cannot tell", never "not indexed".
 /// `daemon_db` binds the state home exactly as in [`coverage_report_for_repo`].
 pub fn repo_graph_indexed(
     daemon: &dyn GraphRead,
@@ -4593,7 +4593,7 @@ mod tests {
         let state_home = scratch_state_home("indexed2173");
         let daemon_path = state_home.join("daemon-store.db");
         let daemon_db = daemon_path.to_str().unwrap();
-        let _sh = crate::code_graph::StateHomeScope::for_store(daemon_db);
+        let sh = crate::code_graph::StateHomeScope::for_store(daemon_db);
         let mut daemon = wicked_apps_core::open_store(Some(daemon_db)).unwrap();
         let entry = register_repo(
             &mut daemon,
@@ -4606,6 +4606,9 @@ mod tests {
             },
         )
         .unwrap();
+        // The calls below run unbound, as a napi call on a libuv thread does: the function binds
+        // the daemon's state home itself (review r1).
+        drop(sh);
         let graph = PathBuf::from(&entry.code_graph_db);
         assert!(
             !repo_graph_indexed(&daemon, daemon_db, &entry.id).unwrap(),
@@ -4617,6 +4620,13 @@ mod tests {
             repo_graph_indexed(&daemon, daemon_db, &entry.id).unwrap(),
             "a built graph file is indexed"
         );
+        {
+            let _sh = crate::code_graph::StateHomeScope::for_store(daemon_db);
+            assert!(
+                crate::code_graph::existing_code_graph(&entry.graph_id()).is_some(),
+                "the engine reads the same graph"
+            );
+        }
         #[cfg(unix)]
         {
             let real = state_home.join("elsewhere.db");

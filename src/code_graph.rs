@@ -886,15 +886,18 @@ fn indexed_team_graph(id: &GraphId) -> Option<Result<Option<PathBuf>, String>> {
 }
 
 /// (core#2173, crew PR C) Whether `id`'s code graph has been indexed, by [`existing_code_graph`]'s
-/// rule, telling "never indexed" from "cannot tell": `Ok(false)` for a graph never indexed, or for
-/// a repo with no graph handle in team mode (its finding says why); `Err` when a team graph cannot
-/// be read (a connection, password or build failure). An out-of-process caller asks this instead of
-/// testing the handle as a file, which a team spec never is.
+/// rule, telling "never indexed" from "cannot tell": `Ok(false)` for a graph never indexed; `Err`
+/// when a team graph cannot be read (a connection, password or build failure) and when a team-mode
+/// repo has no graph handle (no remote, or a store URL the engine refuses: the gap's finding text),
+/// since indexing it would fail the same way. A local graph answers exactly as
+/// [`existing_code_graph`] (a regular file under the live root, never a link). An out-of-process
+/// caller asks this instead of testing the handle as a file, which a team spec never is.
 pub(crate) fn code_graph_indexed(id: &GraphId) -> Result<bool, String> {
-    if team_graph(id).is_some() {
-        return indexed_team_graph(id).map_or(Ok(false), |found| found.map(|g| g.is_some()));
+    match team_graph(id) {
+        None => Ok(existing_code_graph(id).is_some()),
+        Some(Err(gap)) => Err(gap.message),
+        Some(Ok(_)) => indexed_team_graph(id).map_or(Ok(false), |found| found.map(|g| g.is_some())),
     }
-    Ok(existing_code_graph(id).is_some())
 }
 
 /// [`existing_code_graph`] with the root injected — the pure core tests drive.
@@ -3181,11 +3184,38 @@ mod tests {
             key: "indexed".into(),
             repo_key: None,
         };
-        assert_eq!(
-            code_graph_indexed(&no_remote),
-            Ok(false),
-            "a repo with no team graph handle has no graph"
+        let gap = code_graph_indexed(&no_remote).expect_err("no handle is not \"never indexed\"");
+        assert!(
+            gap.contains("registered without its remote"),
+            "the gap's finding: {gap}"
         );
+    }
+
+    /// core#2173 (crew PR C, review r1): a team store URL the engine refuses (no port) leaves a
+    /// repo with no graph handle; that is "cannot tell" with the finding's text, never "not
+    /// indexed", and the error does not carry the password.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_code_graph_indexed_cannot_tell_on_a_store_url_it_refuses() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_code_graph_indexed_cannot_tell_on_a_store_url_it_refuses";
+        const PASSWORD: &str = "n0t-a-real-secret"; // ggignore: made-up test value
+        if !crate::test_env::in_team_child(
+            TEST,
+            &format!("postgres://wicked:{PASSWORD}@127.0.0.1/wicked"),
+        ) {
+            return;
+        }
+        let id = GraphId {
+            key: "refused".into(),
+            repo_key: Some("test/core-refused".into()),
+        };
+        assert!(
+            matches!(team_graph(&id), Some(Err(_))),
+            "the URL is refused, so the repo has no handle"
+        );
+        let why = code_graph_indexed(&id).expect_err("a refused store URL cannot tell");
+        assert!(!why.contains(PASSWORD), "the error carries the password");
     }
 
     /// core#2173 (crew PR C): a team store the daemon cannot reach is "cannot tell" (`Err`), never

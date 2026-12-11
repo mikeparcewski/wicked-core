@@ -1352,10 +1352,10 @@ export declare class Core {
    * (core#2173) Whether ONE registered repo's code graph has been indexed, by the engine's own
    * rule: a local graph is a regular file under the live root (never a link); a team graph is a
    * schema that opens and holds an indexed repo. Resolves to the JSON literal `true` or `false`
-   * (`false` also for a repo with no graph handle; its finding says why). REJECTS for an unknown
-   * `repo_ref`, and when a team graph cannot be read (a connection, password or build failure):
-   * a rejection means "cannot tell", never "not indexed". crew asks this for a team spec, which
-   * is never a file.
+   * (parse it: the string `"false"` is truthy). REJECTS for an unknown `repo_ref`, when a team
+   * graph cannot be read (a connection, password or build failure), and for a team-mode repo with
+   * no graph handle (no remote, or a refused store URL; the finding's text): a rejection means
+   * "cannot tell", never "not indexed". crew asks this for a team spec, which is never a file.
    */
   repoGraphIndexed(repoRef: string): Promise<string>
   /**
