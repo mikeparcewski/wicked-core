@@ -14,11 +14,19 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
-- **Team mode: a Postgres memory, knowledge or xedge pin never reaches a seat.** `WICKED_MEMORY_DB`,
-  `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` are removed from every child the engine starts when the
-  daemon's value is a `postgres://` spec, so no seat inherits the team database's password. A governed
-  seat with its MCP channel to crew armed gets `WICKED_ESTATE_BROKER=1` instead, so garden's estate shim
-  relays those reads to crew. A local SQLite pin is inherited as before (core#2174).
+- **Team mode: a Postgres memory, knowledge or xedge pin reaches a child without its password.**
+  When the daemon's `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` or `WICKED_XEDGE_DB` is a `postgres://`
+  spec, every child the engine starts gets that spec with the password removed (the userinfo password
+  and any `password=` parameter; host, database and schema kept). A child then reaches the team store
+  with the host's own `PGPASSWORD` or `.pgpass`, or fails at authentication; it never falls back to
+  `WICKED_HOME`'s local stores. A governed seat with its MCP channel to crew armed also gets
+  `WICKED_ESTATE_BROKER=1`, so garden's estate shim relays those reads to crew. A governed HOST seat
+  with no MCP channel is not launched: the step fails and names the reason. A local SQLite pin is
+  inherited as before (core#2174).
+- **Governance: fan-out manifests and retire receipts never hold a store password.** `rules fanout`
+  records every enforcement, discovery and knowledge target without its password, and `rules retire`
+  prints each lane's target and note the same way, whatever an older manifest recorded. A retire on a
+  credential-free Postgres target authenticates from `PGPASSWORD` or `.pgpass` (core#2178).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate

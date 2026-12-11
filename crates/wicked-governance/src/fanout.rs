@@ -525,14 +525,14 @@ pub fn fanout(
             }
             EnforcementLane {
                 transport: "cli".to_string(),
-                target: db.clone(),
+                target: wicked_apps_core::without_password(db),
                 verified: true,
                 note: None,
             }
         }
         EnforcementTarget::CrewApi { url } => EnforcementLane {
             transport: "crew-api".to_string(),
-            target: url.clone(),
+            target: wicked_apps_core::without_password(url),
             verified: false,
             note: Some(
                 "daemon-held store: single-writer invariant forbids CLI writes. POST the \
@@ -566,7 +566,7 @@ pub fn fanout(
             );
         }
         discovery.push(LaneTarget {
-            db: db.clone(),
+            db: wicked_apps_core::without_password(db),
             verified: true,
         });
     }
@@ -598,15 +598,20 @@ pub fn fanout(
             );
         }
         knowledge.push(LaneTarget {
-            db: db.clone(),
+            db: wicked_apps_core::without_password(db),
             verified: true,
         });
     }
 
     // The receipt: every rule mapped to its three copies, keyed on the stable id.
     let enforcement_ref = match &targets.enforcement {
-        EnforcementTarget::Cli { db } => format!("cli:{db}"),
-        EnforcementTarget::CrewApi { url } => format!("crew-api:{url} (pending)"),
+        EnforcementTarget::Cli { db } => format!("cli:{}", wicked_apps_core::without_password(db)),
+        EnforcementTarget::CrewApi { url } => {
+            format!(
+                "crew-api:{} (pending)",
+                wicked_apps_core::without_password(url)
+            )
+        }
     };
     let mut rules = BTreeMap::new();
     for rule in &load.rules {
@@ -618,11 +623,21 @@ pub fn fanout(
                 statement: rule.statement.clone(),
                 source: rule.provenance.reference.clone(),
                 enforcement: enforcement_ref.clone(),
-                discovery: targets.discovery_dbs.clone(),
+                discovery: targets
+                    .discovery_dbs
+                    .iter()
+                    .map(|db| wicked_apps_core::without_password(db))
+                    .collect(),
                 knowledge: targets
                     .knowledge_dbs
                     .iter()
-                    .map(|db| format!("{db}#kchunk:{}", rationale_chunk_id(&rule.id)))
+                    .map(|db| {
+                        format!(
+                            "{}#kchunk:{}",
+                            wicked_apps_core::without_password(db),
+                            rationale_chunk_id(&rule.id)
+                        )
+                    })
                     .collect(),
             },
         );

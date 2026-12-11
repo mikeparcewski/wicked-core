@@ -5209,6 +5209,17 @@ impl WrappedCliStepRunner {
                 wicked_apps_core::spawn::domain_pins_on_postgres(),
                 mcp_channel.is_some(),
             );
+            // core#2174 (coord Condition A): never a governed host seat on local stores.
+            if let Some(why) = seat_domain_store_refusal(
+                wicked_apps_core::spawn::domain_pins_on_postgres(),
+                mcp_channel.is_some(),
+                input.governance.is_some() && !uses_container_seat(runs_in_seat(input), container),
+            ) {
+                return StepOutput {
+                    output: format!("(the seat's launch was refused: {why})"),
+                    ..posture_refusal(input, &why)
+                };
+            }
             cmd.envs(ask_config.env.iter().cloned());
             // A container seat reaches the broker only through its gateway's MCP route (the
             // daemon's loopback URL names the seat's own loopback); no route, no broker URL.
@@ -6455,6 +6466,23 @@ fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
 /// never carries a relay it cannot reach, and a marker in the daemon's own environment never reaches
 /// a seat. A container seat's gateway route decides its marker after this ([`container_mcp_env`]).
 ///
+/// core#2174 (coord Condition A): why a GOVERNED HOST seat is not launched: the daemon keeps its
+/// memory, knowledge or xedge store on Postgres (`team_domain_stores`) and the seat has no MCP
+/// channel to crew, so it could reach those stores only as `WICKED_HOME`'s local ones. `None` when
+/// it launches.
+fn seat_domain_store_refusal(
+    team_domain_stores: bool,
+    broker_armed: bool,
+    governed_host_seat: bool,
+) -> Option<String> {
+    (team_domain_stores && !broker_armed && governed_host_seat).then(|| {
+        "this daemon keeps its memory, knowledge or xedge store on the team database, and this \
+         governed seat has no MCP channel to crew to reach it through the estate relay, so it is \
+         not launched (it would read WICKED_HOME's local stores instead)"
+            .to_string()
+    })
+}
+
 /// core#2174: the same marker when the daemon pins its memory, knowledge or xedge store on Postgres
 /// (`team_domain_stores`): `hardened()` removed those pins from the seat, and without the marker
 /// garden's shim would read the local stores `WICKED_HOME` names instead of the team's.
@@ -16997,6 +17025,26 @@ mod tests {
             );
         }
 
+        // core#2174 (coord Condition A): with those pins on Postgres, a governed host seat with no
+        // broker channel is refused with a named reason; a seat with one, an ungoverned unit and a
+        // container seat are not.
+        let why = seat_domain_store_refusal(true, false, true).unwrap_or_default();
+        assert!(
+            why.contains("team") && why.contains("relay"),
+            "a governed host seat with no relay was launched: {why:?}"
+        );
+        for (stores, broker, governed_host) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                seat_domain_store_refusal(stores, broker, governed_host),
+                None,
+                "{stores} {broker} {governed_host}"
+            );
+        }
+
         // core#2174: a daemon whose memory/knowledge/xedge pins are on Postgres marks every
         // governed seat with a broker channel, whatever its graph; never one without a channel.
         for graph in [Some("/abs/state/repo-graphs/k/estate.db"), None] {
@@ -17028,6 +17076,11 @@ mod tests {
         let graph = at("let run_graph = input");
         let relay = at("wicked_apps_core::spawn::domain_pins_on_postgres(),");
         let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
+        let refused = at("seat_domain_store_refusal(");
+        assert!(
+            relay < refused && refused < route,
+            "the launcher decides the refusal after the relay marker and before the container route"
+        );
         assert!(
             channel < graph && graph < relay && relay < route,
             "{channel} {graph} {relay} {route}"

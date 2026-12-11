@@ -701,6 +701,62 @@ fn percent_decoded(s: &str) -> Option<String> {
     String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
 }
 
+/// (core#2174, core#2178) `spec` without its password: a URL's userinfo password and any
+/// `password=` parameter go, and the user, host, port, database, schema and other parameters stay,
+/// so a record, a manifest or a child gets a spec that still names the store. A Postgres one then
+/// authenticates from `PGPASSWORD` or `.pgpass`. A path, or a URL with no password, comes back as
+/// it is. A URL this cannot split cleanly (an `@` after its authority, a parameter name that does
+/// not decode) comes back as [`display_spec`]'s scheme-only form, which opens nothing.
+pub fn without_password(spec: &str) -> String {
+    let Some((scheme, rest)) = spec.split_once("://") else {
+        return spec.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (path, query, fragment) = {
+        let (before_frag, fragment) = match tail.split_once('#') {
+            Some((a, f)) => (a, Some(f)),
+            None => (tail, None),
+        };
+        match before_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q), fragment),
+            None => (before_frag, None, fragment),
+        }
+    };
+    // An `@` past the authority means the password held a `/`, `?` or `#`: no clean split.
+    if tail.contains('@') {
+        return display_spec(spec);
+    }
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+            format!("{user}@{host}")
+        }
+        None => authority.to_string(),
+    };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if let Some(query) = query {
+        let mut kept = Vec::new();
+        for pair in query.split('&') {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            match percent_decoded(key) {
+                Some(k) if k.eq_ignore_ascii_case("password") => {}
+                Some(_) => kept.push(pair),
+                None => return display_spec(spec),
+            }
+        }
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
 /// (core#2173) Whether a graph handle is a Postgres spec rather than a file path (in any letter
 /// case, after any leading whitespace).
 pub fn is_pg_spec(spec: &str) -> bool {
@@ -1630,17 +1686,58 @@ mod tests {
         }
     }
 
-    /// core#2174: a memory/knowledge/xedge pin that names a Postgres store never reaches a child
-    /// (`hardened()`), credentialed or not; a local pin still does, and the marker check sees it.
+    /// core#2174 / core#2178: a spec loses its password and keeps everything else.
     #[test]
-    fn a_postgres_domain_store_pin_never_reaches_a_child() {
+    fn a_spec_without_its_password_still_names_its_store() {
+        for (spec, want) in [
+            (
+                "postgres://u:s3cret@db:5432/team?schema=estate_memory&sslmode=require", // ggignore: made-up test value
+                "postgres://u@db:5432/team?schema=estate_memory&sslmode=require",
+            ),
+            (
+                "postgresql://u@db/team?Password=s3cret&schema=s", // ggignore: made-up test value
+                "postgresql://u@db/team?schema=s",
+            ),
+            (
+                "postgres://u@db/team?pass%77ord=s3cret", // ggignore: made-up test value
+                "postgres://u@db/team",
+            ),
+            (
+                "postgres://u@db:5432/team?schema=s",
+                "postgres://u@db:5432/team?schema=s",
+            ),
+            (
+                "http://crew:s3cret@127.0.0.1:1/api/v1",
+                "http://crew@127.0.0.1:1/api/v1",
+            ), // ggignore: made-up test value
+            ("/srv/state/memory.db", "/srv/state/memory.db"),
+            ("postgres://u:s3cr/et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u:s3cr?et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u:s3cr#et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u@db/team?pass%zzord=s3cret", "postgres://…"), // ggignore: made-up test value
+        ] {
+            assert_eq!(
+                without_password(spec),
+                want,
+                "{}",
+                spec.replace("s3cret", "<password>")
+            );
+        }
+    }
+
+    /// core#2174 (coord ruling on Condition A): a memory/knowledge/xedge pin that names a Postgres
+    /// store reaches every child credential-free (`hardened()`): its password never does, and the
+    /// child is never left on `WICKED_HOME`'s local stores. A local pin is inherited as it is.
+    #[test]
+    fn a_postgres_domain_store_pin_reaches_a_child_without_its_password() {
         // It sets the environment: no test may connect meanwhile (glibc's resolver reads it).
         let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let keys = ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
         let prior: Vec<_> = keys.iter().map(std::env::var_os).collect();
-        let removed = |cmd: &std::process::Command, key: &str| {
+        let handed = |cmd: &std::process::Command, key: &str| {
             cmd.get_envs()
-                .any(|(k, v)| k == std::ffi::OsStr::new(key) && v.is_none())
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
         std::env::set_var(
             "WICKED_MEMORY_DB",
@@ -1663,17 +1760,24 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
-        assert!(
-            removed(&cmd, "WICKED_MEMORY_DB"),
-            "a credentialed Postgres pin"
+        assert_eq!(
+            handed(&cmd, "WICKED_MEMORY_DB"),
+            Some(Some(
+                "postgres://wicked@db:5432/team?schema=estate_memory".to_string()
+            )),
+            "a credentialed Postgres pin reaches the child without its password"
         );
-        assert!(
-            removed(&cmd, "WICKED_KNOWLEDGE_DB"),
-            "a credential-free Postgres pin"
+        assert_eq!(
+            handed(&cmd, "WICKED_KNOWLEDGE_DB"),
+            Some(Some(
+                "postgresql://wicked@db:5432/team?schema=estate_knowledge".to_string()
+            )),
+            "a credential-free Postgres pin reaches the child as it is"
         );
-        assert!(
-            !removed(&cmd, "WICKED_XEDGE_DB"),
-            "a local pin is inherited"
+        assert_eq!(
+            handed(&cmd, "WICKED_XEDGE_DB"),
+            None,
+            "a local pin is inherited, untouched"
         );
         assert!(team && !local);
     }

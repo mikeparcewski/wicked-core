@@ -281,6 +281,35 @@ pub fn retire_from_manifest(
         }
     }
 
+    // core#2178 (coord Condition B): the receipt leaves the process (JSON on stdout, Debug); no
+    // lane's target or note carries a store password, whatever the manifest recorded.
+    let knowledge_dbs = |e: &'_ crate::fanout::RuleEntry| {
+        e.knowledge
+            .iter()
+            .filter_map(|k| k.split_once("#kchunk:").map(|(db, _)| db.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let mut specs: Vec<String> = std::iter::once(manifest.enforcement.target.clone())
+        .chain(manifest.discovery.iter().map(|t| t.db.clone()))
+        .chain(manifest.knowledge.iter().map(|t| t.db.clone()))
+        .chain(manifest.rules.values().flat_map(|e| {
+            e.discovery
+                .iter()
+                .chain(e.knowledge.iter())
+                .cloned()
+                .chain(knowledge_dbs(e))
+        }))
+        .collect();
+    specs.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for lane in retirements.iter_mut().flat_map(|r| r.lanes.iter_mut()) {
+        lane.target = wicked_apps_core::without_password(&lane.target);
+        if let Some(note) = lane.note.as_mut() {
+            for spec in &specs {
+                *note = note.replace(spec.as_str(), &wicked_apps_core::without_password(spec));
+            }
+        }
+    }
+
     let mut pending = 0usize;
     let mut all_cli_lanes_verified = true;
     for r in &retirements {
@@ -624,6 +653,70 @@ fn retire_knowledge_lane(kref: &str, now: i64) -> LaneOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// core#2178 (coord Condition B): the retire receipt leaves the process as JSON (the CLI) and
+    /// as Debug; neither carries a password, whatever the manifest it was keyed on recorded.
+    #[test]
+    fn a_retire_receipt_never_carries_a_store_password() {
+        crate::events::hermetic_test_spool();
+        const URL: &str =
+            "postgres://wicked:s3cret@127.0.0.1:1/estate?schema=estate_graph__x_1234abcd"; // ggignore: made-up test value
+        const CREW: &str = "http://crew:s3cret@127.0.0.1:1/api/v1"; // ggignore: made-up test value
+        let base = scratch("receipt-password");
+        // The fan-out manifest (written to disk, printed) records the crew target credential-free.
+        let targets = FanoutTargets {
+            scope: FanoutScope::Repo,
+            enforcement: EnforcementTarget::CrewApi {
+                url: CREW.to_string(),
+            },
+            discovery_dbs: vec![base.join("crew-graph.db").to_string_lossy().into_owned()],
+            knowledge_dbs: vec![base
+                .join("crew-knowledge.db")
+                .to_string_lossy()
+                .into_owned()],
+            knowledge_scope: "wiki:governance".to_string(),
+        };
+        let load = load_ruleset(&write_ruleset(&base)).unwrap();
+        let fanned = fanout(&load, &targets, "ruleset", 1_750_000_000).expect("a manifest");
+        let shown = format!("{}\n{fanned:?}", serde_json::to_string(&fanned).unwrap());
+        assert!(
+            !shown.contains("s3cret") && shown.contains("crew@127.0.0.1:1/api/v1"),
+            "{}",
+            shown.replace("s3cret", "<password>")
+        );
+        // The receipt, from a manifest that recorded credentialed targets (one written before this
+        // fix, say): every lane is credentialed, on the CLI transport and on crew's.
+        let (mut manifest, _, _, _) = fan_out(&base);
+        manifest.enforcement = crate::fanout::EnforcementLane {
+            transport: "cli".to_string(),
+            target: URL.to_string(),
+            verified: true,
+            note: None,
+        };
+        for entry in manifest.rules.values_mut() {
+            entry.enforcement = format!("cli:{URL}");
+            entry.discovery = vec![URL.to_string()];
+            entry.knowledge = vec![format!("{URL}#kchunk:rule-rationale/x")];
+        }
+        let mut crew = manifest.clone();
+        crew.enforcement = crate::fanout::EnforcementLane {
+            transport: "crew-api".to_string(),
+            target: CREW.to_string(),
+            verified: false,
+            note: None,
+        };
+        let ids = ["PAT-101".to_string(), "POL-100".to_string()];
+        for manifest in [&manifest, &crew] {
+            let receipt = retire_from_manifest(manifest, "manifest.json", &ids, 1_750_000_100)
+                .expect("a receipt");
+            let shown = format!("{}\n{receipt:?}", serde_json::to_string(&receipt).unwrap());
+            assert!(
+                !shown.contains("s3cret"),
+                "{}",
+                shown.replace("s3cret", "<password>")
+            );
+        }
+    }
 
     /// core#2178: a failed lane's note never repeats a credentialed Postgres target.
     #[test]

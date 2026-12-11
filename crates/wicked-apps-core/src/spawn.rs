@@ -116,15 +116,18 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
 ];
 
 /// (core#2174) The memory, knowledge and xedge store pins garden's `mem` backend reads on a seat.
-/// A local (SQLite) pin reaches a host seat by plain inheritance, on purpose. A POSTGRES pin never
-/// reaches any child: in team mode it names the shared team database (with its password when the
-/// spec carries one), and a seat holds no `PGPASSWORD` to use a credential-free one anyway. A seat
-/// reads those stores through crew's estate relay instead (`execute_wrapped::arm_worker_estate_relay`).
+/// A local (SQLite) pin reaches a host seat by plain inheritance, on purpose. A POSTGRES pin names
+/// the shared team database, so it reaches every child CREDENTIAL-FREE ([`crate::without_password`]):
+/// the child either authenticates with the host's own `PGPASSWORD` / `.pgpass` or fails visibly at
+/// authentication, and never falls back to `WICKED_HOME`'s local stores (coord ruling). A governed
+/// seat reads those stores through crew's estate relay (`execute_wrapped::arm_worker_estate_relay`),
+/// and one with no relay is not launched.
 pub const DOMAIN_STORE_PIN_ENV: &[&str] =
     &["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
 
 /// (core#2174) Whether this process pins a memory, knowledge or xedge store on Postgres
-/// ([`DOMAIN_STORE_PIN_ENV`]): the pins [`HardenedCommand::hardened`] removes from every child.
+/// ([`DOMAIN_STORE_PIN_ENV`]): the pins [`HardenedCommand::hardened`] hands every child without
+/// their password.
 pub fn domain_pins_on_postgres() -> bool {
     DOMAIN_STORE_PIN_ENV
         .iter()
@@ -1820,8 +1823,9 @@ pub fn hermetic_test_worker_home() -> std::path::PathBuf {
 /// each of the ~30 call sites to be restructured, and a migration that requires rewriting the call
 /// site is a migration that gets skipped.
 pub trait HardenedCommand {
-    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit, and every
-    /// [`DOMAIN_STORE_PIN_ENV`] pin whose value in this process is a Postgres spec (core#2174).
+    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit, and hand
+    /// every [`DOMAIN_STORE_PIN_ENV`] pin whose value in this process is a Postgres spec without its
+    /// password (core#2174).
     ///
     /// Unconditional by design — it does not check whether the parent actually has them set. Whether
     /// the daemon's environment is clean today is an accident of how the operator started it, and
@@ -1836,8 +1840,10 @@ impl HardenedCommand for Command {
         }
         // core#2174: a Postgres memory/knowledge/xedge pin, by the daemon's value at spawn.
         for key in DOMAIN_STORE_PIN_ENV {
-            if std::env::var(key).is_ok_and(|v| crate::is_pg_spec(&v)) {
-                self.env_remove(key);
+            if let Ok(pin) = std::env::var(key).map(|v| v.trim().to_string()) {
+                if crate::is_pg_spec(&pin) {
+                    self.env(key, crate::without_password(&pin));
+                }
             }
         }
         if is_git(self) {
