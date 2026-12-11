@@ -107,8 +107,9 @@ pub struct RepoEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_memory: Option<String>,
     /// (core#2173) The repo's remote as the registering caller gave it, with any credential
-    /// removed before it is stored: a URL loses its query, fragment and userinfo (an ssh-family URL
-    /// keeps a plain login), a scp-style address or a path is kept, and any other form is refused. The engine does not read the checkout's remote itself: the caller
+    /// removed before it is stored. Only a remote crew can key is kept (an https or ssh URL, or
+    /// `login@host:path`); a URL loses its query, fragment and userinfo (an ssh URL keeps a plain
+    /// login), and any other form is refused. The engine does not read the checkout's remote itself: the caller
     /// owns the one remote-identity rule. Persisted; kept by a re-registration that gives none.
     /// Absent on the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,12 +413,13 @@ pub fn validate_git_repo(root: &str) -> anyhow::Result<String> {
 /// (core#2173) The most bytes a [`RepoEntry::repo_key`] may have.
 const REPO_KEY_MAX_BYTES: usize = 512;
 
-/// (core#2173) URL schemes whose userinfo may keep its user name: there it names an account
-/// (`git@`), not a secret. Every other scheme loses its whole userinfo.
-const USER_KEEPING_SCHEMES: &[&str] = &["ssh", "git+ssh", "ssh+git", "sftp"];
+/// (core#2173) The transports a registered remote may use: the ones crew keys (`readGitUrl`:
+/// https and ssh, with git's two other spellings of ssh). A remote crew cannot key gets no key, so
+/// it is never registered with one.
+const REMOTE_SCHEMES: &[&str] = &["https", "ssh", "git+ssh", "ssh+git"];
 
-/// (core#2173) An ssh login as git and crew spell it: a letter or digit, then letters, digits,
-/// `.`, `_` or `-` (so no `%`-escape, `;` parameter, `:` or second `@` can hide a secret in it).
+/// (core#2173) An ssh login, and a host name, as crew's scp rule spells them: a letter or digit,
+/// then letters, digits, `.`, `_` or `-`. No credential delimiter (`:`, `@`, `%`, `;`) fits.
 fn is_ssh_login(user: &str) -> bool {
     user.starts_with(|c: char| c.is_ascii_alphanumeric())
         && user
@@ -425,78 +427,64 @@ fn is_ssh_login(user: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// (core#2173) A URL scheme (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`), at least
-/// two characters so a drive letter is not one.
-fn is_scheme(s: &str) -> bool {
-    s.len() > 1
-        && s.starts_with(|c: char| c.is_ascii_alphabetic())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// (core#2173) A remote's host: a host name (a letter or digit, then letters, digits, `.`, `_` or
-/// `-`) or a bracketed IPv6 address, then, when `port` allows, `:` and digits. Nothing else may sit
-/// there, so a userinfo whose `@` was escaped or left out is never taken for a host.
-fn is_remote_host(host: &str, port: bool) -> bool {
-    let (name, rest) = match host.strip_prefix('[') {
+/// (core#2173) A URL's host: a host name or an IPv6 address in brackets, then optionally `:` and a
+/// port (1-65535, no leading zero).
+fn is_url_host(host: &str) -> bool {
+    let (name_ok, port) = match host.strip_prefix('[') {
         Some(v6) => match v6.split_once(']') {
-            Some((addr, rest))
-                if !addr.is_empty()
-                    && addr
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')) =>
-            {
-                (None, rest)
-            }
-            _ => return false,
+            Some((addr, rest)) => (addr.parse::<std::net::Ipv6Addr>().is_ok(), rest),
+            None => return false,
         },
         None => {
             let end = host.find(':').unwrap_or(host.len());
-            (Some(&host[..end]), &host[end..])
+            (is_ssh_login(&host[..end]), &host[end..])
         }
     };
-    name.is_none_or(is_ssh_login)
-        && (rest.is_empty()
-            || (port
-                && rest
-                    .strip_prefix(':')
-                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))))
+    name_ok
+        && (port.is_empty()
+            || port.strip_prefix(':').is_some_and(|p| {
+                !p.starts_with('0')
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok()
+            }))
 }
 
-/// (core#2173) git's scp-style `[login@]host:path`, read strictly: an ssh login, a host
-/// ([`is_remote_host`], no port), then a path that does not start with `:` and holds no `@`, `?`
-/// or `#`, so nothing in it can be a credential.
-fn is_scp_style(url: &str) -> bool {
-    let (login, rest) = match url.split_once('@') {
-        Some((login, rest)) => (Some(login), rest),
-        None => (None, url),
-    };
-    if login.is_some_and(|l| !is_ssh_login(l)) {
+/// (core#2173) A URL path: `/`, then RFC 3986 path characters, with no `:`, `@` or `%40` (an `@`
+/// in a path is where a mistyped userinfo would land).
+fn is_url_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() < 2 || b[0] != b'/' {
         return false;
     }
-    // A bracketed IPv6 host holds `:`; the host ends at the first `:` after its `]`.
-    let from = if rest.starts_with('[') {
-        rest.find(']').unwrap_or(rest.len())
-    } else {
-        0
-    };
-    let Some(colon) = rest[from..].find(':').map(|i| from + i) else {
-        return false;
-    };
-    let (host, path) = (&rest[..colon], &rest[colon + 1..]);
-    is_remote_host(host, false)
-        && !path.is_empty()
-        && !path.starts_with(':')
-        && !path.contains(['@', '?', '#'])
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = b
+                    .get(i + 1..i + 3)
+                    .filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+                if hex.is_none_or(|h| h == b"40") {
+                    return false;
+                }
+                i += 3;
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=".contains(&c) => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
 }
 
-/// (core#2173) The remote a caller registers, made safe to persist and show. Only shapes that can
-/// be read for certain are kept: a `scheme://` URL keeps its scheme, host and path, and loses its
-/// query, fragment and userinfo (an ssh-family URL keeps a plain login); a scp-style
-/// `[login@]host:path` and an absolute path are kept. Anything else is refused: a git remote-helper
-/// `transport::address`, an `@` after a URL's host (inside a password or a query, which cannot be
-/// told), a host that is not a host name or address with a numeric port, a backslash, or a
-/// scp-style path holding `@`, `?` or `#`. Errors never repeat the value.
+/// (core#2173) The remote a caller registers, made safe to persist and show. Only a remote crew
+/// can key is kept: an `https://` or `ssh://` (`git+ssh`, `ssh+git`) URL, and crew's scp-style
+/// `login@host:path`. A URL loses its userinfo (an ssh URL keeps a plain login), its query and its
+/// fragment, and its host and path must be a host and a path. Anything else is refused.
+///
+/// What this promises: no credential syntax (userinfo, a query, a fragment, a helper address)
+/// survives. A secret typed into a host, port or path position looks the same as an address, and
+/// no parser can tell them apart. Errors never repeat the value.
 fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     let url = url.trim();
     if url.is_empty() {
@@ -507,39 +495,37 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     }
     let refuse = |why: &str| {
         anyhow::anyhow!(
-            "git_url is not a plain remote ({why}); give the clone URL, a scp-style \
-             user@host:path or a path"
+            "git_url is not a remote crew can key ({why}); give an https:// or ssh:// clone URL \
+             or a scp-style login@host:path"
         )
     };
-    if url.contains('\\') {
-        return Err(refuse("it has a backslash"));
-    }
-    // A git remote-helper address, `<transport>::<address>`, whatever the transport's spelling;
-    // a `::` after a `/`, `:` or `[` is a path's, a URL's or an IPv6 address's.
-    if url
-        .split_once("::")
-        .is_some_and(|(helper, _)| !helper.is_empty() && !helper.contains(['/', ':', '[']))
-    {
-        return Err(refuse("it is a remote-helper form"));
-    }
-    if url.starts_with('/') && !url.starts_with("//") {
-        return Ok(url.to_string());
-    }
     let Some((scheme, rest)) = url.split_once("://") else {
-        if is_scp_style(url) {
-            return Ok(url.to_string());
-        }
-        return Err(refuse("it is not a URL, a scp-style address or a path"));
+        // crew's scp shape: `login@host:path`, the path relative (no leading `/`) and plain.
+        let scp = url.split_once('@').is_some_and(|(login, rest)| {
+            rest.split_once(':').is_some_and(|(host, path)| {
+                is_ssh_login(login)
+                    && is_ssh_login(host)
+                    && !path.is_empty()
+                    && !path.starts_with('/')
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b))
+            })
+        });
+        return if scp {
+            Ok(url.to_string())
+        } else {
+            Err(refuse("not a URL or login@host:path"))
+        };
     };
-    if !is_scheme(scheme) {
-        return Err(refuse("its scheme"));
+    if !REMOTE_SCHEMES
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return Err(refuse("its transport"));
     }
-    let cut = |s: &'_ str| -> usize { s.find(['?', '#']).unwrap_or(s.len()) };
-    if scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
-        // `file:///path` has no authority: an `@` there is part of the path.
-        return Ok(format!("{scheme}://{}", &rest[..cut(rest)]));
-    }
-    // The authority ends at the first `/`, `?` or `#` (RFC 3986).
+    // The authority ends at the first `/`, `?` or `#` (RFC 3986). An `@` after it may sit in a
+    // password or in a query; which one cannot be told.
     let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     if tail.contains('@') {
         return Err(refuse("an @ after the host"));
@@ -548,16 +534,15 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
         Some((userinfo, host)) => (Some(userinfo), host),
         None => (None, authority),
     };
-    if !is_remote_host(host, true) {
-        return Err(refuse("its host is not a host name or address"));
+    if !is_url_host(host) {
+        return Err(refuse("its host"));
     }
-    let path = &tail[..cut(tail)];
+    let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+    if !is_url_path(path) {
+        return Err(refuse("its path"));
+    }
     let login = userinfo
-        .filter(|_| {
-            USER_KEEPING_SCHEMES
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s))
-        })
+        .filter(|u| !scheme.eq_ignore_ascii_case("https") && !u.contains('@'))
         .map(|u| u.split(':').next().unwrap_or_default())
         .filter(|u| is_ssh_login(u));
     Ok(match login {
@@ -3652,9 +3637,9 @@ fn project_children(dir: &Path) -> Option<Vec<String>> {
 mod remote_tests {
     use super::credential_free_git_url as strip;
 
-    /// core#2173 (PR 4): a remote is stored without its credential, whatever its shape. Only an
-    /// ssh-family URL keeps a user name; a query or fragment (where a token can ride) is dropped;
-    /// a form the strip cannot read for certain is refused, and the refusal never repeats it.
+    /// core#2173 (PR 4): a remote is kept only in a shape crew keys (`readGitUrl`: an https or ssh
+    /// URL, or `login@host:path`), with its userinfo (an ssh login aside), query and fragment
+    /// removed. Every other shape is refused, and the refusal never repeats the value.
     #[test]
     fn a_remote_is_stored_without_its_credential() {
         for (given, stored) in [
@@ -3662,59 +3647,80 @@ mod remote_tests {
                 "https://x-access-token:tok3n@github.com/o/r.git", // ggignore: made-up test value
                 "https://github.com/o/r.git",
             ),
-            ("https://tok3n@github.com/o/r", "https://github.com/o/r"), // ggignore: made-up test value
             (
-                "HTTP://u:tok3n@host:8080/o/r.git?x=1", // ggignore: made-up test value
-                "HTTP://host:8080/o/r.git",
+                "https://tok3n@github.com/o/r", // ggignore: made-up test value
+                "https://github.com/o/r",
             ),
             (
-                "https://github.com/o/r.git?access_token=tok3n",
+                "HTTPS://u:tok3n@host:8080/o/r.git?x=1", // ggignore: made-up test value
+                "HTTPS://host:8080/o/r.git",
+            ),
+            (
+                "https://github.com/o/r.git?access_token=tok3n", // ggignore: made-up test value
                 "https://github.com/o/r.git",
             ),
             (
-                "https://github.com/o/r.git#tok3n",
+                "https://github.com/o/r.git#tok3n", // ggignore: made-up test value
                 "https://github.com/o/r.git",
             ),
             (
                 "ssh://git:tok3n@host:22/o/r.git", // ggignore: made-up test value
-                "ssh://git@host:22/o/r.git",       // ggignore: made-up test value
+                "ssh://git@host:22/o/r.git",
             ),
             (
                 "git+ssh://git:tok3n@host/o/r.git", // ggignore: made-up test value
-                "git+ssh://git@host/o/r.git",       // ggignore: made-up test value
+                "git+ssh://git@host/o/r.git",
             ),
-            ("ssh://git%3Atok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
-            ("ssh://:tok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
-            ("git://tok3n@host/o/r.git", "git://host/o/r.git"),  // ggignore: made-up test value
-            ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"), // ggignore: made-up test value
-            ("ssh://git@[::1]:22/o/r.git", "ssh://git@[::1]:22/o/r.git"), // ggignore: made-up test value
+            (
+                "ssh://git%3Atok3n@host/o/r.git", // ggignore: made-up test value
+                "ssh://host/o/r.git",
+            ),
+            (
+                "ssh://:tok3n@host/o/r.git", // ggignore: made-up test value
+                "ssh://host/o/r.git",
+            ),
+            (
+                "ssh://tok1@tok2@host/o/r.git", // ggignore: made-up test value
+                "ssh://host/o/r.git",
+            ),
+            (
+                "ssh://tok1:tok2@tok3@host/o/r.git", // ggignore: made-up test value
+                "ssh://host/o/r.git",
+            ),
+            (
+                "ssh://git;x=tok3n@host/o/r.git", // ggignore: made-up test value
+                "ssh://host/o/r.git",
+            ),
+            (
+                "ssh://git@host/o/r.git", // ggignore: made-up test value
+                "ssh://git@host/o/r.git",
+            ),
+            (
+                "ssh://git@[::1]:22/o/r.git", // ggignore: made-up test value
+                "ssh://git@[::1]:22/o/r.git",
+            ),
             (
                 "https://[2001:db8::1]:8443/o/r.git",
                 "https://[2001:db8::1]:8443/o/r.git",
             ),
-            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
-            ("github.com:o/r.git", "github.com:o/r.git"),
             ("https://github.com/o/r.git", "https://github.com/o/r.git"),
             (
-                "  https://github.com/o/r.git\n",
-                "https://github.com/o/r.git",
-            ),
-            ("/srv/mirrors/r.git", "/srv/mirrors/r.git"),
-            ("file:///srv/mirrors/r.git", "file:///srv/mirrors/r.git"),
-            ("git@[::1]:o/r.git", "git@[::1]:o/r.git"),
-            ("[2001:db8::1]:o/r.git", "[2001:db8::1]:o/r.git"),
-            ("git:org/repo.git", "git:org/repo.git"),
-            ("git@corp.example:org/r.git", "git@corp.example:org/r.git"),
-            (
-                "/srv/mirrors/team@work/r.git",
-                "/srv/mirrors/team@work/r.git",
+                "https://dev.azure.com/org/My%20Project/_git/r",
+                "https://dev.azure.com/org/My%20Project/_git/r",
             ),
             (
-                "file:///srv/mirrors/team@work/r.git",
-                "file:///srv/mirrors/team@work/r.git",
+                "https://dev.azure.com/org/a%23b/_git/r",
+                "https://dev.azure.com/org/a%23b/_git/r",
             ),
-            ("ssh://tok1@tok2@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
-            ("ssh://git;x=tok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
+            ("https://git.sr.ht/~user/r", "https://git.sr.ht/~user/r"),
+            (
+                "git@github.com:o/r.git", // ggignore: made-up test value
+                "git@github.com:o/r.git",
+            ),
+            (
+                "git@corp.example:org/r.git", // ggignore: made-up test value
+                "git@corp.example:org/r.git",
+            ),
         ] {
             assert_eq!(strip(given).unwrap(), stored, "{given:?}");
         }
@@ -3723,42 +3729,61 @@ mod remote_tests {
             "   ",
             "https://u:tok3n@github.com/o/r\u{7}.git", // ggignore: made-up test value
             "https://u:tok3n@github.com/o r.git",      // ggignore: made-up test value
-            "https::https://tok3n@github.com/o/r.git", // ggignore: made-up test value
-            "ext::sh -c tok3n",                        // ggignore: made-up test value
-            "https:tok3n@github.com/o/r.git",          // ggignore: made-up test value
-            "https://u:tok/3n@github.com/o/r.git",     // ggignore: made-up test value
-            "https://u:tok#3n@github.com/o/r.git",     // ggignore: made-up test value
             "https://u:tok3n@github.com\\o\\r.git",    // ggignore: made-up test value
-            "https:///o/r.git",
-            "user:tok3n@host:o/r.git", // ggignore: made-up test value
-            "a@b@host:o/r.git",
-            "https://u:tok3n?x@host/o/r", // ggignore: made-up test value
-            "ssh://git?access_token=tok3n@github.com/o/r.git",
-            "ssh://git@host?access_token=tok3n@mirror/r.git",
-            "https://github.com?email=tok@b.com",
+            "http://github.com/o/r.git",
+            "git://host/o/tok3n.git",        // ggignore: made-up test value
+            "/srv/mirrors/tok3n.git",        // ggignore: made-up test value
+            "file:///srv/mirrors/tok3n.git", // ggignore: made-up test value
+            "ext://git-upload-pack/tok3n",   // ggignore: made-up test value
+            "my-helper://tok3n/o/r.git",     // ggignore: made-up test value
+            "s3://bucket/tok3n",             // ggignore: made-up test value
+            "https::https://tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "ext::sh-c-tok3n",               // ggignore: made-up test value
+            "x::tok3n",                      // ggignore: made-up test value
+            "my_helper::user:tok3n/o/r.git", // ggignore: made-up test value
+            "9p::user:tok3n/o/r.git",        // ggignore: made-up test value
+            "git@ext::user:tok3n/o/r.git",   // ggignore: made-up test value
+            "git@[::1]::tok3n",              // ggignore: made-up test value
+            "foo:bar::tok3n",                // ggignore: made-up test value
+            "https:tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "https:user:tok3n/o/r.git",      // ggignore: made-up test value
+            "user:tok3n",                    // ggignore: made-up test value
+            "user:tok3n%40github.com:o/r.git", // ggignore: made-up test value
+            "x-access-token:tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "github.com:o/tok3n.git",        // ggignore: made-up test value
+            "user:tok3n@host:o/r.git",       // ggignore: made-up test value
+            "a@b@host:o/tok3n.git",          // ggignore: made-up test value
+            "git+ssh:host/o/r?token=tok3n",  // ggignore: made-up test value
+            "https:github.com/o/r.git?token=tok3n", // ggignore: made-up test value
+            "git@github.com:o/r.git?access_token=tok3n", // ggignore: made-up test value
+            "git@github.com:o/r.git#tok3n",  // ggignore: made-up test value
+            "git@github.com:/o/tok3n.git",   // ggignore: made-up test value
+            "git@:o/tok3n.git",              // ggignore: made-up test value
             "//tok3n@github.com:443/o/r.git", // ggignore: made-up test value
-            "git+ssh:host/o/r?token=tok3n",
-            "https:github.com/o/r.git?token=tok3n",
-            "git@github.com:o/r.git?access_token=tok3n",
-            "git@github.com:o/r.git#tok3n",
-            "ext::git-upload-pack",
-            "https://:443/o/r.git",
-            "file://",
-            "git@:o/r.git",
-            "x::tok3n",
-            "my_helper::user:tok3n/o/r.git",
-            "9p::user:tok3n/o/r.git",
-            "git@ext::user:tok3n/o/r.git",
-            "git@[::1]::tok3n",
+            "https://u:tok/3n@github.com/o/r.git", // ggignore: made-up test value
+            "https://u:tok#3n@github.com/o/r.git", // ggignore: made-up test value
+            "https://u:tok3n?x@host/o/r",    // ggignore: made-up test value
+            "ssh://git?access_token=tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "ssh://git@host?access_token=tok3n@mirror/r.git", // ggignore: made-up test value
+            "https://github.com?email=tok@b.com", // ggignore: made-up test value
             "https://x-access-token:tok3n%40github.com/o/r.git", // ggignore: made-up test value
-            "https://user:tok3n/o/r.git",
-            "https://u:tok3n:443/o/r.git", // ggignore: made-up test value
-            "https://[u:tok3n]/o/r.git",
-            "ssh://host:tok3n/o/r.git",
+            "https://user:tok3n/o/r.git",    // ggignore: made-up test value
+            "https://u:tok3n:443/o/r.git",   // ggignore: made-up test value
+            "https://[u:tok3n]/o/r.git",     // ggignore: made-up test value
+            "https://[a:deadbeef]/o/tok3n.git", // ggignore: made-up test value
+            "https://x-access-token:12345678901234567890/o/r.git", // ggignore: made-up test value
+            "ssh://host:tok3n/o/r.git",      // ggignore: made-up test value
+            "https://:443/o/tok3n.git",      // ggignore: made-up test value
+            "https:///o/tok3n.git",          // ggignore: made-up test value
+            "https://u:1234/tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://u/tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://host/o/tok3n:x.git",    // ggignore: made-up test value
+            "https://github.com",
+            "https://github.com/",
         ] {
             let err = strip(refused).expect_err(refused).to_string();
             assert!(
-                !err.contains("tok"),
+                !err.contains("tok") && !err.contains("1234") && !err.contains("deadbeef"),
                 "the refusal repeated the value: {err}"
             );
         }
