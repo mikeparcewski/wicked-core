@@ -3779,11 +3779,11 @@ mod remote_tests {
             "ssh://tok1@tok2@host/o/r.git",    // ggignore: made-up test value
             "ssh://tok1:tok2@tok3@host/o/r.git", // ggignore: made-up test value
             "ssh://git;x=tok3n@host/o/r.git",  // ggignore: made-up test value
-            "https://:443/o/tok3n.git",      // ggignore: made-up test value
-            "https:///o/tok3n.git",          // ggignore: made-up test value
+            "https://:443/o/tok3n.git",        // ggignore: made-up test value
+            "https:///o/tok3n.git",            // ggignore: made-up test value
             "https://u:1234/tok3n%40github.com/o/r.git", // ggignore: made-up test value
             "https://u/tok3n%40github.com/o/r.git", // ggignore: made-up test value
-            "https://host/o/tok3n:x.git",    // ggignore: made-up test value
+            "https://host/o/tok3n:x.git",      // ggignore: made-up test value
             "https://github.com",
             "https://github.com/",
         ] {
