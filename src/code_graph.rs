@@ -1270,31 +1270,87 @@ pub(crate) fn lease_graph(db: &Path, run_id: &str, base: Option<&str>) {
         .insert(run_id.to_string(), base.map(str::to_string));
 }
 
+/// A run's hold on its TEAM graph: the graph's spec, the base it holds it at, and the lock.
+struct TeamLease {
+    spec: String,
+    base: String,
+    _held: wicked_apps_core::TeamGraphLock,
+}
+
 /// core#2173 (coord ruling on round 2): each leased run's hold on its TEAM graph at its base, seen
 /// by every daemon ([`wicked_apps_core::lease_team_graph`]); dropped by [`release_graph_lease`].
-static TEAM_LEASES: LazyLock<Mutex<HashMap<String, wicked_apps_core::TeamGraphLock>>> =
+static TEAM_LEASES: LazyLock<Mutex<HashMap<String, TeamLease>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The commit a team graph's provenance names, `None` for a graph never indexed or with none.
+fn team_graph_commit(spec: &str) -> Result<Option<String>, String> {
+    let unreadable = |e: &dyn std::fmt::Display| format!("the team graph could not be read: {e:#}");
+    match wicked_apps_core::open_graph_ro_if_indexed(spec) {
+        Ok(Some(store)) => Ok(store
+            .repo_info()
+            .map_err(|e| unreadable(&e))?
+            .and_then(|i| i.commit)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(unreadable(&e)),
+    }
+}
+
 /// [`lease_graph`] on a TEAM graph, seen by every daemon: the run holds `db` at `base` until its
-/// release. A no-op for a file graph. `Err` when the hold cannot be taken: the store is out of
-/// reach, or another daemon is moving the graph off `base` right now.
+/// release. A no-op for a file graph.
+///
+/// core#2173 (coord R-B r1, W20): a leased run only ever reads its base's graph, through every
+/// transition. A run that already holds `db` at `base` keeps that hold (a re-lease at WorktreeReady,
+/// at boot or on resume has no gap another daemon's move could use). Any other hold is taken
+/// first and the old one dropped after it. The hold is kept only when the graph's provenance names
+/// `base` while it is held: once held, no daemon can move the graph off `base`, so a graph found
+/// at `base` stays there for the run.
+///
+/// `Err` when the hold cannot be taken (the store is out of reach, or another daemon is moving the
+/// graph off `base` right now) or the graph is not at `base` (another daemon moved it while the run
+/// held nothing): the run must not map it.
 pub(crate) fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
     if !is_team_graph(db) {
         return Ok(());
     }
+    let spec = db.to_string_lossy().into_owned();
     let mut leases = TEAM_LEASES.lock().unwrap_or_else(|e| e.into_inner());
-    leases.remove(run_id);
-    match wicked_apps_core::lease_team_graph(&db.to_string_lossy(), base) {
-        Ok(Some(held)) => {
-            leases.insert(run_id.to_string(), held);
-            Ok(())
-        }
-        Ok(None) => Err(format!(
-            "run {run_id}'s team graph is being moved off its base {} by another daemon",
-            base.get(..12).unwrap_or(base)
-        )),
-        Err(e) => Err(format!("run {run_id} could not hold its team graph: {e:#}")),
+    if leases
+        .get(run_id)
+        .is_some_and(|held| held.spec == spec && held.base == base)
+    {
+        return Ok(());
     }
+    let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
+    let held = match wicked_apps_core::lease_team_graph(&spec, base) {
+        Ok(Some(held)) => held,
+        Ok(None) => {
+            return Err(format!(
+                "run {run_id}'s team graph is being moved off its base {} by another daemon",
+                short(base)
+            ))
+        }
+        Err(e) => return Err(format!("run {run_id} could not hold its team graph: {e:#}")),
+    };
+    match team_graph_commit(&spec)? {
+        Some(at) if at == base => {}
+        at => {
+            return Err(format!(
+                "run {run_id}'s team graph is at {}, not its base {}: another daemon moved it",
+                at.as_deref().map_or_else(|| "no commit".to_string(), short),
+                short(base)
+            ))
+        }
+    }
+    // The new hold is in place before the old one (if any) drops here.
+    leases.insert(
+        run_id.to_string(),
+        TeamLease {
+            spec,
+            base: base.to_string(),
+            _held: held,
+        },
+    );
+    Ok(())
 }
 
 /// What a writer about to move a TEAM graph off the commit it holds found
@@ -1323,16 +1379,7 @@ fn claim_team_graph_commit(db: &Path, moving_run: Option<&str>) -> Result<MoveCl
             .remove(run);
     }
     let spec = db.to_string_lossy();
-    let unreadable = |e: &dyn std::fmt::Display| format!("the team graph could not be read: {e:#}");
-    let commit = match wicked_apps_core::open_graph_ro_if_indexed(&spec) {
-        Ok(Some(store)) => store
-            .repo_info()
-            .map_err(|e| unreadable(&e))?
-            .and_then(|i| i.commit),
-        Ok(None) => None,
-        Err(e) => return Err(unreadable(&e)),
-    };
-    let Some(commit) = commit else {
+    let Some(commit) = team_graph_commit(&spec)? else {
         return Ok(MoveClaim::Free(None));
     };
     match wicked_apps_core::claim_team_graph_base(&spec, &commit) {
@@ -2629,6 +2676,103 @@ mod tests {
             "daemon B re-indexed a graph a run on daemon A holds ({tried})"
         );
         assert!(tried.starts_with("Ok(Held("), "{tried}");
+    }
+
+    /// core#2173 (T19, coord R-B r1 W20): a re-lease while another daemon waits to move the graph
+    /// keeps the run's hold, so the graph never moves under the run. The other daemon is a second
+    /// session (psql) waiting for (schema, X) EXCLUSIVE, as a writer moving the graph off X takes
+    /// it. A re-lease that dropped the hold before taking a new one let that writer in, and the
+    /// run's own lease was then refused.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_re_lease_keeps_the_hold_against_a_waiting_mover() {
+        const TEST: &str =
+            "code_graph::tests::team_pg_a_re_lease_keeps_the_hold_against_a_waiting_mover";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        if !in_team_child(TEST) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let id = GraphId {
+            key: "t19".into(),
+            repo_key: Some(format!("test/core-t19-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(X.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = PathBuf::from(&spec);
+        lease_team_graph(&db, "run-t19", X).expect("the first lease");
+        let schema = spec
+            .split("schema=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("a schema");
+        let app = format!("core-t19-{}", std::process::id());
+        let psql = |sql: &str| {
+            let mut c = std::process::Command::new("psql");
+            c.args([
+                "-X",
+                "-q",
+                "-t",
+                "-A",
+                "-v",
+                "ON_ERROR_STOP=1",
+                &url,
+                "-c",
+                sql,
+            ]);
+            c
+        };
+        let mut mover = psql(&format!(
+            "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended(\
+             'wicked-core.graph-lease:{schema}:{X}', 0)); SELECT 'moved';"
+        ))
+        .env("PGAPPNAME", &app)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("psql");
+        let waiting = || {
+            let out = psql(&format!(
+                "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+                 WHERE application_name = '{app}' AND wait_event_type = 'Lock'"
+            ))
+            .output()
+            .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim() == "1"
+        };
+        let since = std::time::Instant::now();
+        while !waiting() {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(60)
+                    && mover.try_wait().unwrap().is_none(),
+                "the mover never waited for the graph"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let relet: Vec<_> = (0..3)
+            .map(|_| lease_team_graph(&db, "run-t19", X))
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let still_waiting = mover.try_wait().unwrap().is_none() && waiting();
+        release_graph_lease("run-t19");
+        let out = mover.wait_with_output().unwrap();
+        assert!(relet.iter().all(Result::is_ok), "{relet:?}");
+        assert!(
+            still_waiting,
+            "another daemon took the graph while the run held it at its base"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("moved"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// core#2173 (T10, D9): a team graph keeps no snapshot at a run's base. Read at the commit it
