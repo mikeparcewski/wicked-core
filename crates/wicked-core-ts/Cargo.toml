@@ -37,6 +37,13 @@ serde_json = "1"
 [build-dependencies]
 napi-build = "2"
 
+[features]
+# Team mode (wicked-core#2173): a team daemon hands the engine Postgres store specs, so the addon
+# carries estate's Postgres backend. On by default, so dev builds, this repo's CI, crew's CI (which
+# builds this crate from core main) and the npm release (`napi build`) all build the same shape.
+default = ["postgres"]
+postgres = ["wicked-core/postgres"]
+
 [profile.release]
 lto = true
 strip = "symbols"

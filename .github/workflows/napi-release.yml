@@ -182,7 +182,9 @@ jobs:
             export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
             export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
           fi
-          cargo build --release --locked --bin wicked-core --target "${{ matrix.target }}" \
+          # `--features postgres`: the hook binary opens the same Postgres graphs as the addon
+          # (wicked-core#2173), e.g. the `domain-graph` child on a team repo graph.
+          cargo build --release --locked --features postgres --bin wicked-core --target "${{ matrix.target }}" \
             --config profile.release.strip=true --config 'profile.release.lto="thin"'
           ext=""; case "${{ matrix.target }}" in *windows*) ext=".exe";; esac
           src="target/${{ matrix.target }}/release/wicked-core${ext}"

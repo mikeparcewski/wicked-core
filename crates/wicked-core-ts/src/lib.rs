@@ -3624,6 +3624,24 @@ fn interaction_requests_json(
 
 #[cfg(test)]
 mod tests {
+
+    /// wicked-core#2173 (PR 3): the addon is the engine crew runs in-process, and a team daemon
+    /// hands it a Postgres store spec. Built as the addon is built (this crate's default features),
+    /// the opener must reach estate's Postgres backend: a closed port fails to connect, never with
+    /// "built without the `postgres` feature".
+    #[test]
+    fn the_addon_opens_a_postgres_spec_with_the_postgres_backend() {
+        let spec = "postgres://wicked@127.0.0.1:1/wicked?schema=estate_graph__x_1234abcd";
+        let err = wicked_apps_core::open_store_any(Some(spec))
+            .err()
+            .expect("nothing listens on port 1")
+            .to_string();
+        assert!(
+            !err.contains("without the `postgres` feature"),
+            "the addon was built without the Postgres backend: {err}"
+        );
+    }
+
     use super::*;
 
     /// (crew#1950, t23) `Core.interactionRequests` is the `record` part of every
