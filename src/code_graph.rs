@@ -1389,32 +1389,39 @@ fn lease_read_slot(wait: std::time::Duration) -> Option<LeaseReadSlot> {
 /// answers nothing is refused here while the thread's own statement still ends on the server.
 const LEASE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// How long a read waits for a slot: what [`LEASE_READ_WAIT`] leaves past one statement's
-/// [`LEASE_READ_TIMEOUT`], so a read that starts has its statement's time before the check gives
-/// up, and a check behind two slow reads is refused rather than started late.
-const LEASE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The least time a read needs left on its check to start (a read that got its slot later is not
+/// started: its answer would come after the check gave up).
+const LEASE_READ_MIN_LEFT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// core#2173 (coord R-B r2 fold, F1): `Ok` when the team graph `spec` stands at `base` as a base
 /// ([`crate::review_scale::graph_age`] is `Current`). A graph at `base` marked not-a-base (an
 /// index that did not finish, a re-index from a dirty tree) is refused like one at another commit.
-/// The read runs on a thread of its own, through one of [`LEASE_READ_SLOTS`], each statement bounded
-/// on the server by [`LEASE_READ_TIMEOUT`] (core#2182), and is given up after [`LEASE_READ_WAIT`]
-/// (F3): a store that does not answer is a refusal. A read given up on keeps its slot and its
-/// connection until its statements end on the server; a read stuck on a connection that never
-/// answers stops counting against the slots after [`LEASE_READ_STALE`].
+/// The read runs on a thread of its own, through one of [`LEASE_READ_SLOTS`] (waited for within
+/// the check's time), each statement bounded on the server by [`LEASE_READ_TIMEOUT`] (core#2182),
+/// and is given up after [`LEASE_READ_WAIT`] (F3): a store that does not answer is a refusal. A
+/// read given up on keeps its slot and its connection until its statements end on the server; a
+/// read stuck on a connection that never answers stops counting against the slots after
+/// [`LEASE_READ_STALE`] (its connection is then bounded only by the read pool's size).
 fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), String> {
     use crate::review_scale::GraphAge;
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     let (spec_owned, base_owned) = (spec.to_string(), base.to_string());
+    let deadline = std::time::Instant::now() + LEASE_READ_WAIT;
     std::thread::Builder::new()
         .name("team-lease-read".into())
         .spawn(move || {
-            // coord condition B: at most LEASE_READ_SLOTS reads at once (and so connections).
-            let Some(_slot) = lease_read_slot(LEASE_SLOT_WAIT) else {
+            // coord condition B: at most LEASE_READ_SLOTS reads counted at once, within the
+            // check's own time, leaving the read enough of it to start.
+            let left = || deadline.saturating_duration_since(std::time::Instant::now());
+            let Some(_slot) = lease_read_slot(left().saturating_sub(LEASE_READ_MIN_LEFT)) else {
                 let _ = tx.send(Err("no read slot freed in time".to_string()));
                 return;
             };
+            if left() < LEASE_READ_MIN_LEFT {
+                let _ = tx.send(Err("no read slot freed in time".to_string()));
+                return;
+            }
             let age = match wicked_apps_core::open_graph_ro_if_indexed_within(
                 &spec_owned,
                 LEASE_READ_TIMEOUT,
@@ -1426,12 +1433,14 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
             let _ = tx.send(age);
         })
         .map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))?;
-    let age = rx.recv_timeout(LEASE_READ_WAIT).unwrap_or_else(|_| {
-        Err(format!(
-            "the store did not answer within {} s",
-            LEASE_READ_WAIT.as_secs()
-        ))
-    });
+    let age = rx
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "the store did not answer within {} s",
+                LEASE_READ_WAIT.as_secs()
+            ))
+        });
     match age.map_err(|e| format!("run {run_id}'s team graph could not be read: {e}"))? {
         GraphAge::Current => Ok(()),
         GraphAge::Dirty { .. } => Err(format!(
@@ -1474,13 +1483,22 @@ impl LeaseRefusal {
     }
 }
 
+/// core#2182: a dispatch parked while its run waits for its lease: the unit, and the run's cursor
+/// and attempt when it was parked (a run that moved on since dispatches on its own path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParkedDispatch {
+    pub(crate) unit_ix: usize,
+    pub(crate) cursor: usize,
+    pub(crate) attempt: u32,
+}
+
 /// core#2182: one run's lease re-take waiting for a writer to release the graph's write lock.
 struct LeaseWait {
     /// This wait's generation. A wait the run gave up (its release) and one begun after it (a
     /// resume) are told apart, so the old one never takes a lease or settles the run.
     generation: u64,
-    /// The unit the run would have dispatched next, parked until the wait settles.
-    parked: Option<usize>,
+    /// The dispatch the run would have made next, parked until the wait settles.
+    parked: Option<ParkedDispatch>,
 }
 
 /// core#2182: the runs whose lease re-take waits ([`begin_team_lease_wait`]). A run leaves it when
@@ -1528,11 +1546,11 @@ pub(crate) fn team_lease_wait_current(run_id: &str, generation: u64) -> bool {
         .is_some_and(|w| w.generation == generation)
 }
 
-/// Park `run_id`'s dispatch of `unit_ix` on its wait; `false` when the run does not wait.
-pub(crate) fn park_for_team_lease(run_id: &str, unit_ix: usize) -> bool {
+/// Park `run_id`'s `dispatch` on its wait; `false` when the run does not wait.
+pub(crate) fn park_for_team_lease(run_id: &str, dispatch: ParkedDispatch) -> bool {
     match lease_waits().get_mut(run_id) {
         Some(wait) => {
-            wait.parked = Some(unit_ix);
+            wait.parked = Some(dispatch);
             true
         }
         None => false,
@@ -1541,7 +1559,10 @@ pub(crate) fn park_for_team_lease(run_id: &str, unit_ix: usize) -> bool {
 
 /// Settle `run_id`'s wait `generation` (on the actor thread): `Some(parked unit)` when it is the
 /// run's wait, which ends here; `None` for a wait the run gave up (a stale settle, ignored).
-pub(crate) fn settle_team_lease_wait(run_id: &str, generation: u64) -> Option<Option<usize>> {
+pub(crate) fn settle_team_lease_wait(
+    run_id: &str,
+    generation: u64,
+) -> Option<Option<ParkedDispatch>> {
     let mut waits = lease_waits();
     if !waits
         .get(run_id)
@@ -1554,7 +1575,7 @@ pub(crate) fn settle_team_lease_wait(run_id: &str, generation: u64) -> Option<Op
 
 /// `run_id`'s wait ends, whatever its generation, and its parked unit goes: the wait's thread
 /// leaves the lock's queue at its next poll, and takes no lease.
-pub(crate) fn end_team_lease_wait(run_id: &str) {
+fn end_team_lease_wait(run_id: &str) {
     lease_waits().remove(run_id);
 }
 
@@ -1723,7 +1744,20 @@ fn lease_team_graph_with(
             )))
         }
     };
+    // core#2182: a wait the run gave up reads nothing more under the write lock.
+    if wait.is_some_and(|generation| !team_lease_wait_current(run_id, generation)) {
+        drop(held);
+        return Ok(false);
+    }
     graph_at_lease_base(run_id, &spec, base).map_err(refused)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_LEASE_PUBLISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        hook();
+    }
     // core#2182: a wait's hold goes in only while the wait is still the run's; the waits' lock is
     // held until it is in, so a release in between finds it and drops it.
     let waits = wait.map(|_| lease_waits());
@@ -1754,6 +1788,12 @@ fn lease_team_graph_with(
     drop(old);
     Ok(true)
 }
+
+/// core#2182: run once, just before a re-take's hold is put in place (a test ends the wait there).
+#[cfg(test)]
+type PublishHook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+static BEFORE_LEASE_PUBLISHED: Mutex<Option<PublishHook>> = Mutex::new(None);
 
 /// core#2173 (coord R-B r2, W20): whether a run that leases its TEAM graph still holds it, on the
 /// same server session, with the graph standing at its base. A unit's reads happen between two of
@@ -3222,9 +3262,9 @@ mod tests {
         );
     }
 
-    /// core#2182 (coord condition B): at most [`LEASE_READ_SLOTS`] bounded provenance reads run at
-    /// once, so their `statement_timeout` pool never opens more connections than that; a third
-    /// waits for a slot, within the check's own bound, and takes one as soon as it is freed. A
+    /// core#2182 (coord condition B): at most [`LEASE_READ_SLOTS`] bounded provenance reads are
+    /// counted at once; a third waits for a slot, within the check's own bound, and takes one as
+    /// soon as it is freed. A
     /// slot held past [`LEASE_READ_STALE`] (a read stuck on a connection that never answers) no
     /// longer counts, so it never holds every later check off.
     #[test]
@@ -3266,9 +3306,60 @@ mod tests {
                 .is_err_and(|e| e.contains("no read slot freed in time")),
             "{refused:?}"
         );
-        assert!(t.elapsed() < LEASE_READ_WAIT, "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < LEASE_READ_WAIT + Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
         drop((b, c, d));
         assert!(LEASE_READS.0.lock().unwrap().is_empty());
+    }
+
+    /// core#2182 (T27, R-A r2): a re-take for a wait the run gave up while it read the graph (a
+    /// release, then a resume's newer wait, between its last check and its hold going in) never
+    /// puts the hold in, and leaves the newer wait alone.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_wait_given_up_never_publishes_its_lease() {
+        const TEST: &str = "code_graph::tests::team_pg_a_wait_given_up_never_publishes_its_lease";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const RUN: &str = "run-t27";
+        if !in_team_child(TEST) {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let id = GraphId {
+            key: "t27".into(),
+            repo_key: Some(format!("test/core-t27-{}", std::process::id())),
+        };
+        let spec = team_graph(&id).expect("team mode").expect("a graph spec");
+        wicked_apps_core::open_graph_rw(&spec)
+            .unwrap()
+            .set_repo_info(&wicked_estate_core::RepoInfo {
+                commit: Some(X.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = PathBuf::from(&spec);
+        let old = begin_team_lease_wait(RUN).expect("a wait");
+        let writer = wicked_apps_core::lock_team_graph(&spec)
+            .unwrap()
+            .expect("the write lock");
+        let newer = std::sync::Arc::new(Mutex::new(None));
+        let set = newer.clone();
+        *BEFORE_LEASE_PUBLISHED.lock().unwrap() = Some(Box::new(move || {
+            release_graph_lease(RUN);
+            *set.lock().unwrap() = begin_team_lease_wait(RUN);
+        }));
+        let stale = lease_team_graph_with(&db, RUN, X, true, Some(old));
+        drop(writer);
+        let newer = newer.lock().unwrap().expect("a newer wait");
+        let published = holds_team_lease(RUN);
+        let newer_kept = team_lease_wait_current(RUN, newer);
+        release_graph_lease(RUN);
+        assert_eq!(stale, Ok(false));
+        assert!(!published, "a wait the run gave up put its hold in");
+        assert!(newer_kept, "a wait the run gave up ended its newer wait");
     }
 
     /// core#2173 (T21, coord R-B r2 W20): a lease whose server session ended (a restart, a terminated

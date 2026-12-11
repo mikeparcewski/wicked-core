@@ -331,18 +331,18 @@ pub(crate) mod test_env {
         rows
     }
 
-    /// core#2182: how many sessions wait in the queue of the team graph `schema`'s write lock.
+    /// core#2182: the backends waiting in the queue of the team graph `schema`'s write lock.
     #[cfg(all(unix, feature = "postgres"))]
-    pub(crate) fn write_lock_waiters(url: &str, schema: &str) -> usize {
+    pub(crate) fn write_lock_waiters(url: &str, schema: &str) -> Vec<String> {
         let out = psql(
             url,
             &format!(
                 "WITH k AS (SELECT pg_catalog.hashtextextended(\
                  'wicked-core.graph-write:{schema}', 0) AS h) \
-                 SELECT count(*) FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
+                 SELECT l.pid FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
                  AND NOT l.granted AND l.objsubid = 1 \
                  AND l.classid = ((k.h >> 32) & 4294967295)::oid \
-                 AND l.objid = (k.h & 4294967295)::oid"
+                 AND l.objid = (k.h & 4294967295)::oid ORDER BY l.pid"
             ),
         )
         .output()
@@ -353,9 +353,10 @@ pub(crate) mod test_env {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .expect("a count")
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     const TEAM_CHILD_ENV: &str = "WICKED_CORE_TEAM_CHILD";

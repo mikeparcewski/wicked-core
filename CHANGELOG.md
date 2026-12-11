@@ -23,11 +23,14 @@ Two release tracks share this file, newest entry first regardless of track:
   that moved off the run's base, or is dirty, is still refused, and the run fails with the reason.
   - A waiting run says so: a `teamGraphLeaseWait` frame (`waiting` when the wait starts and every
     30 s, `held` once the lease is taken).
-  - A run cancelled, failed or paused while it waits is never dispatched by the wait; a cancelled
-    or failed one's wait leaves the lock's queue within a second and takes no lease.
+  - A run cancelled, failed or paused while it waits is never dispatched by the wait. A cancelled
+    or failed run's wait takes no lease and leaves the lock's queue within about a second: its
+    request is cancelled on the server, and one the cancel did not reach gives the lock up as soon
+    as it is granted.
   - Each statement of the lease's provenance read is now bounded on the server
-    (`statement_timeout`, 10 s), and at most two such reads run at once, so a read a check gave up
-    on ends with its statements instead of waiting on the store for good.
+    (`statement_timeout`, 10 s), and at most two such reads are counted at once (a read stuck past
+    60 s stops counting), so a read a check gave up on ends with its statements instead of waiting
+    on the store for good.
   - The dispatch and fold checks still run on the actor thread, bounded at about 17 s (the lock
     check's 5 s and the read's 12 s wait).
   - Refusals name "this or another daemon" (core#2182).
