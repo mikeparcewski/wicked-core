@@ -14,6 +14,13 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a run's released lease frees its graph at once.** When a team graph lock or lease
+  is released (a run's release, a writer's end), its session now gives up its advisory locks and
+  the server confirms before the connection closes. Before, the server released them only as that
+  session ended, after the release had returned, so a base index or a bound Tool step claiming the
+  graph right then could be refused as held. Each step of the release waits at most 2 s, so an
+  unreachable store never stalls the release; the server then releases the lock when the session
+  ends, as before (core#2195).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate

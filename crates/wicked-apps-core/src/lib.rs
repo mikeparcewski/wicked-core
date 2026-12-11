@@ -770,11 +770,50 @@ impl TeamGraphLock {
     }
 }
 
+/// (core#2195) Releases every advisory lock of a guard's own session, on that session: the server
+/// answers once they are released. A close alone leaves them to the backend's exit, which the
+/// server finishes after the client has moved on.
+#[cfg(feature = "postgres")]
+const UNLOCK_ALL_SQL: &str = "SELECT pg_catalog.pg_advisory_unlock_all()";
+
+/// (core#2195) How long a dropped guard waits for each of its two last asks (the unlock, then the
+/// close). A drop never waits longer than twice this, whatever the network does.
+#[cfg(feature = "postgres")]
+const LOCK_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Drop for TeamGraphLock {
+    /// (core#2195) The lock is released by the time the guard is gone: its session gives every
+    /// advisory lock up and the server answers, then the connection closes. So a claim that
+    /// follows a dropped lease, on any daemon, is never refused by it. Each ask is bounded by
+    /// [`LOCK_RELEASE_TIMEOUT`]: an unlock that fails or does not answer is logged and the close
+    /// still runs (the server then releases at the session's end, as before), and a close that does
+    /// not answer is given up (the connection is dropped).
     fn drop(&mut self) {
         #[cfg(feature = "postgres")]
-        if let Some(conn) = self.conn.take() {
-            let _ = wicked_estate_store::postgres::rt_block(sqlx::Connection::close(conn));
+        if let Some(mut conn) = self.conn.take() {
+            wicked_estate_store::postgres::rt_block(async move {
+                let unlock = sqlx::query(UNLOCK_ALL_SQL).execute(&mut conn);
+                match tokio::time::timeout(LOCK_RELEASE_TIMEOUT, unlock).await {
+                    Ok(Ok(_)) => {}
+                    // The line names the failure's class only: a raw store error can carry the
+                    // store's address.
+                    Ok(Err(e)) => eprintln!(
+                        "wicked-apps-core: a team graph lock's release failed ({}); it ends with \
+                         its session",
+                        match e.as_database_error().and_then(|d| d.code()) {
+                            Some(code) => format!("SQLSTATE {code}"),
+                            None => "the connection failed".to_string(),
+                        }
+                    ),
+                    Err(_) => eprintln!(
+                        "wicked-apps-core: a team graph lock's release did not answer within {} s; \
+                         it ends with its session",
+                        LOCK_RELEASE_TIMEOUT.as_secs()
+                    ),
+                }
+                let close = sqlx::Connection::close(conn);
+                let _ = tokio::time::timeout(LOCK_RELEASE_TIMEOUT, close).await;
+            });
         }
     }
 }
@@ -1655,6 +1694,147 @@ mod tests {
         );
         assert!(late.expect("granted once the first was dropped").unwrap());
         assert!(lock_team_graph("/srv/a.db").unwrap().is_none());
+    }
+
+    /// core#2195: a dropped lease frees its base by the time the drop returns, so a claim right
+    /// after it (on another session) is granted. Before, close() left the release to the backend's
+    /// exit, and a claim could still find the lease. Each lease's session owns temporary tables,
+    /// which its backend drops on exit before it gives up its locks: that stands in for a backend
+    /// slow to exit (a loaded server, as on CI). Each claim takes an open connection from the pool,
+    /// as a daemon whose stores share it does, so it asks at once.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_dropped_lease_frees_its_base_before_the_drop_returns() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-free-{}", std::process::id()))
+            .unwrap();
+        let (url_only, _) = team.connect_for(&spec).unwrap();
+        let pool = wicked_estate_store::postgres::shared_pool(&url_only).unwrap();
+        let mut refused = Vec::new();
+        for i in 0..20 {
+            let base = format!("b{i}");
+            let mut held = lease_team_graph(&spec, &base).unwrap().expect("a lease");
+            let slow_exit = "DO $$ BEGIN FOR i IN 1..100 LOOP \
+                 EXECUTE format('CREATE TEMP TABLE slow_exit_%s (x int)', i); END LOOP; END $$";
+            let session = held.conn.as_mut().expect("a lease's session");
+            wicked_estate_store::postgres::rt_block(sqlx::query(slow_exit).execute(session))
+                .unwrap();
+            // One idle connection back in the pool for the claim to take (sqlx returns it on a
+            // task, so wait until it is there).
+            wicked_estate_store::postgres::rt_block(async {
+                drop(pool.acquire().await.unwrap());
+                let back = async {
+                    while pool.num_idle() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), back).await;
+            });
+            drop(held);
+            if claim_team_graph_base(&spec, &base).unwrap().is_none() {
+                refused.push(base);
+            }
+        }
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(
+            refused.is_empty(),
+            "a claim right after a dropped lease was refused at {refused:?}"
+        );
+    }
+
+    /// core#2195: a dropped lease whose store stops answering (a dead network) still returns, within
+    /// the two bounded asks of its release, and never panics. The lease reaches the store through a
+    /// relay this test stops before the drop.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_dropped_lease_returns_in_time_when_its_store_stops_answering() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let Some((head, rest)) = url.split_once('@') else {
+            eprintln!("skipping: TEST_POSTGRES_URL names no user");
+            return;
+        };
+        let (upstream, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let upstream = upstream.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relayed = format!("{head}@{}/{tail}", listener.local_addr().unwrap());
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stall = stalled.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (Ok(client), Ok(server)) = (client, TcpStream::connect(&upstream)) else {
+                    return;
+                };
+                let legs = [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ];
+                for (mut from, mut to) in legs {
+                    let stall = stall.clone();
+                    std::thread::spawn(move || {
+                        from.set_read_timeout(Some(Duration::from_millis(20)))
+                            .unwrap();
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            if stall.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(20));
+                                continue;
+                            }
+                            match from.read(&mut buf) {
+                                Ok(0) => return,
+                                Ok(n) if to.write_all(&buf[..n]).is_ok() => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) => {}
+                                _ => return,
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &relayed);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-dead-{}", std::process::id()))
+            .unwrap();
+        let held = lease_team_graph(&spec, "c0ffee").unwrap().expect("a lease");
+        stalled.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        drop(held);
+        let took = start.elapsed();
+        // The relay drains and ends with the dropped connection.
+        stalled.store(false, Ordering::SeqCst);
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(
+            took < 2 * LOCK_RELEASE_TIMEOUT + Duration::from_secs(1),
+            "a drop on a store that stopped answering took {took:?}"
+        );
     }
 
     /// wicked-core#2173 (coord R-B r2 fold, F6): a guard whose own session is open but no longer
