@@ -1263,11 +1263,28 @@ pub(crate) fn run(
     match crate::domain::all_sessions(&store) {
         Ok(sessions) => {
             pins_restored = true;
+            let mut refused = Vec::new();
             for session in &sessions {
-                if let Err(e) = claim_run_graph(&store, session) {
-                    pins_restored = false;
-                    eprintln!("wicked-core: boot could not restore a run's graph claims: {e}");
+                match claim_run_graph(&store, session) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => refused.push((session.id.clone(), why)),
+                    Err(e) => {
+                        pins_restored = false;
+                        eprintln!("wicked-core: boot could not restore a run's graph claims: {e}");
+                    }
                 }
+            }
+            // core#2173 (W20): it must not keep mapping a graph it no longer holds at its base.
+            for (run_id, why) in refused {
+                eprintln!("wicked-core: boot failed run {run_id}: {why}");
+                fail_run_by_id(
+                    &mut store,
+                    &mut subscribers,
+                    &runner,
+                    &self_tx,
+                    &run_id,
+                    anyhow::anyhow!(why),
+                );
             }
         }
         Err(e) => {
@@ -2552,12 +2569,15 @@ pub(crate) fn run(
                     base_commit.as_deref(),
                     true,
                 );
+                let mut lease_refused = None;
                 match crate::domain::get_session(&store, &run_id) {
-                    Ok(Some(session)) => {
-                        if let Err(e) = claim_run_graph(&store, &session) {
-                            tracing::warn!(run_id = %run_id, "graph claims not restored: {e}");
+                    Ok(Some(session)) => match claim_run_graph(&store, &session) {
+                        Ok(None) => {}
+                        Ok(Some(why)) => lease_refused = Some(why),
+                        Err(e) => {
+                            tracing::warn!(run_id = %run_id, "graph claims not restored: {e}")
                         }
-                    }
+                    },
                     Ok(None) => crate::code_graph::release_graph_lease(&run_id),
                     Err(_) => {}
                 }
@@ -2588,6 +2608,11 @@ pub(crate) fn run(
                     }
                     Ok(workflow)
                 });
+                // core#2173 (W20): a mapping run whose lease was refused fails here, with why.
+                let team_workflow = match lease_refused {
+                    Some(why) => Err(anyhow::anyhow!(why)),
+                    None => team_workflow,
+                };
                 match team_workflow.and_then(|workflow| {
                     pipeline::pre_distribute(
                         &mut store,
@@ -7037,11 +7062,14 @@ pub(crate) fn resume_run_inner(
         }
         let mut s = session;
         s.status = SessionStatus::Executing;
-        put_node(store, s.to_node())?;
-        // core#2093: its failure gave up its base pin; back to live, it pins it again.
-        if let Err(e) = claim_run_graph(&*store, &s) {
-            tracing::warn!(run_id = %s.id, "graph claims not restored on resume: {e}");
+        // core#2093: its failure gave up its base pin; back to live, it pins it again. core#2173
+        // (W20): a mapping run whose team graph lease cannot be restored is not resumed.
+        match claim_run_graph(&*store, &s) {
+            Ok(None) => {}
+            Ok(Some(why)) => anyhow::bail!("run {} is not resumed: {why}", s.id),
+            Err(e) => tracing::warn!(run_id = %s.id, "graph claims not restored on resume: {e}"),
         }
+        put_node(store, s.to_node())?;
         // No UnitExecuting here: `dispatch_unit` (reached via `advance_or_pause` below) is the
         // single emit point, and a second emission would duplicate the event (Copilot).
         s
@@ -7764,6 +7792,21 @@ fn apply_step_result(
             );
         }
         return Ok(StepApplied::Stale);
+    }
+    // core#2173 (coord R-B r2, W20): a mapping run's unit read its team graph between its dispatch
+    // and now. The lease is asked on the same session as at the dispatch, so a hold live now was
+    // live throughout and the graph stayed at the run's base. A hold lost meanwhile may have let
+    // another daemon move the graph under the unit: the run fails, and the result is not folded.
+    if let Err(why) = check_run_lease(&*store, &session) {
+        fail_run_by_id(
+            store,
+            subscribers,
+            runner,
+            self_tx,
+            &run_id,
+            anyhow::anyhow!("{}", lease_refused(&why)),
+        );
+        return Ok(StepApplied::Finished);
     }
     let mut output = output;
     let mut units = crate::domain::session_units(store, &run_id)?;
@@ -12160,37 +12203,93 @@ fn reap_terminal_worktree(store: &dyn GraphStore, session: &crate::domain::Agent
 /// its preset and base, including a reused worktree. A run already ended gives both up (a cancel
 /// can land while its launch still waits for the index lock). `Err` when its repo could not be
 /// read, so the caller knows the pins are incomplete.
-fn claim_run_graph(store: &dyn GraphRead, session: &AgentSession) -> Result<(), String> {
+///
+/// core#2173 (coord R-B r1, W20): `Ok(Some(why))` when a mapping run's lease on its TEAM graph could
+/// not be restored (the graph moved off its base, or is being moved): the run must not keep
+/// mapping, and every caller stops it ([`lease_refused`]).
+fn claim_run_graph(
+    store: &dyn GraphRead,
+    session: &AgentSession,
+) -> Result<Option<String>, String> {
     if matches!(
         session.status,
         SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
     ) {
         crate::code_graph::release_graph_lease(&session.id);
-        return Ok(());
+        return Ok(None);
     }
     let Some(repo_id) = session.repo_ref.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(repo) = crate::repo::get_repo(store, repo_id)
-        .map_err(|e| format!("repo `{repo_id}` of run {}: {e:#}", session.id))?
-        .filter(|r| !r.code_graph_db.is_empty())
-    else {
-        return Ok(());
+    let maps = session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
+        == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID);
+    let repo = match crate::repo::get_repo(store, repo_id) {
+        Ok(repo) => repo,
+        // core#2173 (coord R-B r2 fold, F2): a mapping run is refused, not warned about.
+        Err(e) if maps => {
+            crate::code_graph::release_graph_lease(&session.id);
+            return Ok(Some(lease_refused(&format!(
+                "its repo `{repo_id}` could not be read: {e:#}"
+            ))));
+        }
+        Err(e) => return Err(format!("repo `{repo_id}` of run {}: {e:#}", session.id)),
+    };
+    let Some(repo) = repo.filter(|r| !r.code_graph_db.is_empty()) else {
+        return Ok(None);
     };
     let db = std::path::Path::new(&repo.code_graph_db);
     if let Some(base) = session.base_commit.as_deref() {
         crate::code_graph::pin_run_base(db, &session.id, base);
     }
-    if session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
-        == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
-    {
+    if maps {
         crate::code_graph::lease_graph(db, &session.id, session.base_commit.as_deref());
         // core#2173: on a team graph the hold is seen by every daemon.
         if let Some(base) = session.base_commit.as_deref() {
-            crate::code_graph::lease_team_graph(db, &session.id, base)?;
+            if let Err(why) = crate::code_graph::lease_team_graph(db, &session.id, base) {
+                crate::code_graph::release_graph_lease(&session.id);
+                return Ok(Some(lease_refused(&why)));
+            }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// core#2173 (coord R-B r2 fold, F2): whether `session` maps a TEAM graph: a domain mapping with a
+/// base on a repo whose graph is a team graph. Read from the run, never from the lease map, so a
+/// mapping run whose lease this daemon never restored is not taken for one that does not map.
+/// `Err` when the run's repo cannot be read: the caller refuses.
+fn maps_team_graph(store: &dyn GraphRead, session: &AgentSession) -> Result<bool, String> {
+    if session.team_plan.as_ref().and_then(|p| p.preset.as_deref())
+        != Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID)
+        || session.base_commit.is_none()
+    {
+        return Ok(false);
+    }
+    let Some(repo_id) = session.repo_ref.as_deref() else {
+        return Ok(false);
+    };
+    let repo = crate::repo::get_repo(store, repo_id)
+        .map_err(|e| format!("repo `{repo_id}` of run {}: {e:#}", session.id))?;
+    Ok(repo
+        .is_some_and(|r| crate::code_graph::is_team_graph(std::path::Path::new(&r.code_graph_db))))
+}
+
+/// core#2173 (coord R-B r2 and its fold, W20, F2): the check a mapping run's unit passes at its
+/// dispatch and before its result folds. A run that maps a team graph must hold a live lease with
+/// the graph standing at its base; one that holds none is refused.
+fn check_run_lease(store: &dyn GraphRead, session: &AgentSession) -> Result<(), String> {
+    if maps_team_graph(store, session)? && !crate::code_graph::holds_team_lease(&session.id) {
+        return Err(format!(
+            "run {} maps its team graph but holds no lease on it",
+            session.id
+        ));
+    }
+    crate::code_graph::check_run_team_lease(&session.id)
+}
+
+/// core#2173 (coord R-B r1, W20): why a mapping run stops when its team graph lease is refused.
+fn lease_refused(why: &str) -> String {
+    format!("the run's code graph is no longer held at its base, so it stops mapping: {why}")
 }
 
 /// The run's registered repository, when it has one that still resolves.
@@ -14061,6 +14160,21 @@ fn dispatch_unit_with(
     if let Some(why) = team_gate::dispatch_blocked(&session) {
         return Err(team_gate::DispatchHeld(why).into());
     }
+    // core#2173 (coord R-B r2, W20): a mapping run's unit starts only while its team graph lease is
+    // live and the graph at its base (checked again before its result folds). The run fails here,
+    // visibly, whichever path dispatched.
+    if let Err(why) = check_run_lease(&*store, &session) {
+        let why = lease_refused(&why);
+        fail_run_by_id(
+            store,
+            subscribers,
+            runner,
+            self_tx,
+            run_id,
+            anyhow::anyhow!("{why}"),
+        );
+        anyhow::bail!("run {run_id} is not dispatched: {why}");
+    }
     let units = crate::domain::session_units(store, run_id)?;
     let Some(mut unit) = units.get(unit_ix).cloned() else {
         return Ok(false);
@@ -15741,7 +15855,8 @@ fn dispatch_unit_with(
                         // core#2173 (coord ruling 2): a step bound to a team graph may write it
                         // (the onboarding index, a domain build), so it runs while this daemon
                         // holds the graph's lock; no other daemon writes the graph meanwhile.
-                        let graph_writer = crate::code_graph::lock_tool_step_graph(&cmd);
+                        let graph_writer =
+                            crate::code_graph::lock_tool_step_graph(&input.run_id, &cmd);
                         let lifted = lift_ctx.as_ref().map(|ctx| {
                             crate::deliver_lift::lift_and_reverify(
                                 ctx,
@@ -41630,6 +41745,425 @@ mod seat_failover_tests {
         assert_eq!(ok, "(cli `claude` exited 1) done");
     }
 
+    /// core#2173 (T20, coord R-B r1 W20): a mapping run whose team graph another daemon moved off
+    /// its base while the run held nothing (X -> Y, before a resume) is not resumed, so it never
+    /// maps Y. The same refusal (`claim_run_graph`) fails it at boot and at WorktreeReady. Back at
+    /// its base, the run's lease is restored.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_mapping_run_whose_team_graph_moved_off_its_base_is_not_resumed() {
+        const TEST: &str = "actor::seat_failover_tests::team_pg_a_mapping_run_whose_team_graph_moved_off_its_base_is_not_resumed";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const Y: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        let team = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(url) => crate::test_env::in_team_child(TEST, &url),
+            Err(_) => crate::test_env::in_team_child_already(TEST),
+        };
+        if !team {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let run_id = format!("t20-{}", std::process::id());
+        let repo_key = format!("test/core-t20-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let repo = crate::repo::RepoEntry {
+            id: "t20".into(),
+            name: "t20".into(),
+            graph_key: crate::code_graph::mint_repo_graph_key("t20"),
+            root_path: "/srv/t20".into(),
+            default_branch: "main".into(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            git_url: Some(format!("https://{repo_key}.git")),
+            repo_key: Some(repo_key.clone()),
+        };
+        put_node(&mut store, repo.to_node()).unwrap();
+        let spec = crate::repo::get_repo(&store, "t20")
+            .unwrap()
+            .unwrap()
+            .code_graph_db;
+        assert!(wicked_apps_core::is_pg_spec(&spec), "{spec}");
+        let index_at = |commit: &str| {
+            wicked_apps_core::open_graph_rw(&spec)
+                .unwrap()
+                .set_repo_info(&wicked_estate_core::RepoInfo {
+                    commit: Some(commit.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        index_at(X);
+        seed_session(
+            &mut store,
+            &run_id,
+            &["agy", "claude"],
+            SessionStatus::Failed,
+            0,
+        );
+        // A worker-failed unit: what a resume brings back to Executing.
+        let mut u = WorkUnit::pending(format!("{run_id}:u1"), &run_id, 1, "work");
+        u.assigned_cli = Some("agy".to_string());
+        u.worker_failed_clis = vec!["agy".to_string()];
+        u.denial_reason = Some("Worker FAILED on unit 1: (cli `agy` exited 1)".into());
+        u.status = UnitStatus::Rejected;
+        put_node(&mut store, u.to_node()).unwrap();
+        let mut s = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        s.repo_ref = Some("t20".into());
+        s.base_commit = Some(X.into());
+        s.team_plan = Some(crate::plan_gate::TeamPlanState {
+            preset: Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID.into()),
+            ..Default::default()
+        });
+        put_node(&mut store, s.to_node()).unwrap();
+        // Another daemon moved the graph X -> Y while the failed run held nothing.
+        index_at(Y);
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let mut in_flight = HashSet::new();
+        let refused = resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .expect_err("a mapping run whose graph moved off its base is not resumed")
+        .to_string();
+        assert!(refused.contains("not its base"), "{refused}");
+        let after = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, SessionStatus::Failed);
+        // Back at its base, its lease is restored.
+        index_at(X);
+        let live = AgentSession {
+            status: SessionStatus::Executing,
+            ..after
+        };
+        assert_eq!(claim_run_graph(&store, &live), Ok(None));
+        crate::code_graph::release_graph_lease(&run_id);
+    }
+
+    /// core#2173 (T23, coord R-B r2 W20): a mapping run whose lease session the store ended, while
+    /// another daemon moved its graph X -> Y, is failed at the next unit's dispatch and before its
+    /// unit's result folds: no path takes the cached hold as live.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_mapping_run_whose_lease_died_stops_at_its_next_dispatch_and_result() {
+        const TEST: &str = "actor::seat_failover_tests::team_pg_a_mapping_run_whose_lease_died_stops_at_its_next_dispatch_and_result";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        const Y: &str = "e9d64e746433a8db220597d6030772163ce984b9";
+        let team = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(url) => crate::test_env::in_team_child(TEST, &url),
+            Err(_) => crate::test_env::in_team_child_already(TEST),
+        };
+        if !team {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let repo_key = format!("test/core-t23-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let repo = crate::repo::RepoEntry {
+            id: "t23".into(),
+            name: "t23".into(),
+            graph_key: crate::code_graph::mint_repo_graph_key("t23"),
+            root_path: "/srv/t23".into(),
+            default_branch: "main".into(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            git_url: Some(format!("https://{repo_key}.git")),
+            repo_key: Some(repo_key.clone()),
+        };
+        put_node(&mut store, repo.to_node()).unwrap();
+        let spec = crate::repo::get_repo(&store, "t23")
+            .unwrap()
+            .unwrap()
+            .code_graph_db;
+        assert!(wicked_apps_core::is_pg_spec(&spec), "{spec}");
+        let index_at = |commit: &str| {
+            wicked_apps_core::open_graph_rw(&spec)
+                .unwrap()
+                .set_repo_info(&wicked_estate_core::RepoInfo {
+                    commit: Some(commit.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        index_at(X);
+        // Two mapping runs at X, each on its first unit with its lease held.
+        let runs = [
+            format!("t23-dispatch-{}", std::process::id()),
+            format!("t23-result-{}", std::process::id()),
+        ];
+        for run_id in &runs {
+            seed_session(&mut store, run_id, &["claude"], SessionStatus::Executing, 0);
+            let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "map");
+            u.assigned_cli = Some("claude".to_string());
+            put_node(&mut store, u.to_node()).unwrap();
+            wicked_orchestration::register_workflow(
+                &mut store,
+                format!("wf-{run_id}"),
+                "p",
+                &[(format!("wf-{run_id}:unit-1"), "map")],
+            )
+            .unwrap();
+            let mut s = crate::domain::get_session(&store, run_id).unwrap().unwrap();
+            s.repo_ref = Some("t23".into());
+            s.base_commit = Some(X.into());
+            s.team_plan = Some(crate::plan_gate::TeamPlanState {
+                preset: Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID.into()),
+                ..Default::default()
+            });
+            put_node(&mut store, s.to_node()).unwrap();
+            assert_eq!(claim_run_graph(&store, &s), Ok(None));
+        }
+        // The store ends both lease sessions, and another daemon moves the graph X -> Y.
+        let schema = crate::test_env::schema_of(&spec);
+        assert_eq!(
+            crate::test_env::lease_sessions(&url, &schema, X, true).len(),
+            2
+        );
+        index_at(Y);
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let dispatched = dispatch_unit(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &runs[0],
+            0,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .map_err(|e| e.to_string());
+        let folded = apply_step_result(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            StepOutput {
+                run_id: runs[1].clone(),
+                unit_ix: 0,
+                attempt: 0,
+                output: "mapped".into(),
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            },
+            None,
+            crate::workflow::UnitEvidence::default(),
+            "",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .map(|applied| matches!(applied, StepApplied::Finished))
+        .map_err(|e| e.to_string());
+        let status = |run_id: &str| {
+            crate::domain::get_session(&store, run_id)
+                .unwrap()
+                .unwrap()
+                .status
+        };
+        let (a, b) = (status(&runs[0]), status(&runs[1]));
+        for run_id in &runs {
+            crate::code_graph::release_graph_lease(run_id);
+        }
+        assert!(
+            dispatched
+                .as_ref()
+                .is_err_and(|e| e.contains("lost its hold")),
+            "a unit was dispatched on a lease whose session died: {dispatched:?}"
+        );
+        assert_eq!(a, SessionStatus::Failed);
+        assert!(
+            folded == Ok(true) && b == SessionStatus::Failed,
+            "a result read on a lease whose session died was folded: {folded:?}, {b:?}"
+        );
+    }
+
+    /// core#2173 (T24, coord R-B r2 fold F1, F2): a mapping run never reads a graph marked
+    /// not-a-base, and never reads without its lease. Run A loses its lease, another daemon
+    /// re-indexes the graph at the same HEAD from a dirty tree, and A's resume is refused. Run B
+    /// maps the graph but holds no lease (its claim was never restored), and its dispatch is
+    /// refused.
+    #[cfg(all(unix, feature = "postgres"))]
+    #[test]
+    fn team_pg_a_mapping_run_never_reads_a_dirty_base_or_without_its_lease() {
+        const TEST: &str = "actor::seat_failover_tests::team_pg_a_mapping_run_never_reads_a_dirty_base_or_without_its_lease";
+        const X: &str = "3071a7632882ade840e3c73772eaf44288c6b4c3";
+        let team = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(url) => crate::test_env::in_team_child(TEST, &url),
+            Err(_) => crate::test_env::in_team_child_already(TEST),
+        };
+        if !team {
+            return;
+        }
+        use wicked_apps_core::GraphWrite;
+        let url = std::env::var(wicked_apps_core::STORE_URL_ENV).expect("team mode");
+        let repo_key = format!("test/core-t24-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let repo = crate::repo::RepoEntry {
+            id: "t24".into(),
+            name: "t24".into(),
+            graph_key: crate::code_graph::mint_repo_graph_key("t24"),
+            root_path: "/srv/t24".into(),
+            default_branch: "main".into(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            git_url: Some(format!("https://{repo_key}.git")),
+            repo_key: Some(repo_key.clone()),
+        };
+        put_node(&mut store, repo.to_node()).unwrap();
+        let spec = crate::repo::get_repo(&store, "t24")
+            .unwrap()
+            .unwrap()
+            .code_graph_db;
+        assert!(wicked_apps_core::is_pg_spec(&spec), "{spec}");
+        let index_at = |dirty: bool| {
+            wicked_apps_core::open_graph_rw(&spec)
+                .unwrap()
+                .set_repo_info(&wicked_estate_core::RepoInfo {
+                    commit: Some(X.into()),
+                    dirty,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        index_at(false);
+        let (a, b) = (
+            format!("t24-dirty-{}", std::process::id()),
+            format!("t24-unleased-{}", std::process::id()),
+        );
+        for (run_id, status) in [(&a, SessionStatus::Failed), (&b, SessionStatus::Executing)] {
+            let failed = status == SessionStatus::Failed;
+            seed_session(&mut store, run_id, &["agy", "claude"], status, 0);
+            let mut u = WorkUnit::pending(format!("{run_id}:u1"), run_id, 1, "map");
+            u.assigned_cli = Some("agy".to_string());
+            if failed {
+                // A worker-failed unit: what a resume brings back to Executing.
+                u.worker_failed_clis = vec!["agy".to_string()];
+                u.denial_reason = Some("Worker FAILED on unit 1: (cli `agy` exited 1)".into());
+                u.status = UnitStatus::Rejected;
+            }
+            put_node(&mut store, u.to_node()).unwrap();
+            wicked_orchestration::register_workflow(
+                &mut store,
+                format!("wf-{run_id}"),
+                "p",
+                &[(format!("wf-{run_id}:unit-1"), "map")],
+            )
+            .unwrap();
+            let mut s = crate::domain::get_session(&store, run_id).unwrap().unwrap();
+            s.repo_ref = Some("t24".into());
+            s.base_commit = Some(X.into());
+            s.team_plan = Some(crate::plan_gate::TeamPlanState {
+                preset: Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID.into()),
+                ..Default::default()
+            });
+            put_node(&mut store, s.to_node()).unwrap();
+        }
+        // A held its lease while it ran; the store ended that session.
+        let live = AgentSession {
+            status: SessionStatus::Executing,
+            ..crate::domain::get_session(&store, &a).unwrap().unwrap()
+        };
+        assert_eq!(claim_run_graph(&store, &live), Ok(None));
+        let schema = crate::test_env::schema_of(&spec);
+        assert_eq!(
+            crate::test_env::lease_sessions(&url, &schema, X, true).len(),
+            1
+        );
+        // Another daemon's checkout watcher re-indexes at the same HEAD from a dirty tree.
+        index_at(true);
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let mut in_flight = HashSet::new();
+        let resumed = resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &a,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .map_err(|e| e.to_string());
+        let a_status = crate::domain::get_session(&store, &a)
+            .unwrap()
+            .unwrap()
+            .status;
+        // B: the graph is a base again, but B holds no lease on it.
+        index_at(false);
+        let dispatched = dispatch_unit(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &b,
+            0,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .map_err(|e| e.to_string());
+        let b_status = crate::domain::get_session(&store, &b)
+            .unwrap()
+            .unwrap()
+            .status;
+        for run_id in [&a, &b] {
+            crate::code_graph::release_graph_lease(run_id);
+        }
+        assert!(
+            resumed.as_ref().is_err_and(|e| e.contains("not-a-base")),
+            "a mapping run resumed onto a graph marked not-a-base: {resumed:?}"
+        );
+        assert_eq!(a_status, SessionStatus::Failed);
+        assert!(
+            dispatched
+                .as_ref()
+                .is_err_and(|e| e.contains("holds no lease")),
+            "a mapping run with no lease was dispatched: {dispatched:?}"
+        );
+        assert_eq!(b_status, SessionStatus::Failed);
+    }
+
     /// A resume of a worker-failed run must NOT re-dispatch the seat that failed the unit
     /// (the "re-dispatches the SAME assigned_cli forever" wedge) while an untried seat remains.
     #[test]
@@ -51457,7 +51991,7 @@ mod base_snapshot_boot_tests {
             base_commit: Some("a".repeat(40)),
             ..super::sessions_detail_fold_tests::session(&id)
         };
-        assert_eq!(claim_run_graph(&store, &ended), Ok(()));
+        assert_eq!(claim_run_graph(&store, &ended), Ok(None));
         assert!(
             crate::code_graph::base_pin_holders(&db).is_empty(),
             "an ended run kept its base pin"

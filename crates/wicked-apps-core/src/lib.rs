@@ -716,9 +716,58 @@ pub fn is_pg_spec(spec: &str) -> bool {
 /// once (the engine's own lock holds one process only). The lock lives on a connection of its
 /// own, taken out of the pool before the lock is asked for; dropping the guard closes that
 /// connection, which releases it, and so does a failed ask or a daemon that dies.
+///
+/// The server ends the lock with the session (a restart, a terminated backend, a dropped
+/// connection), and nothing tells the guard: [`TeamGraphLock::is_live`] asks.
 pub struct TeamGraphLock {
     #[cfg(feature = "postgres")]
     conn: Option<sqlx::PgConnection>,
+    /// The lock's key, as [`hold_team_lock`] asked for it.
+    #[cfg(feature = "postgres")]
+    key: String,
+}
+
+/// How long [`TeamGraphLock::is_live`] waits for the server before it takes the lock as lost.
+#[cfg(feature = "postgres")]
+const LOCK_LIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether this session holds the advisory lock on key `$1`: a bigint key sits in `pg_locks` as
+/// its high and low 32 bits (`classid`, `objid`) with `objsubid` 1.
+#[cfg(feature = "postgres")]
+const LOCK_HELD_SQL: &str = "WITH k AS (SELECT pg_catalog.hashtextextended($1, 0) AS h) \
+     SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
+     AND l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.objsubid = 1 \
+     AND l.classid = ((k.h >> 32) & 4294967295)::oid AND l.objid = (k.h & 4294967295)::oid)";
+
+impl TeamGraphLock {
+    /// (core#2173, coord R-B r2) Whether the server still grants this lock to this guard's own
+    /// session, asked on that session. A session the server ended, a connection that broke or an
+    /// answer later than [`LOCK_LIVE_TIMEOUT`] is a lost lock: its connection is dropped, and the
+    /// guard never answers live again.
+    pub fn is_live(&mut self) -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            let Some(conn) = self.conn.as_mut() else {
+                return false;
+            };
+            let ask = sqlx::query_scalar::<_, bool>(LOCK_HELD_SQL)
+                .bind(&self.key)
+                .fetch_one(conn);
+            let held = wicked_estate_store::postgres::rt_block(async {
+                tokio::time::timeout(LOCK_LIVE_TIMEOUT, ask).await
+            });
+            if matches!(held, Ok(Ok(true))) {
+                return true;
+            }
+            if let Some(conn) = self.conn.take() {
+                // Not closed: a close would wait on the same broken connection.
+                wicked_estate_store::postgres::rt_block(async move { drop(conn) });
+            }
+            false
+        }
+        #[cfg(not(feature = "postgres"))]
+        false
+    }
 }
 
 impl Drop for TeamGraphLock {
@@ -744,6 +793,18 @@ pub fn lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> {
         |schema| format!("wicked-core.graph-write:{schema}"),
         "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
         true,
+    )
+}
+
+/// (core#2173, coord R-B r2 fold) [`lock_team_graph`] without the wait: `Ok(None)` while another
+/// session holds it (a daemon writing the graph right now). For a caller that must not stall on
+/// another daemon's index.
+pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> {
+    hold_team_lock(
+        spec,
+        |schema| format!("wicked-core.graph-write:{schema}"),
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        false,
     )
 }
 
@@ -810,7 +871,10 @@ fn hold_team_lock(
             )
         };
         match granted {
-            Ok(true) => Ok(Some(TeamGraphLock { conn: Some(conn) })),
+            Ok(true) => Ok(Some(TeamGraphLock {
+                conn: Some(conn),
+                key,
+            })),
             other => {
                 let _ = rt_block(sqlx::Connection::close(conn));
                 other.map(|_| None).map_err(|e| failed(&e))
@@ -1487,6 +1551,49 @@ mod tests {
         );
         assert!(late.expect("granted once the first was dropped").unwrap());
         assert!(lock_team_graph("/srv/a.db").unwrap().is_none());
+    }
+
+    /// wicked-core#2173 (coord R-B r2 fold, F6): a guard whose own session is open but no longer
+    /// holds its lock is not live, and never reads live again.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_lock_its_open_session_gave_up_is_not_live() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-live-{}", std::process::id()))
+            .unwrap();
+        let mut held = lease_team_graph(&spec, "c0ffee").unwrap().expect("a lease");
+        let live = held.is_live();
+        // The session stays open and gives the lock up.
+        let key = held.key.clone();
+        let unlocked = wicked_estate_store::postgres::rt_block(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_catalog.pg_advisory_unlock_shared(pg_catalog.hashtextextended($1, 0))",
+            )
+            .bind(&key)
+            .fetch_one(held.conn.as_mut().expect("its session")),
+        )
+        .ok();
+        let after = [held.is_live(), held.is_live()];
+        drop(held);
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(live, "a held lease read as lost");
+        assert_eq!(unlocked, Some(true));
+        assert_eq!(
+            after,
+            [false, false],
+            "a session that gave its lock up read as live"
+        );
     }
 
     /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a

@@ -264,6 +264,73 @@ pub(crate) mod test_env {
         false
     }
 
+    /// core#2173: `psql` on the live test database, for a test that plays another session.
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn psql(url: &str, sql: &str) -> std::process::Command {
+        use wicked_apps_core::HardenedCommand;
+        let mut c = std::process::Command::new("psql");
+        c.hardened().args([
+            "-X",
+            "-q",
+            "-t",
+            "-A",
+            "-v",
+            "ON_ERROR_STOP=1",
+            url,
+            "-c",
+            sql,
+        ]);
+        c
+    }
+
+    /// The schema a team graph spec names.
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn schema_of(spec: &str) -> String {
+        spec.split("schema=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("a schema")
+            .to_string()
+    }
+
+    /// core#2173 (coord R-B r2): the backends holding a run lease on the team graph `schema` at
+    /// `base`, read from `pg_locks` by the key's two halves; with `end`, the store ends each of
+    /// those sessions (as a restart, a terminated backend or a dropped connection does).
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn lease_sessions(url: &str, schema: &str, base: &str, end: bool) -> Vec<String> {
+        let pick = if end {
+            "l.pid || ':' || pg_catalog.pg_terminate_backend(l.pid)"
+        } else {
+            "l.pid::text"
+        };
+        let out = psql(
+            url,
+            &format!(
+                "WITH k AS (SELECT pg_catalog.hashtextextended(\
+                 'wicked-core.graph-lease:{schema}:{base}', 0) AS h) \
+                 SELECT {pick} FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
+                 AND l.granted AND l.objsubid = 1 AND l.classid = ((k.h >> 32) & 4294967295)::oid \
+                 AND l.objid = (k.h & 4294967295)::oid ORDER BY l.pid"
+            ),
+        )
+        .output()
+        .expect("psql");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if end {
+            assert!(rows.iter().all(|r| r.ends_with(":true")), "{rows:?}");
+        }
+        rows
+    }
+
     const TEAM_CHILD_ENV: &str = "WICKED_CORE_TEAM_CHILD";
 
     /// Install an executable test stub (mode 0700) at `path` WITHOUT this process ever holding a
