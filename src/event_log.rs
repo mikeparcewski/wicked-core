@@ -498,6 +498,15 @@ pub(crate) fn losses_under(root: &Path) -> u64 {
 /// How long a read waits for the writer to drain.
 const FLUSH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// core#2183: [`flush`] for a test. The writer is shared by every test in the process, so on a
+/// loaded runner it can take longer than [`FLUSH_BOUND`] to drain; a test waits up to 60 s, and
+/// the runtime bound is unchanged.
+#[cfg(test)]
+#[must_use = "a barrier that was not reached means records may still be queued"]
+pub(crate) fn flush_for_test() -> bool {
+    flush_within(std::time::Duration::from_secs(60))
+}
+
 /// Did the writer answer the barrier within `within`? `false` when it is silent or gone.
 fn await_barrier(rx: &std::sync::mpsc::Receiver<()>, within: std::time::Duration) -> bool {
     rx.recv_timeout(within).is_ok()
@@ -1496,7 +1505,7 @@ mod tests {
         }
         // Reaching around `read_run` to corrupt the file, so drain the writer by hand first —
         // `append` only ENQUEUES, and the file need not exist yet.
-        assert!(flush());
+        assert!(flush_for_test());
         let path = run_log_path(&root, "t");
         let mut raw = std::fs::read_to_string(&path).unwrap();
         raw.push_str("{\"type\":\"unitDone\",\"sess");
@@ -2033,7 +2042,7 @@ mod tests {
         append(&root, &done("g", 1));
         let err = super::read_run(&root, "g").expect_err("a loss the log does not mark yet");
         assert!(err.to_string().contains("2 record(s)"), "{err}");
-        assert!(flush());
+        assert!(flush_for_test());
         let lost = pending_lost(&run_log_path(&root, "g")).expect("counted");
         assert_eq!(lost.count, 2, "every lost record counted");
         assert!(lost.ts > 1_600_000_000_000, "{lost:?}");
@@ -2211,7 +2220,7 @@ mod tests {
     fn a_read_whose_barrier_was_not_reached_is_an_error() {
         let root = tmp("gap-timeout");
         append(&root, &done("f", 0));
-        assert!(flush(), "a live writer answers");
+        assert!(flush_for_test(), "a live writer answers");
         let err = read_run_after(&root, "f", || false).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(read_run_after(&root, "f", || true).unwrap().len(), 1);
