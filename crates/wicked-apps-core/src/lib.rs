@@ -341,7 +341,7 @@ pub fn open_store(path: Option<&str>) -> anyhow::Result<SqliteStore> {
     } else {
         SqliteStore::open(&resolved)
     }
-    .map_err(|e| anyhow::anyhow!("open estate store at {resolved:?}: {e}"))?;
+    .map_err(|e| shown_open_error("open estate store at", &resolved, &e))?;
 
     Ok(store)
 }
@@ -365,7 +365,18 @@ pub fn open_store_ro(path: Option<&str>) -> anyhow::Result<SqliteStore> {
         anyhow::bail!("in-memory database is not supported for read-only connections");
     }
     SqliteStore::open_readonly(&resolved)
-        .map_err(|e| anyhow::anyhow!("open estate store read-only at {resolved:?}: {e}"))
+        .map_err(|e| shown_open_error("open estate store read-only at", &resolved, &e))
+}
+
+/// An opener's error: `what` and the spec as estate shows it (`display_spec`: a URL by its scheme
+/// only, since it can carry a password), then the cause with every copy of the spec scrubbed the
+/// same way (`scrub_spec`). A plain path is shown as it is.
+fn shown_open_error(what: &str, spec: &str, cause: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what} {:?}: {}",
+        wicked_estate_store::display_spec(spec),
+        wicked_estate_store::scrub_spec(&cause.to_string(), spec)
+    )
 }
 
 /// Open the shared estate graph as a backend-agnostic [`AnyStore`], dispatched on the spec. This is
@@ -392,16 +403,21 @@ pub fn open_store_any(spec: Option<&str>) -> anyhow::Result<AnyStore> {
     if resolved.starts_with("postgres://") || resolved.starts_with("postgresql://") {
         #[cfg(feature = "postgres")]
         {
-            let store = PostgresStore::open(&resolved)
-                .map_err(|e| anyhow::anyhow!("open estate Postgres store at {resolved:?}: {e}"))?;
+            // Estate takes the connection URL and the store's schema apart: a spec without exactly
+            // one `?schema=` is refused before anything connects.
+            let (url, schema) = wicked_estate_store::split_pg_spec(&resolved)
+                .map_err(|e| shown_open_error("open estate Postgres store at", &resolved, &e))?;
+            let store = PostgresStore::open(&url, &schema)
+                .map_err(|e| shown_open_error("open estate Postgres store at", &resolved, &e))?;
             return Ok(AnyStore::postgres(store));
         }
         #[cfg(not(feature = "postgres"))]
         {
             return Err(anyhow::anyhow!(
-                "estate spec {resolved:?} requests the Postgres backend, but this binary was built \
+                "estate spec {:?} requests the Postgres backend, but this binary was built \
                  without the `postgres` feature — rebuild with `--features postgres`. Refusing to \
-                 silently fall back to SQLite (deny-dominates)."
+                 silently fall back to SQLite (deny-dominates).",
+                wicked_estate_store::display_spec(&resolved)
             ));
         }
     }
@@ -525,6 +541,30 @@ pub use spawn::HardenedCommand;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a
+    /// password. A Postgres spec pointed at a closed port fails in every build: under the
+    /// `postgres` feature at connect, without it at the feature check, and through the SQLite-only
+    /// read-only opener at the file open. None of the three messages may contain the password.
+    #[test]
+    fn opener_errors_never_repeat_a_postgres_password() {
+        let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph__x_1234abcd"; // ggignore: made-up test value
+        let any = open_store_any(Some(spec))
+            .err()
+            .expect("a closed port cannot open")
+            .to_string();
+        let ro = open_store_ro(Some(spec))
+            .err()
+            .expect("no such file")
+            .to_string();
+        for (opener, msg) in [("open_store_any", any), ("open_store_ro", ro)] {
+            assert!(
+                !msg.contains("s3cret"),
+                "{opener} repeated the password: {}",
+                msg.replace("s3cret", "<password>")
+            );
+        }
+    }
 
     #[test]
     fn is_apps_synthetic_symbol_matches_only_the_wicked_apps_scheme() {

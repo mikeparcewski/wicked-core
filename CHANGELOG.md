@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Engine: wicked-estate 0.40.0 from one estate main commit.** The team-mode store API that the Postgres repo graphs need (`PgSchema`, `split_pg_spec`, `PostgresStore::open(url, &schema)`) is on estate main but not on crates.io yet, so both lockfile roots (the root `Cargo.toml` and `crates/wicked-core-ts/Cargo.toml`) patch every `wicked-estate-*` crate to one estate commit. The patch blocks are removed once estate publishes. A Postgres estate spec opened by `open_store_any` must now carry exactly one `?schema=`; estate refuses one without it before connecting. A store opener's error no longer repeats the spec: a URL is shown by its scheme only, since it can carry a password. Refs [#2173](https://github.com/mikeparcewski/wicked-core/issues/2173).
+
 - **core-ts 0.18.11** — 2026-12-09. Run QE acceptance cases against a server started by the engine.
 
   The acceptance workflow requires **wicked-garden 12.75.0 together with wicked-core-ts 0.18.11** and a configured Kubernetes container floor. Upgrade the running product after both packages are available. This completes the execution behind the acceptance interface and records introduced in 0.18.10. Refs [#2109](https://github.com/mikeparcewski/wicked-core/issues/2109).
