@@ -14541,8 +14541,9 @@ fn dispatch_unit_with(
     // core#2173 (coord R-B r2, W20): a mapping run's unit starts only while its team graph lease is
     // live and the graph at its base (checked again before its result folds). The run fails here,
     // visibly, whichever path dispatched. core#2191 (R-A r1): a lease this dispatch just took was
-    // checked as it was taken (held, then the graph read at its base, `retake_team_graph`), so it
-    // is not read a second time: one store error there would fail a held run the re-take rides out.
+    // checked as it was taken (held, the graph read at its base, then the hold asked live again,
+    // `retake_team_graph`), so it is not checked a second time: one store error there would fail a
+    // held run the re-take rides out.
     let checked = if retook {
         Ok(())
     } else {
@@ -42902,6 +42903,29 @@ mod seat_failover_tests {
             SessionStatus::Failed,
             "an outage past the bound did not fail the run"
         );
+
+        // R-A r1b: the server ends the new hold while its provenance is read on another
+        // connection. The re-take never keeps a dead hold: the dispatch is held again, holds no
+        // lease, and nothing ran on it; the next re-take runs the unit.
+        reset(&mut store);
+        let writer = step();
+        assert_eq!(dispatch!(), Ok(true));
+        drop(writer);
+        let _ = seen(short);
+        lease_faults::inject(&run_id, Point::Live, &[true]);
+        tick!();
+        let (_, ran) = seen(short);
+        let dead_held = held(&run_id);
+        let dead_leased = crate::code_graph::holds_team_lease(&run_id);
+        assert!(!ran, "a unit ran on a hold the server had ended");
+        assert!(!dead_leased, "the re-take kept a hold the server had ended");
+        assert!(
+            dead_held,
+            "a hold ended during the read dropped the held dispatch"
+        );
+        assert_eq!(status(&store), SessionStatus::Executing);
+        tick!();
+        assert!(seen(patient).1, "the next re-take never ran the unit");
 
         // R-A r1: the re-take's own read answers, and the store fails the very next read. The
         // lease the dispatch just took is not read again, so the unit runs.

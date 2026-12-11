@@ -1429,8 +1429,8 @@ fn graph_at_lease_check(run_id: &str, spec: &str, base: &str) -> Result<(), Leas
     }
 }
 
-/// core#2191: store errors a test injects into one run's lease checks: at the write lock's ask, or
-/// at the provenance read's repo info (after the graph opened). Keyed by run id, so parallel tests
+/// core#2191: store errors a test injects into one run's lease checks: at the write lock's ask, at
+/// the provenance read's repo info (after the graph opened), or at the new hold's liveness. Keyed by run id, so parallel tests
 /// never share one; each injected entry is taken once.
 #[cfg(test)]
 pub(crate) mod lease_faults {
@@ -1440,6 +1440,8 @@ pub(crate) mod lease_faults {
     pub(crate) enum Point {
         TryLock,
         Read,
+        /// The new hold's liveness, asked after the read: an injected entry reads it as ended.
+        Live,
     }
 
     /// Per run and point, in order: `true` fails that reach of the point, `false` lets it pass.
@@ -1591,7 +1593,7 @@ fn lease_team_graph_with(
             Err(e) => return Err(unreachable(e)),
         }
     };
-    let held = match wicked_apps_core::lease_team_graph(&spec, base) {
+    let mut held = match wicked_apps_core::lease_team_graph(&spec, base) {
         Ok(Some(held)) => held,
         Ok(None) => {
             return Err(refused(format!(
@@ -1604,6 +1606,18 @@ fn lease_team_graph_with(
     };
     // core#2191: a read that fails here returns before the new hold is kept: `held` drops with it.
     graph_at_lease_check(run_id, &spec, base)?;
+    // core#2191 (R-A r1b): the read ran on another connection, so the new hold is asked once more
+    // whether the server still grants it: a hold ended during the read (a terminated backend) is
+    // never kept, and the caller's dispatch never starts on it.
+    let live = held.is_live();
+    #[cfg(test)]
+    let live = live && !lease_faults::take(run_id, lease_faults::Point::Live);
+    if !live {
+        return Err(LeaseRefusal::Unreachable(format!(
+            "run {run_id} lost the hold on its team graph it had just taken (the store ended the \
+             session that held it)"
+        )));
+    }
     // The new hold is in place before the old one (if any) drops, after the map's lock.
     let old = TEAM_LEASES
         .lock()
