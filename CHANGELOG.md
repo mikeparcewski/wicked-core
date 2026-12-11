@@ -18,7 +18,8 @@ Two release tracks share this file, newest entry first regardless of track:
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
   shim relays its graph reads to crew; crew serving a team graph from the relay is a separate crew
-  change. A file graph is handed as before (core#2173).
+  change. With no broker channel such a seat is refused before it starts, with the reason, so it
+  never reads a local graph instead. A file graph is handed as before (core#2173).
 - **Team mode: each repo's code graph is a schema on the team store.** When `WICKED_STORE_URL` is a
   `postgres://` URL, a registered repo's `code_graph_db` is the store URL without its password plus
   `schema=`, named from the repo's `repo_key`, so every daemon on that database shares one graph per
