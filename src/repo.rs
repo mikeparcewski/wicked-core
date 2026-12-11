@@ -108,7 +108,7 @@ pub struct RepoEntry {
     pub seat_memory: Option<String>,
     /// (core#2173) The repo's remote as the registering caller gave it, with any credential
     /// removed before it is stored: a URL loses its query, fragment and userinfo (an ssh-family URL
-    /// keeps its user name); a form that cannot be read for certain is refused. The engine does not read the checkout's remote itself: the caller
+    /// keeps a plain login), a scp-style address or a path is kept, and any other form is refused. The engine does not read the checkout's remote itself: the caller
     /// owns the one remote-identity rule. Persisted; kept by a re-registration that gives none.
     /// Absent on the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +116,7 @@ pub struct RepoEntry {
     /// (core#2173) The caller's canonical key for that remote (crew: `estateRepoKey(gitUrl)`), the
     /// same for every clone of the repository: in team mode it names the repo's code-graph schema,
     /// which every daemon on that remote shares. Stored as given once checked (non-blank, no
-    /// whitespace or control character, no `@`, `?` or `#`, at most 512 bytes). Persisted with `git_url`; absent when unset.
+    /// control character, at most 512 bytes). Persisted with `git_url`; absent when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_key: Option<String>,
 }
@@ -416,12 +416,67 @@ const REPO_KEY_MAX_BYTES: usize = 512;
 /// (`git@`), not a secret. Every other scheme loses its whole userinfo.
 const USER_KEEPING_SCHEMES: &[&str] = &["ssh", "git+ssh", "ssh+git", "sftp"];
 
-/// (core#2173) The remote a caller registers, made safe to persist and show. A `scheme://` URL keeps
-/// its scheme, host and path: its query and fragment (where a token can ride) are dropped, and its
-/// userinfo too, except the user name of an ssh-family URL. A scp-style `[user@]host:path` or a path
-/// has no password syntax and is kept. A form the strip cannot read for certain is refused (a git
-/// remote-helper `transport::address`, a scheme without `//`, an `@` that may sit inside a password
-/// or path, a backslash, no host). Errors never repeat the value.
+/// (core#2173) An ssh login as git and crew spell it: a letter or digit, then letters, digits,
+/// `.`, `_` or `-` (so no `%`-escape, `;` parameter, `:` or second `@` can hide a secret in it).
+fn is_ssh_login(user: &str) -> bool {
+    user.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// (core#2173) A URL scheme or git transport name (RFC 3986: a letter, then letters, digits,
+/// `+`, `-` or `.`), at least two characters so a drive letter is not one.
+fn is_scheme(s: &str) -> bool {
+    s.len() > 1
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// (core#2173) git's scp-style `[login@]host:path`, read strictly: an ssh login, a host name or a
+/// bracketed IPv6 address, then a non-empty path with no `@`, `?` or `#`, so nothing in it can be a
+/// credential.
+fn is_scp_style(url: &str) -> bool {
+    let (login, rest) = match url.split_once('@') {
+        Some((login, rest)) => (Some(login), rest),
+        None => (None, url),
+    };
+    if login.is_some_and(|l| !is_ssh_login(l)) {
+        return false;
+    }
+    let path = if let Some(v6) = rest.strip_prefix('[') {
+        let Some((addr, after)) = v6.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return false;
+        }
+        after.strip_prefix(':')
+    } else {
+        rest.split_once(':')
+            .filter(|(host, _)| {
+                host.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+            .map(|(_, path)| path)
+    };
+    path.is_some_and(|p| !p.is_empty() && !p.contains(['@', '?', '#']))
+}
+
+/// (core#2173) The remote a caller registers, made safe to persist and show. Only shapes that can
+/// be read for certain are kept: a `scheme://` URL keeps its scheme, host and path, and loses its
+/// query, fragment and userinfo (an ssh-family URL keeps a plain login); a scp-style
+/// `[login@]host:path` and an absolute path are kept. Anything else is refused: a git remote-helper
+/// `transport::address`, an `@` after a URL's host (inside a password or a query, which cannot be
+/// told), no host, a backslash, or a scp-style path holding `@`, `?` or `#`. Errors never repeat
+/// the value.
 fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     let url = url.trim();
     if url.is_empty() {
@@ -439,56 +494,53 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     if url.contains('\\') {
         return Err(refuse("it has a backslash"));
     }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        if url.contains("::") {
-            return Err(refuse("it is a remote-helper form"));
-        }
-        if let Some((head, _)) = url.split_once(':') {
-            const SCHEMES: &[&str] = &["http", "https", "ssh", "git", "file", "ftp", "ftps"];
-            if SCHEMES.iter().any(|s| head.eq_ignore_ascii_case(s)) {
-                return Err(refuse("its scheme has no //"));
-            }
-        }
-        // scp-style: one `@`, before the `:` that ends the host.
-        if let Some(at) = url.find('@') {
-            let colon = url.find(':');
-            if url.matches('@').count() > 1 || colon.is_none_or(|c| c < at) {
-                return Err(refuse("an @ outside user@host"));
-            }
-        }
+    if url
+        .split_once("::")
+        .is_some_and(|(helper, _)| is_scheme(helper))
+    {
+        return Err(refuse("it is a remote-helper form"));
+    }
+    if url.starts_with('/') && !url.starts_with("//") {
         return Ok(url.to_string());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        if is_scp_style(url) {
+            return Ok(url.to_string());
+        }
+        return Err(refuse("it is not a URL, a scp-style address or a path"));
     };
-    let scheme_ok = scheme.len() > 1
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if !scheme_ok {
+    if !is_scheme(scheme) {
         return Err(refuse("its scheme"));
     }
-    let (userinfo, host_path) = match rest.rfind('@') {
-        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
-        None => (None, rest),
-    };
-    if userinfo.is_some_and(|u| u.contains(['/', '#'])) {
+    let cut = |s: &'_ str| -> usize { s.find(['?', '#']).unwrap_or(s.len()) };
+    if scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
+        // `file:///path` has no authority: an `@` there is part of the path.
+        return Ok(format!("{scheme}://{}", &rest[..cut(rest)]));
+    }
+    // The authority ends at the first `/`, `?` or `#` (RFC 3986).
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if tail.contains('@') {
         return Err(refuse("an @ after the host"));
     }
-    let host_path = &host_path[..host_path.find(['?', '#']).unwrap_or(host_path.len())];
-    let host = &host_path[..host_path.find('/').unwrap_or(host_path.len())];
-    if host.is_empty() && !scheme.eq_ignore_ascii_case("file") {
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (Some(userinfo), host),
+        None => (None, authority),
+    };
+    if host.is_empty() || host.starts_with(':') {
         return Err(refuse("it names no host"));
     }
-    let user = userinfo
+    let path = &tail[..cut(tail)];
+    let login = userinfo
         .filter(|_| {
             USER_KEEPING_SCHEMES
                 .iter()
                 .any(|s| scheme.eq_ignore_ascii_case(s))
         })
         .map(|u| u.split(':').next().unwrap_or_default())
-        .filter(|u| !u.is_empty() && !u.contains('%'));
-    Ok(match user {
-        Some(user) => format!("{scheme}://{user}@{host_path}"),
-        None => format!("{scheme}://{host_path}"),
+        .filter(|u| is_ssh_login(u));
+    Ok(match login {
+        Some(login) => format!("{scheme}://{login}@{host}{path}"),
+        None => format!("{scheme}://{host}{path}"),
     })
 }
 
@@ -497,13 +549,10 @@ fn checked_repo_key(key: &str) -> anyhow::Result<String> {
     if key.trim().is_empty() {
         anyhow::bail!("repo_key is blank");
     }
-    if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        anyhow::bail!("repo_key contains whitespace or a control character");
-    }
-    // A canonical key (crew's `estateRepoKey`) never carries userinfo, a query or a fragment: a
-    // key that does is a raw remote given in the wrong field, and may hold a credential.
-    if key.contains(['@', '?', '#']) {
-        anyhow::bail!("repo_key is not a canonical remote key (it has an @, ? or #)");
+    // Crew's keys keep an ssh account and a decoded space or `#` (an Azure DevOps project name):
+    // only a control character, which no key holds, is refused.
+    if key.chars().any(char::is_control) {
+        anyhow::bail!("repo_key contains a control character");
     }
     if key.len() > REPO_KEY_MAX_BYTES {
         anyhow::bail!(
@@ -3604,7 +3653,6 @@ mod remote_tests {
                 "https://github.com/o/r.git#tok3n",
                 "https://github.com/o/r.git",
             ),
-            ("https://u:tok3n?x@host/o/r", "https://host/o/r"), // ggignore: made-up test value
             (
                 "ssh://git:tok3n@host:22/o/r.git", // ggignore: made-up test value
                 "ssh://git@host:22/o/r.git",       // ggignore: made-up test value
@@ -3627,6 +3675,20 @@ mod remote_tests {
             ),
             ("/srv/mirrors/r.git", "/srv/mirrors/r.git"),
             ("file:///srv/mirrors/r.git", "file:///srv/mirrors/r.git"),
+            ("git@[::1]:o/r.git", "git@[::1]:o/r.git"),
+            ("[2001:db8::1]:o/r.git", "[2001:db8::1]:o/r.git"),
+            ("git:org/repo.git", "git:org/repo.git"),
+            ("git@corp.example:org/r.git", "git@corp.example:org/r.git"),
+            (
+                "/srv/mirrors/team@work/r.git",
+                "/srv/mirrors/team@work/r.git",
+            ),
+            (
+                "file:///srv/mirrors/team@work/r.git",
+                "file:///srv/mirrors/team@work/r.git",
+            ),
+            ("ssh://tok1@tok2@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
+            ("ssh://git;x=tok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
         ] {
             assert_eq!(strip(given).unwrap(), stored, "{given:?}");
         }
@@ -3644,6 +3706,19 @@ mod remote_tests {
             "https:///o/r.git",
             "user:tok3n@host:o/r.git", // ggignore: made-up test value
             "a@b@host:o/r.git",
+            "https://u:tok3n?x@host/o/r", // ggignore: made-up test value
+            "ssh://git?access_token=tok3n@github.com/o/r.git",
+            "ssh://git@host?access_token=tok3n@mirror/r.git",
+            "https://github.com?email=tok@b.com",
+            "//tok3n@github.com:443/o/r.git", // ggignore: made-up test value
+            "git+ssh:host/o/r?token=tok3n",
+            "https:github.com/o/r.git?token=tok3n",
+            "git@github.com:o/r.git?access_token=tok3n",
+            "git@github.com:o/r.git#tok3n",
+            "ext::git-upload-pack",
+            "https://:443/o/r.git",
+            "file://",
+            "git@:o/r.git",
         ] {
             let err = strip(refused).expect_err(refused).to_string();
             assert!(

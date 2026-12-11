@@ -443,10 +443,6 @@ fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
         (url(), Some("  ".to_string())),
         (url(), Some("github.com/o/r\nx".to_string())),
         (url(), Some("k".repeat(513))),
-        (url(), Some("github.com/o/r tok3n".to_string())),
-        (url(), Some("tok3n@github.com/o/r".to_string())),
-        (url(), Some("github.com/o/r?tok3n".to_string())),
-        (url(), Some("github.com/o/r#tok3n".to_string())),
         (
             Some("https::https://tok3n@github.com/o/r.git".to_string()), // ggignore: made-up test value
             Some("github.com/o/r".to_string()),
@@ -483,6 +479,39 @@ fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
         .unwrap();
     assert_eq!(moved.git_url.as_deref(), Some("git@github.com:o/r2.git"));
     assert_eq!(moved.repo_key.as_deref(), Some("github.com/o/r2"));
+
+    // Crew's own keys (`estateRepoKey`, crew packages/crew/src/core/governance-store.ts:367, run on
+    // each remote) keep an ssh account and a decoded space or `#`: each is stored as given.
+    for (git_url, repo_key) in [
+        (
+            "git@corp.example:org/r.git",
+            "scp://git@corp.example:org/r.git",
+        ),
+        (
+            "ssh://git@corp.example/org/r.git",
+            "ssh://git@corp.example/org/r.git",
+        ),
+        (
+            "https://dev.azure.com/org/My%20Project/_git/r",
+            "https://dev.azure.com/org/My Project/_git/r",
+        ),
+        (
+            "https://dev.azure.com/org/a%23b/_git/r",
+            "https://dev.azure.com/org/a#b/_git/r",
+        ),
+    ] {
+        let entry = core
+            .register_repo(RepoSpec {
+                name: "remote".into(),
+                root_path: repo.to_str().unwrap().into(),
+                registered_at: 4,
+                git_url: Some(git_url.into()),
+                repo_key: Some(repo_key.into()),
+            })
+            .unwrap_or_else(|e| panic!("crew's key {repo_key:?} must be accepted: {e}"));
+        assert_eq!(entry.repo_key.as_deref(), Some(repo_key));
+        assert_eq!(entry.git_url.as_deref(), Some(git_url));
+    }
 
     // A repo registered without a remote carries neither field on the wire.
     let local = make_git_repo("remote-local");
