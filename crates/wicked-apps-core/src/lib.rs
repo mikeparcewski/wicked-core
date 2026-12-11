@@ -899,6 +899,20 @@ pub fn claim_team_graph_base(spec: &str, base: &str) -> anyhow::Result<Option<Te
     )
 }
 
+/// (core#2191, coord R-B r1) The cause of a lock ask the store did not answer within
+/// [`LOCK_ASK_TIMEOUT`]: no error came back, the ask was given up. A caller tells it from an error
+/// the store returned with `anyhow::Error::downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockAskUnanswered;
+
+impl std::fmt::Display for LockAskUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the store did not answer within 10 s")
+    }
+}
+
+impl std::error::Error for LockAskUnanswered {}
+
 /// (core#2182, R-A r1) How long a lock that is only asked for ([`try_lock_team_graph`],
 /// [`lease_team_graph`], [`claim_team_graph_base`]) may take, the pool's connection included: the
 /// engine asks on its actor thread. A store that answers later is an error; the connection is
@@ -951,10 +965,8 @@ fn hold_team_lock(
             match rt_block(async { tokio::time::timeout(LOCK_ASK_TIMEOUT, ask).await }) {
                 Ok(asked) => asked.map_err(|e| failed(&e))?,
                 Err(_) => {
-                    return Err(failed(&format!(
-                        "the store did not answer within {} s",
-                        LOCK_ASK_TIMEOUT.as_secs()
-                    )))
+                    return Err(anyhow::Error::new(LockAskUnanswered)
+                        .context(format!("lock the team graph {shown}")))
                 }
             }
         };
@@ -1659,8 +1671,14 @@ mod tests {
             Some(v) => std::env::set_var(STORE_URL_ENV, v),
             None => std::env::remove_var(STORE_URL_ENV),
         }
-        let said = format!("{:#}", asked.expect_err("no connection to ask on"));
+        let asked = asked.expect_err("no connection to ask on");
+        let said = format!("{asked:#}");
         assert!(said.contains("did not answer within"), "{said}");
+        // core#2191 (coord R-B r1): a caller tells an unanswered ask from a returned error.
+        assert!(
+            asked.downcast_ref::<LockAskUnanswered>().is_some(),
+            "an unanswered ask is not typed as one: {said}"
+        );
         assert!(
             took < LOCK_ASK_TIMEOUT + std::time::Duration::from_secs(5),
             "the ask took {took:?}"
