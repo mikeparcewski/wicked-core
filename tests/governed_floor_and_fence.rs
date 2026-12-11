@@ -267,6 +267,8 @@ fn a_changed_tree_gets_the_default_floor_and_judge_an_unchanged_one_is_honestly_
             name: "floor".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -659,6 +661,8 @@ fn deliver_reverify_runs_the_baseline_diff_floor_against_the_run_base_2e() {
             name: "deliver-2e".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     // crew's composed `bug` shape: the creator fixes, qe `verify` is a TOOL unit (no floor of its
@@ -949,6 +953,8 @@ impl Run2124 {
                 name: name.into(),
                 root_path: repo.to_str().unwrap().into(),
                 registered_at: 1,
+                git_url: None,
+                repo_key: None,
             })
             .expect("register");
         core.register_workflow(

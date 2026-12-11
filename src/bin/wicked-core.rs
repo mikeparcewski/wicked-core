@@ -3,7 +3,7 @@
 //!
 //!   wicked-core status                            # list sessions + units on the store
 //!   wicked-core repos                             # list registered repositories
-//!   wicked-core register-repo --path <dir> [--name N]   # register a git repo to run within
+//!   wicked-core register-repo --path <dir> [--name N] [--git-url U --repo-key K]   # register a git repo to run within
 //!   wicked-core run --problem "Do X. Do Y" \      # interactive governed run (streams events)
 //!       [--repo <id>] [--confirm none|all|before:N] [--session <id>] [--clis <csv>]
 //!   wicked-core resume --session <id>             # resume a paused/interrupted run
@@ -126,7 +126,8 @@ fn hook_catalog_alias(args: &[String]) -> Option<String> {
 /// The authoritative subcommand list. Printed BOTH by `--help` (stdout, exit 0) and by the
 /// unknown-subcommand arm (stderr, exit 2). One string: a second hand-written list beside it is how
 /// a documented command set drifts from the real one.
-const ROOT_USAGE: &str = "usage: wicked-core <status | repos | register-repo --path <dir> | \
+const ROOT_USAGE: &str = "usage: wicked-core <status | repos | \
+     register-repo --path <dir> [--name N] [--git-url U --repo-key K] | \
      run --problem \"...\" [--repo <id>] [--confirm none|all|before:N] [--workflow <id>] [--clis <csv>] | \
      resume --session <id> | reattach --session <id> | cancel --session <id> | \
      launch --problem \"...\" [--workflow <id>] (STUB self-test — deterministic, no real CLI, no gates) | \
@@ -624,6 +625,8 @@ fn main() {
                 name,
                 root_path: path,
                 registered_at: now_secs(),
+                git_url: flag(&args, "--git-url"),
+                repo_key: flag(&args, "--repo-key"),
             }) {
                 Ok(e) => println!(
                     "registered {} → {} [{}]",

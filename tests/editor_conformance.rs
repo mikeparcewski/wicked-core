@@ -268,6 +268,8 @@ fn run(name: &str, mode: &str) -> Run {
             name: format!("ec {name}"),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register the repo");
     let sid = format!("ec-{name}");

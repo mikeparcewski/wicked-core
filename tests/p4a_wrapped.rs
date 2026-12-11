@@ -115,6 +115,8 @@ fn real_cli_runs_in_the_worktree_and_output_is_governed_and_persisted() {
             name: "e2e".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register repo");
 

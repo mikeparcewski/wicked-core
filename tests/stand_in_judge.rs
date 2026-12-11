@@ -244,6 +244,8 @@ fn rig(name: &str, verdict: &'static str, pinned: bool) -> Rig {
             name: format!("{name}-tip"),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     Rig {

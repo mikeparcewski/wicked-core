@@ -736,6 +736,8 @@ fn an_evaluator_that_rewrites_the_fix_is_denied_with_the_path_named() {
             name: "rewrite".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -921,6 +923,8 @@ fn a_clean_evaluator_passes_and_the_repo_checks_are_the_gates_evidence() {
             name: "clean".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1052,6 +1056,8 @@ fn a_passing_check_that_mutates_source_is_caught_by_the_final_comparison() {
             name: "mutating-check".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1145,6 +1151,8 @@ fn a_regression_the_creator_introduces_is_denied_at_the_creator_gate_before_veri
             name: "regression".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1303,6 +1311,8 @@ fn a_recon_phase_that_writes_a_note_into_the_tree_pauses_at_a_gate_and_the_appro
             name: "recon-note".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1456,6 +1466,8 @@ fn a_boundary_deny_on_a_recon_phase_whose_output_was_captured_pauses_at_a_gate()
             name: "recon-boundary".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1521,6 +1533,8 @@ fn rejecting_the_denial_gate_cancels_the_run_and_keeps_the_dirty_worktree() {
             name: "reject-dirty".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1575,6 +1589,8 @@ fn rejecting_the_denial_gate_on_a_clean_recon_tree_cancels_without_failing() {
             name: "reject-clean".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1622,6 +1638,8 @@ fn the_qe_unit_records_its_verdict_under_the_run_qe_ledger_root_without_tripping
             name: "qe-ledger-root".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1727,6 +1745,8 @@ fn qe_acceptance_on_a_seat_without_a_sub_agent_is_reviewed_by_the_engine_in_isol
             name: "qe-every-seat".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1832,6 +1852,8 @@ fn a_read_only_phase_writing_under_its_notes_root_never_trips_the_guard() {
             name: "notes-root".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -1930,6 +1952,8 @@ fn a_check_the_base_fails_identically_is_recorded_not_denied() {
             name: "shared-failure".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -2023,6 +2047,8 @@ fn a_produce_step_that_writes_docs_into_the_tree_keeps_them() {
             name: "produce-docs".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();
@@ -2103,6 +2129,8 @@ fn a_read_only_understand_step_that_changes_the_tree_is_still_discarded() {
             name: "understand-note".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     let events = core.subscribe();

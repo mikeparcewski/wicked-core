@@ -126,6 +126,8 @@ fn fixture(tag: &str) -> Fixture {
             name: format!("probe-{tag}"),
             root_path: repo.to_string_lossy().into_owned(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     Fixture {
@@ -586,6 +588,8 @@ fn a_repository_reregistered_while_the_probe_ran_is_probed_again() {
             name: "probe-rereg".into(),
             root_path: other.to_string_lossy().into_owned(),
             registered_at: 2,
+            git_url: None,
+            repo_key: None,
         })
         .expect("re-register");
     assert_eq!(

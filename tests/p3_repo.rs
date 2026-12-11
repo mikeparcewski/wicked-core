@@ -219,6 +219,8 @@ fn register_validates_git_repo_and_lists_it() {
             name: "My Demo Repo".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 100,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register a valid git repo");
     assert_eq!(entry.id, "my-demo-repo", "id is a slug of the name");
@@ -236,6 +238,8 @@ fn register_validates_git_repo_and_lists_it() {
             name: "nope".into(),
             root_path: bad.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .is_err(),
         "registering a non-git path must fail"
@@ -251,6 +255,8 @@ fn launch_in_repo_creates_worktree_and_passes_workdir() {
             name: "proj".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
 
@@ -311,6 +317,8 @@ fn cancel_reaps_a_clean_worktree_but_keeps_one_holding_uncommitted_work() {
             name: "proj".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         })
         .unwrap();
 
@@ -379,4 +387,75 @@ fn run_tree(repo: &std::path::Path, id: &str) -> std::path::PathBuf {
 fn rm_repo(repo: &std::path::Path) {
     let _ = std::fs::remove_dir_all(trees_beside(repo));
     let _ = std::fs::remove_dir_all(repo);
+}
+
+/// core#2173 (PR 4): a repo registers with its remote and that remote's canonical key. The record
+/// keeps both, with the remote's credential removed (an https token in the userinfo), and a
+/// re-registration that gives neither keeps them. In team mode the key names the repo's graph.
+#[test]
+fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
+    let repo = make_git_repo("remote");
+    let (core, _) = core_for("remote");
+    let entry = core
+        .register_repo(RepoSpec {
+            name: "remote".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 1,
+            git_url: Some("https://x-access-token:tok3n@github.com/o/r.git".into()), // ggignore: made-up test value
+            repo_key: Some("github.com/o/r".into()),
+        })
+        .expect("register with a remote");
+    assert_eq!(entry.git_url.as_deref(), Some("https://github.com/o/r.git"));
+    assert_eq!(entry.repo_key.as_deref(), Some("github.com/o/r"));
+
+    let listed = core.list_repos().unwrap();
+    assert_eq!(
+        listed[0].git_url.as_deref(),
+        Some("https://github.com/o/r.git")
+    );
+    assert_eq!(listed[0].repo_key.as_deref(), Some("github.com/o/r"));
+    let wire = serde_json::to_string(&listed[0]).unwrap();
+    assert!(!wire.contains("tok3n"), "the token reached the record");
+    assert!(
+        wire.contains(r#""git_url":"https://github.com/o/r.git""#),
+        "{wire}"
+    );
+
+    // A re-registration without a remote keeps the stored pair.
+    let again = core
+        .register_repo(RepoSpec {
+            name: "remote".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 2,
+            git_url: None,
+            repo_key: None,
+        })
+        .unwrap();
+    assert_eq!(again.git_url.as_deref(), Some("https://github.com/o/r.git"));
+    assert_eq!(again.repo_key.as_deref(), Some("github.com/o/r"));
+
+    // A key without its remote, or a key that is blank, too long or carries a control
+    // character, is refused, and the stored pair stays.
+    let url = || Some("https://github.com/o/r.git".to_string());
+    for (git_url, repo_key) in [
+        (None, Some("github.com/o/r".to_string())),
+        (url(), None),
+        (url(), Some("  ".to_string())),
+        (url(), Some("github.com/o/r\nx".to_string())),
+        (url(), Some("k".repeat(513))),
+    ] {
+        let refused = core.register_repo(RepoSpec {
+            name: "remote".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 3,
+            git_url: git_url.clone(),
+            repo_key: repo_key.clone(),
+        });
+        assert!(
+            refused.is_err(),
+            "{git_url:?} / {repo_key:?} must be refused"
+        );
+    }
+    let kept = &core.list_repos().unwrap()[0];
+    assert_eq!(kept.repo_key.as_deref(), Some("github.com/o/r"));
 }

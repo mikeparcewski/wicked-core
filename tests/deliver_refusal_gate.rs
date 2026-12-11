@@ -245,6 +245,8 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
             name: "l9".into(),
             root_path: repo.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     core.register_workflow(deliver_def("l9-deliver-refusal", &flag))
@@ -488,6 +490,8 @@ fn an_explicit_base_ref_reaches_the_mint_and_an_unresolvable_one_fails_the_launc
             name: "l9-base".into(),
             root_path: clone.to_str().unwrap().into(),
             registered_at: 1,
+            git_url: None,
+            repo_key: None,
         })
         .expect("register");
     // One Tool phase that touches nothing — the run's only job is to show which base it got.

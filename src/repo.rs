@@ -106,6 +106,19 @@ pub struct RepoEntry {
     /// (`GovernanceContext::seat_memory`). Kept by a re-registration. Absent on the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_memory: Option<String>,
+    /// (core#2173) The repo's remote as the registering caller gave it, with any credential
+    /// removed before it is stored (an `http(s)` URL loses its whole userinfo, any other URL the
+    /// password after `user:`). The engine does not read the checkout's remote itself: the caller
+    /// owns the one remote-identity rule. Persisted; kept by a re-registration that gives none.
+    /// Absent on the wire when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    /// (core#2173) The caller's canonical key for that remote (crew: `estateRepoKey(gitUrl)`), the
+    /// same for every clone of the repository: in team mode it names the repo's code-graph schema,
+    /// which every daemon on that remote shares. Stored as given once checked (non-blank, no
+    /// control character, at most 512 bytes). Persisted with `git_url`; absent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
 }
 
 /// (core#1043 part 2) One toolchain layer a repo's seats get ([`RepoEntry::seat_layers`]).
@@ -332,6 +345,10 @@ pub struct RepoSpec {
     pub name: String,
     pub root_path: String,
     pub registered_at: i64,
+    /// (core#2173) The repo's remote, given with `repo_key` or not at all ([`RepoEntry::git_url`]).
+    pub git_url: Option<String>,
+    /// (core#2173) The canonical key of `git_url` ([`RepoEntry::repo_key`]).
+    pub repo_key: Option<String>,
 }
 
 /// A 4-word kebab slug of `name` (mirrors the UI's slug, minus the timestamp suffix).
@@ -392,6 +409,56 @@ pub fn validate_git_repo(root: &str) -> anyhow::Result<String> {
     })
 }
 
+/// (core#2173) The most bytes a [`RepoEntry::repo_key`] may have.
+const REPO_KEY_MAX_BYTES: usize = 512;
+
+/// (core#2173) The remote a caller registers, made safe to persist and show: an `http(s)` URL
+/// loses its whole userinfo (a username there is often a token), any other `scheme://` URL loses the
+/// password after `user:`. A scp-style `git@host:o/r` or a path has no password and is kept. Errors
+/// never repeat the value.
+fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        anyhow::bail!("git_url is blank");
+    }
+    if url.chars().any(char::is_control) {
+        anyhow::bail!("git_url contains a control character");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Ok(url.to_string());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some(at) = authority.rfind('@') else {
+        return Ok(url.to_string());
+    };
+    let (userinfo, host) = (&authority[..at], &authority[at + 1..]);
+    let user = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        String::new()
+    } else {
+        let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+        format!("{user}@")
+    };
+    Ok(format!("{scheme}://{user}{host}{tail}"))
+}
+
+/// (core#2173) A caller's [`RepoEntry::repo_key`], checked and stored as given.
+fn checked_repo_key(key: &str) -> anyhow::Result<String> {
+    if key.trim().is_empty() {
+        anyhow::bail!("repo_key is blank");
+    }
+    if key.chars().any(char::is_control) {
+        anyhow::bail!("repo_key contains a control character");
+    }
+    if key.len() > REPO_KEY_MAX_BYTES {
+        anyhow::bail!(
+            "repo_key is {} bytes; the most is {REPO_KEY_MAX_BYTES}",
+            key.len()
+        );
+    }
+    Ok(key.to_string())
+}
+
 /// Register a repository: validate it, resolve its id + default branch, persist the [`RepoEntry`].
 pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Result<RepoEntry> {
     // Resolve the root to an ABSOLUTE path before persisting. A caller may register with a relative
@@ -407,6 +474,12 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
     // the path absolute and lexically normalises it WITHOUT touching the filesystem, so an already-
     // absolute root is preserved while a relative one is anchored to the cwd, on every platform.
     // validate_git_repo still runs first for its friendly "not a git repository" error.
+    // (core#2173) The remote and its key are one fact: both, or neither.
+    let remote = match (spec.git_url.as_deref(), spec.repo_key.as_deref()) {
+        (None, None) => None,
+        (Some(url), Some(key)) => Some((credential_free_git_url(url)?, checked_repo_key(key)?)),
+        _ => anyhow::bail!("git_url and repo_key are given together or not at all"),
+    };
     let default_branch = validate_git_repo(&spec.root_path)?;
     let root_path = std::path::absolute(&spec.root_path)
         .map_err(|e| {
@@ -418,21 +491,28 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
         .to_string_lossy()
         .into_owned();
     let id = slug(&spec.name);
-    // A re-registration keeps the repo's graph identity, the layers a person turned off and its
-    // own seat base image.
-    let (graph_key, seat_layers_off, seat_base_image, seat_memory) = match get_repo(store, &id)? {
-        Some(entry) => (
-            entry.graph_key,
-            entry.seat_layers_off,
-            entry.seat_base_image,
-            entry.seat_memory,
-        ),
-        None => (
-            crate::code_graph::mint_repo_graph_key(&id),
-            Vec::new(),
-            None,
-            None,
-        ),
+    // A re-registration keeps the repo's graph identity, the layers a person turned off, its
+    // own seat base image and, unless it gives a new one, its remote (core#2173).
+    let (graph_key, seat_layers_off, seat_base_image, seat_memory, stored_remote) =
+        match get_repo(store, &id)? {
+            Some(entry) => (
+                entry.graph_key,
+                entry.seat_layers_off,
+                entry.seat_base_image,
+                entry.seat_memory,
+                (entry.git_url, entry.repo_key),
+            ),
+            None => (
+                crate::code_graph::mint_repo_graph_key(&id),
+                Vec::new(),
+                None,
+                None,
+                (None, None),
+            ),
+        };
+    let (git_url, repo_key) = match remote {
+        Some((url, key)) => (Some(url), Some(key)),
+        None => stored_remote,
     };
     let (code_graph_db, mut findings) = code_graph_db_and_findings(&id, &root_path, &graph_key);
     // (core#2001) A partial clone whose recent history a seat cannot copy is warned about here
@@ -453,6 +533,8 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
         seat_layers_off,
         seat_base_image,
         seat_memory,
+        git_url,
+        repo_key,
     };
     // Once, at registration (the record re-derives on every read; logging there would repeat the
     // same line once a step): the daemon log names what the repo card shows.
@@ -3441,6 +3523,44 @@ fn project_children(dir: &Path) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
+mod remote_tests {
+    use super::credential_free_git_url as strip;
+
+    /// core#2173 (PR 4): a remote is stored without its credential, whatever its shape.
+    #[test]
+    fn a_remote_is_stored_without_its_credential() {
+        for (given, stored) in [
+            (
+                "https://x-access-token:tok3n@github.com/o/r.git", // ggignore: made-up test value
+                "https://github.com/o/r.git",
+            ),
+            ("https://tok3n@github.com/o/r", "https://github.com/o/r"), // ggignore: made-up test value
+            (
+                "HTTP://u:p4ss@host:8080/o/r.git?x=1", // ggignore: made-up test value
+                "HTTP://host:8080/o/r.git?x=1",
+            ),
+            (
+                "ssh://git:p4ss@host:22/o/r.git", // ggignore: made-up test value
+                "ssh://git@host:22/o/r.git",
+            ),
+            ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("https://github.com/o/r.git", "https://github.com/o/r.git"),
+            (
+                "  https://github.com/o/r.git\n",
+                "https://github.com/o/r.git",
+            ),
+            ("/srv/mirrors/r.git", "/srv/mirrors/r.git"),
+        ] {
+            assert_eq!(strip(given).unwrap(), stored, "{given:?}");
+        }
+        for refused in ["", "   ", "https://github.com/o/r\u{7}.git"] {
+            assert!(strip(refused).is_err(), "{refused:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3674,6 +3794,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         assert_eq!(RepoEntry::from_node(&e.to_node()).unwrap(), e);
     }
@@ -3703,6 +3825,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         }
         .to_node();
         node.metadata.remove("graph_key");
@@ -3793,6 +3917,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let notice = boot_notice(&entry).expect("in-tree graph + no live graph ⇒ a boot notice");
         assert!(
@@ -3835,6 +3961,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         }
         .to_node();
         node.metadata.remove("findings");
@@ -3871,6 +3999,8 @@ mod tests {
                 seat_layers_off: Vec::new(),
                 seat_base_image: None,
                 seat_memory: None,
+                git_url: None,
+                repo_key: None,
             }),
             None,
             "a clean checkout gets no boot notice"
@@ -3978,6 +4108,8 @@ mod tests {
                 name: "Cov 009".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4039,6 +4171,8 @@ mod tests {
                 name: "Kinds 122".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4117,6 +4251,8 @@ mod tests {
                 name: "tiny-math".into(),
                 root_path: p.into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4280,6 +4416,8 @@ mod tests {
                 name: "Req drift".into(),
                 root_path: p.into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4383,6 +4521,8 @@ mod tests {
                 name: "Req graph".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4539,6 +4679,8 @@ mod tests {
                 name: "Moved Repo".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4666,6 +4808,8 @@ mod tests {
             name: "Same Repo".into(),
             root_path: a.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let first = register_repo(&mut store, spec.clone()).unwrap();
         spec.root_path = b.to_string_lossy().into_owned();
@@ -4688,6 +4832,8 @@ mod tests {
             name: "Repo X".into(),
             root_path: a.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let first = register_repo(&mut store, spec.clone()).unwrap();
         spec.root_path = b.to_string_lossy().into_owned();
@@ -4715,6 +4861,8 @@ mod tests {
                 name: "Forged".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -4816,6 +4964,8 @@ mod tests {
                 name: "Partial 2001".into(),
                 root_path: part.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .expect("registration still succeeds");
@@ -4845,6 +4995,8 @@ mod tests {
                 name: "Partial 2047".into(),
                 root_path: part.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .expect("registration succeeds");
@@ -4941,6 +5093,8 @@ mod tests {
                     name: "Complete 2001".into(),
                     root_path: root.to_string_lossy().into_owned(),
                     registered_at: 0,
+                    git_url: None,
+                    repo_key: None,
                 },
             )
             .unwrap();
@@ -4983,6 +5137,8 @@ mod tests {
                 name: "Core 214 Repo".into(),
                 root_path: messy.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5039,6 +5195,8 @@ mod tests {
             name: "Unregister Idle".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec.clone()).unwrap();
         let db = Path::new(&entry.code_graph_db);
@@ -5075,6 +5233,8 @@ mod tests {
                 name: "Unregister Live".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5116,6 +5276,8 @@ mod tests {
                 name: "Unregister Terminal".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5152,6 +5314,8 @@ mod tests {
                 name: "Unregister Leased".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5183,6 +5347,8 @@ mod tests {
                 name: "Unregister Project".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5257,6 +5423,8 @@ mod tests {
                 name: "In Tree Ignored".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -5338,6 +5506,8 @@ mod tests {
                 name: "Estate Reg".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -6143,6 +6313,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let live: HashSet<String> = ["run-old-live".to_string(), "run-new".to_string()]
             .into_iter()
@@ -6334,6 +6506,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         reap_orphan_worktrees(&[repo], &HashSet::new(), &HashSet::new(), Some("daemon-me"));
         assert!(
@@ -6374,6 +6548,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let live: HashSet<String> = ["run-live".to_string()].into_iter().collect();
         let terminal: HashSet<String> = ["run-done".to_string(), "run-dirty".to_string()]
@@ -7123,6 +7299,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         // A daemon with no id owns nothing: nothing is removed on an unknown id.
@@ -7229,6 +7407,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         reap_orphan_worktrees(std::slice::from_ref(&repo), &none, &none, Some("daemon-a"));
@@ -7286,6 +7466,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         let none: HashSet<String> = HashSet::new();
         let terminal: HashSet<String> = ["camp:old:a0".to_string()].into_iter().collect();
@@ -7677,6 +7859,8 @@ mod tests {
             seat_layers_off: Vec::new(),
             seat_base_image: None,
             seat_memory: None,
+            git_url: None,
+            repo_key: None,
         };
         // The store holds RAW ids — matching happens across spellings inside the reaper.
         let live: HashSet<String> = ["camp:live:a0".to_string()].into_iter().collect();
@@ -7865,6 +8049,8 @@ mod tests {
                 name: "dm3".into(),
                 root_path: root.to_str().unwrap().into(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -7979,6 +8165,8 @@ mod discard_minted_tests {
                 name: "Scan 1933".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();
@@ -8052,6 +8240,8 @@ mod discard_minted_tests {
             name: "Layers 1043".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let rows = |e: &RepoEntry| {
             e.seat_layers
@@ -8129,6 +8319,8 @@ mod discard_minted_tests {
             name: "Base 1043".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec()).unwrap();
         assert_eq!(entry.seat_base_image, None);
@@ -8228,6 +8420,8 @@ mod discard_minted_tests {
             name: "Mem 2024".into(),
             root_path: root.to_string_lossy().into_owned(),
             registered_at: 0,
+            git_url: None,
+            repo_key: None,
         };
         let entry = register_repo(&mut store, spec()).unwrap();
         assert_eq!(entry.seat_memory, None);
@@ -8313,6 +8507,8 @@ mod discard_minted_tests {
                 name: "Seat Img 2024".into(),
                 root_path: root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             },
         )
         .unwrap();

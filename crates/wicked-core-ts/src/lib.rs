@@ -751,6 +751,18 @@ pub struct ProjectGraphOptions {
     pub repo_label: Option<String>,
 }
 
+/// (core#2173) A repository's remote and its canonical key, given to [`Core::register_repo`]
+/// together: the key names the repo's code graph in team mode, so the two are one fact.
+#[napi(object)]
+pub struct RepoRemote {
+    /// The remote (crew: the clone URL, or the checkout's `origin`). Any credential in it is
+    /// removed before it is stored.
+    pub git_url: String,
+    /// The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no control
+    /// character, at most 512 bytes.
+    pub repo_key: String,
+}
+
 /// Options for [`Core::launch_run`]. `clisJson` is a JSON array of `AgenticCli` seats (the council
 /// roster); `Core.registryRoster()` returns the production roster ready to pass here.
 #[napi(object)]
@@ -2041,15 +2053,28 @@ impl Core {
     }
 
     /// Register a git repository the orchestrator can run within. Validates it is a git repo with
-    /// ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object.
+    /// ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object. `remote` records the
+    /// repo's remote and its canonical key (credential removed); a re-registration without one
+    /// keeps the stored pair.
     #[napi(ts_return_type = "Promise<string>")]
-    pub fn register_repo(&self, name: String, root_path: String) -> AsyncTask<CoreTask> {
+    pub fn register_repo(
+        &self,
+        name: String,
+        root_path: String,
+        remote: Option<RepoRemote>,
+    ) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();
         task(move || {
+            let (git_url, repo_key) = match remote {
+                Some(r) => (Some(r.git_url), Some(r.repo_key)),
+                None => (None, None),
+            };
             let spec = RepoSpec {
                 name,
                 root_path,
                 registered_at: now_secs(),
+                git_url,
+                repo_key,
             };
             let entry = core.register_repo(spec).map_err(err)?;
             serde_json::to_string(&entry).map_err(err)

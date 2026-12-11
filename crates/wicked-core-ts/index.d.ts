@@ -24,6 +24,22 @@ export interface ProjectGraphOptions {
   repoLabel?: string
 }
 /**
+ * (core#2173) A repository's remote and its canonical key, given to [`Core::register_repo`]
+ * together: the key names the repo's code graph in team mode, so the two are one fact.
+ */
+export interface RepoRemote {
+  /**
+   * The remote (crew: the clone URL, or the checkout's `origin`). Any credential in it is
+   * removed before it is stored.
+   */
+  gitUrl: string
+  /**
+   * The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no control
+   * character, at most 512 bytes.
+   */
+  repoKey: string
+}
+/**
  * Options for [`Core::launch_run`]. `clisJson` is a JSON array of `AgenticCli` seats (the council
  * roster); `Core.registryRoster()` returns the production roster ready to pass here.
  */
@@ -638,9 +654,11 @@ export declare class Core {
   runEvents(runId: string): Promise<string>
   /**
    * Register a git repository the orchestrator can run within. Validates it is a git repo with
-   * ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object.
+   * ≥1 commit; resolves to the persisted `RepoEntry` as a JSON object. `remote` records the
+   * repo's remote and its canonical key (credential removed); a re-registration without one
+   * keeps the stored pair.
    */
-  registerRepo(name: string, rootPath: string): Promise<string>
+  registerRepo(name: string, rootPath: string, remote?: RepoRemote | undefined | null): Promise<string>
   /**
    * Unregister a repository; resolves to the JSON literal `true`, or `false` for an unknown id.
    * Rejects with `repo_in_use: ` for live runs or graph leases, or `repo_in_project: ` for

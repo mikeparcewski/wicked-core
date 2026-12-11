@@ -22870,6 +22870,8 @@ mod project_graph_end_to_end_tests {
                 name: "alpha".into(),
                 root_path: repo_root.to_string_lossy().into_owned(),
                 registered_at: 0,
+                git_url: None,
+                repo_key: None,
             })
             .unwrap();
         let repo_graph = crate::code_graph::repo_graph_db_at(&graph_root.root, &repo.graph_key);
