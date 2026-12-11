@@ -13755,14 +13755,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn no_worker_inherits_the_team_store_url_or_the_crew_runtime() {
-        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("wicked-teamstrip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let probe = dir.join("probe.sh");
         std::fs::write(
             &probe,
-            "echo \"URL=[${WICKED_STORE_URL:-UNSET}] RUNTIME=[${WICKED_RUNTIME:-UNSET}]\"\n",
+            "echo \"URL=[${WICKED_STORE_URL-UNSET}] RUNTIME=[${WICKED_RUNTIME-UNSET}]\"\n",
         )
         .unwrap();
         std::env::set_var(

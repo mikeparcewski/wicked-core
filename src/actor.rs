@@ -48435,7 +48435,7 @@ mod tool_cmd_tests {
         );
         std::env::set_var("WICKED_RUNTIME", "team");
         let (out, st, _) = run_tool_cmd(
-            &sh("printf 'URL=[%s] RUNTIME=[%s]' \"${WICKED_STORE_URL:-UNSET}\" \"${WICKED_RUNTIME:-UNSET}\""),
+            &sh("printf 'URL=[%s] RUNTIME=[%s]' \"${WICKED_STORE_URL-UNSET}\" \"${WICKED_RUNTIME-UNSET}\""),
             None,
             &[],
             &never,
