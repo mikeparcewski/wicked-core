@@ -5211,12 +5211,19 @@ impl WrappedCliStepRunner {
                 mcp_channel.is_some(),
                 container_seat,
             );
-            // core#2174 (coord Condition A): never a governed host seat on local stores.
-            if let Some(why) = seat_domain_store_refusal(
-                wicked_apps_core::spawn::domain_pins_on_postgres(),
-                mcp_channel.is_some(),
-                input.governance.is_some() && !container_seat,
-            ) {
+            // core#2173 (5b): a host seat on a team graph needs the relay; core#2174 (coord
+            // Condition A): never a governed host seat on local stores.
+            let refusal =
+                team_graph_relay_refusal(run_graph, mcp_channel.is_some(), container_seat).or_else(
+                    || {
+                        seat_domain_store_refusal(
+                            wicked_apps_core::spawn::domain_pins_on_postgres(),
+                            mcp_channel.is_some(),
+                            input.governance.is_some() && !container_seat,
+                        )
+                    },
+                );
+            if let Some(why) = refusal {
                 return StepOutput {
                     output: format!("(the seat's launch was refused: {why})"),
                     ..posture_refusal(input, &why)
@@ -6504,6 +6511,25 @@ fn arm_worker_estate_relay(
     } else {
         cmd.env_remove(crate::gate_hook::ESTATE_BROKER_ENV);
     }
+}
+
+/// core#2173 (5b, R-B r1 W20): why a governed HOST seat whose run graph is a TEAM graph is not
+/// launched with no broker channel. Its only route to that graph is crew's estate relay: it holds
+/// no password, and the spec is not handed ([`arm_worker_estate_channel`]). Launched, garden's shim
+/// would accept its inherited store pins and read a local graph (the working directory's
+/// `.wicked-estate/graph.db`), silently. `None` when it launches: a file graph, a seat with a
+/// broker channel, a container seat (its gateway route decides).
+fn team_graph_relay_refusal(
+    code_graph_db: Option<&str>,
+    broker_armed: bool,
+    container_seat: bool,
+) -> Option<String> {
+    (code_graph_db.is_some_and(wicked_apps_core::is_pg_spec) && !broker_armed && !container_seat)
+        .then(|| {
+            "its team graph needs crew's estate relay, and this seat has no broker channel to \
+             reach it, so it is not launched (it would otherwise read a local graph or none)"
+                .to_string()
+        })
 }
 
 /// The graph-derived READ root for a governed unit whose repo has a code graph, or `None`.
@@ -16957,6 +16983,104 @@ mod tests {
         );
     }
 
+    /// core#2173 (5b, R-B r1 W20): a governed HOST seat on a TEAM graph with no broker channel is
+    /// refused before it is spawned, with the reason. Launched, its spec is removed and garden's
+    /// shim would take its inherited store pin (`WICKED_HOME`) and read the working directory's
+    /// `.wicked-estate/graph.db`: a local graph, silently. Both decoys are in place here.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_seat_on_a_team_graph_with_no_broker_channel_is_refused_before_launch() {
+        if wicked_apps_core::spawn::inherits_operator_config() {
+            return;
+        }
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let _floor = VarGuard::set(
+            crate::container_floor::SEAT_FLOOR_ENV,
+            std::path::Path::new("host"),
+        );
+        let _no_snapshot = VarGuard::unset(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV);
+        seed_probe_for_test(
+            &resolve_wicked_core_exe(),
+            Ok((
+                crate::gate_hook::GATE_PROTOCOL_VERSION,
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+            )),
+        );
+        let dir = std::env::temp_dir().join(format!("wicked-2181-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let worker_home = dir.join("worker");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(worker_home.join("claude")).unwrap();
+        // The decoys a launched seat would read: an inherited store pin, a local graph in its cwd.
+        std::fs::create_dir_all(dir.join(".wicked-estate")).unwrap();
+        std::fs::write(dir.join(".wicked-estate").join("graph.db"), "local decoy").unwrap();
+        let _pin = VarGuard::set("WICKED_HOME", &dir.join("home"));
+        let ran = dir.join("ran.txt");
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            format!("#!/bin/sh\necho ran > \"{}\"\nexit 0\n", ran.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _home = VarGuard::set(wicked_apps_core::spawn::WORKER_HOME_ENV, &worker_home);
+        let mut u = WorkUnit::pending("s:u1", "s", 1, "map the domain");
+        u.assigned_cli = Some("claude".to_string());
+        u.assigned_invocation = Some(format!("{} -p {{PROMPT}}", claude.display()));
+        let run_id = format!("run-2181-relay-{}", std::process::id());
+        let input = StepInput {
+            base_commit: None,
+            run_id: run_id.clone(),
+            unit_ix: 0,
+            attempt: 0,
+            unit: u,
+            workflow_id: "wf-x".to_string(),
+            entity_mode: crate::scope::EntityMode::Shared,
+            workdir: Some(dir.clone()),
+            governance: Some(crate::workflow::GovernanceContext {
+                human_confirm: Default::default(),
+                db_path: dir.join("estate.db").to_string_lossy().to_string(),
+                code_graph_db: Some(
+                    "postgres://wicked@db.internal:5432/team?schema=estate_graph__github_com_o_a_1a2b3c4d"
+                        .to_string(),
+                ),
+                extra_write_roots: Vec::new(),
+                extra_read_roots: Vec::new(),
+                optional_read_roots: Vec::new(),
+                project_id: None,
+                repo_id: None,
+                seat_layers_off: Vec::new(),
+                seat_base_image: None,
+                seat_memory: None,
+                apps: None,
+            }),
+            prior_outputs: vec![],
+            elicitation_epoch: 0,
+            process_gen: None,
+            launch_seq: 0,
+            required_skills: Vec::new(),
+        };
+        let out = WrappedCliStepRunner::default().run_unit(&input);
+        let launched = ran.exists();
+        let _ = std::fs::remove_dir_all(crate::gate_hook::gov_run_dir(&run_id));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !launched,
+            "a team-graph host seat with no broker channel was launched: {}",
+            out.output
+        );
+        assert_eq!(out.status, StepStatus::Failed, "{}", out.output);
+        assert!(
+            out.output.contains("crew's estate relay") && out.output.contains("no broker channel"),
+            "the refusal names its reason: {}",
+            out.output
+        );
+    }
+
     /// core#2173 (5b, T16): a host seat on a TEAM graph gets the estate relay marker, not the spec
     /// as `WICKED_ESTATE_DB`, and none of the team store's credentials; it gets no read grant and no
     /// journal settle (both are gated on [`repo_read_root_at`], which is `None` for a spec). With no
@@ -17016,7 +17140,22 @@ mod tests {
         let root = Path::new("/abs/state/repo-graphs");
         assert_eq!(repo_read_root_at(Some(spec), Some(root)), None);
 
-        // No broker channel: no relay to reach, so no marker.
+        // No broker channel: no relay to reach, so no marker, and the host seat is refused
+        // (R-B r1 W20; end to end below). A file graph, no graph, a broker channel or a container
+        // seat launch.
+        assert!(team_graph_relay_refusal(Some(spec), false, false).is_some());
+        for (graph, broker, container) in [
+            (Some("/abs/state/repo-graphs/k/estate.db"), false, false),
+            (None, false, false),
+            (Some(spec), true, false),
+            (Some(spec), false, true),
+        ] {
+            assert_eq!(
+                team_graph_relay_refusal(graph, broker, container),
+                None,
+                "{graph:?} {broker} {container}"
+            );
+        }
         let env = seat(&gov, false);
         assert_eq!(env.get(marker), Some(&None));
         assert_eq!(env.get(crate::gate_hook::ESTATE_DB_ENV), Some(&None));

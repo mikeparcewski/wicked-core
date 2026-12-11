@@ -3392,6 +3392,25 @@ impl Core {
         })
     }
 
+    /// (core#2173) Whether ONE registered repo's code graph has been indexed, by the engine's own
+    /// rule: a local graph is a regular file under the live root (never a link); a team graph is a
+    /// schema that opens and holds an indexed repo. Resolves to the JSON literal `true` or `false`
+    /// (parse it: the string `"false"` is truthy). REJECTS for an unknown `repo_ref`, when a team
+    /// graph cannot be read (a connection, password or build failure), and for a team-mode repo with
+    /// no graph handle (no remote, or a refused store URL; the finding's text): a rejection means
+    /// "cannot tell", never "not indexed". crew asks this for a team spec, which is never a file.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn repo_graph_indexed(&self, repo_ref: String) -> AsyncTask<CoreTask> {
+        let db_path = self.db_path.clone();
+        task(move || {
+            use wicked_apps_core::open_store_ro;
+            let daemon = open_store_ro(Some(db_path.as_str())).map_err(err)?;
+            let indexed =
+                wicked_core::repo_graph_indexed(&daemon, &db_path, &repo_ref).map_err(err)?;
+            Ok(indexed.to_string())
+        })
+    }
+
     /// Node-count-by-kind summary of ONE registered repo's code graph, over that repo's OWN store
     /// (#122). Resolves to a JSON string: an array of `{ "kind": string, "count": number }`,
     /// kind-sorted. An unknown `repo_ref` REJECTS — never a silent empty summary.
@@ -5200,6 +5219,24 @@ mod tests {
                 "phase",
                 "waitedSecs",
                 "windowSecs",
+            ],
+        );
+        check(
+            CoreEvent::TeamGraphLeaseWait {
+                session: s(),
+                phase: "waiting".to_string(),
+                since_ms: 1,
+                waited_secs: 30,
+                message: s(),
+            },
+            "teamGraphLeaseWait",
+            &[
+                "type",
+                "session",
+                "phase",
+                "sinceMs",
+                "waitedSecs",
+                "message",
             ],
         );
         check(
