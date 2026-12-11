@@ -6522,6 +6522,9 @@ pub(crate) fn launch_run_inner(
     // folds into this one. (The campaign's node launch; the interactive `LaunchRun` arm forgets in
     // its fast path.)
     fold_reads::forget_run(&run_id);
+    // (core#2190) Nor does a dispatch that life held for its team graph lease: a run this launch
+    // leaves at cursor 0, attempt 0 (a deferred first advance) would match it at the next tick.
+    forget_lease_holds(process_gen, &run_id);
     // FRESH (re-)launch: clear any prior TERMINAL run's per-run governance dir so a stale Deny from that
     // run can't spuriously fail this one (decisions_path_for is never otherwise truncated). resume_run_inner
     // / redrive do NOT clear — they continue the same run's log. A brand-new id has no dir (harmless no-op).
@@ -42714,8 +42717,10 @@ mod seat_failover_tests {
         assert!(!held(&runs[0]));
 
         // core#2190: a held run cancelled and launched again under its id before the next tick.
-        // The earlier life's hold goes with the launch: left, the tick would match it at the new
-        // life's cursor 0, attempt 0 and finalize the new run with no work.
+        // The earlier life's hold goes with the launch. (Resume bumped this hold's attempt to 1;
+        // the node-launch test covers a hold at the new life's exact cursor 0, attempt 0. A tick
+        // inside the few milliseconds from cancel to the check would drop the hold too, so this
+        // phase can then pass without the fix, and never fails with it.)
         let writer = step();
         let resumed = core.resume_run(&runs[2]).map_err(|e| e.to_string());
         assert_eq!(resumed, Ok(SessionStatus::Executing));
@@ -42893,6 +42898,85 @@ mod seat_failover_tests {
             other_kept,
             "one actor's tick dropped another live actor's hold"
         );
+    }
+
+    /// core#2190 (R-A r1): a campaign's node launch ([`launch_run_inner`]) under the id of an ended
+    /// run drops this actor's held dispatch of that id. The hold sits at the new life's own cursor
+    /// 0, attempt 0, so the next tick would match it. Another actor's hold is never touched.
+    #[test]
+    fn a_node_launch_drops_the_held_dispatch_of_its_ids_earlier_life() {
+        let run = format!("held-relaunch-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_session(&mut store, &run, &["claude"], SessionStatus::Cancelled, 0);
+        let (gen, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let hold = || LeaseHeld {
+            cursor: 0,
+            attempt: 0,
+            since_ms: 0,
+            shown: std::time::Instant::now(),
+        };
+        lease_held().insert((gen, run.clone(), 0), hold());
+        lease_held().insert((other, run.clone(), 0), hold());
+        let claude = wicked_council::registry::builtin()
+            .into_iter()
+            .find(|c| c.key == "claude")
+            .expect("the registry ships claude");
+        let spec = crate::LaunchSpec {
+            scope: None,
+            base_ref: None,
+            project_id: None,
+            problem: "Do step one".into(),
+            clis: vec![claude],
+            entity_mode: crate::EntityMode::Shared,
+            session_id: run.clone(),
+            human_confirm: crate::HumanConfirm::All,
+            auto_deliver: false,
+            repo_ref: None,
+            workflow: None,
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            optional_read_roots: Vec::new(),
+            project_graph: None,
+            plan: None,
+            deliver_step: None,
+            exclude_seats: Vec::new(),
+            evidence_root: None,
+            primary: None,
+            reduced_assurance: false,
+            stand_in: Default::default(),
+            power: false,
+            voice: None,
+            deliverables: Vec::new(),
+            qe_acceptance: Default::default(),
+        };
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let mut in_flight = HashSet::new();
+        let launched = launch_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            spec,
+            &crate::workflow::WorkflowRegistry::default(),
+            &None,
+            &None,
+            gen,
+            false,
+        )
+        .map_err(|e| format!("{e:#}"));
+        let mine = lease_held().contains_key(&(gen, run.clone(), 0));
+        let others = lease_held().contains_key(&(other, run.clone(), 0));
+        end_lease_holds_here(gen);
+        end_lease_holds_here(other);
+        assert_eq!(launched, Ok(run.clone()));
+        assert!(
+            !mine,
+            "the node launch kept the hold of the run's earlier life"
+        );
+        assert!(others, "the node launch dropped another live actor's hold");
     }
 
     /// core#2173 (T23, coord R-B r2 W20): a mapping run whose lease session the store ended, while
