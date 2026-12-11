@@ -6419,9 +6419,21 @@ fn arm_hook_gov_root(cmd: &mut Command) {
 /// estate MCP that also carried the path is gone. That holds for a HOST seat; a container seat has
 /// no mount of the graph (core#1781, [`seat_read_roots`]) and reads it through crew's estate relay
 /// while its gateway's MCP route is up ([`container_mcp_env`]).
+///
+/// core#2173 (5b): a TEAM graph (a Postgres spec) is not handed as `WICKED_ESTATE_DB`: a seat holds
+/// no password for it (`hardened()` strips `PGPASSWORD` and `WICKED_STORE_URL`). The seat gets the
+/// relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) instead, and garden's shim sends its graph
+/// reads to crew's estate relay, which crew scopes to the run's repo. A unit with no broker channel
+/// then has no graph, and garden says so.
 fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
-    if let Some(db) = gov.code_graph_db.as_deref() {
-        cmd.env(crate::gate_hook::ESTATE_DB_ENV, db);
+    match gov.code_graph_db.as_deref() {
+        Some(db) if wicked_apps_core::is_pg_spec(db) => {
+            cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
+        }
+        Some(db) => {
+            cmd.env(crate::gate_hook::ESTATE_DB_ENV, db);
+        }
+        None => {}
     }
 }
 
@@ -16874,6 +16886,51 @@ mod tests {
             None,
             "no repo graph ⇒ no WICKED_ESTATE_DB; any fallback store re-opens FINDING-067"
         );
+    }
+
+    /// core#2173 (5b, T16): a host seat on a TEAM graph gets the estate relay marker, not the spec
+    /// as `WICKED_ESTATE_DB`, and none of the team store's credentials; it gets no read grant and no
+    /// journal settle (the spec is not a file). A file graph is unchanged (the test above).
+    #[test]
+    fn a_host_seat_on_a_team_graph_reads_it_through_the_relay_with_no_credential() {
+        let spec =
+            "postgres://wicked@db.internal:5432/team?schema=estate_graph__github_com_o_a_1a2b3c4d";
+        let gov = GovLaunch {
+            hook_token: None,
+            decisions_path: std::path::PathBuf::from("/tmp/decisions.ndjson"),
+            db_path: "/abs/operational-core.db".to_string(),
+            scope: "s".to_string(),
+            phase: "unit-1".to_string(),
+            phase_id: String::new(),
+            catalog: String::new(),
+            code_graph_db: Some(spec.to_string()),
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            skills_root: None,
+        };
+        // The seat's own chain: `hardened()` first (as every spawn), then the estate channel.
+        let mut cmd = Command::new("true");
+        cmd.hardened();
+        arm_worker_estate_channel(&mut cmd, &gov);
+        let env = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            env(crate::gate_hook::ESTATE_BROKER_ENV),
+            Some(Some("1".to_string()))
+        );
+        // Stripped by `hardened()` (a removal, `None`), never set.
+        for key in [
+            crate::gate_hook::ESTATE_DB_ENV,
+            "PGPASSWORD",
+            "WICKED_STORE_URL",
+        ] {
+            assert_eq!(env(key), Some(None), "{key}");
+        }
+        let root = Path::new("/abs/state/repo-graphs");
+        assert_eq!(repo_read_root_at(Some(spec), Some(root)), None);
     }
 
     /// The helper is only a boundary if the launcher calls it — the same gap
