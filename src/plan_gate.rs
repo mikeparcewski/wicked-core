@@ -997,7 +997,7 @@ pub(crate) fn intent_score_for_run(
         Ok(db) => db,
         Err(why) => return unavailable(why),
     };
-    match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+    match wicked_apps_core::open_graph_ro(&db.to_string_lossy()) {
         Ok(store) => intent_score(
             plan,
             Graph::Ready {

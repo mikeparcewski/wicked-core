@@ -1285,7 +1285,9 @@ pub(crate) fn run(
     // this daemon's root is copied — page-consistent, through SQLite's backup API — and logged once
     // per repo; the source is left in place for the operator to remove. A boot with nothing to
     // migrate (every boot after the first) is silent and costs one `stat` per registered repo.
-    if let Ok(repos) = &boot_repos {
+    // core#2173: a team-mode daemon reads repo graphs from its team store only; local files are
+    // neither migrated nor read (a team repo is indexed by onboarding or D8).
+    if let (false, Ok(repos)) = (crate::code_graph::team_mode(), &boot_repos) {
         for outcome in crate::code_graph::migrate_legacy_repo_graphs(repos.iter().map(|r| {
             (
                 r.id.as_str(),

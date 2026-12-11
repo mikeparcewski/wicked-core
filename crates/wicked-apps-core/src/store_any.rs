@@ -45,6 +45,26 @@ impl AnyStore {
         AnyStore::Postgres(store)
     }
 
+    /// (core#2173) Read a graph meta key on either backend (estate's `GraphStoreMutExt`), so the
+    /// engine reads a repo graph's `indexed_root` the same way on a team graph.
+    pub fn meta_get_key(&self, key: &str) -> Option<String> {
+        use wicked_estate_store::GraphStoreMutExt;
+        match self {
+            AnyStore::Sqlite(s) => s.meta_get_key(key),
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.meta_get_key(key),
+        }
+    }
+
+    /// (core#2173) Write a graph meta key on either backend; the error is the backend's.
+    pub fn meta_set(&mut self, key: &str, value: &str) -> Result<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.meta_set(key, value),
+            #[cfg(feature = "postgres")]
+            AnyStore::Postgres(s) => s.meta_set(key, value),
+        }
+    }
+
     /// TRUNCATE-checkpoint the backend's WAL (`SqliteStore::checkpoint_truncate`: busy-tolerant,
     /// never blocking — a concurrent `open_readonly` holder yields `busy: true` and the checkpoint
     /// simply defers to a later call). The Postgres backend has no SQLite WAL, so that arm is a

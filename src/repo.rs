@@ -891,7 +891,7 @@ pub fn coverage_report_for_repo(
     let _state_home = crate::code_graph::StateHomeScope::for_store(daemon_db);
     let repo = get_repo(daemon, repo_ref)?
         .ok_or_else(|| anyhow::anyhow!("no registered repo '{repo_ref}'"))?;
-    let repo_store = wicked_apps_core::open_store_ro(Some(repo.code_graph_db.as_str()))?;
+    let repo_store = wicked_apps_core::open_graph_ro(&repo.code_graph_db)?;
     // (J6 v3, R22) A v3 statement counts as resolved only while its code is the code it was
     // checked against: judged against the registered checkout.
     let cfg = wicked_governance::CoverageConfig {
@@ -1009,7 +1009,7 @@ pub fn requirements_graph_for_repo(
             "target": null,
         }));
     }
-    let repo_store = wicked_apps_core::open_store_ro(Some(repo.code_graph_db.as_str()))?;
+    let repo_store = wicked_apps_core::open_graph_ro(&repo.code_graph_db)?;
     // (J6 v3, DES-C2-v2 §5) A 1.2.0 model is read as its build wrote it: no recompute, no relabel,
     // no minimum. `coverage` is its own accounting; `rows` and `target` are pre-v3 only.
     let loaded = wicked_governance::load_domain_graph_with_units(&repo_store)?;
@@ -1106,13 +1106,18 @@ pub fn domain_ruling(
 ) -> (String, i32) {
     // A store that does not exist has no model to rule on: refused before anything is opened, so a
     // refusal never creates or migrates a store.
-    if !db.is_file() {
+    let exists = if crate::code_graph::is_team_graph(db) {
+        wicked_apps_core::open_graph_ro(&db.to_string_lossy()).is_ok()
+    } else {
+        db.is_file()
+    };
+    if !exists {
         let v = serde_json::json!({"ok": false, "code": "not_found",
             "message": "this repository has no domain model yet"});
         return (v.to_string(), 2);
     }
     let _settle = crate::RepoGraphWrite::begin(db);
-    let mut store = match wicked_apps_core::open_store(db.to_str()) {
+    let mut store = match wicked_apps_core::open_graph_rw(&db.to_string_lossy()) {
         Ok(s) => s,
         Err(e) => {
             let v = serde_json::json!({"ok": false, "code": "store", "message": e.to_string()});
@@ -1272,6 +1277,7 @@ pub(crate) fn requirements_evidence_for(
     if files.is_empty() {
         return Ok(None);
     }
+    // A team graph (core#2173) is not a path, so it has no requirements record here yet.
     if repo.code_graph_db.is_empty() || !Path::new(&repo.code_graph_db).exists() {
         return Ok(None);
     }

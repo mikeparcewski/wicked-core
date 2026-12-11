@@ -5158,7 +5158,12 @@ impl WrappedCliStepRunner {
                     .into_iter()
                     .map(PathBuf::into_os_string)
                     .collect();
-                if let Some(db) = g.code_graph_db.as_deref() {
+                // core#2173: a team graph is a schema, read through the relay; it needs no grant.
+                if let Some(db) = g
+                    .code_graph_db
+                    .as_deref()
+                    .filter(|db| !wicked_apps_core::is_pg_spec(db))
+                {
                     if repo_read_root(Some(db), self.operational_home.as_deref()).is_none() {
                         eprintln!(
                             "wicked-core: code_graph_db {db:?} is not an absolute code-graph \

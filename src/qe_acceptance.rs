@@ -330,7 +330,7 @@ fn graph_assess(
             Graph::Unavailable(format!("no code graph is indexed for {}", root.display())),
             None,
         ),
-        Some(db) => match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+        Some(db) => match wicked_apps_core::open_graph_ro(&db.to_string_lossy()) {
             Ok(store) => rs::assess(
                 signals,
                 Graph::Ready {

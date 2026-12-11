@@ -92,7 +92,7 @@ use std::process::Command;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 
-use wicked_apps_core::{open_store, GraphRead, HardenedCommand, NodeKind};
+use wicked_apps_core::{GraphRead, HardenedCommand, NodeKind};
 use wicked_estate_core::{Direction, SymbolId};
 
 /// CALL-SPREAD — the number of DISTINCT files that reference `id`. A LANGUAGE-AGNOSTIC, data-driven
@@ -536,6 +536,16 @@ impl GraphId {
             repo_key: None,
         }
     }
+}
+
+/// (core#2173) Whether a graph handle is a Postgres team spec, not a file.
+pub(crate) fn is_team_graph(db: &Path) -> bool {
+    wicked_apps_core::is_pg_spec(&db.to_string_lossy())
+}
+
+/// (core#2173) Whether this daemon keeps repo graphs on a team store (D1).
+pub(crate) fn team_mode() -> bool {
+    !matches!(wicked_apps_core::TeamStore::from_env(), Ok(None))
 }
 
 /// (core#2173) Why a team-mode daemon has no graph handle for a repo: the repo's finding code and
@@ -1381,8 +1391,8 @@ pub(crate) fn base_snapshot_path(db: &Path, commit: &str) -> Option<PathBuf> {
 /// Whether the graph at `db` is a file indexed exactly at `base`
 /// ([`crate::review_scale::graph_age`]).
 fn current_at(db: &Path, base: &str) -> bool {
-    db.is_file()
-        && wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())).is_ok_and(|s| {
+    (db.is_file() || is_team_graph(db))
+        && wicked_apps_core::open_graph_ro(&db.to_string_lossy()).is_ok_and(|s| {
             crate::review_scale::graph_age(&s, base) == crate::review_scale::GraphAge::Current
         })
 }
@@ -1443,9 +1453,13 @@ pub(crate) fn snapshot_graph_at(db: &Path, commit: &str) -> Result<PathBuf, Stri
 /// a failed copy is remembered for the run's reads). `staying_at` is the commit the writer is
 /// proved to leave the graph at (a clean checkout at the graph's own commit): no copy then.
 fn snapshot_before_move(db: &Path, staying_at: Option<&str>) {
+    // core#2173 (D9): a Postgres team graph keeps no snapshot; a run whose base moved fails closed.
+    if is_team_graph(db) {
+        return;
+    }
     sweep_base_snapshots(db);
     let pinned = pinned_bases(db);
-    let at = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
+    let at = wicked_apps_core::open_graph_ro(&db.to_string_lossy())
         .ok()
         .and_then(|s| s.repo_info().ok().flatten())
         .and_then(|info| info.commit)
@@ -1477,6 +1491,9 @@ fn snapshot_before_move(db: &Path, staying_at: Option<&str>) {
 /// sidecar or stray name. Its remembered misses go too. A removal that fails (a reader holding the
 /// file on Windows) is logged; the next sweep tries again.
 fn sweep_base_snapshots(db: &Path) {
+    if is_team_graph(db) {
+        return;
+    }
     let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
         return;
     };
@@ -1522,7 +1539,18 @@ pub(crate) fn gc_base_snapshots(db: &Path) {
 /// snapshot was taken when one was skipped or failed. A `db` that cannot be opened, with no
 /// snapshot, comes back as it is, so the caller reports its own open error.
 pub(crate) fn graph_at_base(db: &Path, base: &str) -> Result<PathBuf, String> {
-    let reason = match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+    // core#2173 (D9): a team graph is read only at the commit it holds; it keeps no snapshot.
+    if is_team_graph(db) {
+        let store =
+            wicked_apps_core::open_graph_ro(&db.to_string_lossy()).map_err(|e| format!("{e:#}"))?;
+        return match crate::review_scale::graph_age(&store, base).reason() {
+            None => Ok(db.to_path_buf()),
+            Some(why) => Err(format!(
+                "{why}; a Postgres team graph keeps no snapshot at a run's base"
+            )),
+        };
+    }
+    let reason = match wicked_apps_core::open_graph_ro(&db.to_string_lossy()) {
         Ok(store) => match crate::review_scale::graph_age(&store, base).reason() {
             None => return Ok(db.to_path_buf()),
             Some(why) => Some(why),
@@ -1674,7 +1702,7 @@ fn index_at_base_with(
     };
     // core#2093: a later writer moving the graph off this run's base snapshots it there first.
     pin_run_base(&db, run_id, base_commit);
-    let current = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy()))
+    let current = wicked_apps_core::open_graph_ro(&db.to_string_lossy())
         .map(|s| crate::review_scale::graph_age(&s, base_commit))
         .is_ok_and(|age| age == crate::review_scale::GraphAge::Current);
     if current {
@@ -1711,7 +1739,7 @@ fn mark_not_a_base(db: &Path, why: &str) {
     use wicked_apps_core::GraphWrite;
     let warn = |e: String| tracing::warn!(db = %db.display(), "{why}, and the graph could not be marked not-a-base: {e}");
     let _settle = RepoGraphWrite::begin(db);
-    let mut store = match open_store(Some(&db.to_string_lossy())) {
+    let mut store = match wicked_apps_core::open_graph_rw(&db.to_string_lossy()) {
         Ok(s) => s,
         Err(e) => return warn(format!("open: {e}")),
     };
@@ -1888,10 +1916,9 @@ fn clean_head(repo: &Path) -> Option<String> {
 /// checkout, so the graph's root is put back to that checkout. Only a root that names this worktree
 /// is rewritten; a failure leaves the graph as the indexer wrote it (the content is right either way).
 fn record_registered_root(db: &Path, repo: &Path, worktree: &Path) {
-    use wicked_apps_core::GraphStoreMutExt;
     let warn = |why: String| tracing::warn!(db = %db.display(), "D8 left the graph's root at the run worktree: {why}");
     let _settle = RepoGraphWrite::begin(db);
-    let mut store = match open_store(Some(&db.to_string_lossy())) {
+    let mut store = match wicked_apps_core::open_graph_rw(&db.to_string_lossy()) {
         Ok(s) => s,
         Err(e) => return warn(format!("the graph could not be opened: {e}")),
     };
@@ -1987,7 +2014,7 @@ pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
 /// Rank the top-`n` most central code symbols in an indexed graph (global PageRank over CALLS/IMPORTS).
 pub fn rank_symbols(graph_path: &str, n: usize) -> anyhow::Result<Vec<RankedSymbol>> {
     let _settle = RepoGraphWrite::begin(Path::new(graph_path));
-    let store = open_store(Some(graph_path))
+    let store = wicked_apps_core::open_graph_rw(graph_path)
         .map_err(|e| anyhow::anyhow!("open code graph {graph_path}: {e}"))?;
     // Total distinct source files — the denominator for the call-spread ubiquity test.
     let total_files = store
@@ -2097,6 +2124,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wicked_apps_core::open_store;
 
     /// A fresh scratch dir, keyed per test name + pid + thread (never reused across the pooled
     /// test threads).
@@ -2125,7 +2153,7 @@ mod tests {
 
     #[cfg(unix)]
     fn age(db: &Path, base: &str) -> crate::review_scale::GraphAge {
-        let s = wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())).unwrap();
+        let s = wicked_apps_core::open_graph_ro(&db.to_string_lossy()).unwrap();
         crate::review_scale::graph_age(&s, base)
     }
 
