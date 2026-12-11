@@ -13749,6 +13749,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// core#2172: a team daemon runs with `WICKED_STORE_URL` (the shared database URL, password
+    /// included) and crew's `WICKED_RUNTIME=team`. A real worker child must see neither: the URL is
+    /// a credential for every repo's graph, and garden's shim would read it as the seat's graph.
+    #[cfg(unix)]
+    #[test]
+    fn no_worker_inherits_the_team_store_url_or_the_crew_runtime() {
+        let _guard = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicked-teamstrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("probe.sh");
+        std::fs::write(
+            &probe,
+            "echo \"URL=[${WICKED_STORE_URL-UNSET}] RUNTIME=[${WICKED_RUNTIME-UNSET}]\"\n",
+        )
+        .unwrap();
+        std::env::set_var(
+            "WICKED_STORE_URL",
+            "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph", // ggignore: made-up test value
+        );
+        std::env::set_var("WICKED_RUNTIME", "team");
+
+        let mut u = WorkUnit::pending("s:u1", "s", 1, "do it");
+        u.assigned_cli = Some("probe".to_string());
+        u.assigned_invocation = Some(format!("/bin/sh {} {{PROMPT}}", probe.display()));
+        let input = StepInput {
+            base_commit: None,
+            run_id: "run-teamstrip".to_string(),
+            unit_ix: 0,
+            attempt: 0,
+            unit: u,
+            workflow_id: "wf-x".to_string(),
+            entity_mode: crate::scope::EntityMode::Shared,
+            workdir: Some(dir.clone()),
+            governance: None,
+            prior_outputs: vec![],
+            elicitation_epoch: 0,
+            process_gen: None,
+            launch_seq: 0,
+            required_skills: Vec::new(),
+        };
+        let out = WrappedCliStepRunner::default().run_unit(&input);
+        std::env::remove_var("WICKED_STORE_URL");
+        std::env::remove_var("WICKED_RUNTIME");
+
+        assert!(
+            out.output.contains("URL=[UNSET] RUNTIME=[UNSET]"),
+            "the worker must not inherit the team store URL or crew runtime; got: {}",
+            out.output.replace("s3cret", "<password>")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// wicked-crew#951: the run's QE unit is handed its QE ledger root (`WorkUnit::qe_ledger_root`,
     /// outside the tree) as `WICKED_QE_LEDGER_DIR` on its OWN worker environment, so garden's
     /// `qe accept` (wicked-ledger's `resolveLedgerRoot`) records the verdict there instead of in the
