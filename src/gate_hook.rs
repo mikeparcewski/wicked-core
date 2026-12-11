@@ -129,8 +129,10 @@ pub(crate) const ESTATE_STORE_PIN_ENV: [&str; 3] =
 /// and whose MCP channel to crew is armed: the seat holds no password for the team store, so it
 /// reads its graph through the same relay (`execute_wrapped::arm_worker_estate_relay`), and
 /// `WICKED_ESTATE_DB` is not set. On a host seat the marker pins the store for garden's shim, which
-/// relays; a `wicked-estate-mcp` the seat runs itself does not read the marker and opens its
-/// cwd-relative default (`.wicked-estate/graph.db` in the seat's own tree), not the run's graph.
+/// relays. A `wicked-estate-mcp` the seat runs itself does not read the marker: its graph is its
+/// cwd-relative default (`.wicked-estate/graph.db` in the seat's own tree), not the run's graph,
+/// and its memory and knowledge stores resolve as for any host seat whose graph pin admits it (a
+/// file graph's `WICKED_ESTATE_DB` pins nothing for them either).
 pub const ESTATE_BROKER_ENV: &str = "WICKED_ESTATE_BROKER";
 
 /// The env arm of the store-pin fact — read off the hook SUBPROCESS's own environment, which is

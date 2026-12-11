@@ -14,7 +14,7 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
-- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed claude seat
+- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
   shim relays its graph reads to crew; crew serving a team graph from the relay is a separate crew

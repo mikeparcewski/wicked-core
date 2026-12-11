@@ -5197,7 +5197,13 @@ impl WrappedCliStepRunner {
             // is governed. Bound until the worker exits (the guard drops after `run_bounded`); an
             // ungoverned unit or a daemon with no broker gets neither variable.
             let mcp_channel = crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input);
-            arm_worker_estate_relay(&mut cmd, gov_env.as_ref(), mcp_channel.is_some());
+            // The run's graph from the unit's governance, not the claude hook's launch record:
+            // a governed seat of any CLI on a team graph reads it through the relay.
+            let run_graph = input
+                .governance
+                .as_ref()
+                .and_then(|g| g.code_graph_db.as_deref());
+            arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some());
             cmd.envs(ask_config.env.iter().cloned());
             // A container seat reaches the broker only through its gateway's MCP route (the
             // daemon's loopback URL names the seat's own loopback); no route, no broker URL.
@@ -6438,15 +6444,13 @@ fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
 }
 
 /// core#2173 (5b): the estate relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) for a governed
-/// seat whose repo graph is a TEAM graph, set only when the unit's MCP channel to crew is armed
+/// seat (of any CLI) whose repo graph is a TEAM graph, set only when the unit's MCP channel to crew is armed
 /// (`broker_armed`): garden's shim then sends its graph reads to crew's estate relay, which scopes
 /// them to the run. With no broker channel, or on any other graph, the marker is removed, so a seat
 /// never carries a relay it cannot reach, and a marker in the daemon's own environment never reaches
 /// a seat. A container seat's gateway route decides its marker after this ([`container_mcp_env`]).
-fn arm_worker_estate_relay(cmd: &mut Command, gov: Option<&GovLaunch>, broker_armed: bool) {
-    let team_graph = gov
-        .and_then(|g| g.code_graph_db.as_deref())
-        .is_some_and(wicked_apps_core::is_pg_spec);
+fn arm_worker_estate_relay(cmd: &mut Command, code_graph_db: Option<&str>, broker_armed: bool) {
+    let team_graph = code_graph_db.is_some_and(wicked_apps_core::is_pg_spec);
     if team_graph && broker_armed {
         cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
     } else {
@@ -16934,7 +16938,7 @@ mod tests {
             let mut cmd = Command::new("true");
             cmd.hardened();
             arm_worker_estate_channel(&mut cmd, gov);
-            arm_worker_estate_relay(&mut cmd, Some(gov), broker_armed);
+            arm_worker_estate_relay(&mut cmd, gov.code_graph_db.as_deref(), broker_armed);
             cmd.get_envs()
                 .map(|(k, v)| {
                     (
@@ -16989,13 +16993,15 @@ mod tests {
                 .find(needle)
                 .unwrap_or_else(|| panic!("the launcher lost `{needle}`"))
         };
+        // The run's graph comes from the unit's governance (every CLI), not the claude-only
+        // `gov_env`, so a governed codex host seat is decided the same way.
         let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
-        let relay =
-            at("arm_worker_estate_relay(&mut cmd, gov_env.as_ref(), mcp_channel.is_some())");
+        let graph = at("let run_graph = input");
+        let relay = at("arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some())");
         let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
         assert!(
-            channel < relay && relay < route,
-            "{channel} {relay} {route}"
+            channel < graph && graph < relay && relay < route,
+            "{channel} {graph} {relay} {route}"
         );
     }
 
