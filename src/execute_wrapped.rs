@@ -5197,6 +5197,7 @@ impl WrappedCliStepRunner {
             // is governed. Bound until the worker exits (the guard drops after `run_bounded`); an
             // ungoverned unit or a daemon with no broker gets neither variable.
             let mcp_channel = crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input);
+            arm_worker_estate_relay(&mut cmd, gov_env.as_ref(), mcp_channel.is_some());
             cmd.envs(ask_config.env.iter().cloned());
             // A container seat reaches the broker only through its gateway's MCP route (the
             // daemon's loopback URL names the seat's own loopback); no route, no broker URL.
@@ -6421,19 +6422,35 @@ fn arm_hook_gov_root(cmd: &mut Command) {
 /// while its gateway's MCP route is up ([`container_mcp_env`]).
 ///
 /// core#2173 (5b): a TEAM graph (a Postgres spec) is not handed as `WICKED_ESTATE_DB`: a seat holds
-/// no password for it (`hardened()` strips `PGPASSWORD` and `WICKED_STORE_URL`). The seat gets the
-/// relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) instead, and garden's shim sends its graph
-/// reads to crew's estate relay, which crew scopes to the run's repo. A unit with no broker channel
-/// then has no graph, and garden says so.
+/// no password for it (`hardened()` strips `PGPASSWORD` and `WICKED_STORE_URL`). It reads the graph
+/// through crew's estate relay instead, marked by [`arm_worker_estate_relay`] once the unit's broker
+/// channel is known.
 fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
     match gov.code_graph_db.as_deref() {
         Some(db) if wicked_apps_core::is_pg_spec(db) => {
-            cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
+            cmd.env_remove(crate::gate_hook::ESTATE_DB_ENV);
         }
         Some(db) => {
             cmd.env(crate::gate_hook::ESTATE_DB_ENV, db);
         }
         None => {}
+    }
+}
+
+/// core#2173 (5b): the estate relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) for a governed
+/// seat whose repo graph is a TEAM graph, set only when the unit's MCP channel to crew is armed
+/// (`broker_armed`): garden's shim then sends its graph reads to crew's estate relay, which scopes
+/// them to the run. With no broker channel, or on any other graph, the marker is removed, so a seat
+/// never carries a relay it cannot reach, and a marker in the daemon's own environment never reaches
+/// a seat. A container seat's gateway route decides its marker after this ([`container_mcp_env`]).
+fn arm_worker_estate_relay(cmd: &mut Command, gov: Option<&GovLaunch>, broker_armed: bool) {
+    let team_graph = gov
+        .and_then(|g| g.code_graph_db.as_deref())
+        .is_some_and(wicked_apps_core::is_pg_spec);
+    if team_graph && broker_armed {
+        cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
+    } else {
+        cmd.env_remove(crate::gate_hook::ESTATE_BROKER_ENV);
     }
 }
 
@@ -16890,12 +16907,14 @@ mod tests {
 
     /// core#2173 (5b, T16): a host seat on a TEAM graph gets the estate relay marker, not the spec
     /// as `WICKED_ESTATE_DB`, and none of the team store's credentials; it gets no read grant and no
-    /// journal settle (the spec is not a file). A file graph is unchanged (the test above).
+    /// journal settle (both are gated on [`repo_read_root_at`], which is `None` for a spec). With no
+    /// broker channel it gets no marker either, and a file graph or no graph never gets one, even
+    /// from the daemon's own environment.
     #[test]
     fn a_host_seat_on_a_team_graph_reads_it_through_the_relay_with_no_credential() {
         let spec =
             "postgres://wicked@db.internal:5432/team?schema=estate_graph__github_com_o_a_1a2b3c4d";
-        let gov = GovLaunch {
+        let launch = |code_graph_db: Option<&str>| GovLaunch {
             hook_token: None,
             decisions_path: std::path::PathBuf::from("/tmp/decisions.ndjson"),
             db_path: "/abs/operational-core.db".to_string(),
@@ -16903,34 +16922,81 @@ mod tests {
             phase: "unit-1".to_string(),
             phase_id: String::new(),
             catalog: String::new(),
-            code_graph_db: Some(spec.to_string()),
+            code_graph_db: code_graph_db.map(str::to_string),
             extra_write_roots: Vec::new(),
             extra_read_roots: Vec::new(),
             skills_root: None,
         };
-        // The seat's own chain: `hardened()` first (as every spawn), then the estate channel.
-        let mut cmd = Command::new("true");
-        cmd.hardened();
-        arm_worker_estate_channel(&mut cmd, &gov);
-        let env = |key: &str| {
+        let gov = launch(Some(spec));
+        // The seat's own chain: `hardened()` first (as every spawn), then the estate channel,
+        // then the relay marker once the broker channel is known.
+        let seat = |gov: &GovLaunch, broker_armed: bool| {
+            let mut cmd = Command::new("true");
+            cmd.hardened();
+            arm_worker_estate_channel(&mut cmd, gov);
+            arm_worker_estate_relay(&mut cmd, Some(gov), broker_armed);
             cmd.get_envs()
-                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
-                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
         };
-        assert_eq!(
-            env(crate::gate_hook::ESTATE_BROKER_ENV),
-            Some(Some("1".to_string()))
-        );
-        // Stripped by `hardened()` (a removal, `None`), never set.
+        let marker = crate::gate_hook::ESTATE_BROKER_ENV;
+        let env = seat(&gov, true);
+        assert_eq!(env.get(marker), Some(&Some("1".to_string())));
+        // Removed (`None`), never set.
         for key in [
             crate::gate_hook::ESTATE_DB_ENV,
             "PGPASSWORD",
             "WICKED_STORE_URL",
         ] {
-            assert_eq!(env(key), Some(None), "{key}");
+            assert_eq!(env.get(key), Some(&None), "{key}");
         }
         let root = Path::new("/abs/state/repo-graphs");
         assert_eq!(repo_read_root_at(Some(spec), Some(root)), None);
+
+        // No broker channel: no relay to reach, so no marker.
+        let env = seat(&gov, false);
+        assert_eq!(env.get(marker), Some(&None));
+        assert_eq!(env.get(crate::gate_hook::ESTATE_DB_ENV), Some(&None));
+        // A file graph and no graph never carry the marker, broker or not.
+        for (graph, db) in [
+            (
+                Some("/abs/state/repo-graphs/k/estate.db"),
+                Some(Some("/abs/state/repo-graphs/k/estate.db".to_string())),
+            ),
+            (None, Some(None)),
+        ] {
+            let env = seat(&launch(graph), true);
+            assert_eq!(env.get(marker), Some(&None), "{graph:?}");
+            assert_eq!(
+                env.get(crate::gate_hook::ESTATE_DB_ENV).cloned(),
+                db,
+                "{graph:?}"
+            );
+        }
+
+        // The launcher decides the marker after the broker channel and before the container
+        // route (which sets or removes it for a container seat). Production code only, as in
+        // `the_launcher_wires_the_worker_estate_channel`.
+        let src = include_str!("execute_wrapped.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production prefix");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("the launcher lost `{needle}`"))
+        };
+        let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
+        let relay =
+            at("arm_worker_estate_relay(&mut cmd, gov_env.as_ref(), mcp_channel.is_some())");
+        let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
+        assert!(
+            channel < relay && relay < route,
+            "{channel} {relay} {route}"
+        );
     }
 
     /// The helper is only a boundary if the launcher calls it — the same gap

@@ -103,9 +103,9 @@ pub const ESTATE_READONLY_ENV: &str = "WICKED_ESTATE_READONLY";
 
 /// (issue #463) The environment variables whose presence PINS the store an estate shim / MCP read
 /// resolves — the second half of the shim allow rule (`--readonly` AND a pinned store, DES-GROUNDING-001
-/// §7.1). BOTH launchers re-set [`ESTATE_DB_ENV`] on a worker whose run has a vouched-for FILE graph
+/// §7.1). The launcher re-sets [`ESTATE_DB_ENV`] on a worker whose run has a vouched-for FILE graph
 /// (a team graph gets [`ESTATE_BROKER_ENV`] instead, core#2173)
-/// (`execute_wrapped::arm_worker_estate_channel`; the ACP `build_cmd`, DES-L4 PR-⑦ — the one graph
+/// (`execute_wrapped::arm_worker_estate_channel`, DES-L4 PR-⑦ — the one graph
 /// hand-off since the CLI-registered estate MCP was deleted) after `hardened()` stripped it; `WICKED_HOME` /
 /// `WICKED_MEMORY_DB` pin the memory + knowledge stores garden's `mem` backend reads and reach a
 /// HOST seat by plain inheritance (neither is in `ENGINE_INTERNAL_ENV`). A CONTAINER seat gets only
@@ -125,9 +125,12 @@ pub(crate) const ESTATE_STORE_PIN_ENV: [&str; 3] =
 /// pin for the shim allow rule ([`estate_store_pinned_from_env`]) — it names the store the shim
 /// reads, the run's own.
 ///
-/// (core#2173) It is also set on a HOST seat whose repo graph is a team graph (a Postgres schema):
-/// the seat holds no password for the team store, so it reads its graph through the same relay
-/// (`execute_wrapped::arm_worker_estate_channel`), and `WICKED_ESTATE_DB` is not set.
+/// (core#2173) It is also set on a HOST seat whose repo graph is a team graph (a Postgres schema)
+/// and whose MCP channel to crew is armed: the seat holds no password for the team store, so it
+/// reads its graph through the same relay (`execute_wrapped::arm_worker_estate_relay`), and
+/// `WICKED_ESTATE_DB` is not set. On a host seat the marker pins the store for garden's shim, which
+/// relays; a `wicked-estate-mcp` the seat runs itself does not read the marker and opens its
+/// cwd-relative default (`.wicked-estate/graph.db` in the seat's own tree), not the run's graph.
 pub const ESTATE_BROKER_ENV: &str = "WICKED_ESTATE_BROKER";
 
 /// The env arm of the store-pin fact — read off the hook SUBPROCESS's own environment, which is

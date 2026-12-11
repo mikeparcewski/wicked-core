@@ -14,10 +14,11 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
-- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed seat whose
-  repo graph is a Postgres team graph gets `WICKED_ESTATE_BROKER=1` instead of `WICKED_ESTATE_DB=<spec>`,
-  so garden's estate shim relays its graph reads to crew; the seat never holds the team store's
-  password. A file graph is handed as before (core#2173).
+- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed claude seat
+  whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
+  password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
+  shim relays its graph reads to crew; crew serving a team graph from the relay is a separate crew
+  change. A file graph is handed as before (core#2173).
 - **Team mode: each repo's code graph is a schema on the team store.** When `WICKED_STORE_URL` is a
   `postgres://` URL, a registered repo's `code_graph_db` is the store URL without its password plus
   `schema=`, named from the repo's `repo_key`, so every daemon on that database shares one graph per
