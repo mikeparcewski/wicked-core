@@ -107,8 +107,8 @@ pub struct RepoEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_memory: Option<String>,
     /// (core#2173) The repo's remote as the registering caller gave it, with any credential
-    /// removed before it is stored (an `http(s)` URL loses its whole userinfo, any other URL the
-    /// password after `user:`). The engine does not read the checkout's remote itself: the caller
+    /// removed before it is stored: a URL loses its query, fragment and userinfo (an ssh-family URL
+    /// keeps its user name); a form that cannot be read for certain is refused. The engine does not read the checkout's remote itself: the caller
     /// owns the one remote-identity rule. Persisted; kept by a re-registration that gives none.
     /// Absent on the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +116,7 @@ pub struct RepoEntry {
     /// (core#2173) The caller's canonical key for that remote (crew: `estateRepoKey(gitUrl)`), the
     /// same for every clone of the repository: in team mode it names the repo's code-graph schema,
     /// which every daemon on that remote shares. Stored as given once checked (non-blank, no
-    /// control character, at most 512 bytes). Persisted with `git_url`; absent when unset.
+    /// whitespace or control character, no `@`, `?` or `#`, at most 512 bytes). Persisted with `git_url`; absent when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_key: Option<String>,
 }
@@ -412,34 +412,84 @@ pub fn validate_git_repo(root: &str) -> anyhow::Result<String> {
 /// (core#2173) The most bytes a [`RepoEntry::repo_key`] may have.
 const REPO_KEY_MAX_BYTES: usize = 512;
 
-/// (core#2173) The remote a caller registers, made safe to persist and show: an `http(s)` URL
-/// loses its whole userinfo (a username there is often a token), any other `scheme://` URL loses the
-/// password after `user:`. A scp-style `git@host:o/r` or a path has no password and is kept. Errors
-/// never repeat the value.
+/// (core#2173) URL schemes whose userinfo may keep its user name: there it names an account
+/// (`git@`), not a secret. Every other scheme loses its whole userinfo.
+const USER_KEEPING_SCHEMES: &[&str] = &["ssh", "git+ssh", "ssh+git", "sftp"];
+
+/// (core#2173) The remote a caller registers, made safe to persist and show. A `scheme://` URL keeps
+/// its scheme, host and path: its query and fragment (where a token can ride) are dropped, and its
+/// userinfo too, except the user name of an ssh-family URL. A scp-style `[user@]host:path` or a path
+/// has no password syntax and is kept. A form the strip cannot read for certain is refused (a git
+/// remote-helper `transport::address`, a scheme without `//`, an `@` that may sit inside a password
+/// or path, a backslash, no host). Errors never repeat the value.
 fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     let url = url.trim();
     if url.is_empty() {
         anyhow::bail!("git_url is blank");
     }
-    if url.chars().any(char::is_control) {
-        anyhow::bail!("git_url contains a control character");
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("git_url contains whitespace or a control character");
+    }
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "git_url is not a plain remote ({why}); give the clone URL, a scp-style \
+             user@host:path or a path"
+        )
+    };
+    if url.contains('\\') {
+        return Err(refuse("it has a backslash"));
     }
     let Some((scheme, rest)) = url.split_once("://") else {
+        if url.contains("::") {
+            return Err(refuse("it is a remote-helper form"));
+        }
+        if let Some((head, _)) = url.split_once(':') {
+            const SCHEMES: &[&str] = &["http", "https", "ssh", "git", "file", "ftp", "ftps"];
+            if SCHEMES.iter().any(|s| head.eq_ignore_ascii_case(s)) {
+                return Err(refuse("its scheme has no //"));
+            }
+        }
+        // scp-style: one `@`, before the `:` that ends the host.
+        if let Some(at) = url.find('@') {
+            let colon = url.find(':');
+            if url.matches('@').count() > 1 || colon.is_none_or(|c| c < at) {
+                return Err(refuse("an @ outside user@host"));
+            }
+        }
         return Ok(url.to_string());
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let Some(at) = authority.rfind('@') else {
-        return Ok(url.to_string());
+    let scheme_ok = scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok {
+        return Err(refuse("its scheme"));
+    }
+    let (userinfo, host_path) = match rest.rfind('@') {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
     };
-    let (userinfo, host) = (&authority[..at], &authority[at + 1..]);
-    let user = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        String::new()
-    } else {
-        let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
-        format!("{user}@")
-    };
-    Ok(format!("{scheme}://{user}{host}{tail}"))
+    if userinfo.is_some_and(|u| u.contains(['/', '#'])) {
+        return Err(refuse("an @ after the host"));
+    }
+    let host_path = &host_path[..host_path.find(['?', '#']).unwrap_or(host_path.len())];
+    let host = &host_path[..host_path.find('/').unwrap_or(host_path.len())];
+    if host.is_empty() && !scheme.eq_ignore_ascii_case("file") {
+        return Err(refuse("it names no host"));
+    }
+    let user = userinfo
+        .filter(|_| {
+            USER_KEEPING_SCHEMES
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+        })
+        .map(|u| u.split(':').next().unwrap_or_default())
+        .filter(|u| !u.is_empty() && !u.contains('%'));
+    Ok(match user {
+        Some(user) => format!("{scheme}://{user}@{host_path}"),
+        None => format!("{scheme}://{host_path}"),
+    })
 }
 
 /// (core#2173) A caller's [`RepoEntry::repo_key`], checked and stored as given.
@@ -447,8 +497,13 @@ fn checked_repo_key(key: &str) -> anyhow::Result<String> {
     if key.trim().is_empty() {
         anyhow::bail!("repo_key is blank");
     }
-    if key.chars().any(char::is_control) {
-        anyhow::bail!("repo_key contains a control character");
+    if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("repo_key contains whitespace or a control character");
+    }
+    // A canonical key (crew's `estateRepoKey`) never carries userinfo, a query or a fragment: a
+    // key that does is a raw remote given in the wrong field, and may hold a credential.
+    if key.contains(['@', '?', '#']) {
+        anyhow::bail!("repo_key is not a canonical remote key (it has an @, ? or #)");
     }
     if key.len() > REPO_KEY_MAX_BYTES {
         anyhow::bail!(
@@ -3526,7 +3581,9 @@ fn project_children(dir: &Path) -> Option<Vec<String>> {
 mod remote_tests {
     use super::credential_free_git_url as strip;
 
-    /// core#2173 (PR 4): a remote is stored without its credential, whatever its shape.
+    /// core#2173 (PR 4): a remote is stored without its credential, whatever its shape. Only an
+    /// ssh-family URL keeps a user name; a query or fragment (where a token can ride) is dropped;
+    /// a form the strip cannot read for certain is refused, and the refusal never repeats it.
     #[test]
     fn a_remote_is_stored_without_its_credential() {
         for (given, stored) in [
@@ -3536,26 +3593,63 @@ mod remote_tests {
             ),
             ("https://tok3n@github.com/o/r", "https://github.com/o/r"), // ggignore: made-up test value
             (
-                "HTTP://u:p4ss@host:8080/o/r.git?x=1", // ggignore: made-up test value
-                "HTTP://host:8080/o/r.git?x=1",
+                "HTTP://u:tok3n@host:8080/o/r.git?x=1", // ggignore: made-up test value
+                "HTTP://host:8080/o/r.git",
             ),
             (
-                "ssh://git:p4ss@host:22/o/r.git", // ggignore: made-up test value
-                "ssh://git@host:22/o/r.git",
+                "https://github.com/o/r.git?access_token=tok3n",
+                "https://github.com/o/r.git",
             ),
-            ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"),
+            (
+                "https://github.com/o/r.git#tok3n",
+                "https://github.com/o/r.git",
+            ),
+            ("https://u:tok3n?x@host/o/r", "https://host/o/r"), // ggignore: made-up test value
+            (
+                "ssh://git:tok3n@host:22/o/r.git", // ggignore: made-up test value
+                "ssh://git@host:22/o/r.git",       // ggignore: made-up test value
+            ),
+            (
+                "git+ssh://git:tok3n@host/o/r.git", // ggignore: made-up test value
+                "git+ssh://git@host/o/r.git",       // ggignore: made-up test value
+            ),
+            ("ssh://git%3Atok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
+            ("ssh://:tok3n@host/o/r.git", "ssh://host/o/r.git"), // ggignore: made-up test value
+            ("git://tok3n@host/o/r.git", "git://host/o/r.git"),  // ggignore: made-up test value
+            ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"), // ggignore: made-up test value
+            ("ssh://git@[::1]:22/o/r.git", "ssh://git@[::1]:22/o/r.git"), // ggignore: made-up test value
             ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("github.com:o/r.git", "github.com:o/r.git"),
             ("https://github.com/o/r.git", "https://github.com/o/r.git"),
             (
                 "  https://github.com/o/r.git\n",
                 "https://github.com/o/r.git",
             ),
             ("/srv/mirrors/r.git", "/srv/mirrors/r.git"),
+            ("file:///srv/mirrors/r.git", "file:///srv/mirrors/r.git"),
         ] {
             assert_eq!(strip(given).unwrap(), stored, "{given:?}");
         }
-        for refused in ["", "   ", "https://github.com/o/r\u{7}.git"] {
-            assert!(strip(refused).is_err(), "{refused:?}");
+        for refused in [
+            "",
+            "   ",
+            "https://github.com/o/r\u{7}.git",
+            "https://github.com/o r.git",
+            "https::https://tok3n@github.com/o/r.git", // ggignore: made-up test value
+            "ext::sh -c tok3n",                        // ggignore: made-up test value
+            "https:tok3n@github.com/o/r.git",          // ggignore: made-up test value
+            "https://u:tok/3n@github.com/o/r.git",     // ggignore: made-up test value
+            "https://u:tok#3n@github.com/o/r.git",     // ggignore: made-up test value
+            "https://github.com\\o\\r.git",
+            "https:///o/r.git",
+            "user:tok3n@host:o/r.git", // ggignore: made-up test value
+            "a@b@host:o/r.git",
+        ] {
+            let err = strip(refused).expect_err(refused).to_string();
+            assert!(
+                !err.contains("tok"),
+                "the refusal repeated the value: {err}"
+            );
         }
     }
 }

@@ -443,6 +443,14 @@ fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
         (url(), Some("  ".to_string())),
         (url(), Some("github.com/o/r\nx".to_string())),
         (url(), Some("k".repeat(513))),
+        (url(), Some("github.com/o/r tok3n".to_string())),
+        (url(), Some("tok3n@github.com/o/r".to_string())),
+        (url(), Some("github.com/o/r?tok3n".to_string())),
+        (url(), Some("github.com/o/r#tok3n".to_string())),
+        (
+            Some("https::https://tok3n@github.com/o/r.git".to_string()), // ggignore: made-up test value
+            Some("github.com/o/r".to_string()),
+        ),
     ] {
         let refused = core.register_repo(RepoSpec {
             name: "remote".into(),
@@ -451,11 +459,45 @@ fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
             git_url: git_url.clone(),
             repo_key: repo_key.clone(),
         });
+        let err = refused
+            .err()
+            .unwrap_or_else(|| panic!("{git_url:?} / {repo_key:?} must be refused"))
+            .to_string();
         assert!(
-            refused.is_err(),
-            "{git_url:?} / {repo_key:?} must be refused"
+            !err.contains("tok3n"),
+            "the refusal repeated a value: {err}"
         );
     }
     let kept = &core.list_repos().unwrap()[0];
     assert_eq!(kept.repo_key.as_deref(), Some("github.com/o/r"));
+
+    // A new pair replaces the stored one.
+    let moved = core
+        .register_repo(RepoSpec {
+            name: "remote".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 4,
+            git_url: Some("git@github.com:o/r2.git".into()),
+            repo_key: Some("github.com/o/r2".into()),
+        })
+        .unwrap();
+    assert_eq!(moved.git_url.as_deref(), Some("git@github.com:o/r2.git"));
+    assert_eq!(moved.repo_key.as_deref(), Some("github.com/o/r2"));
+
+    // A repo registered without a remote carries neither field on the wire.
+    let local = make_git_repo("remote-local");
+    let plain = core
+        .register_repo(RepoSpec {
+            name: "plain".into(),
+            root_path: local.to_str().unwrap().into(),
+            registered_at: 5,
+            git_url: None,
+            repo_key: None,
+        })
+        .unwrap();
+    let wire = serde_json::to_string(&plain).unwrap();
+    assert!(
+        !wire.contains("git_url") && !wire.contains("repo_key"),
+        "{wire}"
+    );
 }

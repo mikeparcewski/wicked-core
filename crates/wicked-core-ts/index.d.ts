@@ -34,8 +34,8 @@ export interface RepoRemote {
    */
   gitUrl: string
   /**
-   * The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no control
-   * character, at most 512 bytes.
+   * The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no whitespace or
+   * control character, no `@`, `?` or `#`, at most 512 bytes.
    */
   repoKey: string
 }

@@ -758,8 +758,8 @@ pub struct RepoRemote {
     /// The remote (crew: the clone URL, or the checkout's `origin`). Any credential in it is
     /// removed before it is stored.
     pub git_url: String,
-    /// The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no control
-    /// character, at most 512 bytes.
+    /// The remote's canonical key (crew: `estateRepoKey(gitUrl)`): non-blank, no whitespace or
+    /// control character, no `@`, `?` or `#`, at most 512 bytes.
     pub repo_key: String,
 }
 
