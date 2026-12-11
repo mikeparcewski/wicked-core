@@ -27,14 +27,18 @@ Two release tracks share this file, newest entry first regardless of track:
   so garden's estate shim relays those reads to crew. A governed host seat with no MCP channel is not
   launched: the step fails and names the reason. A container seat gets none of the three pins, as
   before. A local SQLite pin is inherited as before (core#2174).
-- **Governance: fan-out manifests, retire receipts and their output never hold a store password.**
-  `rules fanout` records every enforcement, discovery and knowledge target without its password, and
-  prints the crew URL the same way. `rules retire` records each lane's target without its password
-  and prints it by its scheme only, whatever an older manifest recorded. A note that still holds a
+- **Governance: fan-out manifests, retire receipts and their output never hold a URL-form store
+  password.** `rules fanout` records every enforcement, discovery and knowledge target given as a
+  URL without its password, and prints the crew URL the same way. `rules retire` records each lane's
+  URL target without its password and prints it by its scheme only, whatever an older manifest
+  recorded. A note that still holds a
   password in another spelling is withheld. `rules relink`, `rules eval` and `seat-image` name a
   Postgres store by its scheme only, and `rules eval --import` refuses one. These commands open
   their stores as SQLite files, so a Postgres target still fails; only what they record and print
-  changes (core#2178).
+  changes (core#2178). Known limit (W5, not filed): a key/value DSN (`host=... password=...`) is
+  not a URL, so it comes back unchanged and a manifest or receipt keeps it as written, password
+  included. A domain pin written that way is not a Postgres pin either, and a child keeps it as a
+  local pin. estate opens such a spec as a SQLite file path, never as Postgres.
 - **Team mode: a mapping run held for its graph rides out a store error.** While a run's dispatch
   is held for its team graph's write lock, a re-take that gets an error back from the team store
   (the lock or lease ask, or the provenance read, failing) holds it again instead of failing the
