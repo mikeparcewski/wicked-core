@@ -1332,37 +1332,6 @@ fn team_graph_commit(spec: &str) -> Result<Option<String>, String> {
 /// (coord R-B r2 fold, F3; core#2182: `statement_timeout`, so the read itself ends).
 const LEASE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// core#2182 (coord condition B): how many bounded provenance reads run at once.
-const LEASE_READ_SLOTS: usize = 2;
-
-/// The read slots in use, and the wake-up for a read waiting for one.
-static LEASE_READS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
-
-/// One of the [`LEASE_READ_SLOTS`]; held for a read's life, freed on drop.
-struct LeaseReadSlot;
-
-impl Drop for LeaseReadSlot {
-    fn drop(&mut self) {
-        let mut used = LEASE_READS.0.lock().unwrap_or_else(|e| e.into_inner());
-        *used = used.saturating_sub(1);
-        LEASE_READS.1.notify_one();
-    }
-}
-
-/// A read slot, waiting at most `wait` for one; `None` when none freed in time.
-fn lease_read_slot(wait: std::time::Duration) -> Option<LeaseReadSlot> {
-    let used = LEASE_READS.0.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut used, _) = LEASE_READS
-        .1
-        .wait_timeout_while(used, wait, |used| *used >= LEASE_READ_SLOTS)
-        .unwrap_or_else(|e| e.into_inner());
-    if *used >= LEASE_READ_SLOTS {
-        return None;
-    }
-    *used += 1;
-    Some(LeaseReadSlot)
-}
-
 /// How long a lease check waits for its read's thread: past [`LEASE_READ_TIMEOUT`], so a store that
 /// answers nothing is refused here while the thread's own statement still ends on the server.
 const LEASE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
@@ -1381,11 +1350,6 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
     std::thread::Builder::new()
         .name("team-lease-read".into())
         .spawn(move || {
-            // coord condition B: at most LEASE_READ_SLOTS reads at once (and so connections).
-            let Some(_slot) = lease_read_slot(LEASE_READ_WAIT) else {
-                let _ = tx.send(Err("no read slot freed in time".to_string()));
-                return;
-            };
             let age = match wicked_apps_core::open_graph_ro_if_indexed_within(
                 &spec_owned,
                 LEASE_READ_TIMEOUT,
@@ -1426,7 +1390,8 @@ fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), Strin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeaseRefusal {
     /// A writer (this daemon's or another's: a bound Tool step, a base index) holds the graph's
-    /// write lock right now. Not a refusal of the run: the re-take waits for it.
+    /// write lock right now. Not a refusal of the run: its dispatch is held and the re-take is
+    /// tried again on the actor's dispatch tick.
     Busy,
     /// The run must not map the graph: it moved off the base, it is dirty, or it cannot be read.
     Refused(String),
@@ -1445,60 +1410,6 @@ impl LeaseRefusal {
     }
 }
 
-/// core#2182: the runs whose lease re-take waits for a writer to release the graph's write lock
-/// ([`begin_team_lease_wait`]); a run leaves it when its wait settles on the actor or the run's
-/// leases are released ([`release_graph_lease`]).
-static TEAM_LEASE_WAITS: LazyLock<Mutex<std::collections::HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
-
-/// Mark `run_id`'s lease as waiting; `false` when it already was (one wait per run).
-pub(crate) fn begin_team_lease_wait(run_id: &str) -> bool {
-    TEAM_LEASE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(run_id.to_string())
-}
-
-/// Whether `run_id`'s lease re-take is waiting for the graph's write lock: its units do not
-/// dispatch meanwhile.
-pub(crate) fn team_lease_pending(run_id: &str) -> bool {
-    TEAM_LEASE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(run_id)
-}
-
-/// `run_id`'s wait settled (on the actor thread).
-pub(crate) fn end_team_lease_wait(run_id: &str) {
-    TEAM_LEASE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(run_id);
-}
-
-/// How long one [`wait_team_lease`] stands in the write lock's queue before it gives the wait up
-/// and is asked again (the run still waiting).
-pub(crate) const LEASE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// core#2182: [`retake_team_graph`]'s re-take, waiting (off the actor thread) for the graph's write
-/// lock for at most [`LEASE_WAIT_SLICE`]: `Busy` when a writer still holds it then; otherwise the
-/// re-take under that lock, so an index in progress is never read.
-pub(crate) fn wait_team_lease(db: &Path, run_id: &str, base: &str) -> Result<(), LeaseRefusal> {
-    let spec = db.to_string_lossy().into_owned();
-    let writer = match wicked_apps_core::lock_team_graph_within(&spec, LEASE_WAIT_SLICE) {
-        Ok(Some(writer)) => writer,
-        Ok(None) => return Err(LeaseRefusal::Busy),
-        Err(e) => {
-            return Err(LeaseRefusal::Refused(format!(
-                "run {run_id} could not hold its team graph: {e:#}"
-            )))
-        }
-    };
-    let held = lease_team_graph_with(db, run_id, base, true);
-    drop(writer);
-    held
-}
-
 /// [`lease_graph`] on a TEAM graph, seen by every daemon: the run holds `db` at `base` until its
 /// release. A no-op for a file graph.
 ///
@@ -1515,8 +1426,8 @@ pub(crate) fn wait_team_lease(db: &Path, run_id: &str, base: &str) -> Result<(),
 /// dropped session) is taken again under the graph's write lock, so an index in progress (estate
 /// records the new provenance before it rewrites the rows) is never read. Here the write lock is
 /// only tried: a writer holding it right now (this daemon's or another's) is
-/// [`LeaseRefusal::Busy`], and the actor waits for it off its thread ([`wait_team_lease`],
-/// core#2182) instead of refusing the run.
+/// [`LeaseRefusal::Busy`], and the actor holds the run's dispatch and tries again on its dispatch
+/// tick (core#2182) instead of refusing the run. Nothing waits for the lock.
 ///
 /// [`LeaseRefusal::Refused`] when the hold cannot be taken (the store is out of reach, or a mover
 /// holds the base) or the graph does not stand at `base` (it moved, or was written from a dirty
@@ -1721,7 +1632,6 @@ pub(crate) fn graph_lease_holders(db: &Path) -> Vec<String> {
 /// The run has ended (or its launch failed): its mapping lease and its base pin
 /// ([`pin_run_base`]) go.
 pub(crate) fn release_graph_lease(run_id: &str) {
-    end_team_lease_wait(run_id);
     let gone = TEAM_LEASES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3063,24 +2973,6 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-    }
-
-    /// core#2182 (coord condition B): at most [`LEASE_READ_SLOTS`] bounded provenance reads run at
-    /// once, so their `statement_timeout` pool never opens more connections than that; a third
-    /// waits for a slot, within the check's own bound.
-    #[test]
-    fn the_bounded_lease_reads_take_at_most_two_connections_at_once() {
-        assert_eq!(LEASE_READ_SLOTS, 2);
-        let a = lease_read_slot(std::time::Duration::from_millis(10)).expect("a slot");
-        let b = lease_read_slot(std::time::Duration::from_millis(10)).expect("a slot");
-        assert!(
-            lease_read_slot(std::time::Duration::from_millis(50)).is_none(),
-            "a third read ran at once"
-        );
-        drop(a);
-        let c = lease_read_slot(std::time::Duration::from_millis(50));
-        assert!(c.is_some(), "a freed slot was not taken");
-        drop((b, c));
     }
 
     /// core#2173 (T21, coord R-B r2 W20): a lease whose server session ended (a restart, a terminated

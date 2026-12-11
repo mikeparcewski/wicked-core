@@ -1678,11 +1678,11 @@ pub enum CoreEvent {
         waited_secs: u64,
         window_secs: u64,
     },
-    /// (core#2182) A mapping run's team graph lease re-take waits for a writer (a bound Tool step
-    /// or a base index, on this or another daemon) to release the graph's write lock; the run's
-    /// units wait meanwhile, and the run is not failed. `phase`: `waiting` (when the wait starts,
-    /// and again after each bounded slice in the lock's queue, so a wait is never mistaken for a
-    /// stuck run), `held` (the lease is taken; the run goes on). `sinceMs` is when the wait began
+    /// (core#2182) A mapping run's team graph lease re-take found a writer (a bound Tool step or a
+    /// base index, on this or another daemon) holding the graph's write lock: the run's dispatch is
+    /// held and the re-take is tried again every few seconds; the run is not failed. `phase`:
+    /// `waiting` (when the dispatch is held, and again every 30 s while it is, so a wait is never
+    /// mistaken for a stuck run), `held` (the lease is taken; the run goes on). `sinceMs` is when the wait began
     /// (epoch ms), `waitedSecs` how long it has waited. A refused re-take fails the run instead
     /// (`SessionFailed`). Additive: a new frame.
     TeamGraphLeaseWait {

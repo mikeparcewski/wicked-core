@@ -17,15 +17,17 @@ Two release tracks share this file, newest entry first regardless of track:
 - **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
   takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
   writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a
-  bound Tool step such as `domain-run`, or a base index on this or another daemon. The run now
-  waits for the lock off the actor thread: each wait is bounded at 30 s in the lock's queue and is
-  then retried. Its next unit dispatches once the lease is taken. A graph that moved off the run's
-  base, or is dirty, is still refused, and the run fails with the reason.
+  bound Tool step such as `domain-run`, or a base index on this or another daemon. The run holds
+  no lease meanwhile: its next unit's dispatch is held, a `teamGraphLeaseWait` frame says it is
+  waiting (again every 30 s), and the engine tries the lock again every 5 s (only tries it; nothing
+  queues for it, so a train of writers can keep a run waiting). The unit dispatches once the lease
+  is taken. A graph that moved off the run's base, or is dirty, is still refused, and the run fails
+  with the reason.
   - Each statement of the lease's provenance read is now bounded on the server
     (`statement_timeout`, 10 s), so a check that gives up no longer leaves a thread holding a
     pooled connection.
-  - The dispatch and fold checks still run on the actor thread, bounded at about 15 s (the lock
-    check's 5 s and the read's 10 s).
+  - The dispatch and fold checks, and each retry of a held run, run on the actor thread, bounded
+    at about 17 s (the lock check's 5 s and the read's 12 s).
   - Refusals name "this or another daemon" (core#2182).
 - **Team mode: each repo's code graph is a schema on the team store.** When `WICKED_STORE_URL` is a
   `postgres://` URL, a registered repo's `code_graph_db` is the store URL without its password plus
