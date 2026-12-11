@@ -14,6 +14,28 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
+  takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
+  writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a
+  bound Tool step such as `domain-run`, or a base index on this or another daemon. The run holds
+  no lease meanwhile: its next unit's dispatch is held, a `teamGraphLeaseWait` frame says it is
+  waiting (again every 30 s), and the engine tries the lock again every 5 s (only tries it; nothing
+  queues for it, so a train of writers can keep a run waiting). The unit dispatches once the lease
+  is taken. A graph that moved off the run's base, or is dirty, is still refused, and the run fails
+  with the reason.
+  - Each statement of the lease's provenance read is now bounded on the server
+    (`statement_timeout`, 10 s). A check stops waiting for the read after 12 s; the read's thread
+    can run on until its statements end on the server, and a server that stops answering
+    altogether is not bounded on the client.
+  - Each store ask of a lease check is bounded: a lock ask 10 s once the team store's pool is open
+    (taking a connection from it included), a hold's liveness 5 s, a provenance read 12 s. They run
+    on the actor thread. Two waits fall outside the 10 s: the first ask in a process opens the pool,
+    which can take up to the pool's 30 s connection wait; and a refused or failed ask closes its
+    connection gracefully after the deadline, which a server that stops answering can hold up. A
+    retry that finds the writer still there makes one lock ask; a dispatch that takes the lease
+    makes at most five asks (about 50 s, only on a store that slow); the fold check makes two
+    (about 17 s).
+  - Refusals name "this or another daemon" (core#2182).
 - **core-ts `repoGraphIndexed(repoRef)`: whether a repo's code graph has been indexed, by the
   engine's own rule.** It resolves to a string, the JSON literal `"true"` or `"false"`, which the
   caller parses (the string `"false"` is truthy in JavaScript; the declared type is `Promise<string>`).
@@ -39,9 +61,11 @@ Two release tracks share this file, newest entry first regardless of track:
   live from the daemon's memory: before each unit, before a unit's result folds and before a Tool
   step bound to the graph, the run asks its hold's own session whether the store still grants it
   and checks that the graph stands at its base (indexed there, not marked not-a-base), and a hold
-  the store ended (a restart, a dropped connection) or a mapping run with no hold fails the run
-  with the reason. A lost hold is taken again only under the graph's write lock. Local mode is
-  unchanged (core#2173).
+  the store ended (a restart, a dropped connection) fails the run with the reason. A mapping run
+  with no hold takes one, under the graph's write lock, before its unit is dispatched (core#2182);
+  a unit's result that arrives while its run holds none fails the run. A lost hold is taken again
+  only under the graph's write lock. Local mode is
+  unchanged, except that a mapping run whose repo cannot be read is now refused (core#2173).
 - **A repo registers with its remote.** `RepoEntry` gains `git_url` and `repo_key`, persisted and absent on the wire when unset. A caller gives them together (core-ts `registerRepo(name, rootPath, remote?: { gitUrl, repoKey })`, CLI `register-repo --git-url U --repo-key K`); a re-registration without them keeps the stored pair. The remote is stored without its credential, and only in a shape crew can key: an `https://` or `ssh://` (`git+ssh`, `ssh+git`) URL loses its userinfo (an ssh URL keeps a plain login), query and fragment, and its host and path are checked; crew's scp-style `login@host:path` is kept; anything else (plain http, `git://`, a path, `file://`, a git remote-helper form, an `@` after a URL's host) is refused. No credential syntax survives; a secret typed where a host, port or path belongs cannot be told from an address. core-ts reads `remote` field by field, so a wrong-typed field is refused without quoting it. `repo_key` is the caller's canonical key for the remote (crew: `estateRepoKey`), checked (non-blank, no control character, at most 512 bytes) and stored as given; in team mode it will name the repo's code-graph schema. Nothing reads either field yet. Refs [#2173](https://github.com/mikeparcewski/wicked-core/issues/2173).
 - **core-ts: estate's Postgres backend is built in.** `wicked-core-ts` always builds `wicked-core` with its `postgres` feature, so the addon opens a team daemon's Postgres store specs instead of refusing them as "built without the `postgres` feature". Dev builds, this repo's CI, crew's CI (which builds the addon from core main) and the npm release all build the same shape; there is no flag to leave it out. The release workflow builds the `wicked-core` hook binary with `--features postgres` too. The root crate still defaults to no features, so a local `cargo build --bin wicked-core` for team mode needs `--features postgres`. Refs [#2173](https://github.com/mikeparcewski/wicked-core/issues/2173).
 
