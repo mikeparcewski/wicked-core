@@ -808,27 +808,130 @@ pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> 
     )
 }
 
-/// (core#2182) [`lock_team_graph`], waiting in the lock's queue (behind every writer already
-/// waiting, never ahead of one) for at most `wait`: `Ok(None)` when the wait ran out because a
-/// writer still holds it. Postgres ends the wait (`lock_timeout`, SQLSTATE 55P03) and the
-/// connection closes. An error for a spec that is not a team graph of this daemon.
-pub fn lock_team_graph_within(
+/// How long [`lock_team_graph_until`] waits for the server to set up its wait (a connection, its
+/// settings), and for a cancel of a wait it gives up.
+#[cfg(feature = "postgres")]
+const LOCK_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// (core#2182) [`lock_team_graph`], for a caller that must be able to stop waiting: one request in
+/// the lock's queue for the whole wait (behind every writer already waiting, ahead of every writer
+/// that comes later), and `keep_waiting` asked every `poll`. `Ok(None)` once it answers `false`:
+/// the request is cancelled on the server and its connection dropped. The wait's connection runs
+/// with no `statement_timeout` and no `lock_timeout`, whatever the role or database sets, so only
+/// the caller ends a wait. An error for a spec that is not a team graph of this daemon, or a store
+/// that does not set the wait up within 10 s.
+pub fn lock_team_graph_until(
     spec: &str,
-    wait: std::time::Duration,
+    poll: std::time::Duration,
+    mut keep_waiting: impl FnMut() -> bool,
 ) -> anyhow::Result<Option<TeamGraphLock>> {
-    if !is_pg_spec(spec) || TeamStore::from_env().map_err(anyhow::Error::msg)?.is_none() {
-        anyhow::bail!(
+    let team = match TeamStore::from_env().map_err(anyhow::Error::msg)? {
+        Some(team) if is_pg_spec(spec) => team,
+        _ => anyhow::bail!(
             "{:?} is not a team graph of this daemon",
             wicked_estate_store::display_spec(spec)
-        );
+        ),
+    };
+    let (url, schema) = team.connect_for(spec)?;
+    #[cfg(feature = "postgres")]
+    {
+        use wicked_estate_store::postgres::{rt_block, shared_pool};
+        let shown = wicked_estate_store::display_spec(spec);
+        let failed = |e: &dyn std::fmt::Display| {
+            let said = wicked_estate_store::scrub_spec(&e.to_string(), &url);
+            let said = match team.password() {
+                Some(p) if !p.is_empty() => said.replace(p, "[redacted]"),
+                _ => said,
+            };
+            anyhow::anyhow!("lock the team graph {shown}: {said}")
+        };
+        let late = || {
+            failed(&format!(
+                "the store did not answer within {} s",
+                LOCK_SETUP_TIMEOUT.as_secs()
+            ))
+        };
+        let pool = shared_pool(&url).map_err(|e| failed(&e))?;
+        let mut conn = match rt_block(async {
+            tokio::time::timeout(LOCK_SETUP_TIMEOUT, pool.acquire()).await
+        }) {
+            Ok(Ok(c)) => c.detach(),
+            Ok(Err(e)) => return Err(failed(&e)),
+            Err(_) => return Err(late()),
+        };
+        let key = format!("wicked-core.graph-write:{}", schema.name());
+        let setup = rt_block(async {
+            tokio::time::timeout(
+                LOCK_SETUP_TIMEOUT,
+                sqlx::query_as::<_, (String, String, i32)>(
+                    "SELECT pg_catalog.set_config('statement_timeout', '0', false), \
+                     pg_catalog.set_config('lock_timeout', '0', false), \
+                     pg_catalog.pg_backend_pid()",
+                )
+                .fetch_one(&mut conn),
+            )
+            .await
+        });
+        let pid = match setup {
+            Ok(Ok((_, _, pid))) => pid,
+            other => {
+                rt_block(async move { drop(conn) });
+                return Err(match other {
+                    Ok(Err(e)) => failed(&e),
+                    _ => late(),
+                });
+            }
+        };
+        let granted = rt_block(async {
+            let ask = sqlx::query(
+                "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+            )
+            .bind(&key)
+            .execute(&mut conn);
+            let mut ask = std::pin::pin!(ask);
+            loop {
+                match tokio::time::timeout(poll, ask.as_mut()).await {
+                    Ok(done) => break Some(done),
+                    Err(_) if !keep_waiting() => break None,
+                    Err(_) => {}
+                }
+            }
+        });
+        match granted {
+            Some(Ok(_)) => Ok(Some(TeamGraphLock {
+                conn: Some(conn),
+                key,
+            })),
+            other => {
+                if other.is_none() {
+                    // Out of the lock's queue now, not when the request would be granted.
+                    let _ = rt_block(async {
+                        tokio::time::timeout(
+                            LOCK_SETUP_TIMEOUT,
+                            sqlx::query("SELECT pg_catalog.pg_cancel_backend($1)")
+                                .bind(pid)
+                                .execute(&pool),
+                        )
+                        .await
+                    });
+                }
+                // Not closed: a close would wait on a connection with a request in flight.
+                rt_block(async move { drop(conn) });
+                match other {
+                    Some(Err(e)) => Err(failed(&e)),
+                    _ => Ok(None),
+                }
+            }
+        }
     }
-    hold_team_lock_within(
-        spec,
-        |schema| format!("wicked-core.graph-write:{schema}"),
-        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
-        true,
-        Some(wait),
-    )
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (url, schema, poll, &mut keep_waiting);
+        anyhow::bail!(
+            "{:?} is a team graph, but this binary was built without the `postgres` feature",
+            wicked_estate_store::display_spec(spec)
+        )
+    }
 }
 
 /// (core#2173, coord ruling on round 2) A run's lease on this daemon's team graph `spec` at `base`:
@@ -865,17 +968,6 @@ fn hold_team_lock(
     sql: &str,
     wait: bool,
 ) -> anyhow::Result<Option<TeamGraphLock>> {
-    hold_team_lock_within(spec, key, sql, wait, None)
-}
-
-/// [`hold_team_lock`], a waiting `sql` given up after `lock_timeout` (`Ok(None)`).
-fn hold_team_lock_within(
-    spec: &str,
-    key: impl FnOnce(&str) -> String,
-    sql: &str,
-    wait: bool,
-    lock_timeout: Option<std::time::Duration>,
-) -> anyhow::Result<Option<TeamGraphLock>> {
     let team = TeamStore::from_env()
         .map_err(anyhow::Error::msg)?
         .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
@@ -895,34 +987,8 @@ fn hold_team_lock_within(
         let pool = shared_pool(&url).map_err(|e| failed(&e))?;
         let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
         let key = key(schema.name());
-        // core#2182: a bounded wait is Postgres's own `lock_timeout` on this connection.
-        let set_lock_timeout = |conn: &mut sqlx::PgConnection, ms: u128| {
-            rt_block(
-                sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
-                    .bind(format!("{ms}ms"))
-                    .execute(conn),
-            )
-        };
-        if let Some(t) = lock_timeout {
-            if let Err(e) = set_lock_timeout(&mut conn, t.as_millis().max(1)) {
-                let _ = rt_block(sqlx::Connection::close(conn));
-                return Err(failed(&e));
-            }
-        }
         let granted = if wait {
-            let waited = rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true);
-            match waited {
-                Err(sqlx::Error::Database(e))
-                    if lock_timeout.is_some() && e.code().as_deref() == Some("55P03") =>
-                {
-                    Ok(false)
-                }
-                Ok(true) if lock_timeout.is_some() => {
-                    // The lock is held now; the connection keeps no wait bound.
-                    set_lock_timeout(&mut conn, 0).map(|_| true)
-                }
-                other => other,
-            }
+            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true)
         } else {
             rt_block(
                 sqlx::query_scalar::<_, bool>(sql)
@@ -943,7 +1009,7 @@ fn hold_team_lock_within(
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (url, schema, key, sql, wait, lock_timeout);
+        let _ = (url, schema, key, sql, wait);
         anyhow::bail!(
             "{:?} is a team graph, but this binary was built without the `postgres` feature",
             wicked_estate_store::display_spec(spec)
@@ -1092,7 +1158,7 @@ fn open_graph_bounded(
         Some(t) => format!(
             "{url}{}options[statement_timeout]={}",
             if url.contains('?') { '&' } else { '?' },
-            t.as_millis().max(1)
+            t.as_millis().clamp(1, i32::MAX as u128)
         ),
         None => url,
     };
@@ -1647,6 +1713,122 @@ mod tests {
         );
         assert!(late.expect("granted once the first was dropped").unwrap());
         assert!(lock_team_graph("/srv/a.db").unwrap().is_none());
+    }
+
+    /// wicked-core#2182: a cancellable wait stands in the write lock's queue until it is told to
+    /// stop, then leaves the queue; it is granted once the holder lets go. Its connection runs with
+    /// no `statement_timeout` or `lock_timeout`, even on a database that sets both short (a scratch
+    /// database only this test uses), so only the caller ends a wait.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_cancellable_graph_wait_ignores_inherited_timeouts_and_leaves_the_queue_when_told() {
+        use std::time::{Duration, Instant};
+        use wicked_estate_store::postgres::{rt_block, shared_pool};
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        // The scratch database, with both timeouts short for every session on it.
+        let db = "wicked_core_t2182_timeouts";
+        let admin = shared_pool(&url).unwrap();
+        let exists = rt_block(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1)",
+            )
+            .bind(db)
+            .fetch_one(&admin),
+        )
+        .unwrap();
+        if !exists {
+            let _ = rt_block(sqlx::query(&format!("CREATE DATABASE {db}")).execute(&admin));
+        }
+        for setting in ["statement_timeout", "lock_timeout"] {
+            rt_block(
+                sqlx::query(&format!("ALTER DATABASE {db} SET {setting} = '150ms'"))
+                    .execute(&admin),
+            )
+            .unwrap();
+        }
+        let (head, query) = match url.split_once('?') {
+            Some((head, query)) => (head, format!("?{query}")),
+            None => (url.as_str(), String::new()),
+        };
+        let scratch = format!("{}/{db}{query}", head.rsplit_once('/').unwrap().0);
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &scratch);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-wait-{}", std::process::id()))
+            .unwrap();
+        let key = format!(
+            "wicked-core.graph-write:{}",
+            spec.split("schema=").nth(1).unwrap()
+        );
+        let waiting = || {
+            rt_block(
+                sqlx::query_scalar::<_, i64>(
+                    "WITH k AS (SELECT pg_catalog.hashtextextended($1, 0) AS h) \
+                     SELECT count(*) FROM pg_catalog.pg_locks l, k \
+                     WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
+                     AND l.classid = ((k.h >> 32) & 4294967295)::oid \
+                     AND l.objid = (k.h & 4294967295)::oid",
+                )
+                .bind(&key)
+                .fetch_one(&admin),
+            )
+            .unwrap()
+        };
+        let first = lock_team_graph(&spec).unwrap().expect("the lock");
+        // Told to stop at its fifth poll (well past both 150 ms timeouts), while still queued.
+        let stopping = {
+            let spec = spec.clone();
+            std::thread::spawn(move || {
+                let mut asked = 0;
+                let t = Instant::now();
+                let stopped = lock_team_graph_until(&spec, Duration::from_millis(300), || {
+                    asked += 1;
+                    asked < 5
+                })
+                .map(|l| l.is_none())
+                .map_err(|e| format!("{e:#}"));
+                (stopped, asked, t.elapsed())
+            })
+        };
+        let t = Instant::now();
+        let mut queued = 0;
+        while queued == 0 && t.elapsed() < Duration::from_secs(1) {
+            queued = waiting();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (stopped, asked, took) = stopping.join().unwrap();
+        let left_queued = waiting();
+        // Granted once the holder lets go.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let spec = spec.clone();
+            std::thread::spawn(move || {
+                let got = lock_team_graph_until(&spec, Duration::from_millis(100), || true)
+                    .map(|l| l.is_some())
+                    .map_err(|e| format!("{e:#}"));
+                tx.send(got).unwrap();
+            })
+        };
+        let early = rx.recv_timeout(Duration::from_secs(1));
+        drop(first);
+        let late = rx.recv_timeout(Duration::from_secs(30));
+        waiter.join().unwrap();
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert_eq!(stopped, Ok(true), "a wait ended on an inherited timeout");
+        assert_eq!(asked, 5);
+        assert!(took >= Duration::from_millis(1500), "{took:?}");
+        assert_eq!(queued, 1, "the wait was never in the lock's queue");
+        assert_eq!(left_queued, 0, "a stopped wait stayed in the lock's queue");
+        assert!(early.is_err(), "a wait was granted while the lock was held");
+        assert_eq!(late.expect("granted once the holder let go"), Ok(true));
     }
 
     /// wicked-core#2173 (coord R-B r2 fold, F6): a guard whose own session is open but no longer

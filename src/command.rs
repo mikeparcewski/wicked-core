@@ -604,9 +604,12 @@ pub(crate) enum Command {
     /// Internal (core#2182): a mapping run's lease re-take that waited for a writer to release its
     /// team graph's write lock settled off the actor thread: `refused` says why the run must not
     /// map the graph (it moved off the run's base, is dirty, or cannot be read); `None` when the
-    /// run holds its lease again.
+    /// run holds its lease again. `generation` names the wait (a settle of a wait the run gave up
+    /// is ignored); `since_ms` is when it began.
     TeamLeaseSettled {
         run_id: String,
+        generation: u64,
+        since_ms: i64,
         refused: Option<String>,
     },
     /// (program context-block-core) Replace a run's context block whole (`Core::set_run_context`).
