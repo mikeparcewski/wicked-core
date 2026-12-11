@@ -298,14 +298,20 @@ pub fn retire_from_manifest(
                 .chain(e.knowledge.iter())
                 .cloned()
                 .chain(knowledge_dbs(e))
+                .chain(enforcement_target(&e.enforcement))
         }))
         .collect();
     specs.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for lane in retirements.iter_mut().flat_map(|r| r.lanes.iter_mut()) {
         lane.target = wicked_apps_core::without_password(&lane.target);
         if let Some(note) = lane.note.as_mut() {
+            // Each copy of a spec without its password; then a note that still holds a spec's
+            // password in another spelling (escaped by `{:?}`, say) is withheld whole.
             for spec in &specs {
                 *note = note.replace(spec.as_str(), &wicked_apps_core::without_password(spec));
+            }
+            for spec in &specs {
+                *note = wicked_apps_core::scrub_spec(note, spec);
             }
         }
     }
@@ -332,6 +338,12 @@ pub fn retire_from_manifest(
         all_cli_lanes_verified,
         pending,
     })
+}
+
+/// The target a rule entry's enforcement ref names (`cli:<db>`, `crew-api:<url> (pending)`).
+fn enforcement_target(reference: &str) -> Option<String> {
+    let (_, target) = reference.split_once(':')?;
+    Some(target.trim_end_matches(" (pending)").to_string())
 }
 
 /// A crew-api lane: recorded pending, never written from this process.
@@ -693,10 +705,17 @@ mod tests {
             verified: true,
             note: None,
         };
+        // Review on #2174: a knowledge ref whose spec a note shows escaped (`{:?}` turns `"` into
+        // `\"`), so no plain replace finds it.
+        const QUOTED: &str =
+            "postgres://wicked:s3cret@127.0.0.1:1/estate?application_name=\"audit\""; // ggignore: made-up test value
         for entry in manifest.rules.values_mut() {
             entry.enforcement = format!("cli:{URL}");
             entry.discovery = vec![URL.to_string()];
-            entry.knowledge = vec![format!("{URL}#kchunk:rule-rationale/x")];
+            entry.knowledge = vec![
+                format!("{URL}#kchunk:rule-rationale/x"),
+                format!("{QUOTED}#kchunk:rule-rationale/x"),
+            ];
         }
         let mut crew = manifest.clone();
         crew.enforcement = crate::fanout::EnforcementLane {

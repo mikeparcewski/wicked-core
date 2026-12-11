@@ -715,6 +715,13 @@ pub fn import_corpus(
     }
     validate_corpus(samples)?;
     let knowledge_db_shown = wicked_apps_core::display_spec(knowledge_db);
+    // core#2178 (review on #2174): the corpus store is a SQLite file. A Postgres URL is refused
+    // before anything is created: read as a path, its userinfo would become a directory name.
+    if wicked_apps_core::is_pg_spec(knowledge_db) {
+        anyhow::bail!(
+            "the eval corpus store is a SQLite file; {knowledge_db_shown:?} is a Postgres URL"
+        );
+    }
     let scope = format!("{EVAL_SCOPE_PREFIX}{name}");
 
     if let Some(parent) = Path::new(knowledge_db)
@@ -1476,7 +1483,30 @@ mod tests {
             .err()
             .expect("no memory store")
             .to_string();
-        for err in [scope, memory] {
+        // Review on #2174: an import is refused before it creates anything (read as a path, the
+        // URL's userinfo would be a directory under the working directory).
+        let samples = [sample(
+            "pg-refused",
+            SampleKind::Good,
+            "development",
+            "build",
+            "Bash",
+            &[],
+            "git status",
+        )];
+        let import = import_corpus(URL, "pg", &samples, 1_000)
+            .expect_err("a Postgres corpus store is refused")
+            .to_string();
+        assert!(
+            import.contains("SQLite file"),
+            "{}",
+            import.replace("s3cret", "<password>")
+        );
+        assert!(
+            !Path::new("postgres:").exists(),
+            "the import created a directory from the URL"
+        );
+        for err in [scope, memory, import] {
             assert!(
                 !err.contains("s3cret"),
                 "{}",

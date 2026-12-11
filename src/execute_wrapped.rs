@@ -17105,7 +17105,9 @@ mod tests {
         // `gov_env`, so a governed codex host seat is decided the same way.
         let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
         let graph = at("let run_graph = input");
-        let relay = at("wicked_apps_core::spawn::domain_pins_on_postgres(),");
+        // The relay call itself (the refusal below passes the same predicate first).
+        let relay =
+            at("arm_worker_estate_relay(\n                &mut cmd,\n                run_graph,");
         // The seat kind is the launcher's own container predicate, decided before the relay and
         // passed to it.
         let kind = at("let container_seat = uses_container_seat(runs_in_seat(input), container);");

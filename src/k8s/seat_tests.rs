@@ -3933,6 +3933,40 @@ fn k8s_an_api_key_claude_unit_removes_a_left_record() {
     std::fs::remove_dir_all(host).unwrap();
 }
 
+/// core#2174 (review): `hardened()` sets a host Postgres memory, knowledge or xedge pin on the
+/// command explicitly (without its password), and the carrier hands every explicit variable to the
+/// pod. A container seat gets none of the three, as before: no host store is mounted in, and its
+/// estate channel is crew's relay.
+#[cfg(unix)]
+#[test]
+fn k8s_a_container_seat_never_gets_a_host_domain_store_pin() {
+    let host = tmp("domain-pins");
+    let body = unit_body_from_finalize(
+        &host,
+        "codex",
+        &[
+            (
+                "WICKED_MEMORY_DB".into(),
+                "postgres://wicked@127.0.0.1:1/w?schema=estate_memory".into(),
+            ),
+            (
+                "WICKED_KNOWLEDGE_DB".into(),
+                "/srv/state/knowledge.db".into(),
+            ),
+            (
+                "WICKED_XEDGE_DB".into(),
+                "postgres://wicked@127.0.0.1:1/w?schema=estate_xedge".into(),
+            ),
+            ("WICKED_UNIT_MARK".into(), "kept".into()),
+        ],
+    );
+    assert!(body.contains("WICKED_UNIT_MARK"), "{body}");
+    for key in ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"] {
+        assert!(!body.contains(key), "{key} reached the pod: {body}");
+    }
+    std::fs::remove_dir_all(host).unwrap();
+}
+
 /// wicked-garden#1365: a record the wrapper cannot remove after the CLI fails the unit (125),
 /// with a named reason, never a success that leaves the token behind silently.
 #[cfg(unix)]

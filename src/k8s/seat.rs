@@ -3852,6 +3852,10 @@ pub(crate) fn finalize(cmd: &Command) -> Result<Option<(Command, Arc<Seat>)>, St
             | "TMPDIR"
             | "DYLD_LIBRARY_PATH"
             | "DYLD_INSERT_LIBRARIES" => continue,
+            // core#2174 (review): `hardened()` sets a host Postgres memory, knowledge or xedge
+            // pin explicitly, without its password. A container seat never gets one: no host
+            // store is mounted in, and its estate channel is crew's relay.
+            k if wicked_apps_core::spawn::DOMAIN_STORE_PIN_ENV.contains(&k) => continue,
             "HOME" => {
                 // In the mounts' own spelling (review r4: macOS spells `/tmp` canonically under `/private`).
                 home = Some(

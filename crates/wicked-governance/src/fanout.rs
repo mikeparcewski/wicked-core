@@ -702,6 +702,27 @@ mod tests {
             "{}",
             err.replace("s3cret", "<password>")
         );
+        // Review on #2174: the knowledge lane's own error, past two local graph lanes.
+        let dir = std::env::temp_dir().join(format!("fanout-pg-knowledge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let targets = FanoutTargets {
+            scope: FanoutScope::Repo,
+            enforcement: EnforcementTarget::Cli {
+                db: local("gov.db"),
+            },
+            discovery_dbs: vec![local("repo.db")],
+            knowledge_dbs: vec![URL.to_string()],
+            knowledge_scope: "wiki:governance".to_string(),
+        };
+        let err = fanout(&load, &targets, "ruleset", 1_750_000_000).expect_err("no such store");
+        let err = format!("{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("knowledge lane") && !err.contains("s3cret"),
+            "{}",
+            err.replace("s3cret", "<password>")
+        );
     }
     use crate::conformance::RuleProvenance;
     use crate::Targets;

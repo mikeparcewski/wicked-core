@@ -35,8 +35,9 @@ fn seat_image_never_prints_a_store_password() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    // It reached the store's open (review on #2174), not an argument error.
     assert!(
-        !out.status.success(),
+        !out.status.success() && said.contains("cannot open the store at postgres://"),
         "{}",
         said.replace("s3cret", "<password>")
     );

@@ -378,6 +378,13 @@ fn a_pty_child_inherits_neither_the_team_store_url_nor_the_crew_runtime() {
         "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph", // ggignore: made-up test value
     );
     std::env::set_var("WICKED_RUNTIME", "team");
+    // core#2174 (review): a Postgres domain-store pin reaches it without its password, and a local
+    // one as it is. No other test in this binary reads these two either.
+    std::env::set_var(
+        "WICKED_KNOWLEDGE_DB",
+        "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_knowledge", // ggignore: made-up test value
+    );
+    std::env::set_var("WICKED_XEDGE_DB", "/srv/state/xedge.db");
     let core = Core::spawn(unique_db());
     let events = core.subscribe();
     let id = open_retry(
@@ -385,7 +392,7 @@ fn a_pty_child_inherits_neither_the_team_store_url_nor_the_crew_runtime() {
         vec![
             "sh".to_string(),
             "-c".to_string(),
-            "printf 'SEEN URL=[%s] RUNTIME=[%s] END\\n' \"${WICKED_STORE_URL-UNSET}\" \"${WICKED_RUNTIME-UNSET}\"; sleep 2".to_string(),
+            "printf 'SEEN URL=[%s] RUNTIME=[%s] KNOWLEDGE=[%s] XEDGE=[%s] END\\n' \"${WICKED_STORE_URL-UNSET}\" \"${WICKED_RUNTIME-UNSET}\" \"${WICKED_KNOWLEDGE_DB-UNSET}\" \"${WICKED_XEDGE_DB-UNSET}\"; sleep 2".to_string(),
         ],
     );
     let mut seen = String::new();
@@ -405,8 +412,14 @@ fn a_pty_child_inherits_neither_the_team_store_url_nor_the_crew_runtime() {
     let _ = core.close_terminal(&id);
     std::env::remove_var("WICKED_STORE_URL");
     std::env::remove_var("WICKED_RUNTIME");
+    std::env::remove_var("WICKED_KNOWLEDGE_DB");
+    std::env::remove_var("WICKED_XEDGE_DB");
     assert!(
-        seen.contains("SEEN URL=[UNSET] RUNTIME=[UNSET] END"),
+        seen.contains(
+            "SEEN URL=[UNSET] RUNTIME=[UNSET] \
+             KNOWLEDGE=[postgres://wicked@127.0.0.1:1/wicked?schema=estate_knowledge] \
+             XEDGE=[/srv/state/xedge.db] END"
+        ),
         "the PTY child must inherit neither; saw: {}",
         seen.replace("s3cret", "<password>")
     );

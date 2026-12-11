@@ -2163,6 +2163,8 @@ fn rules_fanout_cmd(args: &[String]) {
                 return;
             }
         }
+        // core#2178 (review): the crew URL as the manifest records it, without its password.
+        let url = wicked_apps_core::without_password(url);
         println!(
             "  enforcement lane is PENDING: POST {payload_path} to {url}/governance/policies and \
              {url}/governance/rules, then verify via GET {url}/governance/rules/preview"
@@ -2231,17 +2233,24 @@ fn rules_relink_cmd(args: &[String]) {
     let xedge_path = flag(args, "--xedge").or_else(|| env_nonempty("WICKED_XEDGE_DB"));
     let knowledge_report = match (&knowledge_path, &xedge_path) {
         (Some(k), Some(x)) => {
+            // core#2174 (review): a Postgres pin by its scheme only, and its cause scrubbed.
             let engine = match wicked_estate_knowledge::KnowledgeEngine::open(k) {
                 Ok(e) => e,
                 Err(e) => {
-                    fail(&format!("rules relink: open knowledge store {k:?}: {e}"));
+                    fail(&format!(
+                        "rules relink: {}",
+                        wicked_apps_core::shown_open_error("open knowledge store", k, &e)
+                    ));
                     return;
                 }
             };
             let xedge = match wicked_estate_knowledge::XedgeStore::open(x) {
                 Ok(s) => s,
                 Err(e) => {
-                    fail(&format!("rules relink: open xedge overlay {x:?}: {e}"));
+                    fail(&format!(
+                        "rules relink: {}",
+                        wicked_apps_core::shown_open_error("open xedge overlay", x, &e)
+                    ));
                     return;
                 }
             };

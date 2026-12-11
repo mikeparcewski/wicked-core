@@ -14,19 +14,27 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
-- **Team mode: a Postgres memory, knowledge or xedge pin reaches a child without its password.**
-  When the daemon's `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` or `WICKED_XEDGE_DB` is a `postgres://`
-  spec, every child the engine starts gets that spec with the password removed (the userinfo password
-  and any `password=` parameter; host, database and schema kept). A child then reaches the team store
-  with the host's own `PGPASSWORD` or `.pgpass`, or fails at authentication; it never falls back to
-  `WICKED_HOME`'s local stores. A governed seat with its MCP channel to crew armed also gets
-  `WICKED_ESTATE_BROKER=1`, so garden's estate shim relays those reads to crew. A governed HOST seat
-  with no MCP channel is not launched: the step fails and names the reason. A local SQLite pin is
-  inherited as before (core#2174).
-- **Governance: fan-out manifests and retire receipts never hold a store password.** `rules fanout`
-  records every enforcement, discovery and knowledge target without its password, and `rules retire`
-  prints each lane's target and note the same way, whatever an older manifest recorded. A retire on a
-  credential-free Postgres target authenticates from `PGPASSWORD` or `.pgpass` (core#2178).
+- **Team mode: a Postgres memory, knowledge or xedge pin reaches a host child without its
+  password.** When the daemon's `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` or `WICKED_XEDGE_DB` (or a
+  command's own value) is a `postgres://` spec, every host child the engine starts gets that spec with
+  the password removed (the userinfo password and any `password=` or `sslpassword=` parameter; host,
+  database and schema kept). That covers commands built with `hardened()`, terminal (PTY) children
+  and minimal-environment children (validator scripts, jailed Tool steps). A spec that cannot be
+  split cleanly is handed by its scheme only, and a Postgres pin that is not UTF-8 is not handed. The
+  daemon's own `PGPASSWORD` never reaches these children, so one reaches the team store only from the
+  host user's `.pgpass`, or fails at authentication. It never falls back to `WICKED_HOME`'s local
+  stores. A governed host seat with its MCP channel to crew armed also gets `WICKED_ESTATE_BROKER=1`,
+  so garden's estate shim relays those reads to crew. A governed host seat with no MCP channel is not
+  launched: the step fails and names the reason. A container seat gets none of the three pins, as
+  before. A local SQLite pin is inherited as before (core#2174).
+- **Governance: fan-out manifests, retire receipts and their output never hold a store password.**
+  `rules fanout` records every enforcement, discovery and knowledge target without its password, and
+  prints the crew URL the same way. `rules retire` records each lane's target without its password
+  and prints it by its scheme only, whatever an older manifest recorded. A note that still holds a
+  password in another spelling is withheld. `rules relink`, `rules eval` and `seat-image` name a
+  Postgres store by its scheme only, and `rules eval --import` refuses one. These commands open
+  their stores as SQLite files, so a Postgres target still fails; only what they record and print
+  changes (core#2178).
 - **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
   whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
   password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
