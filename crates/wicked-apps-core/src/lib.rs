@@ -79,7 +79,7 @@ pub use wicked_estate_core::{
 // engine writes after it indexes a run's worktree into a repository's graph.
 pub use wicked_estate_store::{GraphStoreMutExt, SqliteStore, WalCheckpointStats};
 // How any output names a store spec: a URL by its scheme only, since it can carry a password.
-pub use wicked_estate_store::display_spec;
+pub use wicked_estate_store::{display_spec, scrub_spec};
 
 // The Postgres backend is compiled only under the `postgres` feature (it pulls in sqlx + tokio).
 // It implements the SAME sync `GraphRead`/`GraphWrite` (hence `GraphStore`) surface as SqliteStore
@@ -372,12 +372,17 @@ pub fn open_store_ro(path: Option<&str>) -> anyhow::Result<SqliteStore> {
 
 /// An opener's error: `what` and the spec as estate shows it (`display_spec`: a URL by its scheme
 /// only, since it can carry a password), then the cause with every copy of the spec scrubbed the
-/// same way (`scrub_spec`). A plain path is shown as it is.
+/// same way (`scrub_spec`). For a Postgres spec the driver only ever sees the URL estate splits off
+/// it (schema removed), so that URL is scrubbed first. A plain path is shown as it is.
 fn shown_open_error(what: &str, spec: &str, cause: &dyn std::fmt::Display) -> anyhow::Error {
+    let mut cause = cause.to_string();
+    if let Ok((url, _)) = wicked_estate_store::split_pg_spec(spec) {
+        cause = wicked_estate_store::scrub_spec(&cause, &url);
+    }
     anyhow::anyhow!(
         "{what} {:?}: {}",
         wicked_estate_store::display_spec(spec),
-        wicked_estate_store::scrub_spec(&cause.to_string(), spec)
+        wicked_estate_store::scrub_spec(&cause, spec)
     )
 }
 
@@ -597,6 +602,39 @@ mod tests {
                 "the spec is named by its scheme: {}",
                 msg.replace("s3cret", "<password>")
             );
+        }
+        // The driver only sees the split URL; redacting it in place keeps the diagnostic (review
+        // round 2 on #2176) instead of withholding the whole cause.
+        let msg = shown_open_error(
+            "open estate Postgres store at",
+            spec,
+            &"connect postgres://wicked:s3cret@db.internal:5432/team: connection refused", // ggignore: made-up test value
+        )
+        .to_string();
+        assert_eq!(
+            msg.replace("s3cret", "<password>"),
+            "open estate Postgres store at \"postgres://…\": connect postgres://…: connection refused"
+        );
+        // The other spellings a team URL can take: the `postgresql` scheme, a password query key.
+        for (spec, url) in [
+            (
+                "postgresql://wicked:s3cret@db.internal/team?schema=estate_graph", // ggignore: made-up test value
+                "postgresql://wicked:s3cret@db.internal/team", // ggignore: made-up test value
+            ),
+            (
+                "postgres://wicked@db.internal/team?password=s3cret&schema=estate_graph", // ggignore: made-up test value
+                "postgres://wicked@db.internal/team?password=s3cret", // ggignore: made-up test value
+            ),
+        ] {
+            for cause in [format!("bad {spec}"), format!("connect {url}: refused")] {
+                let msg =
+                    shown_open_error("open estate Postgres store at", spec, &cause).to_string();
+                assert!(
+                    !msg.contains("s3cret"),
+                    "leaked the password: {}",
+                    msg.replace("s3cret", "<password>")
+                );
+            }
         }
         let path = "/srv/state/estate.db";
         let msg = shown_open_error(
