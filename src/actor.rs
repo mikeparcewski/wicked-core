@@ -147,6 +147,17 @@ thread_local! {
     static GOV_OFF_WARNED: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
 }
 
+/// The one-time notice when the engine's store is not a file the gate hook can open. The store
+/// can be a team Postgres URL with the shared password in it (wicked-core#2173).
+fn gov_off_notice(path: &str) -> String {
+    format!(
+        "wicked-core: INPUT governance NOT active for this run — store `{}` is not a \
+         file-backed SQLite db the gate-hook can open (postgres/:memory: → core#30). \
+         Wrapped-CLI tool-calls run UNGOVERNED.",
+        wicked_apps_core::display_spec(path)
+    )
+}
+
 /// The governance context for an IN-PROCESS governed unit (DES-OUTGOV-003 §4), or `None` when input
 /// governance cannot apply: no store armed, or a store the SQLite gate-hook subprocess cannot open
 /// independently — `:memory:` (cannot cross processes) or `postgres://` (SQLite-only hook; the
@@ -160,11 +171,7 @@ pub(crate) fn in_process_governance() -> Option<crate::workflow::GovernanceConte
         GOV_OFF_WARNED.with(|w| {
             if !*w.borrow() {
                 *w.borrow_mut() = true;
-                eprintln!(
-                    "wicked-core: INPUT governance NOT active for this run — store `{path}` is not a \
-                     file-backed SQLite db the gate-hook can open (postgres/:memory: → core#30). \
-                     Wrapped-CLI tool-calls run UNGOVERNED."
-                );
+                eprintln!("{}", gov_off_notice(&path));
             }
         });
         return None;
@@ -858,8 +865,9 @@ fn drain_run_output(
 /// with the shared database password in it (wicked-core#2173), so it is named as estate shows it.
 fn store_open_failure(path: &str, e: &dyn std::fmt::Display) -> String {
     format!(
-        "wicked-core: could not open store at {:?}: {e}",
-        wicked_apps_core::display_spec(path)
+        "wicked-core: could not open store at {:?}: {}",
+        wicked_apps_core::display_spec(path),
+        wicked_apps_core::scrub_spec(&e.to_string(), path)
     )
 }
 
@@ -881,6 +889,32 @@ mod store_open_failure_tests {
             line.replace("s3cret", "<password>")
         );
         assert!(line.contains("postgres://"), "names the backend: {line}");
+    }
+
+    /// The line scrubs its cause as well, whatever produced it (review round 2 on #2176).
+    #[test]
+    fn the_daemons_store_failure_line_scrubs_a_cause_that_repeats_the_spec() {
+        let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph"; // ggignore: made-up test value
+        let line = super::store_open_failure(spec, &format!("cannot open {spec}"));
+        assert!(
+            !line.contains("s3cret"),
+            "the cause leaked the password: {}",
+            line.replace("s3cret", "<password>")
+        );
+    }
+
+    /// Review round 2 on #2176: the one-time "input governance not active" notice names the
+    /// engine's own store, which can be a team Postgres URL.
+    #[test]
+    fn the_governance_off_notice_never_repeats_a_postgres_password() {
+        let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_core"; // ggignore: made-up test value
+        let line = super::gov_off_notice(spec);
+        assert!(
+            !line.contains("s3cret"),
+            "the notice leaked the password: {}",
+            line.replace("s3cret", "<password>")
+        );
+        assert!(line.contains("UNGOVERNED"), "{line}");
     }
 }
 
