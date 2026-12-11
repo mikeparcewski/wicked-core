@@ -104,7 +104,8 @@ pub const ESTATE_READONLY_ENV: &str = "WICKED_ESTATE_READONLY";
 /// (issue #463) The environment variables whose presence PINS the store an estate shim / MCP read
 /// resolves — the second half of the shim allow rule (`--readonly` AND a pinned store, DES-GROUNDING-001
 /// §7.1). The launcher re-sets [`ESTATE_DB_ENV`] on a worker whose run has a vouched-for FILE graph
-/// (a team graph gets [`ESTATE_BROKER_ENV`] instead, core#2173)
+/// (claude seats only; a team graph instead gets [`ESTATE_BROKER_ENV`], on a host seat of any CLI
+/// whose MCP channel to crew is armed, core#2173)
 /// (`execute_wrapped::arm_worker_estate_channel`, DES-L4 PR-⑦ — the one graph
 /// hand-off since the CLI-registered estate MCP was deleted) after `hardened()` stripped it; `WICKED_HOME` /
 /// `WICKED_MEMORY_DB` pin the memory + knowledge stores garden's `mem` backend reads and reach a
