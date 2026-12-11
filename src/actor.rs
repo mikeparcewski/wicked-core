@@ -854,6 +854,36 @@ fn drain_run_output(
     }
 }
 
+/// The daemon's stderr line when its own store will not open. The spec can be a team Postgres URL
+/// with the shared database password in it (wicked-core#2173), so it is named as estate shows it.
+fn store_open_failure(path: &str, e: &dyn std::fmt::Display) -> String {
+    format!(
+        "wicked-core: could not open store at {:?}: {e}",
+        wicked_apps_core::display_spec(path)
+    )
+}
+
+#[cfg(test)]
+mod store_open_failure_tests {
+    /// Review on #2176: the opener's error hides the spec, and the daemon's own line must not add
+    /// it back. A schema-less Postgres spec is refused by estate (or by a build without the
+    /// backend); either way the line names the backend and not the password.
+    #[test]
+    fn the_daemons_store_failure_line_never_repeats_a_postgres_password() {
+        let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked"; // ggignore: made-up test value
+        let e = wicked_apps_core::open_store_any(Some(spec))
+            .err()
+            .expect("no schema, or no Postgres backend");
+        let line = super::store_open_failure(spec, &e);
+        assert!(
+            !line.contains("s3cret"),
+            "the daemon's line leaked the password: {}",
+            line.replace("s3cret", "<password>")
+        );
+        assert!(line.contains("postgres://"), "names the backend: {line}");
+    }
+}
+
 /// Run the actor loop until `Command::Shutdown` arrives (sent automatically when the last
 /// [`crate::Core`] handle drops — see `ShutdownGuard`). NOTE: channel-close alone can never stop this
 /// loop, because the actor itself holds `self_tx` (a live sender) so workers can post results back;
@@ -896,7 +926,7 @@ pub(crate) fn run(
     let mut store: AnyStore = match open_store_any(Some(&path)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("wicked-core: could not open store at {path}: {e}");
+            eprintln!("{}", store_open_failure(&path, &e));
             return;
         }
     };

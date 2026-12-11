@@ -78,6 +78,8 @@ pub use wicked_estate_core::{
 // `GraphStoreMutExt`: the meta key/value surface (e.g. the graph's recorded `indexed_root`), which the
 // engine writes after it indexes a run's worktree into a repository's graph.
 pub use wicked_estate_store::{GraphStoreMutExt, SqliteStore, WalCheckpointStats};
+// How any output names a store spec: a URL by its scheme only, since it can carry a password.
+pub use wicked_estate_store::display_spec;
 
 // The Postgres backend is compiled only under the `postgres` feature (it pulls in sqlx + tokio).
 // It implements the SAME sync `GraphRead`/`GraphWrite` (hence `GraphStore`) surface as SqliteStore
@@ -545,7 +547,7 @@ mod tests {
     /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a
     /// password. A Postgres spec pointed at a closed port fails in every build: under the
     /// `postgres` feature at connect, without it at the feature check, and through the SQLite-only
-    /// read-only opener at the file open. None of the three messages may contain the password.
+    /// openers at the file open. None of the messages may contain the password.
     #[test]
     fn opener_errors_never_repeat_a_postgres_password() {
         let spec = "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph__x_1234abcd"; // ggignore: made-up test value
@@ -557,10 +559,79 @@ mod tests {
             .err()
             .expect("no such file")
             .to_string();
-        for (opener, msg) in [("open_store_any", any), ("open_store_ro", ro)] {
+        let rw = open_store(Some(spec))
+            .err()
+            .expect("no such directory")
+            .to_string();
+        for (opener, msg) in [
+            ("open_store_any", any),
+            ("open_store_ro", ro),
+            ("open_store", rw),
+        ] {
             assert!(
                 !msg.contains("s3cret"),
                 "{opener} repeated the password: {}",
+                msg.replace("s3cret", "<password>")
+            );
+        }
+    }
+
+    /// The cause is scrubbed too (review on #2176): a driver error that repeats the spec, or the
+    /// URL estate split off it (schema removed, password kept), never reaches the message; estate
+    /// withholds a cause that still holds a credential. A plain path is shown as it is.
+    #[test]
+    fn an_opener_error_withholds_a_cause_that_repeats_the_spec_or_its_url() {
+        let spec = "postgres://wicked:s3cret@db.internal:5432/team?schema=estate_graph__x_1234abcd"; // ggignore: made-up test value
+        for cause in [
+            format!("invalid connection string {spec}"),
+            "connect postgres://wicked:s3cret@db.internal:5432/team: refused".to_string(), // ggignore: made-up test value
+        ] {
+            let msg = shown_open_error("open estate Postgres store at", spec, &cause).to_string();
+            assert!(
+                !msg.contains("s3cret"),
+                "the cause leaked the password: {}",
+                msg.replace("s3cret", "<password>")
+            );
+            assert!(
+                msg.starts_with("open estate Postgres store at \"postgres://…\": "),
+                "the spec is named by its scheme: {}",
+                msg.replace("s3cret", "<password>")
+            );
+        }
+        let path = "/srv/state/estate.db";
+        let msg = shown_open_error(
+            "open estate store at",
+            path,
+            &format!("unable to open {path}"),
+        )
+        .to_string();
+        assert_eq!(
+            msg,
+            "open estate store at \"/srv/state/estate.db\": unable to open /srv/state/estate.db"
+        );
+    }
+
+    /// Estate refuses a Postgres spec without exactly one `schema` before it connects (one team
+    /// database holds a schema per store and repo), and the refusal carries no password.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_postgres_spec_without_exactly_one_schema_is_refused_before_it_connects() {
+        for spec in [
+            "postgres://wicked:s3cret@127.0.0.1:1/wicked", // ggignore: made-up test value
+            "postgres://wicked:s3cret@127.0.0.1:1/wicked?schema=estate_graph&schema=estate_memory", // ggignore: made-up test value
+        ] {
+            let msg = open_store_any(Some(spec))
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(
+                !msg.contains("s3cret"),
+                "the refusal leaked the password: {}",
+                msg.replace("s3cret", "<password>")
+            );
+            assert!(
+                msg.contains("schema"),
+                "refused for its schema, not at connect: {}",
                 msg.replace("s3cret", "<password>")
             );
         }

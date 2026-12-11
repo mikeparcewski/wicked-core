@@ -143,8 +143,9 @@ ctor = "1.0.13"
 # wicked-estate from its main branch, pinned to one commit (wicked-core#2173): the team-mode
 # store API (`PgSchema`, `split_pg_spec`, `PostgresStore::open(url, &PgSchema)`) is not on
 # crates.io yet. RELEASE: estate publishes first; then delete this block (here AND in
-# crates/wicked-core-ts/Cargo.toml), keep the requirements at the published version and
-# `cargo update -p wicked-estate-*` in both trees. Both blocks must name the same rev.
+# crates/wicked-core-ts/Cargo.toml), keep the requirements at the published version and run
+# `cargo update` with a `-p` for each of the ten crates below, in both trees. Both blocks must
+# name the same rev.
 [patch.crates-io]
 wicked-estate-core = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
 wicked-estate-knowledge = { git = "https://github.com/mikeparcewski/wicked-estate", rev = "1824c6eeb1ef96d33b97ac049fc551012a875486" }
