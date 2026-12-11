@@ -3099,6 +3099,127 @@ mod tests {
             .is_empty());
     }
 
+    /// core#2173 (review r1): in team mode two registrations of one remote (different local
+    /// keys) share its schema, so a run under one holds the graph for the other.
+    #[test]
+    fn a_run_under_another_registration_of_the_same_remote_holds_the_team_graph() {
+        let test = "domain::tests::a_run_under_another_registration_of_the_same_remote_holds_the_team_graph";
+        if !crate::test_env::in_team_child(test, "postgres://wicked@db.example:5432/estate") {
+            return;
+        }
+        let mut store = wicked_apps_core::open_store(Some(":memory:")).expect("store");
+        let repo = |id: &str, key: &str, repo_key: &str| crate::repo::RepoEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            graph_key: crate::code_graph::mint_repo_graph_key(key),
+            root_path: format!("/srv/{id}"),
+            default_branch: "main".to_string(),
+            registered_at: 1,
+            code_graph_db: String::new(),
+            findings: Vec::new(),
+            seat_layers: Vec::new(),
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            git_url: Some(format!("https://{repo_key}.git")),
+            repo_key: Some(repo_key.to_string()),
+        };
+        let run = AgentSession {
+            id: "under-b".to_string(),
+            repo_ref: Some("b".to_string()),
+            status: SessionStatus::Executing,
+            ..sample_session()
+        };
+        let nodes = vec![
+            repo("a", "a", "github.com/o/r").to_node(),
+            repo("b", "b", "github.com/o/r").to_node(),
+            repo("c", "c", "github.com/o/other").to_node(),
+            run.to_node(),
+        ];
+        put_nodes(&mut store, &nodes).expect("put");
+        assert_eq!(
+            crate::repo::active_runs_on_repo(&store, "a").expect("read"),
+            vec!["under-b".to_string()]
+        );
+        assert!(crate::repo::active_runs_on_repo(&store, "c")
+            .expect("read")
+            .is_empty());
+    }
+
+    /// core#2173 (review r1): a run reads the graph its repo's remote names, so the remote does
+    /// not change under it: a new `repo_key` is refused while a run holds the repo, and accepted
+    /// with the same one or once nothing holds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_repo_remote_does_not_change_under_a_run() {
+        use wicked_apps_core::HardenedCommand;
+        let dir = std::env::temp_dir().join(format!("wicked-remote-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _pin = crate::code_graph::test_support::GraphRootPin::at(&dir);
+        let checkout = dir.join("repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let ok = std::process::Command::new("git")
+                .hardened()
+                .arg("-C")
+                .arg(&checkout)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        let mut store = wicked_apps_core::open_store(Some(":memory:")).expect("store");
+        let spec = |key: Option<&str>| crate::repo::RepoSpec {
+            name: "r".into(),
+            root_path: checkout.to_string_lossy().into_owned(),
+            registered_at: 1,
+            git_url: key.map(|k| format!("https://{k}.git")),
+            repo_key: key.map(str::to_string),
+        };
+        let entry = crate::repo::register_repo(&mut store, spec(Some("github.com/o/a"))).unwrap();
+        let run = AgentSession {
+            id: "holding".to_string(),
+            repo_ref: Some(entry.id.clone()),
+            status: SessionStatus::Executing,
+            ..sample_session()
+        };
+        put_nodes(&mut store, &[run.to_node()]).expect("put");
+        let err = crate::repo::register_repo(&mut store, spec(Some("github.com/o/b")))
+            .expect_err("a new remote under a run")
+            .to_string();
+        assert!(err.contains("holding"), "{err}");
+        let same = crate::repo::register_repo(&mut store, spec(Some("github.com/o/a"))).unwrap();
+        assert_eq!(same.repo_key.as_deref(), Some("github.com/o/a"));
+        let kept = crate::repo::register_repo(&mut store, spec(None)).unwrap();
+        assert_eq!(kept.repo_key.as_deref(), Some("github.com/o/a"));
+        let ended = AgentSession {
+            status: SessionStatus::Completed,
+            ..run
+        };
+        put_nodes(&mut store, &[ended.to_node()]).expect("put");
+        let moved = crate::repo::register_repo(&mut store, spec(Some("github.com/o/b"))).unwrap();
+        assert_eq!(moved.repo_key.as_deref(), Some("github.com/o/b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Legacy aliases hold the same persisted graph even after their roots diverge (core#1419).
     /// A new registration at the same root with a different key does not hold that graph.
     #[test]

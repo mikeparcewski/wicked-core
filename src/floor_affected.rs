@@ -810,8 +810,12 @@ pub(crate) fn plan_for_tree(
         // core#2093: a graph moved off the base since is read from its snapshot at the base.
         Some(db) => crate::code_graph::graph_at_base(db, t.base)
             .and_then(|db| {
-                wicked_apps_core::open_graph_ro(&db.to_string_lossy())
-                    .map_err(|e| format!("`{}` could not be opened: {e}", db.display()))
+                wicked_apps_core::open_graph_ro(&db.to_string_lossy()).map_err(|e| {
+                    format!(
+                        "`{}` could not be opened: {e}",
+                        wicked_apps_core::display_spec(&db.to_string_lossy())
+                    )
+                })
             })
             .and_then(
                 |st| match crate::review_scale::graph_age(&st, t.base).reason() {

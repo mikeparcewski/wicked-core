@@ -6,7 +6,7 @@
 //! `TEST_ESTATE_PG_BIN` (a `wicked-estate` built with its `postgres` feature); without both it
 //! skips. Its own binary: team mode is process-wide.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "postgres"))]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -214,7 +214,13 @@ fn onboarding_a_team_repo_indexes_it_into_its_own_schema() {
         bound.iter().all(|cmd| cmd.contains(&entry.code_graph_db)),
         "{bound:?}"
     );
-    assert!(!format!("{seen:?}").contains(&format!(":{password}@")));
+    let wire = format!("{seen:?}");
+    assert!(
+        !wire.contains(&format!(":{password}@"))
+            && !wire.contains(&format!("password={password}"))
+            && !wire.contains("PGPASSWORD"),
+        "an event carries the team password"
+    );
 
     // The schema holds the index: the repo's provenance and the checkout it read.
     {

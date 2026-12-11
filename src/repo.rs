@@ -168,8 +168,8 @@ pub const FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE: &str = "code_graph_root_unresolv
 /// no remote key to name its schema, so `code_graph_db` is empty. No local file stands in.
 pub const FINDING_TEAM_GRAPH_NO_REMOTE: &str = "team_graph_no_remote";
 
-/// (core#2173) `WICKED_STORE_URL` names Postgres in a spelling no reader accepts (an uppercase
-/// scheme, a `#`), so no repo has a code graph until it is fixed.
+/// (core#2173) `WICKED_STORE_URL` names Postgres outside the one accepted shape
+/// (`wicked_apps_core::TEAM_STORE_URL_SHAPE`), so no repo has a code graph until it is fixed.
 pub const FINDING_TEAM_STORE_UNUSABLE: &str = "team_store_unusable";
 
 impl ToNode for RepoEntry {
@@ -301,7 +301,9 @@ fn code_graph_db_and_findings(
         // RE-DERIVED, never asserted: "live" means a file the resolver would serve exists at the
         // resolved path right now. A repo indexed only in-tree (the F-024 checkouts) has none
         // until it is onboarded again — say so, and name the remedy.
-        let live = if code_graph_db.is_empty() {
+        let live = if code_graph_db.is_empty() && crate::code_graph::team_mode() {
+            "no team graph handle resolves for this repo — see its `team_*` finding".to_string()
+        } else if code_graph_db.is_empty() {
             format!(
                 "no live graph path resolves yet — see the `{FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE}` \
                  finding; once one does it will be under the daemon state home"
@@ -660,6 +662,20 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
                 (None, None),
             ),
         };
+    // core#2173: a run reads the graph its repo's remote names. A new remote under a run that
+    // holds the repo would hand it another remote's graph at its next read: refused until it ends.
+    if let (Some((_, new)), Some(old)) = (&remote, &stored_remote.1) {
+        if new != old {
+            let held = active_runs_on_repo(&*store, &id)?;
+            if !held.is_empty() {
+                anyhow::bail!(
+                    "this repo's remote cannot change while runs hold its code graph ({}); \
+                     register it again once they end",
+                    held.join(", ")
+                );
+            }
+        }
+    }
     let (git_url, repo_key) = match remote {
         Some((url, key)) => (Some(url), Some(key)),
         None => stored_remote,
@@ -943,13 +959,17 @@ pub(crate) fn active_runs_on_repo(
     let domain = crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID;
     // Runs on every registration sharing this graph hold it too, including legacy aliases.
     let repos = list_repos(store)?;
-    let key = repos
-        .iter()
-        .find(|r| r.id == repo_ref)
-        .map(|r| &r.graph_key);
+    // core#2173: in team mode two registrations of one remote share its schema; their derived
+    // `code_graph_db` is the same handle (locally it is the same file only for the same key).
+    let target = repos.iter().find(|r| r.id == repo_ref);
     let mut aliases: std::collections::HashSet<String> = repos
         .iter()
-        .filter(|r| key.is_some_and(|key| r.graph_key == *key))
+        .filter(|r| {
+            target.is_some_and(|t| {
+                r.graph_key == t.graph_key
+                    || (!t.code_graph_db.is_empty() && r.code_graph_db == t.code_graph_db)
+            })
+        })
         .map(|r| r.id.clone())
         .collect();
     aliases.insert(repo_ref.to_string());
@@ -1008,7 +1028,13 @@ pub fn requirements_graph_for_repo(
         .ok_or_else(|| anyhow::anyhow!("no registered repo '{repo_ref}'"))?;
     // Registered but never indexed: no store yet, so no graph and nothing counted — the unbuilt
     // state, not an error. (A store that exists but cannot be read still errors below.)
-    if !repo.code_graph_db.is_empty() && !Path::new(&repo.code_graph_db).exists() {
+    let unbuilt = if wicked_apps_core::is_pg_spec(&repo.code_graph_db) {
+        // core#2173: a team graph is not a file; never indexed reads as unbuilt.
+        wicked_apps_core::open_graph_ro_if_indexed(&repo.code_graph_db)?.is_none()
+    } else {
+        !repo.code_graph_db.is_empty() && !Path::new(&repo.code_graph_db).exists()
+    };
+    if unbuilt {
         return Ok(serde_json::json!({
             "graph": null, "coverage": null, "build": null, "rows": null,
             "satisfied_by": null, "code": null,
@@ -1113,7 +1139,14 @@ pub fn domain_ruling(
     // A store that does not exist has no model to rule on: refused before anything is opened, so a
     // refusal never creates or migrates a store.
     let exists = if crate::code_graph::is_team_graph(db) {
-        wicked_apps_core::open_graph_ro(&db.to_string_lossy()).is_ok()
+        match wicked_apps_core::open_graph_ro_if_indexed(&db.to_string_lossy()) {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                let v =
+                    serde_json::json!({"ok": false, "code": "store", "message": format!("{e:#}")});
+                return (v.to_string(), 1);
+            }
+        }
     } else {
         db.is_file()
     };
@@ -1182,7 +1215,8 @@ pub fn domain_ruling_for_repo(
             .to_string())
         }
     };
-    if db.is_empty() || !Path::new(&db).exists() {
+    // A team graph is not a file: `domain_ruling` checks that it exists.
+    if db.is_empty() || (!wicked_apps_core::is_pg_spec(&db) && !Path::new(&db).exists()) {
         return Ok(serde_json::json!({"ok": false, "code": "not_found",
             "message": "this repository has no domain model yet"})
         .to_string());
@@ -1283,7 +1317,8 @@ pub(crate) fn requirements_evidence_for(
     if files.is_empty() {
         return Ok(None);
     }
-    // A team graph (core#2173) is not a path, so it has no requirements record here yet.
+    // A team graph (core#2173) is left out: estate's Postgres store has no per-file node lookup
+    // (`nodes_in_file`), so its requirements evidence is not read yet (a known limit).
     if repo.code_graph_db.is_empty() || !Path::new(&repo.code_graph_db).exists() {
         return Ok(None);
     }

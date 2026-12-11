@@ -1391,7 +1391,7 @@ fn coverage_cmd(args: &[String]) {
     let json_stdout = args.iter().any(|a| a == "--json");
     // Read-only (core#1602): a seat reads the repo graph through a read grant, and a read-write
     // open sets WAL mode, which needs sidecar writes the seat no longer has.
-    let store = match wicked_apps_core::open_store_ro(Some(&store_path(args))) {
+    let store = match wicked_apps_core::open_graph_ro(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("coverage: open store failed: {e}"));
@@ -3240,9 +3240,12 @@ mod coverage_read_only_tests {
             .and_then(|rest| rest.split("\nfn ").next())
             .expect("coverage_cmd is in this file");
         assert!(
-            body.contains("open_store_ro("),
-            "coverage must read-only open"
+            body.contains("open_graph_ro("),
+            "coverage must read-only open (a file or a team graph)"
         );
-        assert!(!body.contains("open_store("), "coverage must not rw-open");
+        assert!(
+            !body.contains("open_store(") && !body.contains("open_graph_rw("),
+            "coverage must not rw-open"
+        );
     }
 }

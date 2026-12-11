@@ -15844,6 +15844,9 @@ fn dispatch_unit_with(
             let output_str =
                 crate::deliver_lift::redacted_checks_output(Some(cmd.as_slice()), &output_str)
                     .unwrap_or(output_str);
+            // core#2173 (D5): a step handed the team store's password never echoes it into the
+            // transcript, the step result or an event.
+            let output_str = wicked_apps_core::without_team_password(cmd.as_slice(), output_str);
             // core#500: say what was stopped BEFORE the result posts — one channel, so this frame
             // lands after whatever the actor emitted when it flipped the identity (`runCancelled`
             // on a cancel; `unitReassigned` → `toolExecutorDispatched` on a supersede). Nothing
