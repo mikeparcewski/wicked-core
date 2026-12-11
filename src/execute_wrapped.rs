@@ -5197,6 +5197,22 @@ impl WrappedCliStepRunner {
             // is governed. Bound until the worker exits (the guard drops after `run_bounded`); an
             // ungoverned unit or a daemon with no broker gets neither variable.
             let mcp_channel = crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input);
+            // The run's graph from the unit's governance, not the claude hook's launch record:
+            // a governed seat of any CLI on a team graph reads it through the relay.
+            let run_graph = input
+                .governance
+                .as_ref()
+                .and_then(|g| g.code_graph_db.as_deref());
+            let container_seat = uses_container_seat(runs_in_seat(input), container);
+            arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some(), container_seat);
+            if let Some(why) =
+                team_graph_relay_refusal(run_graph, mcp_channel.is_some(), container_seat)
+            {
+                return StepOutput {
+                    output: format!("(the seat's launch was refused: {why})"),
+                    ..posture_refusal(input, &why)
+                };
+            }
             cmd.envs(ask_config.env.iter().cloned());
             // A container seat reaches the broker only through its gateway's MCP route (the
             // daemon's loopback URL names the seat's own loopback); no route, no broker URL.
@@ -6419,10 +6435,62 @@ fn arm_hook_gov_root(cmd: &mut Command) {
 /// estate MCP that also carried the path is gone. That holds for a HOST seat; a container seat has
 /// no mount of the graph (core#1781, [`seat_read_roots`]) and reads it through crew's estate relay
 /// while its gateway's MCP route is up ([`container_mcp_env`]).
+///
+/// core#2173 (5b): a TEAM graph (a Postgres spec) is not handed as `WICKED_ESTATE_DB`: a seat holds
+/// no password for it (`hardened()` strips `PGPASSWORD` and `WICKED_STORE_URL`). It reads the graph
+/// through crew's estate relay instead, marked by [`arm_worker_estate_relay`] once the unit's broker
+/// channel is known.
 fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
-    if let Some(db) = gov.code_graph_db.as_deref() {
-        cmd.env(crate::gate_hook::ESTATE_DB_ENV, db);
+    match gov.code_graph_db.as_deref() {
+        Some(db) if wicked_apps_core::is_pg_spec(db) => {
+            cmd.env_remove(crate::gate_hook::ESTATE_DB_ENV);
+        }
+        Some(db) => {
+            cmd.env(crate::gate_hook::ESTATE_DB_ENV, db);
+        }
+        None => {}
     }
+}
+
+/// core#2173 (5b): the estate relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) for a governed
+/// seat (of any CLI) whose repo graph is a TEAM graph, set only when the unit's MCP channel to crew is armed
+/// (`broker_armed`): garden's shim then sends its graph reads to crew's estate relay, which scopes
+/// them to the run. With no broker channel, or on any other graph, the marker is removed, so a seat
+/// never carries a relay it cannot reach, and a marker in the daemon's own environment never reaches
+/// a seat. A CONTAINER seat (`container_seat`) never gets the marker here: its gateway route alone
+/// decides it after this ([`container_mcp_env`]), and a container with no gateway lease (an offline
+/// seat) has no route, so no relay to reach.
+fn arm_worker_estate_relay(
+    cmd: &mut Command,
+    code_graph_db: Option<&str>,
+    broker_armed: bool,
+    container_seat: bool,
+) {
+    let team_graph = code_graph_db.is_some_and(wicked_apps_core::is_pg_spec);
+    if team_graph && broker_armed && !container_seat {
+        cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
+    } else {
+        cmd.env_remove(crate::gate_hook::ESTATE_BROKER_ENV);
+    }
+}
+
+/// core#2173 (5b, R-B r1 W20): why a governed HOST seat whose run graph is a TEAM graph is not
+/// launched with no broker channel. Its only route to that graph is crew's estate relay: it holds
+/// no password, and the spec is not handed ([`arm_worker_estate_channel`]). Launched, garden's shim
+/// would accept its inherited store pins and read a local graph (the working directory's
+/// `.wicked-estate/graph.db`), silently. `None` when it launches: a file graph, a seat with a
+/// broker channel, a container seat (its gateway route decides).
+fn team_graph_relay_refusal(
+    code_graph_db: Option<&str>,
+    broker_armed: bool,
+    container_seat: bool,
+) -> Option<String> {
+    (code_graph_db.is_some_and(wicked_apps_core::is_pg_spec) && !broker_armed && !container_seat)
+        .then(|| {
+            "its team graph needs crew's estate relay, and this seat has no broker channel to \
+             reach it, so it is not launched (it would otherwise read a local graph or none)"
+                .to_string()
+        })
 }
 
 /// The graph-derived READ root for a governed unit whose repo has a code graph, or `None`.
@@ -16873,6 +16941,233 @@ mod tests {
             read(None),
             None,
             "no repo graph ⇒ no WICKED_ESTATE_DB; any fallback store re-opens FINDING-067"
+        );
+    }
+
+    /// core#2173 (5b, R-B r1 W20): a governed HOST seat on a TEAM graph with no broker channel is
+    /// refused before it is spawned, with the reason. Launched, its spec is removed and garden's
+    /// shim would take its inherited store pin (`WICKED_HOME`) and read the working directory's
+    /// `.wicked-estate/graph.db`: a local graph, silently. Both decoys are in place here.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_seat_on_a_team_graph_with_no_broker_channel_is_refused_before_launch() {
+        if wicked_apps_core::spawn::inherits_operator_config() {
+            return;
+        }
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let _floor = VarGuard::set(
+            crate::container_floor::SEAT_FLOOR_ENV,
+            std::path::Path::new("host"),
+        );
+        let _no_snapshot = VarGuard::unset(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV);
+        seed_probe_for_test(
+            &resolve_wicked_core_exe(),
+            Ok((
+                crate::gate_hook::GATE_PROTOCOL_VERSION,
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+            )),
+        );
+        let dir = std::env::temp_dir().join(format!("wicked-2181-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let worker_home = dir.join("worker");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(worker_home.join("claude")).unwrap();
+        // The decoys a launched seat would read: an inherited store pin, a local graph in its cwd.
+        std::fs::create_dir_all(dir.join(".wicked-estate")).unwrap();
+        std::fs::write(dir.join(".wicked-estate").join("graph.db"), "local decoy").unwrap();
+        let _pin = VarGuard::set("WICKED_HOME", &dir.join("home"));
+        let ran = dir.join("ran.txt");
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            format!("#!/bin/sh\necho ran > \"{}\"\nexit 0\n", ran.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _home = VarGuard::set(wicked_apps_core::spawn::WORKER_HOME_ENV, &worker_home);
+        let mut u = WorkUnit::pending("s:u1", "s", 1, "map the domain");
+        u.assigned_cli = Some("claude".to_string());
+        u.assigned_invocation = Some(format!("{} -p {{PROMPT}}", claude.display()));
+        let run_id = format!("run-2181-relay-{}", std::process::id());
+        let input = StepInput {
+            base_commit: None,
+            run_id: run_id.clone(),
+            unit_ix: 0,
+            attempt: 0,
+            unit: u,
+            workflow_id: "wf-x".to_string(),
+            entity_mode: crate::scope::EntityMode::Shared,
+            workdir: Some(dir.clone()),
+            governance: Some(crate::workflow::GovernanceContext {
+                human_confirm: Default::default(),
+                db_path: dir.join("estate.db").to_string_lossy().to_string(),
+                code_graph_db: Some(
+                    "postgres://wicked@db.internal:5432/team?schema=estate_graph__github_com_o_a_1a2b3c4d"
+                        .to_string(),
+                ),
+                extra_write_roots: Vec::new(),
+                extra_read_roots: Vec::new(),
+                optional_read_roots: Vec::new(),
+                project_id: None,
+                repo_id: None,
+                seat_layers_off: Vec::new(),
+                seat_base_image: None,
+                seat_memory: None,
+                apps: None,
+            }),
+            prior_outputs: vec![],
+            elicitation_epoch: 0,
+            process_gen: None,
+            launch_seq: 0,
+            required_skills: Vec::new(),
+        };
+        let out = WrappedCliStepRunner::default().run_unit(&input);
+        let launched = ran.exists();
+        let _ = std::fs::remove_dir_all(crate::gate_hook::gov_run_dir(&run_id));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !launched,
+            "a team-graph host seat with no broker channel was launched: {}",
+            out.output
+        );
+        assert_eq!(out.status, StepStatus::Failed, "{}", out.output);
+        assert!(
+            out.output.contains("crew's estate relay") && out.output.contains("no broker channel"),
+            "the refusal names its reason: {}",
+            out.output
+        );
+    }
+
+    /// core#2173 (5b, T16): a host seat on a TEAM graph gets the estate relay marker, not the spec
+    /// as `WICKED_ESTATE_DB`, and none of the team store's credentials; it gets no read grant and no
+    /// journal settle (both are gated on [`repo_read_root_at`], which is `None` for a spec). With no
+    /// broker channel it gets no marker either, and a file graph or no graph never gets one, even
+    /// from the daemon's own environment.
+    #[test]
+    fn a_host_seat_on_a_team_graph_reads_it_through_the_relay_with_no_credential() {
+        let spec =
+            "postgres://wicked@db.internal:5432/team?schema=estate_graph__github_com_o_a_1a2b3c4d";
+        let launch = |code_graph_db: Option<&str>| GovLaunch {
+            hook_token: None,
+            decisions_path: std::path::PathBuf::from("/tmp/decisions.ndjson"),
+            db_path: "/abs/operational-core.db".to_string(),
+            scope: "s".to_string(),
+            phase: "unit-1".to_string(),
+            phase_id: String::new(),
+            catalog: String::new(),
+            code_graph_db: code_graph_db.map(str::to_string),
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            skills_root: None,
+        };
+        let gov = launch(Some(spec));
+        // The seat's own chain: `hardened()` first (as every spawn), then the estate channel,
+        // then the relay marker once the broker channel is known.
+        let seat = |gov: &GovLaunch, broker_armed: bool| {
+            let mut cmd = Command::new("true");
+            cmd.hardened();
+            arm_worker_estate_channel(&mut cmd, gov);
+            arm_worker_estate_relay(&mut cmd, gov.code_graph_db.as_deref(), broker_armed, false);
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let marker = crate::gate_hook::ESTATE_BROKER_ENV;
+        let env = seat(&gov, true);
+        assert_eq!(env.get(marker), Some(&Some("1".to_string())));
+        // Removed (`None`), never set.
+        for key in [
+            crate::gate_hook::ESTATE_DB_ENV,
+            "PGPASSWORD",
+            "WICKED_STORE_URL",
+        ] {
+            assert_eq!(env.get(key), Some(&None), "{key}");
+        }
+        let root = Path::new("/abs/state/repo-graphs");
+        assert_eq!(repo_read_root_at(Some(spec), Some(root)), None);
+
+        // No broker channel: no relay to reach, so no marker, and the host seat is refused
+        // (R-B r1 W20; end to end below). A file graph, no graph, a broker channel or a container
+        // seat launch.
+        assert!(team_graph_relay_refusal(Some(spec), false, false).is_some());
+        for (graph, broker, container) in [
+            (Some("/abs/state/repo-graphs/k/estate.db"), false, false),
+            (None, false, false),
+            (Some(spec), true, false),
+            (Some(spec), false, true),
+        ] {
+            assert_eq!(
+                team_graph_relay_refusal(graph, broker, container),
+                None,
+                "{graph:?} {broker} {container}"
+            );
+        }
+        let env = seat(&gov, false);
+        assert_eq!(env.get(marker), Some(&None));
+        assert_eq!(env.get(crate::gate_hook::ESTATE_DB_ENV), Some(&None));
+        // A file graph and no graph never carry the marker, broker or not.
+        for (graph, db) in [
+            (
+                Some("/abs/state/repo-graphs/k/estate.db"),
+                Some(Some("/abs/state/repo-graphs/k/estate.db".to_string())),
+            ),
+            (None, Some(None)),
+        ] {
+            let env = seat(&launch(graph), true);
+            assert_eq!(env.get(marker), Some(&None), "{graph:?}");
+            assert_eq!(
+                env.get(crate::gate_hook::ESTATE_DB_ENV).cloned(),
+                db,
+                "{graph:?}"
+            );
+        }
+
+        // R-A (codex P2): a CONTAINER seat on a team graph with a broker channel gets no marker
+        // here; only its gateway route sets one, and a container with no gateway lease (offline)
+        // has none, so a daemon's marker never reaches it either.
+        let mut cmd = Command::new("true");
+        cmd.hardened();
+        cmd.env(marker, "1");
+        arm_worker_estate_relay(&mut cmd, Some(spec), true, true);
+        let got = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(marker))
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(got, Some(None), "a container seat's marker is removed");
+
+        // The launcher decides the marker after the broker channel and before the container
+        // route (which sets or removes it for a container seat). Production code only, as in
+        // `the_launcher_wires_the_worker_estate_channel`.
+        let src = include_str!("execute_wrapped.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production prefix");
+        let at = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("the launcher lost `{needle}`"))
+        };
+        // The run's graph comes from the unit's governance (every CLI), not the claude-only
+        // `gov_env`, so a governed codex host seat is decided the same way.
+        let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
+        let graph = at("let run_graph = input");
+        let relay = at(
+            "arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some(), container_seat);",
+        );
+        // The seat kind is the launcher's own container predicate, decided before the relay.
+        let kind = at("let container_seat = uses_container_seat(runs_in_seat(input), container);");
+        assert!(kind < relay, "{kind} {relay}");
+        let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
+        assert!(
+            channel < graph && graph < relay && relay < route,
+            "{channel} {graph} {relay} {route}"
         );
     }
 
