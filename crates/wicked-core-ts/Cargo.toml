@@ -16,8 +16,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# The runtime we bind. Path dep on the wicked-core package root (two levels up).
-wicked-core = { path = "../.." }
+# The runtime we bind. Path dep on the wicked-core package root (two levels up). Always with
+# estate's Postgres backend (wicked-core#2173): a team daemon hands the engine Postgres store specs,
+# so dev builds, this repo's CI, crew's CI (which builds this crate from core main) and the npm
+# release (`napi build`) all build the one shape, and no feature flag can build an addon without it.
+wicked-core = { path = "../..", features = ["postgres"] }
 # Needed to construct AgenticCli seats + implement a stub Dispatcher for the no-LLM test engine.
 wicked-council = { path = "../wicked-council" }
 # Governance read seam (crew#40): open_store_ro + ConformanceClaim + FromNode + constants.
