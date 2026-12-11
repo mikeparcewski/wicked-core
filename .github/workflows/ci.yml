@@ -194,6 +194,16 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run typecheck
 
+      # core#2173: `registerRepo`'s remote through the BUILT addon. napi's own conversion error
+      # quoted the value (a `URL` object's token included), and only a built binding shows that.
+      # Linux only: one leg proves the binding's code; the build is the debug profile.
+      - name: core-ts addon smoke (registerRepo remote, core#2173)
+        if: runner.os == 'Linux'
+        working-directory: wicked-core/crates/wicked-core-ts
+        run: |
+          npx napi build --platform
+          npm run smoke:remote
+
       # Backend-parity compile check (DES-OUTGOV-001 §5): estate's Postgres backend, wired through
       # the engine's `dyn GraphStore` seam + `AnyStore`, must keep COMPILING under `--features
       # postgres` (it pulls sqlx + tokio). No Postgres SERVICE is needed for the compile — the

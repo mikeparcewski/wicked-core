@@ -31,6 +31,12 @@ const failures = []
 
 const stored = JSON.parse(await core.registerRepo('r', repo, { gitUrl: withToken, repoKey: 'github.com/o/r' }))
 if (stored.git_url !== 'https://github.com/o/r.git') failures.push(`stored git_url is ${JSON.stringify(stored.git_url).split(tok).join('<T>')}`)
+if (stored.repo_key !== 'github.com/o/r') failures.push(`stored repo_key is ${JSON.stringify(stored.repo_key)}`)
+// No remote (`null`, `undefined` or left out) keeps the stored pair.
+for (const none of [null, undefined]) {
+  const kept = JSON.parse(await core.registerRepo('r', repo, none))
+  if (kept.git_url !== 'https://github.com/o/r.git' || kept.repo_key !== 'github.com/o/r') failures.push(`a ${none} remote dropped the pair`)
+}
 
 for (const [label, remote] of [
   ['a URL object', { gitUrl: new URL(withToken), repoKey: 'k' }],
@@ -39,6 +45,8 @@ for (const [label, remote] of [
   ['an array', { gitUrl: [withToken], repoKey: 'k' }],
   ['a string remote', withToken],
   ['a missing key', { gitUrl: withToken }],
+  ['a missing gitUrl', { repoKey: tok }],
+  ['a boxed repoKey', { gitUrl: 'https://github.com/o/r.git', repoKey: new String(tok) }],
 ]) {
   let message = null
   try {

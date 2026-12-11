@@ -425,8 +425,8 @@ fn is_ssh_login(user: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// (core#2173) A URL scheme or git transport name (RFC 3986: a letter, then letters, digits,
-/// `+`, `-` or `.`), at least two characters so a drive letter is not one.
+/// (core#2173) A URL scheme (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`), at least
+/// two characters so a drive letter is not one.
 fn is_scheme(s: &str) -> bool {
     s.len() > 1
         && s.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -434,9 +434,38 @@ fn is_scheme(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// (core#2173) git's scp-style `[login@]host:path`, read strictly: an ssh login, a host name or a
-/// bracketed IPv6 address, then a non-empty path with no `@`, `?` or `#`, so nothing in it can be a
-/// credential.
+/// (core#2173) A remote's host: a host name (a letter or digit, then letters, digits, `.`, `_` or
+/// `-`) or a bracketed IPv6 address, then, when `port` allows, `:` and digits. Nothing else may sit
+/// there, so a userinfo whose `@` was escaped or left out is never taken for a host.
+fn is_remote_host(host: &str, port: bool) -> bool {
+    let (name, rest) = match host.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((addr, rest))
+                if !addr.is_empty()
+                    && addr
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')) =>
+            {
+                (None, rest)
+            }
+            _ => return false,
+        },
+        None => {
+            let end = host.find(':').unwrap_or(host.len());
+            (Some(&host[..end]), &host[end..])
+        }
+    };
+    name.is_none_or(is_ssh_login)
+        && (rest.is_empty()
+            || (port
+                && rest
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))))
+}
+
+/// (core#2173) git's scp-style `[login@]host:path`, read strictly: an ssh login, a host
+/// ([`is_remote_host`], no port), then a path that does not start with `:` and holds no `@`, `?`
+/// or `#`, so nothing in it can be a credential.
 fn is_scp_style(url: &str) -> bool {
     let (login, rest) = match url.split_once('@') {
         Some((login, rest)) => (Some(login), rest),
@@ -445,29 +474,20 @@ fn is_scp_style(url: &str) -> bool {
     if login.is_some_and(|l| !is_ssh_login(l)) {
         return false;
     }
-    let path = if let Some(v6) = rest.strip_prefix('[') {
-        let Some((addr, after)) = v6.split_once(']') else {
-            return false;
-        };
-        if addr.is_empty()
-            || !addr
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
-        {
-            return false;
-        }
-        after.strip_prefix(':')
+    // A bracketed IPv6 host holds `:`; the host ends at the first `:` after its `]`.
+    let from = if rest.starts_with('[') {
+        rest.find(']').unwrap_or(rest.len())
     } else {
-        rest.split_once(':')
-            .filter(|(host, _)| {
-                host.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && host
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            })
-            .map(|(_, path)| path)
+        0
     };
-    path.is_some_and(|p| !p.is_empty() && !p.contains(['@', '?', '#']))
+    let Some(colon) = rest[from..].find(':').map(|i| from + i) else {
+        return false;
+    };
+    let (host, path) = (&rest[..colon], &rest[colon + 1..]);
+    is_remote_host(host, false)
+        && !path.is_empty()
+        && !path.starts_with(':')
+        && !path.contains(['@', '?', '#'])
 }
 
 /// (core#2173) The remote a caller registers, made safe to persist and show. Only shapes that can
@@ -475,8 +495,8 @@ fn is_scp_style(url: &str) -> bool {
 /// query, fragment and userinfo (an ssh-family URL keeps a plain login); a scp-style
 /// `[login@]host:path` and an absolute path are kept. Anything else is refused: a git remote-helper
 /// `transport::address`, an `@` after a URL's host (inside a password or a query, which cannot be
-/// told), no host, a backslash, or a scp-style path holding `@`, `?` or `#`. Errors never repeat
-/// the value.
+/// told), a host that is not a host name or address with a numeric port, a backslash, or a
+/// scp-style path holding `@`, `?` or `#`. Errors never repeat the value.
 fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     let url = url.trim();
     if url.is_empty() {
@@ -494,9 +514,11 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     if url.contains('\\') {
         return Err(refuse("it has a backslash"));
     }
+    // A git remote-helper address, `<transport>::<address>`, whatever the transport's spelling;
+    // a `::` after a `/`, `:` or `[` is a path's, a URL's or an IPv6 address's.
     if url
         .split_once("::")
-        .is_some_and(|(helper, _)| is_scheme(helper))
+        .is_some_and(|(helper, _)| !helper.is_empty() && !helper.contains(['/', ':', '[']))
     {
         return Err(refuse("it is a remote-helper form"));
     }
@@ -526,8 +548,8 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
         Some((userinfo, host)) => (Some(userinfo), host),
         None => (None, authority),
     };
-    if host.is_empty() || host.starts_with(':') {
-        return Err(refuse("it names no host"));
+    if !is_remote_host(host, true) {
+        return Err(refuse("its host is not a host name or address"));
     }
     let path = &tail[..cut(tail)];
     let login = userinfo
@@ -3666,6 +3688,10 @@ mod remote_tests {
             ("git://tok3n@host/o/r.git", "git://host/o/r.git"),  // ggignore: made-up test value
             ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"), // ggignore: made-up test value
             ("ssh://git@[::1]:22/o/r.git", "ssh://git@[::1]:22/o/r.git"), // ggignore: made-up test value
+            (
+                "https://[2001:db8::1]:8443/o/r.git",
+                "https://[2001:db8::1]:8443/o/r.git",
+            ),
             ("git@github.com:o/r.git", "git@github.com:o/r.git"),
             ("github.com:o/r.git", "github.com:o/r.git"),
             ("https://github.com/o/r.git", "https://github.com/o/r.git"),
@@ -3695,14 +3721,14 @@ mod remote_tests {
         for refused in [
             "",
             "   ",
-            "https://github.com/o/r\u{7}.git",
-            "https://github.com/o r.git",
+            "https://u:tok3n@github.com/o/r\u{7}.git", // ggignore: made-up test value
+            "https://u:tok3n@github.com/o r.git",      // ggignore: made-up test value
             "https::https://tok3n@github.com/o/r.git", // ggignore: made-up test value
             "ext::sh -c tok3n",                        // ggignore: made-up test value
             "https:tok3n@github.com/o/r.git",          // ggignore: made-up test value
             "https://u:tok/3n@github.com/o/r.git",     // ggignore: made-up test value
             "https://u:tok#3n@github.com/o/r.git",     // ggignore: made-up test value
-            "https://github.com\\o\\r.git",
+            "https://u:tok3n@github.com\\o\\r.git",    // ggignore: made-up test value
             "https:///o/r.git",
             "user:tok3n@host:o/r.git", // ggignore: made-up test value
             "a@b@host:o/r.git",
@@ -3719,6 +3745,16 @@ mod remote_tests {
             "https://:443/o/r.git",
             "file://",
             "git@:o/r.git",
+            "x::tok3n",
+            "my_helper::user:tok3n/o/r.git",
+            "9p::user:tok3n/o/r.git",
+            "git@ext::user:tok3n/o/r.git",
+            "git@[::1]::tok3n",
+            "https://x-access-token:tok3n%40github.com/o/r.git", // ggignore: made-up test value
+            "https://user:tok3n/o/r.git",
+            "https://u:tok3n:443/o/r.git", // ggignore: made-up test value
+            "https://[u:tok3n]/o/r.git",
+            "ssh://host:tok3n/o/r.git",
         ] {
             let err = strip(refused).expect_err(refused).to_string();
             assert!(

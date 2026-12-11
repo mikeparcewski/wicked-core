@@ -441,8 +441,8 @@ fn a_repo_registers_with_its_remote_and_key_and_keeps_them() {
         (None, Some("github.com/o/r".to_string())),
         (url(), None),
         (url(), Some("  ".to_string())),
-        (url(), Some("github.com/o/r\nx".to_string())),
-        (url(), Some("k".repeat(513))),
+        (url(), Some("github.com/o/tok3n\nx".to_string())),
+        (url(), Some(format!("tok3n{}", "k".repeat(508)))),
         (
             Some("https::https://tok3n@github.com/o/r.git".to_string()), // ggignore: made-up test value
             Some("github.com/o/r".to_string()),
