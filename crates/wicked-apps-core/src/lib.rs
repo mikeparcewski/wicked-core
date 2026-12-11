@@ -833,9 +833,17 @@ pub fn claim_team_graph_base(spec: &str, base: &str) -> anyhow::Result<Option<Te
     )
 }
 
+/// (core#2182, R-A r1) How long a lock that is only asked for ([`try_lock_team_graph`],
+/// [`lease_team_graph`], [`claim_team_graph_base`]) may take, the pool's connection included: the
+/// engine asks on its actor thread. A store that answers later is an error; the connection is
+/// dropped, not closed (a close would wait on it too).
+#[cfg(feature = "postgres")]
+pub const LOCK_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One advisory lock on `spec`'s schema, on a connection of its own taken out of the pool first:
-/// `sql` waits for it (`wait`) or answers whether it was granted. A refusal or an error closes the
-/// connection; errors show no password.
+/// `sql` waits for it (`wait`) or answers whether it was granted, within [`LOCK_ASK_TIMEOUT`]
+/// (the connection's acquire too). A refusal or an error closes the connection; errors show no
+/// password.
 fn hold_team_lock(
     spec: &str,
     key: impl FnOnce(&str) -> String,
@@ -859,16 +867,30 @@ fn hold_team_lock(
             anyhow::anyhow!("lock the team graph {shown}: {said}")
         };
         let pool = shared_pool(&url).map_err(|e| failed(&e))?;
-        let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
         let key = key(schema.name());
-        let granted = if wait {
-            rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true)
+        let (conn, granted) = if wait {
+            let mut conn = rt_block(pool.acquire()).map_err(|e| failed(&e))?.detach();
+            let granted = rt_block(sqlx::query(sql).bind(&key).execute(&mut conn)).map(|_| true);
+            (conn, granted)
         } else {
-            rt_block(
-                sqlx::query_scalar::<_, bool>(sql)
+            let ask = async {
+                let mut conn = pool.acquire().await?.detach();
+                let granted = sqlx::query_scalar::<_, bool>(sql)
                     .bind(&key)
-                    .fetch_one(&mut conn),
-            )
+                    .fetch_one(&mut conn)
+                    .await;
+                Ok::<_, sqlx::Error>((conn, granted))
+            };
+            // A late answer drops the connection with the future, unclosed.
+            match rt_block(async { tokio::time::timeout(LOCK_ASK_TIMEOUT, ask).await }) {
+                Ok(asked) => asked.map_err(|e| failed(&e))?,
+                Err(_) => {
+                    return Err(failed(&format!(
+                        "the store did not answer within {} s",
+                        LOCK_ASK_TIMEOUT.as_secs()
+                    )))
+                }
+            }
         };
         match granted {
             Ok(true) => Ok(Some(TeamGraphLock {
@@ -1532,6 +1554,51 @@ mod tests {
             "{wrong}"
         );
         assert!(!wrong.contains("n0tth3pw"), "{wrong}");
+    }
+
+    /// wicked-core#2182 (R-A r1): a lock that is only asked for answers within
+    /// [`LOCK_ASK_TIMEOUT`] even when the pool has no connection to give (each one is in use),
+    /// instead of the pool's own 30 s: the engine asks on its actor thread.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_lock_ask_is_bounded_when_the_pool_has_no_connection_to_give() {
+        use wicked_estate_store::postgres::{rt_block, shared_pool};
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-ask-{}", std::process::id()))
+            .unwrap();
+        open_graph_rw(&spec).expect("the schema is made");
+        let (pool_url, _) = team.connect_for(&spec).unwrap();
+        let pool = shared_pool(&pool_url).unwrap();
+        // Every connection the pool can give, held.
+        let mut held = Vec::new();
+        while let Ok(Ok(conn)) = rt_block(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), pool.acquire()).await
+        }) {
+            held.push(conn);
+        }
+        let started = std::time::Instant::now();
+        let asked = try_lock_team_graph(&spec).map(|l| l.is_some());
+        let took = started.elapsed();
+        // A pooled connection goes back to its pool on the runtime.
+        rt_block(async move { drop(held) });
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        let said = format!("{:#}", asked.expect_err("no connection to ask on"));
+        assert!(said.contains("did not answer within"), "{said}");
+        assert!(
+            took < LOCK_ASK_TIMEOUT + std::time::Duration::from_secs(5),
+            "the ask took {took:?}"
+        );
     }
 
     /// wicked-core#2173 (PR 5a, coord ruling 2, review r2): a team graph's lock holds every other

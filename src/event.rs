@@ -1682,7 +1682,7 @@ pub enum CoreEvent {
     /// base index, on this or another daemon) holding the graph's write lock: the run's dispatch is
     /// held and the re-take is tried again every few seconds; the run is not failed. `phase`:
     /// `waiting` (when the dispatch is held, and again every 30 s while it is, so a wait is never
-    /// mistaken for a stuck run), `held` (the lease is taken; the run goes on). `sinceMs` is when the wait began
+    /// mistaken for a stuck run), `held` (the lease is taken and checked; the unit is dispatched). `sinceMs` is when the wait began
     /// (epoch ms), `waitedSecs` how long it has waited. A refused re-take fails the run instead
     /// (`SessionFailed`). Additive: a new frame.
     TeamGraphLeaseWait {

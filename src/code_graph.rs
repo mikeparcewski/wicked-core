@@ -1341,7 +1341,9 @@ const LEASE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 /// index that did not finish, a re-index from a dirty tree) is refused like one at another commit.
 /// The read runs on a thread of its own, each statement bounded on the server by
 /// [`LEASE_READ_TIMEOUT`] (core#2182), and is given up after [`LEASE_READ_WAIT`] (F3): a store that
-/// does not answer is a refusal, and the thread returns its connection when its statement ends.
+/// does not answer is a refusal. The thread runs on until its statements end on the server (each
+/// within [`LEASE_READ_TIMEOUT`]); a server that stops answering altogether is not bounded on the
+/// client (a known limit, core#2182).
 fn graph_at_lease_base(run_id: &str, spec: &str, base: &str) -> Result<(), String> {
     use crate::review_scale::GraphAge;
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
@@ -1454,13 +1456,20 @@ fn lease_team_graph_with(
     let spec = db.to_string_lossy().into_owned();
     if let Some(shared) = run_lease(run_id) {
         let mut lease = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if lease.spec == spec && lease.base == base && lease.held.is_live() {
-            let at_base = graph_at_lease_base(run_id, &spec, base);
-            drop(lease);
-            if at_base.is_err() {
-                forget_team_lease(run_id, &shared);
+        if lease.spec == spec && lease.base == base {
+            if lease.held.is_live() {
+                let at_base = graph_at_lease_base(run_id, &spec, base);
+                drop(lease);
+                if at_base.is_err() {
+                    forget_team_lease(run_id, &shared);
+                }
+                return at_base.map_err(refused);
             }
-            return at_base.map_err(refused);
+            // core#2182 (R-A r1): a hold the store ended holds nothing. It goes before the lock is
+            // tried, so a run that finds a writer (Busy) holds no lease and its dispatch takes one,
+            // instead of failing its lease check on the dead hold.
+            drop(lease);
+            forget_team_lease(run_id, &shared);
         }
     }
     let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
@@ -2588,14 +2597,14 @@ mod tests {
     use super::*;
     use wicked_apps_core::open_store;
 
-    /// A fresh scratch dir, keyed per test name + pid + thread (never reused across the pooled
-    /// test threads).
     /// The run's lease re-take, a refusal as the message the run is failed with.
     #[cfg(all(unix, feature = "postgres"))]
     fn lease_team_graph(db: &Path, run_id: &str, base: &str) -> Result<(), String> {
         retake_team_graph(db, run_id, base).map_err(|e| e.message(run_id, base))
     }
 
+    /// A fresh scratch dir, keyed per test name + pid + thread (never reused across the pooled
+    /// test threads).
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "wicked-cg-{name}-{}-{:?}",
