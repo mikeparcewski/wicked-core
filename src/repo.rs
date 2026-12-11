@@ -510,8 +510,10 @@ fn is_url_path(path: &str) -> bool {
 
 /// (core#2173) The remote a caller registers, made safe to persist and show. Only a remote crew
 /// can key is kept: an `https://` or `ssh://` (`git+ssh`, `ssh+git`) URL, and crew's scp-style
-/// `login@host:path`. A URL loses its userinfo (an ssh URL keeps a plain login), its query and its
-/// fragment, and its host and path must be a host and a path. Anything else is refused.
+/// `login@host:path`. An https URL loses its whole userinfo; an ssh URL loses only the password
+/// after its login. Every URL loses its query and fragment, and its host and path must be a host
+/// and a path. A login is never altered or dropped: an ssh login outside the login charset
+/// (`[A-Za-z0-9][A-Za-z0-9._-]*`, one `@`) refuses the whole remote. Anything else is refused.
 ///
 /// What this promises: no credential syntax (userinfo, a query, a fragment, a helper address)
 /// survives. A secret typed into a host, port or path position looks the same as an address, and
@@ -572,10 +574,21 @@ fn credential_free_git_url(url: &str) -> anyhow::Result<String> {
     if !is_url_path(path) {
         return Err(refuse("its path"));
     }
-    let login = userinfo
-        .filter(|u| !scheme.eq_ignore_ascii_case("https") && !u.contains('@'))
-        .map(|u| u.split(':').next().unwrap_or_default())
-        .filter(|u| is_ssh_login(u));
+    let login = match userinfo {
+        None => None,
+        // An https username is often a token: the whole userinfo goes.
+        Some(_) if scheme.eq_ignore_ascii_case("https") => None,
+        // An ssh login is part of the remote's identity (crew's key keeps it): kept verbatim, with
+        // only its password stripped, or the whole remote is refused. Never a silently changed
+        // identity (coord on #2179).
+        Some(u) => {
+            let login = u.split(':').next().unwrap_or_default();
+            if u.contains('@') || !is_ssh_login(login) {
+                return Err(refuse("an ssh login core cannot keep as given"));
+            }
+            Some(login)
+        }
+    };
     Ok(match login {
         Some(login) => format!("{scheme}://{login}@{host}{path}"),
         None => format!("{scheme}://{host}{path}"),
@@ -3775,28 +3788,13 @@ mod remote_tests {
                 "git+ssh://git@host/o/r.git",
             ),
             (
-                "ssh://git%3Atok3n@host/o/r.git", // ggignore: made-up test value
-                "ssh://host/o/r.git",
-            ),
-            (
-                "ssh://:tok3n@host/o/r.git", // ggignore: made-up test value
-                "ssh://host/o/r.git",
-            ),
-            (
-                "ssh://tok1@tok2@host/o/r.git", // ggignore: made-up test value
-                "ssh://host/o/r.git",
-            ),
-            (
-                "ssh://tok1:tok2@tok3@host/o/r.git", // ggignore: made-up test value
-                "ssh://host/o/r.git",
-            ),
-            (
-                "ssh://git;x=tok3n@host/o/r.git", // ggignore: made-up test value
-                "ssh://host/o/r.git",
-            ),
-            (
                 "ssh://git@host/o/r.git", // ggignore: made-up test value
                 "ssh://git@host/o/r.git",
+            ),
+            // coord R-B r1 on #2179: a valid login is kept verbatim (its sibling below is refused).
+            (
+                "ssh://git@corp.example/~/r.git", // ggignore: made-up test value
+                "ssh://git@corp.example/~/r.git",
             ),
             (
                 "ssh://git@[::1]:22/o/r.git", // ggignore: made-up test value
@@ -3876,11 +3874,19 @@ mod remote_tests {
             "https://[a:deadbeef]/o/tok3n.git", // ggignore: made-up test value
             "https://x-access-token:12345678901234567890/o/r.git", // ggignore: made-up test value
             "ssh://host:tok3n/o/r.git",      // ggignore: made-up test value
-            "https://:443/o/tok3n.git",      // ggignore: made-up test value
-            "https:///o/tok3n.git",          // ggignore: made-up test value
+            // An ssh login core cannot keep as given refuses the remote; it is never dropped or
+            // stored altered (coord R-B r1 on #2179: `_git` would leave `~/r.git` another account's).
+            "ssh://_git@corp.example/~/r.git", // ggignore: made-up test value
+            "ssh://git%3Atok3n@host/o/r.git",  // ggignore: made-up test value
+            "ssh://:tok3n@host/o/r.git",       // ggignore: made-up test value
+            "ssh://tok1@tok2@host/o/r.git",    // ggignore: made-up test value
+            "ssh://tok1:tok2@tok3@host/o/r.git", // ggignore: made-up test value
+            "ssh://git;x=tok3n@host/o/r.git",  // ggignore: made-up test value
+            "https://:443/o/tok3n.git",        // ggignore: made-up test value
+            "https:///o/tok3n.git",            // ggignore: made-up test value
             "https://u:1234/tok3n%40github.com/o/r.git", // ggignore: made-up test value
             "https://u/tok3n%40github.com/o/r.git", // ggignore: made-up test value
-            "https://host/o/tok3n:x.git",    // ggignore: made-up test value
+            "https://host/o/tok3n:x.git",      // ggignore: made-up test value
             "https://github.com",
             "https://github.com/",
         ] {
