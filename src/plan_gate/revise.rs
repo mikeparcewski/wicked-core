@@ -60,7 +60,7 @@ pub struct DiffRescore {
 /// the same graph and the same fail-closed rule as the intent score.
 pub(crate) fn diff_score_for_run(
     paths: &[String],
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
 ) -> Scored {
     let plan = PlanSteps {
@@ -191,7 +191,7 @@ pub(crate) enum Change {
 /// (ASK-K2b) Where a first-creator change's intent score reads its graph from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ScoreScope {
-    pub graph_key: Option<String>,
+    pub graph_key: Option<crate::code_graph::GraphId>,
     pub base_commit: Option<String>,
 }
 
@@ -509,7 +509,7 @@ pub(crate) fn revise_with_ran(
                     } else {
                         super::intent_score_for_run(
                             &for_score,
-                            scope.graph_key.as_deref(),
+                            scope.graph_key.as_ref(),
                             scope.base_commit.as_deref(),
                         )
                     };

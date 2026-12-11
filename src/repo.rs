@@ -158,6 +158,14 @@ pub const FINDING_IN_TREE_CODE_GRAPH_IGNORED: &str = "in_tree_code_graph_ignored
 /// no `HOME`), so `code_graph_db` is empty and the repo cannot be indexed until one does.
 pub const FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE: &str = "code_graph_root_unresolvable";
 
+/// (core#2173) The daemon keeps repo graphs on its team store (`WICKED_STORE_URL`), and the repo has
+/// no remote key to name its schema, so `code_graph_db` is empty. No local file stands in.
+pub const FINDING_TEAM_GRAPH_NO_REMOTE: &str = "team_graph_no_remote";
+
+/// (core#2173) `WICKED_STORE_URL` names Postgres in a spelling no reader accepts (an uppercase
+/// scheme, a `#`), so no repo has a code graph until it is fixed.
+pub const FINDING_TEAM_STORE_UNUSABLE: &str = "team_store_unusable";
+
 impl ToNode for RepoEntry {
     fn node_kind() -> &'static str {
         REPO_ENTRY
@@ -198,7 +206,7 @@ impl FromNode for RepoEntry {
             );
         }
         let (code_graph_db, findings) =
-            code_graph_db_and_findings(&entry.id, &entry.root_path, &entry.graph_key);
+            code_graph_db_and_findings(&entry.id, &entry.root_path, &entry.graph_id());
         entry.code_graph_db = code_graph_db;
         entry.findings = findings;
         // (core#1933) Only the person-facing reads derive the rows ([`list_repos_shown`]); the
@@ -252,13 +260,24 @@ fn seat_layer_rows(root_path: &str, off: &[String], repo_base: bool) -> Vec<Repo
 fn code_graph_db_and_findings(
     repo_id: &str,
     root_path: &str,
-    key: &str,
+    id: &crate::code_graph::GraphId,
 ) -> (String, Vec<RepoFinding>) {
     let root = Path::new(root_path);
     let mut findings = Vec::new();
-    let code_graph_db = match crate::code_graph::resolved_code_graph_db(key) {
-        Some(db) => db.to_string_lossy().into_owned(),
-        None => {
+    let team = crate::code_graph::team_graph(id);
+    let code_graph_db = match (team, crate::code_graph::resolved_code_graph_db(id)) {
+        // core#2173: team mode names the repo's schema, or says why there is none.
+        (Some(Ok(spec)), _) => spec,
+        (Some(Err(gap)), _) => {
+            findings.push(RepoFinding {
+                code: gap.code.to_string(),
+                message: gap.message,
+                path: None,
+            });
+            String::new()
+        }
+        (None, Some(db)) => db.to_string_lossy().into_owned(),
+        (None, None) => {
             findings.push(RepoFinding {
                 code: FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE.to_string(),
                 message: format!(
@@ -281,6 +300,8 @@ fn code_graph_db_and_findings(
                 "no live graph path resolves yet — see the `{FINDING_CODE_GRAPH_ROOT_UNRESOLVABLE}` \
                  finding; once one does it will be under the daemon state home"
             )
+        } else if wicked_apps_core::is_pg_spec(&code_graph_db) {
+            format!("the live graph is the team graph {code_graph_db}")
         } else if Path::new(&code_graph_db).is_file() {
             format!("the live graph is {code_graph_db}")
         } else {
@@ -311,7 +332,9 @@ fn code_graph_db(root_path: &str) -> String {
     code_graph_db_and_findings(
         "test-repo",
         root_path,
-        &crate::code_graph::legacy_repo_graph_key(Path::new(root_path)),
+        &crate::code_graph::GraphId::local(&crate::code_graph::legacy_repo_graph_key(Path::new(
+            root_path,
+        ))),
     )
     .0
 }
@@ -570,6 +593,16 @@ fn checked_repo_key(key: &str) -> anyhow::Result<String> {
     Ok(key.to_string())
 }
 
+impl RepoEntry {
+    /// (core#2173) Which code graph is this repo's ([`crate::code_graph::GraphId`]).
+    pub fn graph_id(&self) -> crate::code_graph::GraphId {
+        crate::code_graph::GraphId {
+            key: self.graph_key.clone(),
+            repo_key: self.repo_key.clone(),
+        }
+    }
+}
+
 /// Register a repository: validate it, resolve its id + default branch, persist the [`RepoEntry`].
 pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Result<RepoEntry> {
     // Resolve the root to an ABSOLUTE path before persisting. A caller may register with a relative
@@ -625,7 +658,11 @@ pub fn register_repo(store: &mut dyn GraphStore, spec: RepoSpec) -> anyhow::Resu
         Some((url, key)) => (Some(url), Some(key)),
         None => stored_remote,
     };
-    let (code_graph_db, mut findings) = code_graph_db_and_findings(&id, &root_path, &graph_key);
+    let graph = crate::code_graph::GraphId {
+        key: graph_key.clone(),
+        repo_key: repo_key.clone(),
+    };
+    let (code_graph_db, mut findings) = code_graph_db_and_findings(&id, &root_path, &graph);
     // (core#2001) A partial clone whose recent history a seat cannot copy is warned about here
     // (checked now, not from the last read's check), and refused at each container-floor run
     // start. Registration still succeeds (the floor can change, and a fetch can fill the objects).
@@ -884,7 +921,7 @@ pub fn index_repo_checkout(
         let daemon = wicked_apps_core::open_store_ro(Some(daemon_db)).map_err(|e| e.to_string())?;
         active_runs_on_repo(&daemon, repo_ref).map_err(|e| e.to_string())
     };
-    crate::code_graph::index_checkout(Path::new(&entry.root_path), &entry.graph_key, held_by)
+    crate::code_graph::index_checkout(Path::new(&entry.root_path), &entry.graph_id(), held_by)
         .map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -4105,8 +4142,11 @@ mod tests {
         std::fs::create_dir_all(in_tree.parent().unwrap()).unwrap();
         std::fs::write(&in_tree, b"indexed in-tree by an older engine").unwrap();
         let dirty_key = crate::code_graph::legacy_repo_graph_key(&dirty);
-        let (db, findings) =
-            code_graph_db_and_findings("dirty", dirty.to_str().unwrap(), &dirty_key);
+        let (db, findings) = code_graph_db_and_findings(
+            "dirty",
+            dirty.to_str().unwrap(),
+            &crate::code_graph::GraphId::local(&dirty_key),
+        );
         assert_eq!(
             db,
             crate::code_graph::repo_graph_db_at(&root, &dirty_key).to_string_lossy(),
@@ -4161,8 +4201,11 @@ mod tests {
         // Once a graph exists under the root, the message flips to "live" and the notice stops.
         std::fs::create_dir_all(Path::new(&db).parent().unwrap()).unwrap();
         std::fs::write(&db, b"indexed under the state home").unwrap();
-        let (_, live_findings) =
-            code_graph_db_and_findings("dirty", dirty.to_str().unwrap(), &dirty_key);
+        let (_, live_findings) = code_graph_db_and_findings(
+            "dirty",
+            dirty.to_str().unwrap(),
+            &crate::code_graph::GraphId::local(&dirty_key),
+        );
         assert!(
             live_findings[0]
                 .message
@@ -4204,8 +4247,11 @@ mod tests {
         let clean = base.join("clean");
         std::fs::create_dir_all(&clean).unwrap();
         let clean_key = crate::code_graph::legacy_repo_graph_key(&clean);
-        let (db, findings) =
-            code_graph_db_and_findings("clean", clean.to_str().unwrap(), &clean_key);
+        let (db, findings) = code_graph_db_and_findings(
+            "clean",
+            clean.to_str().unwrap(),
+            &crate::code_graph::GraphId::local(&clean_key),
+        );
         assert_eq!(
             db,
             crate::code_graph::repo_graph_db_at(&root, &clean_key).to_string_lossy()
@@ -5389,9 +5435,11 @@ mod tests {
         );
         assert_eq!(
             entry.code_graph_db,
-            crate::code_graph::resolved_code_graph_db(&entry.graph_key)
-                .expect("a root resolves")
-                .to_string_lossy(),
+            crate::code_graph::resolved_code_graph_db(&crate::code_graph::GraphId::local(
+                &entry.graph_key
+            ))
+            .expect("a root resolves")
+            .to_string_lossy(),
             "code_graph_db is the resolver's answer for the persisted graph key (a fresh repo's \
              graph lives under the state home, not the working tree)"
         );
@@ -5665,12 +5713,17 @@ mod tests {
             "the record publishes the ROOT path, never the in-tree file"
         );
         assert_eq!(
-            crate::code_graph::code_graph_path_for_write(&entry.graph_key).unwrap(),
+            crate::code_graph::code_graph_path_for_write(&crate::code_graph::GraphId::local(
+                &entry.graph_key
+            ))
+            .unwrap(),
             expected,
             "the WRITE path (re-index) lands under the root too — the checkout is never written"
         );
         assert_eq!(
-            crate::code_graph::existing_code_graph(&entry.graph_key),
+            crate::code_graph::existing_code_graph(&crate::code_graph::GraphId::local(
+                &entry.graph_key
+            )),
             None,
             "and the in-tree file is not READ as a graph either"
         );

@@ -215,7 +215,7 @@ pub(crate) fn on_dispatch(
     session: &AgentSession,
     unit: &WorkUnit,
     repo_root: Option<&Path>,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     baseline: Option<(&str, &Path)>,
 ) -> Dispatched {
     on_dispatch_with(session, unit, repo_root, graph_key, baseline, None)
@@ -228,7 +228,7 @@ pub(crate) fn score_ahead(
     session: &AgentSession,
     ord: u32,
     repo_root: Option<&Path>,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     baseline: Option<(&str, &Path)>,
 ) -> QeAcceptance {
     decide(session, ord, repo_root, graph_key, baseline)
@@ -240,7 +240,7 @@ pub(crate) fn on_dispatch_with(
     session: &AgentSession,
     unit: &WorkUnit,
     repo_root: Option<&Path>,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     baseline: Option<(&str, &Path)>,
     scored: Option<QeAcceptance>,
 ) -> Dispatched {
@@ -308,7 +308,7 @@ fn decide(
     session: &AgentSession,
     ord: u32,
     repo_root: Option<&Path>,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     baseline: Option<(&str, &Path)>,
 ) -> QeAcceptance {
     decide_with(session, ord, repo_root, baseline, |signals, root, base| {
@@ -322,7 +322,7 @@ fn graph_assess(
     signals: &ChangeSignals,
     root: &Path,
     base: &str,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
 ) -> rs::Assessment {
     match graph_key.and_then(crate::code_graph::existing_code_graph) {
         None => rs::assess(
@@ -372,7 +372,7 @@ pub(crate) fn diff_assessment(
     signals: &ChangeSignals,
     root: &Path,
     base: &str,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
 ) -> (rs::Assessment, bool) {
     let a = graph_assess(signals, root, base, graph_key);
     let destructive = signals.destructive || a.signals.as_ref().is_some_and(|s| s.destructive);

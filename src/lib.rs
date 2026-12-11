@@ -270,8 +270,8 @@ pub use campaign::{
 };
 pub use cli_runner::{TASK_COMPLETED, TASK_DISPATCHED};
 pub use code_graph::{
-    index_repo, rank_symbols, recon_repo, repo_graph_root_for_store, CheckoutIndex, RankedSymbol,
-    RepoGraphWrite,
+    index_repo, rank_symbols, recon_repo, repo_graph_root_for_store, CheckoutIndex, GraphId,
+    RankedSymbol, RepoGraphWrite,
 };
 pub use command::InjectTarget;
 pub use container_floor::{
@@ -2322,7 +2322,7 @@ impl Core {
                 } else {
                     None
                 };
-                (Some(repo.graph_key), base)
+                (Some(repo.graph_id()), base)
             }
         };
         let (reply, rx) = channel();

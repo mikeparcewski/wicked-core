@@ -395,7 +395,7 @@ pub(crate) const NO_DIFF_RESCORE: &str = "no diff re-score on an un-teamed run";
 /// recorded as the proposal's touch set). A repo-less run's `RISK` has no diff to correct.
 pub(crate) fn scope_score(
     hold: &ScopeHold,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
     diff_rescored: bool,
 ) -> (Scored, Option<Vec<String>>) {
@@ -474,7 +474,7 @@ pub(crate) fn decide_scoped(
     pa_seat: &str,
     scope_ord: u32,
     scope_attempt: u32,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
     diff_rescored: bool,
     human_confirm: &HumanConfirm,

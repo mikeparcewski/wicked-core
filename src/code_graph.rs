@@ -519,6 +519,63 @@ pub(crate) fn mint_repo_graph_key(repo_id: &str) -> String {
     format!("{stem}-{digest}")
 }
 
+/// (core#2173) Which repo's code graph: the graph key (its local file's directory) and, for a team
+/// graph, the repo's canonical remote key (its schema, D2). [`crate::repo::RepoEntry::graph_id`]
+/// builds it from the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphId {
+    pub key: String,
+    pub repo_key: Option<String>,
+}
+
+impl GraphId {
+    /// A graph known only by its key: a local graph, or no team graph at all.
+    pub fn local(key: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            repo_key: None,
+        }
+    }
+}
+
+/// (core#2173) Why a team-mode daemon has no graph handle for a repo: the repo's finding code and
+/// its message (value-free).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TeamGraphGap {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// (core#2173) In team mode (`WICKED_STORE_URL` is a `postgres://` URL), `id`'s graph handle: its
+/// schema on the team store, credential-free ([`wicked_apps_core::TeamStore::graph_spec`]).
+/// `None` in local mode. `Some(Err(gap))` when the daemon is in team mode but the graph has no
+/// handle: the repo has no remote key, or the store URL is unusable. Nothing then falls back to a
+/// local file.
+pub(crate) fn team_graph(id: &GraphId) -> Option<Result<String, TeamGraphGap>> {
+    let unusable = |message: String| TeamGraphGap {
+        code: crate::repo::FINDING_TEAM_STORE_UNUSABLE,
+        message,
+    };
+    let team = match wicked_apps_core::TeamStore::from_env() {
+        Ok(None) => return None,
+        Ok(Some(team)) => team,
+        Err(why) => return Some(Err(unusable(why))),
+    };
+    Some(match id.repo_key.as_deref() {
+        None => Err(TeamGraphGap {
+            code: crate::repo::FINDING_TEAM_GRAPH_NO_REMOTE,
+            message: "this daemon keeps repo code graphs on its team store, one per remote, and \
+                      this repo was registered without its remote, so it has no code graph: \
+                      register it again from a checkout whose origin is an https:// or ssh:// \
+                      remote"
+                .to_string(),
+        }),
+        Some(repo_key) => team
+            .graph_spec(repo_key)
+            .map_err(|e| unusable(e.to_string())),
+    })
+}
+
 /// One repo's graph db under a given root — `<root>/<key>/estate.db` — split out so tests can
 /// spell the expected path without a second hand-join.
 pub(crate) fn repo_graph_db_at(root: &Path, key: &str) -> PathBuf {
@@ -529,14 +586,18 @@ pub(crate) fn repo_graph_db_at(root: &Path, key: &str) -> PathBuf {
 /// THE resolver: every per-repo graph path (the record's `code_graph_db`, the indexer's `--db`,
 /// the dispatch-time MCP scope) comes from here. `None` when no root resolves at all (module ADR) —
 /// never a path inside a checkout.
-pub(crate) fn resolved_code_graph_db(key: &str) -> Option<PathBuf> {
-    resolved_code_graph_db_at(key, repo_graph_root().as_deref())
+pub(crate) fn resolved_code_graph_db(id: &GraphId) -> Option<PathBuf> {
+    resolved_code_graph_db_at(id, repo_graph_root().as_deref())
 }
 
 /// [`resolved_code_graph_db`] with the root injected — the pure core tests drive without
 /// mutating process env. Whether `<repo>/.codegraph/` exists is deliberately NOT consulted.
-fn resolved_code_graph_db_at(key: &str, root: Option<&Path>) -> Option<PathBuf> {
-    root.map(|r| repo_graph_db_at(r, key))
+/// In team mode the handle is the graph's team spec, whatever `root` is (D1).
+fn resolved_code_graph_db_at(id: &GraphId, root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(team) = team_graph(id) {
+        return team.ok().map(PathBuf::from);
+    }
+    root.map(|r| repo_graph_db_at(r, &id.key))
 }
 
 /// `<repo>/.codegraph` — the directory a pre-core#406 engine (or crew's pre-ADR onboarding)
@@ -721,14 +782,22 @@ fn refuse_linked_graph(db: &Path) -> std::io::Result<()> {
 /// Always under the live root (module ADR): a repo carrying an in-tree `.codegraph/` still mints
 /// here, never refreshes the in-tree file. An error when no root resolves — never a fallback into
 /// the working tree.
-pub(crate) fn code_graph_path_for_write(key: &str) -> std::io::Result<PathBuf> {
-    code_graph_path_for_write_at(key, repo_graph_root().as_deref())
+pub(crate) fn code_graph_path_for_write(id: &GraphId) -> std::io::Result<PathBuf> {
+    code_graph_path_for_write_at(id, repo_graph_root().as_deref())
 }
 
 /// [`code_graph_path_for_write`] with the root injected (pure apart from the `create_dir_all`;
 /// tests drive it at a scratch root so nothing touches a real home).
-fn code_graph_path_for_write_at(key: &str, root: Option<&Path>) -> std::io::Result<PathBuf> {
-    let graph = resolved_code_graph_db_at(key, root).ok_or_else(|| {
+fn code_graph_path_for_write_at(id: &GraphId, root: Option<&Path>) -> std::io::Result<PathBuf> {
+    // A team graph is a schema: no directory to make, no link to refuse (estate's writable open
+    // creates the schema).
+    if let Some(team) = team_graph(id) {
+        return team
+            .map(PathBuf::from)
+            .map_err(|gap| std::io::Error::new(std::io::ErrorKind::NotFound, gap.message));
+    }
+    let key = id.key.as_str();
+    let graph = resolved_code_graph_db_at(id, root).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!(
@@ -752,13 +821,23 @@ fn code_graph_path_for_write_at(key: &str, root: Option<&Path>) -> std::io::Resu
 /// Creates nothing. A consumer choosing a store to hand a governed worker must treat `None` as "no
 /// graph, ship no estate MCP" and never as license to substitute the operational store, which is the
 /// store a worker can delete (FINDING-067).
-pub(crate) fn existing_code_graph(key: &str) -> Option<PathBuf> {
-    existing_code_graph_at(key, repo_graph_root().as_deref())
+pub(crate) fn existing_code_graph(id: &GraphId) -> Option<PathBuf> {
+    existing_code_graph_at(id, repo_graph_root().as_deref())
 }
 
 /// [`existing_code_graph`] with the root injected — the pure core tests drive.
-fn existing_code_graph_at(key: &str, root: Option<&Path>) -> Option<PathBuf> {
-    resolved_code_graph_db_at(key, root).filter(|g| {
+/// A team graph exists when its schema opens read-only and holds an indexed repo.
+fn existing_code_graph_at(id: &GraphId, root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(team) = team_graph(id) {
+        let spec = team.ok()?;
+        let store = wicked_apps_core::open_graph_ro(&spec).ok()?;
+        return store
+            .repo_info()
+            .ok()
+            .flatten()
+            .map(|_| PathBuf::from(spec));
+    }
+    resolved_code_graph_db_at(id, root).filter(|g| {
         refuse_linked_graph(g).is_ok() && std::fs::symlink_metadata(g).is_ok_and(|m| m.is_file())
     })
 }
@@ -1554,7 +1633,7 @@ pub(crate) enum BaseIndex {
 /// snapshotted there first (core#2093, [`snapshot_before_move`]).
 pub(crate) fn index_at_base(
     repo: &Path,
-    key: &str,
+    id: &GraphId,
     worktree: &Path,
     base_commit: &str,
     root: Option<&Path>,
@@ -1564,7 +1643,7 @@ pub(crate) fn index_at_base(
     index_at_base_with(
         &indexer_bin(),
         repo,
-        key,
+        id,
         worktree,
         base_commit,
         root,
@@ -1578,7 +1657,7 @@ pub(crate) fn index_at_base(
 fn index_at_base_with(
     bin: &str,
     repo: &Path,
-    key: &str,
+    id: &GraphId,
     worktree: &Path,
     base_commit: &str,
     root: Option<&Path>,
@@ -1587,10 +1666,10 @@ fn index_at_base_with(
     mapping: bool,
 ) -> Result<BaseIndex, String> {
     let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(db) = resolved_code_graph_db_at(key, root) {
+    if let Some(db) = resolved_code_graph_db_at(id, root) {
         refuse_linked_graph(&db).map_err(|e| e.to_string())?;
     }
-    let Some(db) = existing_code_graph_at(key, root) else {
+    let Some(db) = existing_code_graph_at(id, root) else {
         return Ok(BaseIndex::NoGraph);
     };
     // core#2093: a later writer moving the graph off this run's base snapshots it there first.
@@ -1714,13 +1793,13 @@ pub enum CheckoutIndex {
 /// live run's base is snapshotted there first (core#2093, `snapshot_before_move`).
 pub fn index_checkout(
     repo: &Path,
-    key: &str,
+    id: &GraphId,
     held_by: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Result<CheckoutIndex, String> {
     index_checkout_with(
         &indexer_bin(),
         repo,
-        key,
+        id,
         repo_graph_root().as_deref(),
         None,
         held_by,
@@ -1730,16 +1809,16 @@ pub fn index_checkout(
 fn index_checkout_with(
     bin: &str,
     repo: &Path,
-    key: &str,
+    id: &GraphId,
     root: Option<&Path>,
     bound: IndexBound,
     held_by: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Result<CheckoutIndex, String> {
     let _one_at_a_time = BASE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(db) = resolved_code_graph_db_at(key, root) {
+    if let Some(db) = resolved_code_graph_db_at(id, root) {
         refuse_linked_graph(&db).map_err(|e| e.to_string())?;
     }
-    let Some(db) = existing_code_graph_at(key, root) else {
+    let Some(db) = existing_code_graph_at(id, root) else {
         return Ok(CheckoutIndex::NoGraph);
     };
     // Set before held_by reads the store. A dispatch seeing no marker precedes this insert:
@@ -1878,8 +1957,8 @@ pub(crate) fn base_index_refusal(
 }
 
 /// Index `repo` into its code graph via the wicked-estate indexer subprocess. Returns the db path.
-pub fn index_repo(repo: &Path, key: &str) -> anyhow::Result<String> {
-    let graph = code_graph_path_for_write(key)?;
+pub fn index_repo(repo: &Path, id: &GraphId) -> anyhow::Result<String> {
+    let graph = code_graph_path_for_write(id)?;
     let graph_str = graph.to_string_lossy().to_string();
     let _settle = RepoGraphWrite::begin(&graph);
     let bin = indexer_bin();
@@ -1965,8 +2044,8 @@ pub fn rank_symbols(graph_path: &str, n: usize) -> anyhow::Result<Vec<RankedSymb
 
 /// Recon a repo end-to-end: index it, then return its `n` most central symbols. This is the
 /// graph-native recon view — "what matters in this codebase" — fed to the CLIs + shown in the UI.
-pub fn recon_repo(repo: &Path, key: &str, n: usize) -> anyhow::Result<Vec<RankedSymbol>> {
-    let graph = index_repo(repo, key)?;
+pub fn recon_repo(repo: &Path, id: &GraphId, n: usize) -> anyhow::Result<Vec<RankedSymbol>> {
+    let graph = index_repo(repo, id)?;
     rank_symbols(&graph, n)
 }
 
@@ -2117,7 +2196,7 @@ mod tests {
             index_checkout_with(
                 &bin.to_string_lossy(),
                 &repo,
-                &key,
+                &GraphId::local(&key),
                 Some(&root),
                 Some(crate::test_env::PATIENT),
                 || Ok(vec![]),
@@ -2190,7 +2269,7 @@ mod tests {
         index_at_base_with(
             &bin.to_string_lossy(),
             repo,
-            key,
+            &GraphId::local(key),
             repo,
             base,
             Some(root),
@@ -2213,7 +2292,7 @@ mod tests {
         index_checkout_with(
             &bin.to_string_lossy(),
             repo,
-            key,
+            &GraphId::local(key),
             Some(root),
             Some(crate::test_env::PATIENT),
             || crate::repo::active_runs_on_repo(daemon, repo_id).map_err(|e| e.to_string()),
@@ -2223,8 +2302,12 @@ mod tests {
     /// The run's settled-diff re-score at its base, as the engine runs it while the run is parked.
     #[cfg(unix)]
     fn settled_score(key: &str, base: &str) -> crate::review_scale::Assessment {
-        crate::plan_gate::diff_score_for_run(&["tracked.rs".to_string()], Some(key), Some(base))
-            .assessment
+        crate::plan_gate::diff_score_for_run(
+            &["tracked.rs".to_string()],
+            Some(&GraphId::local(key)),
+            Some(base),
+        )
+        .assessment
     }
 
     #[cfg(unix)]
@@ -2854,7 +2937,7 @@ mod tests {
             index_at_base_with(
                 "never-run",
                 &dir,
-                &key,
+                &GraphId::local(&key),
                 &dir,
                 "conflicting-base",
                 Some(&root),
@@ -2873,7 +2956,7 @@ mod tests {
         let result = index_at_base_with(
             &bin.to_string_lossy(),
             &dir,
-            &key,
+            &GraphId::local(&key),
             &dir,
             launch_base,
             Some(&root),
@@ -2978,7 +3061,7 @@ mod tests {
                 index_at_base_with(
                     &bin.to_string_lossy(),
                     &dir,
-                    &key,
+                    &GraphId::local(&key),
                     &dir,
                     "base-one",
                     Some(&root),
@@ -2995,7 +3078,7 @@ mod tests {
             let held = index_at_base_with(
                 "never-run",
                 &dir,
-                &key,
+                &GraphId::local(&key),
                 &dir,
                 "base-two",
                 Some(&root),
@@ -3045,7 +3128,7 @@ mod tests {
                 index_checkout_with(
                     &bin.to_string_lossy(),
                     &d,
-                    &key,
+                    &GraphId::local(&key),
                     Some(&r),
                     Some(crate::test_env::PATIENT),
                     || {
@@ -3109,7 +3192,7 @@ mod tests {
                 index_checkout_with(
                     "never-run",
                     &dir,
-                    &key,
+                    &GraphId::local(&key),
                     Some(&root),
                     Some(crate::test_env::PATIENT),
                     || {
@@ -3180,7 +3263,7 @@ mod tests {
             index_at_base_with(
                 bin,
                 &repo,
-                &key,
+                &GraphId::local(&key),
                 &wt,
                 BASE,
                 Some(&root),
@@ -3277,7 +3360,14 @@ mod tests {
         let never = dir.join("never-run").to_string_lossy().into_owned();
         // Never onboarded: nothing to re-index, nothing runs.
         assert_eq!(
-            index_checkout_with(&never, &repo, &key, Some(&root), patient, || Ok(vec![])),
+            index_checkout_with(
+                &never,
+                &repo,
+                &GraphId::local(&key),
+                Some(&root),
+                patient,
+                || Ok(vec![])
+            ),
             Ok(CheckoutIndex::NoGraph)
         );
 
@@ -3309,7 +3399,7 @@ mod tests {
             index_at_base_with(
                 &d8,
                 &d,
-                &base_key,
+                &GraphId::local(&base_key),
                 &w,
                 BASE,
                 Some(&r),
@@ -3324,7 +3414,14 @@ mod tests {
         let (r, c, d) = (root.clone(), checkout.clone(), repo.clone());
         let checkout_key = key.clone();
         let waiter = std::thread::spawn(move || {
-            index_checkout_with(&c, &d, &checkout_key, Some(&r), patient, || Ok(vec![]))
+            index_checkout_with(
+                &c,
+                &d,
+                &GraphId::local(&checkout_key),
+                Some(&r),
+                patient,
+                || Ok(vec![]),
+            )
         });
         // While D8's index is RUNNING, the checkout re-index has not started its own.
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -3351,7 +3448,7 @@ mod tests {
         assert!(index_checkout_with(
             &script("fails", "exit 3"),
             &repo,
-            &key,
+            &GraphId::local(&key),
             Some(&root),
             patient,
             || Ok(vec![]),
@@ -3361,9 +3458,14 @@ mod tests {
         // A run executing on the repo holds the graph: nothing runs, the runs are named.
         let before = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
-            index_checkout_with(&checkout, &repo, &key, Some(&root), patient, || Ok(vec![
-                "run-7".to_string()
-            ]),),
+            index_checkout_with(
+                &checkout,
+                &repo,
+                &GraphId::local(&key),
+                Some(&root),
+                patient,
+                || Ok(vec!["run-7".to_string()]),
+            ),
             Ok(CheckoutIndex::Held(vec!["run-7".to_string()]))
         );
         assert_eq!(
@@ -3399,7 +3501,7 @@ mod tests {
         let out = index_at_base_with(
             &p.to_string_lossy(),
             &repo,
-            &key,
+            &GraphId::local(&key),
             &wt,
             BASE,
             Some(&root),
@@ -3459,7 +3561,7 @@ mod tests {
         let out = index_at_base_with(
             &p.to_string_lossy(),
             &repo,
-            &key,
+            &GraphId::local(&key),
             &wt,
             BASE,
             Some(&root),
@@ -3685,17 +3787,17 @@ mod tests {
         let want = repo_graph_db_at(&root, &key);
 
         assert_eq!(
-            resolved_code_graph_db_at(&key, Some(&root)),
+            resolved_code_graph_db_at(&GraphId::local(&key), Some(&root)),
             Some(want.clone()),
             "resolution is the live root, whatever sits in the tree"
         );
         assert_eq!(
-            existing_code_graph_at(&key, Some(&root)),
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)),
             None,
             "the READ path does not see the in-tree file — nothing under the root has been indexed"
         );
         assert_eq!(
-            code_graph_path_for_write_at(&key, Some(&root)).unwrap(),
+            code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap(),
             want,
             "the WRITE path mints under the root — never refreshes the in-tree file"
         );
@@ -3713,14 +3815,14 @@ mod tests {
         // Once the indexer writes under the root, the read side finds it there.
         std::fs::write(&want, b"indexed").unwrap();
         assert_eq!(
-            existing_code_graph_at(&key, Some(&root)).as_deref(),
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)).as_deref(),
             Some(want.as_path())
         );
         // No root at all: NOTHING resolves — never a fallback into the tree (the pre-#406
         // behaviour), and the write side is an error rather than a path.
-        assert_eq!(resolved_code_graph_db_at(&key, None), None);
-        assert_eq!(existing_code_graph_at(&key, None), None);
-        let err = code_graph_path_for_write_at(&key, None).unwrap_err();
+        assert_eq!(resolved_code_graph_db_at(&GraphId::local(&key), None), None);
+        assert_eq!(existing_code_graph_at(&GraphId::local(&key), None), None);
+        let err = code_graph_path_for_write_at(&GraphId::local(&key), None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(err.to_string().contains(REPO_GRAPH_ROOT_ENV), "{err}");
 
@@ -3739,15 +3841,15 @@ mod tests {
 
         let want = repo_graph_db_at(&root, &key);
         assert_eq!(
-            resolved_code_graph_db_at(&key, Some(&root)),
+            resolved_code_graph_db_at(&GraphId::local(&key), Some(&root)),
             Some(want.clone())
         );
         assert_eq!(
-            existing_code_graph_at(&key, Some(&root)),
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)),
             None,
             "no graph anywhere ⇒ None — never a path to a database nothing wrote (FINDING-069)"
         );
-        let for_write = code_graph_path_for_write_at(&key, Some(&root)).unwrap();
+        let for_write = code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap();
         assert_eq!(for_write, want);
         assert!(want.parent().unwrap().is_dir(), "the key dir is created");
         assert!(
@@ -3775,8 +3877,11 @@ mod tests {
             if dangling {
                 std::fs::remove_file(&target).unwrap();
             }
-            assert_eq!(existing_code_graph_at(&key, Some(&root)), None);
-            let err = code_graph_path_for_write_at(&key, Some(&root)).unwrap_err();
+            assert_eq!(
+                existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+                None
+            );
+            let err = code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(err.to_string().contains(&db.display().to_string()), "{err}");
         }
@@ -3811,8 +3916,11 @@ mod tests {
             std::fs::write(&target, b"not a database").unwrap();
             std::os::unix::fs::symlink(&target, &sibling).unwrap();
 
-            assert_eq!(existing_code_graph_at(&key, Some(&root)), None);
-            let err = code_graph_path_for_write_at(&key, Some(&root)).unwrap_err();
+            assert_eq!(
+                existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+                None
+            );
+            let err = code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(
                 err.to_string().contains(&sibling.display().to_string()),
@@ -3820,8 +3928,14 @@ mod tests {
             );
 
             std::fs::remove_file(&sibling).unwrap();
-            assert_eq!(existing_code_graph_at(&key, Some(&root)), Some(db.clone()));
-            assert_eq!(code_graph_path_for_write_at(&key, Some(&root)).unwrap(), db);
+            assert_eq!(
+                existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+                Some(db.clone())
+            );
+            assert_eq!(
+                code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap(),
+                db
+            );
             let _ = std::fs::remove_dir_all(&base);
         }
     }
@@ -3854,12 +3968,18 @@ mod tests {
             let bin = stub.to_string_lossy();
             let patient = Some(crate::test_env::PATIENT);
 
-            let checkout =
-                index_checkout_with(&bin, &repo, &key, Some(&root), patient, || Ok(vec![]));
+            let checkout = index_checkout_with(
+                &bin,
+                &repo,
+                &GraphId::local(&key),
+                Some(&root),
+                patient,
+                || Ok(vec![]),
+            );
             let indexed = index_at_base_with(
                 &bin,
                 &repo,
-                &key,
+                &GraphId::local(&key),
                 &worktree,
                 "new-base",
                 Some(&root),
@@ -3894,8 +4014,11 @@ mod tests {
         std::fs::write(target.join(CODE_GRAPH_DB_FILE), b"indexed elsewhere").unwrap();
         std::os::unix::fs::symlink(&target, key_dir).unwrap();
 
-        assert_eq!(existing_code_graph_at(&key, Some(&root)), None);
-        let err = code_graph_path_for_write_at(&key, Some(&root)).unwrap_err();
+        assert_eq!(
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+            None
+        );
+        let err = code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(
             err.to_string().contains(&key_dir.display().to_string()),
@@ -3913,12 +4036,21 @@ mod tests {
         let repo = base.join("repo");
         let root = base.join("repo-graphs");
         std::fs::create_dir_all(&repo).unwrap();
-        let db = code_graph_path_for_write_at(&key, Some(&root)).unwrap();
-        assert_eq!(existing_code_graph_at(&key, Some(&root)), None);
+        let db = code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap();
+        assert_eq!(
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+            None
+        );
         std::fs::write(&db, b"indexed").unwrap();
 
-        assert_eq!(existing_code_graph_at(&key, Some(&root)), Some(db.clone()));
-        assert_eq!(code_graph_path_for_write_at(&key, Some(&root)).unwrap(), db);
+        assert_eq!(
+            existing_code_graph_at(&GraphId::local(&key), Some(&root)),
+            Some(db.clone())
+        );
+        assert_eq!(
+            code_graph_path_for_write_at(&GraphId::local(&key), Some(&root)).unwrap(),
+            db
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3944,8 +4076,8 @@ mod tests {
         std::fs::create_dir_all(&state_home).unwrap();
         let _scope = StateHomeScope::for_store(state_home.join("core.db").to_str().unwrap());
 
-        let resolved = resolved_code_graph_db(&key).expect("a root resolves");
-        let for_write = code_graph_path_for_write(&key).unwrap();
+        let resolved = resolved_code_graph_db(&GraphId::local(&key)).expect("a root resolves");
+        let for_write = code_graph_path_for_write(&GraphId::local(&key)).unwrap();
         assert_eq!(resolved, repo_graph_db_at(&over, &key));
         assert_eq!(for_write, resolved);
         assert!(resolved.starts_with(&over), "{resolved:?}");
@@ -4302,7 +4434,7 @@ mod tests {
             "nothing is ever written AT the served path before Done"
         );
         assert_eq!(
-            existing_code_graph_at(&mint_repo_graph_key("alpha"), Some(&root)),
+            existing_code_graph_at(&GraphId::local(&mint_repo_graph_key("alpha")), Some(&root)),
             None,
             "the resolver never sees a copy in flight"
         );
@@ -4318,7 +4450,7 @@ mod tests {
         let stray = key_dir.join(format!("{CODE_GRAPH_DB_FILE}{MIGRATING_INFIX}424242"));
         std::fs::write(&stray, b"half a database").unwrap();
         assert_eq!(
-            existing_code_graph_at(&mint_repo_graph_key("alpha"), Some(&root)),
+            existing_code_graph_at(&GraphId::local(&mint_repo_graph_key("alpha")), Some(&root)),
             None
         );
 
@@ -4347,7 +4479,8 @@ mod tests {
             "the second boot copies the intact source in full"
         );
         assert_eq!(
-            existing_code_graph_at(&mint_repo_graph_key("alpha"), Some(&root)).as_deref(),
+            existing_code_graph_at(&GraphId::local(&mint_repo_graph_key("alpha")), Some(&root))
+                .as_deref(),
             Some(to.as_path())
         );
         assert!(

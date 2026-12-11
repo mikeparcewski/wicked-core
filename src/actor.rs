@@ -236,7 +236,7 @@ pub(crate) fn in_process_governance() -> Option<crate::workflow::GovernanceConte
 /// fallback onto something nobody vouched for.
 fn repo_code_graph_db(store: &dyn GraphStore, repo_ref: Option<&str>) -> Option<String> {
     let repo = crate::repo::get_repo(store, repo_ref?).ok().flatten()?;
-    let path = crate::code_graph::existing_code_graph(&repo.graph_key)?;
+    let path = crate::code_graph::existing_code_graph(&repo.graph_id())?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -1864,14 +1864,11 @@ pub(crate) fn run(
                     // Read the repo from the store (fast, no git subprocess) so the worker thread
                     // can create the worktree with its root_path without holding a store handle.
                     // `create_worktree` (git worktree add) is moved off the actor thread below.
-                    let (repo_ref, repo_root, graph_key) = if let Some(repo_id) = &spec.repo_ref {
+                    let (repo_ref, repo_root, graph) = if let Some(repo_id) = &spec.repo_ref {
                         let repo = crate::repo::get_repo(&store, repo_id)?
                             .ok_or_else(|| anyhow::anyhow!("repo not registered: {repo_id}"))?;
-                        (
-                            Some(repo_id.clone()),
-                            Some(repo.root_path),
-                            Some(repo.graph_key),
-                        )
+                        let graph = repo.graph_id();
+                        (Some(repo_id.clone()), Some(repo.root_path), Some(graph))
                     } else {
                         (None, None, None)
                     };
@@ -2190,9 +2187,7 @@ pub(crate) fn run(
                     // seconds on large repos) does not block the actor. For repo-less runs there is
                     // no git I/O; enqueue WorktreeReady directly on the actor thread to avoid an
                     // unnecessary thread spawn for the common case.
-                    if let (Some(root), Some(ref_id), Some(graph_key)) =
-                        (repo_root, repo_ref, graph_key)
-                    {
+                    if let (Some(root), Some(ref_id), Some(graph)) = (repo_root, repo_ref, graph) {
                         let tx = self_tx.clone();
                         let rid = run_id.clone();
                         // D8: resolved here, where the thread's state home is bound.
@@ -2207,8 +2202,7 @@ pub(crate) fn run(
                             == Some(crate::domain_extraction::DOMAIN_EXTRACTION_WORKFLOW_ID);
                         // Reserve on the actor before any later launch can start its D8.
                         if graph_required {
-                            if let Some(db) = crate::code_graph::resolved_code_graph_db(&graph_key)
-                            {
+                            if let Some(db) = crate::code_graph::resolved_code_graph_db(&graph) {
                                 crate::code_graph::lease_graph(&db, &rid, None);
                             }
                         }
@@ -2253,7 +2247,7 @@ pub(crate) fn run(
                                         // (the base tree) before the run starts.
                                         let indexed = crate::code_graph::index_at_base(
                                             std::path::Path::new(&root),
-                                            &graph_key,
+                                            &graph,
                                             &wt,
                                             &b.commit,
                                             graph_root.as_deref(),
@@ -2545,12 +2539,12 @@ pub(crate) fn run(
                 let graph_key = repo_ref
                     .as_deref()
                     .and_then(|id| crate::repo::get_repo(&store, id).ok().flatten())
-                    .map(|r| r.graph_key);
+                    .map(|r| r.graph_id());
                 let team = team_plan_at_launch(
                     &mut store,
                     &registry,
                     &spec,
-                    graph_key.as_deref(),
+                    graph_key.as_ref(),
                     base_commit.as_deref(),
                     true,
                 );
@@ -5229,7 +5223,7 @@ pub(crate) fn run(
                     plan,
                     project_id.as_deref(),
                     repo_ref.as_deref(),
-                    graph_key.as_deref(),
+                    graph_key.as_ref(),
                     base_commit.as_deref(),
                     deliver_step,
                     &human_confirm,
@@ -6193,7 +6187,7 @@ fn team_plan_at_launch(
     store: &mut dyn GraphStore,
     registry: &crate::workflow::WorkflowRegistry,
     spec: &LaunchSpec,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
     persist: bool,
 ) -> anyhow::Result<
@@ -6390,7 +6384,7 @@ fn preview_launch_plan(
     plan: crate::plan::PlanSteps,
     project_id: Option<&str>,
     repo_ref: Option<&str>,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
     deliver_step: Option<crate::plan::PlanStep>,
     human_confirm: &crate::domain::HumanConfirm,
@@ -6535,8 +6529,8 @@ pub(crate) fn launch_run_inner(
     let graph_key = repo_ref
         .as_deref()
         .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
-        .map(|r| r.graph_key);
-    let mut team = team_plan_at_launch(store, registry, &spec, graph_key.as_deref(), None, false)?;
+        .map(|r| r.graph_id());
+    let mut team = team_plan_at_launch(store, registry, &spec, graph_key.as_ref(), None, false)?;
     // (DES-ASK-TEAM-CHAT-001 §4.1; T2 §8.1) The PA: the launcher's choice, or — on a team run — a
     // uniform random draw. The roster (and the plan state's copy of it) is re-ordered with the
     // pick first BEFORE anything is planned or distributed, so `clis.first()` is the PA everywhere.
@@ -14428,7 +14422,7 @@ fn dispatch_unit_with(
             &session,
             &unit,
             repo.as_ref().map(|r| std::path::Path::new(&r.root_path)),
-            repo.as_ref().map(|r| r.graph_key.as_str()),
+            repo.as_ref().map(|r| r.graph_id()).as_ref(),
             baseline,
             scored,
         );
@@ -20052,10 +20046,10 @@ fn stage_edit(
         .repo_ref
         .as_deref()
         .and_then(|id| crate::repo::get_repo(&*store, id).ok().flatten())
-        .map(|r| r.graph_key);
+        .map(|r| r.graph_id());
     let scored = crate::plan_gate::intent_score_for_run(
         &edit,
-        graph_key.as_deref(),
+        graph_key.as_ref(),
         session.base_commit.as_deref(),
     );
     let decided = crate::plan_gate::decide(
@@ -46434,7 +46428,7 @@ mod coverage_store_tests {
         let want = crate::code_graph::repo_graph_db_at(&pin.root, &key);
         std::fs::create_dir_all(want.parent().unwrap()).unwrap();
         std::fs::write(&want, b"x").unwrap();
-        let got = crate::code_graph::existing_code_graph(&key)
+        let got = crate::code_graph::existing_code_graph(&crate::code_graph::GraphId::local(&key))
             .expect("an indexed repo must resolve its graph under the root");
 
         // EXACT path, not a substring. A `contains("estate.db")` would also pass if the resolver

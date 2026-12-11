@@ -432,6 +432,233 @@ pub fn open_store_any(spec: Option<&str>) -> anyhow::Result<AnyStore> {
     Ok(AnyStore::sqlite(open_store(Some(&resolved))?))
 }
 
+/// (core#2173) The variable whose lowercase `postgres://` / `postgresql://` value puts this daemon
+/// in team mode. Anything else (unset, a path, another scheme) is local mode.
+pub const STORE_URL_ENV: &str = "WICKED_STORE_URL";
+
+/// (core#2173) This daemon's team store: the Postgres URL in [`STORE_URL_ENV`], read on every call
+/// (no cache), so a record is never stale against the daemon's current URL. Never printed: `Debug`
+/// shows the credential-free form only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TeamStore {
+    /// The URL with every `schema` parameter removed. Holds the password, if any.
+    base: String,
+    /// `base` without the userinfo password and without a `password=` parameter.
+    shown_base: String,
+    /// The password, percent-decoded, from the userinfo or a `password=` parameter.
+    password: Option<String>,
+}
+
+impl std::fmt::Debug for TeamStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamStore")
+            .field("shown_base", &self.shown_base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TeamStore {
+    /// The team store from [`STORE_URL_ENV`]: `Ok(None)` in local mode; `Err` (value-free) for a
+    /// Postgres URL spelled so that crew and garden refuse it too (an uppercase scheme, a `#`).
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var(STORE_URL_ENV) {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// [`TeamStore::from_env`] on a given value.
+    pub fn parse(raw: &str) -> Result<Option<Self>, String> {
+        let url = raw.trim();
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("postgres://") || lower.starts_with("postgresql://")) {
+            return Ok(None);
+        }
+        if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+            return Err(format!(
+                "{STORE_URL_ENV} names Postgres with an uppercase scheme; crew and the seats read \
+                 only `postgres://` or `postgresql://`, so team graphs are off until it is fixed"
+            ));
+        }
+        if url.contains('#') {
+            return Err(format!(
+                "{STORE_URL_ENV} has a `#` in it; percent-encode it (`%23`), so team graphs are \
+                 off until it is fixed"
+            ));
+        }
+        let (head, query) = url.split_once('?').unwrap_or((url, ""));
+        let params: Vec<&str> = query
+            .split('&')
+            .filter(|p| !p.is_empty() && p.split('=').next() != Some("schema"))
+            .collect();
+        let with = |head: &str, params: &[&str]| {
+            if params.is_empty() {
+                head.to_string()
+            } else {
+                format!("{head}?{}", params.join("&"))
+            }
+        };
+        let base = with(head, &params);
+        // The userinfo sits between `://` and the last `@` of the authority.
+        let (scheme, rest) = head.split_once("://").unwrap_or((head, ""));
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        let (shown_head, mut password) = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => match userinfo.split_once(':') {
+                Some((user, pw)) => (
+                    format!("{scheme}://{user}@{host}{path}"),
+                    Some(percent_decoded(pw)),
+                ),
+                None => (head.to_string(), None),
+            },
+            None => (head.to_string(), None),
+        };
+        let shown_params: Vec<&str> = params
+            .iter()
+            .copied()
+            .filter(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                if k == "password" {
+                    password.get_or_insert_with(|| percent_decoded(v));
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        Ok(Some(Self {
+            base,
+            shown_base: with(&shown_head, &shown_params),
+            password,
+        }))
+    }
+
+    /// The credential-free URL, as records and errors may show it.
+    pub fn shown_base(&self) -> &str {
+        &self.shown_base
+    }
+
+    /// The password to hand one engine child (`PGPASSWORD`), never shown.
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    /// The graph handle for the repo whose canonical key is `repo_key`: the credential-free URL
+    /// plus `schema=` estate's per-repo graph schema (`PgSchema::for_store`, D2). This is what a
+    /// record's `code_graph_db`, a bound `--db` and a relay scope carry.
+    pub fn graph_spec(&self, repo_key: &str) -> anyhow::Result<String> {
+        let schema = wicked_estate_store::PgSchema::for_store(
+            wicked_estate_store::PgStoreKind::Graph,
+            Some(repo_key),
+        )?;
+        let sep = if self.shown_base.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        Ok(format!("{}{sep}schema={}", self.shown_base, schema.name()))
+    }
+
+    /// The URL (with the password) and schema to open `spec` with, or a value-free refusal when
+    /// `spec` is not one of this store's graph handles: its URL must equal [`Self::shown_base`]
+    /// exactly, so a stale or foreign spec never receives this daemon's password (D5).
+    fn connect_for(&self, spec: &str) -> anyhow::Result<(String, wicked_estate_store::PgSchema)> {
+        let (url, schema) = wicked_estate_store::split_pg_spec(spec)?;
+        if url != self.shown_base {
+            anyhow::bail!(
+                "{:?} is not a graph of this daemon's team store ({}), so it is not opened with \
+                 that store's password",
+                wicked_estate_store::display_spec(spec),
+                wicked_estate_store::display_spec(&self.shown_base)
+            );
+        }
+        Ok((self.base.clone(), schema))
+    }
+}
+
+/// `%XX` escapes decoded (a password in a URL is percent-encoded); anything else kept as is.
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// (core#2173) Whether a graph handle is a Postgres spec rather than a file path.
+pub fn is_pg_spec(spec: &str) -> bool {
+    spec.starts_with("postgres://") || spec.starts_with("postgresql://")
+}
+
+/// (core#2173) Open a repo's code graph read-only: a file path as [`open_store_ro`] does; a team
+/// spec on this daemon's team store ([`TeamStore::connect_for`]). Errors never show a password.
+pub fn open_graph_ro(spec: &str) -> anyhow::Result<AnyStore> {
+    open_graph(spec, false)
+}
+
+/// (core#2173) [`open_graph_ro`] for writing: a file path as [`open_store`] does; a team spec with
+/// estate's writable open (which creates the repo's schema if it is missing).
+pub fn open_graph_rw(spec: &str) -> anyhow::Result<AnyStore> {
+    open_graph(spec, true)
+}
+
+fn open_graph(spec: &str, write: bool) -> anyhow::Result<AnyStore> {
+    if !is_pg_spec(spec) {
+        return Ok(AnyStore::sqlite(if write {
+            open_store(Some(spec))?
+        } else {
+            open_store_ro(Some(spec))?
+        }));
+    }
+    let what = "open team code graph at";
+    let team = TeamStore::from_env()
+        .map_err(|e| anyhow::anyhow!(e))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{what} {:?}: this daemon has no team store ({STORE_URL_ENV} is not a \
+                 postgres:// URL)",
+                wicked_estate_store::display_spec(spec)
+            )
+        })?;
+    let (url, schema) = team
+        .connect_for(spec)
+        .map_err(|e| shown_open_error(what, spec, &e))?;
+    #[cfg(feature = "postgres")]
+    {
+        let store = if write {
+            PostgresStore::open(&url, &schema)
+        } else {
+            PostgresStore::open_readonly(&url, &schema)
+        }
+        .map_err(|e| {
+            let e = wicked_estate_store::scrub_spec(&e.to_string(), &url);
+            shown_open_error(what, spec, &e)
+        })?;
+        Ok(AnyStore::postgres(store))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (url, schema, write);
+        Err(anyhow::anyhow!(
+            "{what} {:?}: this binary was built without the `postgres` feature",
+            wicked_estate_store::display_spec(spec)
+        ))
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 7. ToNode / FromNode — the domain ↔ estate-Node round-trip pattern.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -548,6 +775,96 @@ pub use spawn::HardenedCommand;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialises the tests that set [`STORE_URL_ENV`].
+    #[cfg(feature = "postgres")]
+    static STORE_URL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// wicked-core#2173 (PR 5a): the team store comes from `WICKED_STORE_URL`. Its shown form and
+    /// every graph handle carry no password; each repo key gets its own schema, never the daemon
+    /// URL's own `schema`; and a spec on another host never gets the password.
+    #[test]
+    fn a_team_store_hands_out_graph_specs_without_its_password() {
+        assert_eq!(TeamStore::parse("/srv/estate.db").unwrap(), None);
+        assert_eq!(TeamStore::parse("").unwrap(), None);
+        let upper = TeamStore::parse("POSTGRES://u:s3cret@h/db").unwrap_err(); // ggignore: made-up test value
+        assert!(!upper.contains("s3cret"), "{upper}");
+        assert!(TeamStore::parse("postgres://u:s3c#ret@h/db").is_err()); // ggignore: made-up test value
+
+        let team = TeamStore::parse(
+            " postgres://wicked:s3cr%40t@db:5432/estate?schema=estate_graph&sslmode=require \n", // ggignore: made-up test value
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            team.shown_base(),
+            "postgres://wicked@db:5432/estate?sslmode=require"
+        );
+        assert_eq!(team.password(), Some("s3cr@t"));
+        assert!(!format!("{team:?}").contains("s3cr"));
+        let query = TeamStore::parse("postgresql://wicked@db/estate?password=s3cret&schema=x") // ggignore: made-up test value
+            .unwrap()
+            .unwrap();
+        assert_eq!(query.shown_base(), "postgresql://wicked@db/estate");
+        assert_eq!(query.password(), Some("s3cret"));
+
+        let a = team.graph_spec("github.com/o/a").unwrap();
+        let b = team.graph_spec("github.com/o/b").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(team.graph_spec("github.com/o/a").unwrap(), a);
+        assert!(
+            a.starts_with(
+                "postgres://wicked@db:5432/estate?sslmode=require&schema=estate_graph__github_com_o_a_"
+            ),
+            "{a}"
+        );
+        assert!(!a.contains("s3cr"), "{a}");
+
+        let (url, schema) = team.connect_for(&a).unwrap();
+        assert!(url.contains("s3cr%40t"), "the driver gets the password");
+        assert!(schema.name().starts_with("estate_graph__github_com_o_a_"));
+        for foreign in [
+            a.replace("@db:5432", "@elsewhere:5432"),
+            a.replace("wicked@", "other@"),
+        ] {
+            let err = team.connect_for(&foreign).unwrap_err().to_string();
+            assert!(!err.contains("s3cr"), "{err}");
+        }
+    }
+
+    /// wicked-core#2173 (PR 5a): a team graph opens writable (estate creates its schema) and
+    /// read-only on the daemon's store; under a wrong password the open fails without showing it.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_team_graph_opens_on_the_daemon_store_and_its_errors_hide_the_password() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let team = TeamStore::from_env().unwrap().expect("a postgres:// URL");
+        let spec = team
+            .graph_spec(&format!("test/apps-core-team-{}", std::process::id()))
+            .unwrap();
+        let rw = open_graph_rw(&spec).map(|_| ());
+        let ro = open_graph_ro(&spec).map(|_| ());
+        let pw = team.password().unwrap_or_default().to_string();
+        std::env::set_var(
+            STORE_URL_ENV,
+            url.replacen(&format!(":{pw}@"), ":n0tth3pw@", 1), // ggignore: made-up test value
+        );
+        let wrong = open_graph_ro(&spec).err().map(|e| format!("{e:#}"));
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        rw.expect("writable open");
+        ro.expect("read-only open");
+        let wrong = wrong.expect("a wrong password is refused");
+        assert!(!wrong.contains("n0tth3pw"), "{wrong}");
+    }
 
     /// wicked-core#2173 (PR 2): an opener's error never repeats a store spec that can carry a
     /// password. A Postgres spec pointed at a closed port fails in every build: under the

@@ -59,7 +59,7 @@ pub struct PlanPreview {
 pub(crate) fn preview_plan(
     plan: &PlanSteps,
     human_confirm: &HumanConfirm,
-    graph_key: Option<&str>,
+    graph_key: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
     deliver_step: Option<&PlanStep>,
     rules: &dyn super::RuleSource,
