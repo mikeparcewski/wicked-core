@@ -20,6 +20,12 @@ Two release tracks share this file, newest entry first regardless of track:
   failing the run, and shows it waiting for its store (the frame never names the store). If the
   store has not answered for 60 s, the run fails as before. A lease taken whose read then fails is
   dropped. A first re-take's store error still refuses the run (core#2191).
+- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
+  whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
+  password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
+  shim relays its graph reads to crew; crew serving a team graph from the relay is a separate crew
+  change. With no broker channel such a seat is refused before it starts, with the reason, so it
+  never reads a local graph instead. A file graph is handed as before (core#2173).
 - **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
   takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
   writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a

@@ -2628,8 +2628,6 @@ mod tests {
     fn a_control_that_cannot_prove_the_case_is_never_a_pass_2143() {
         use crate::checks_container::tests::acceptance_fake::*;
         let _load = crate::repo_checks::test_seam::pin(0.0, 8);
-        let mut short = spec(&["a.mjs", "b.mjs"]);
-        short.cases[0].timeout_s = 3;
         let summary = |pass: u32, fail: u32, cancelled: u32, skipped: u32| {
             format!(
                 "TAP version 13\nnot ok 1 - x\n1..1\n# tests 1\n# suites 0\n# pass {pass}\n\
@@ -2710,10 +2708,10 @@ mod tests {
                 vec![
                     ("ctltap-a.mjs", summary(1, 0, 0, 0)),
                     ("ctlexit-a.mjs", "0".into()),
-                    ("ct2sleep-a.mjs", "20".into()),
+                    ("ct2sleep-a.mjs", "30".into()),
                 ],
                 NotRunClass::Defective,
-                "with the same fixed text, it did not end within its bound (3 s)",
+                "with the same fixed text, it did not end within its bound (10 s)",
             ),
             (
                 vec![
@@ -2740,9 +2738,9 @@ mod tests {
                 "no complete TAP summary",
             ),
             (
-                vec![("ctlsleep-a.mjs", "20".into())],
+                vec![("ctlsleep-a.mjs", "30".into())],
                 NotRunClass::Defective,
-                "within its bound (3 s)",
+                "within its bound (10 s)",
             ),
             (
                 vec![("ctloomin-a.mjs", "cases".into())],
@@ -2755,6 +2753,12 @@ mod tests {
                 "exec stream was lost",
             ),
         ] {
+            // A short bound only where a control sleeps past it: every other row keeps the spec's
+            // 60 s, so a stalled runner never times out the case's own run (core#2143 on macOS).
+            let mut short = spec(&["a.mjs", "b.mjs"]);
+            if steers.iter().any(|(k, _)| k.contains("sleep")) {
+                short.cases[0].timeout_s = 10;
+            }
             let mut f = Fake::new(&short, &[]);
             f.set("tap-a.mjs", &tap(1, 1, 0, 0));
             f.set("tap-b.mjs", &tap(1, 1, 0, 0));
