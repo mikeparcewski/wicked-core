@@ -333,14 +333,15 @@ fn failed_lane(lane: &str, target: &str, note: String) -> LaneOutcome {
 /// `recall_rules` must not serve the id, and (retire-not-delete) a retired node must still
 /// resolve, carrying `retired: true`.
 fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
+    let db_shown = wicked_apps_core::display_spec(db);
     let found = {
         let mut store = match wicked_apps_core::open_store(Some(db)) {
             Ok(s) => s,
-            Err(e) => return failed_lane(lane, db, format!("open {db:?}: {e}")),
+            Err(e) => return failed_lane(lane, db, format!("open {db_shown:?}: {e}")),
         };
         let found = match retire_rule(&mut store, id) {
             Ok(found) => found,
-            Err(e) => return failed_lane(lane, db, format!("retire {id} in {db:?}: {e}")),
+            Err(e) => return failed_lane(lane, db, format!("retire {id} in {db_shown:?}: {e}")),
         };
         // Invalidate the estate MCP's versioned response cache (see `fanout::bump_graph_version`):
         // without the bump, a worker's `rules.recall` could keep serving a PRE-retire cached
@@ -357,7 +358,7 @@ fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
 
     let store = match wicked_apps_core::open_store_ro(Some(db)) {
         Ok(s) => s,
-        Err(e) => return failed_lane(lane, db, format!("verify re-open {db:?}: {e}")),
+        Err(e) => return failed_lane(lane, db, format!("verify re-open {db_shown:?}: {e}")),
     };
     // (DC-S1) Recall is asymmetric on project: ask with the retired rule's OWN project (read off
     // its surviving node), or a project-scoped rule could never show as "still served" and the
@@ -378,13 +379,13 @@ fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
         },
     ) {
         Ok(rs) => rs,
-        Err(e) => return failed_lane(lane, db, format!("verify recall on {db:?}: {e}")),
+        Err(e) => return failed_lane(lane, db, format!("verify recall on {db_shown:?}: {e}")),
     };
     if recalled.iter().any(|r| r.id == id) {
         return failed_lane(
             lane,
             db,
-            format!("{id} is STILL served by recall_rules on {db:?} after retirement"),
+            format!("{id} is STILL served by recall_rules on {db_shown:?} after retirement"),
         );
     }
     if found {
@@ -397,7 +398,7 @@ fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
                     return failed_lane(
                         lane,
                         db,
-                        format!("{id} read back ACTIVE from {db:?} after retirement"),
+                        format!("{id} read back ACTIVE from {db_shown:?} after retirement"),
                     )
                 }
                 Err(e) => return failed_lane(lane, db, format!("verify parse {id}: {e}")),
@@ -407,7 +408,7 @@ fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
                     lane,
                     db,
                     format!(
-                        "{id} node VANISHED from {db:?} — retire-not-delete violated; past \
+                        "{id} node VANISHED from {db_shown:?} — retire-not-delete violated; past \
                          decisions citing it are no longer explicable"
                     ),
                 )
@@ -438,15 +439,18 @@ fn retire_rule_graph_lane(lane: &str, db: &str, id: &str) -> LaneOutcome {
 /// Retire one deny-path policy in the enforcement store, verify on a fresh read-only open:
 /// the node must survive, marked retired (SELECT skips retired policies — `engine::select_any`).
 fn retire_policy_lane(db: &str, id: &str) -> LaneOutcome {
+    let db_shown = wicked_apps_core::display_spec(db);
     let lane = "enforcement";
     let found = {
         let mut store = match wicked_apps_core::open_store(Some(db)) {
             Ok(s) => s,
-            Err(e) => return failed_lane(lane, db, format!("open {db:?}: {e}")),
+            Err(e) => return failed_lane(lane, db, format!("open {db_shown:?}: {e}")),
         };
         let found = match retire_policy(&mut store, id) {
             Ok(found) => found,
-            Err(e) => return failed_lane(lane, db, format!("retire policy {id} in {db:?}: {e}")),
+            Err(e) => {
+                return failed_lane(lane, db, format!("retire policy {id} in {db_shown:?}: {e}"))
+            }
         };
         // Same cache-invalidation contract as the rule lane (see `fanout::bump_graph_version`).
         if found {
@@ -459,7 +463,7 @@ fn retire_policy_lane(db: &str, id: &str) -> LaneOutcome {
 
     let store = match wicked_apps_core::open_store_ro(Some(db)) {
         Ok(s) => s,
-        Err(e) => return failed_lane(lane, db, format!("verify re-open {db:?}: {e}")),
+        Err(e) => return failed_lane(lane, db, format!("verify re-open {db_shown:?}: {e}")),
     };
     if found {
         match store.get_node(&synthetic_symbol(POLICY, id)) {
@@ -469,7 +473,7 @@ fn retire_policy_lane(db: &str, id: &str) -> LaneOutcome {
                     return failed_lane(
                         lane,
                         db,
-                        format!("policy {id} read back ACTIVE from {db:?} after retirement"),
+                        format!("policy {id} read back ACTIVE from {db_shown:?} after retirement"),
                     )
                 }
                 Err(e) => return failed_lane(lane, db, format!("verify parse policy {id}: {e}")),
@@ -478,7 +482,9 @@ fn retire_policy_lane(db: &str, id: &str) -> LaneOutcome {
                 return failed_lane(
                     lane,
                     db,
-                    format!("policy {id} node VANISHED from {db:?} — retire-not-delete violated"),
+                    format!(
+                        "policy {id} node VANISHED from {db_shown:?} — retire-not-delete violated"
+                    ),
                 )
             }
             Err(e) => return failed_lane(lane, db, format!("verify get_node policy {id}: {e}")),
@@ -618,6 +624,23 @@ fn retire_knowledge_lane(kref: &str, now: i64) -> LaneOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// core#2178: a failed lane's note never repeats a credentialed Postgres target.
+    #[test]
+    fn a_credentialed_target_never_reaches_a_retire_note() {
+        const URL: &str = "postgres://wicked:s3cret@127.0.0.1:1/estate"; // ggignore: made-up test value
+        for out in [
+            retire_rule_graph_lane("enforcement", URL, "PAT-001"),
+            retire_policy_lane(URL, "POL-001"),
+        ] {
+            let note = out.note.unwrap_or_default();
+            assert!(
+                !note.is_empty() && !note.contains("s3cret"),
+                "{}",
+                note.replace("s3cret", "<password>")
+            );
+        }
+    }
     use std::path::{Path, PathBuf};
 
     use crate::fanout::{fanout, load_ruleset, EnforcementTarget, FanoutScope, FanoutTargets};

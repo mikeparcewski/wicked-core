@@ -351,9 +351,10 @@ pub(crate) fn bump_graph_version(
     store: &mut wicked_apps_core::SqliteStore,
     db: &str,
 ) -> anyhow::Result<()> {
+    let db_shown = wicked_apps_core::display_spec(db);
     store.bump_version().map_err(|e| {
         anyhow::anyhow!(
-            "bump graph_version on {db:?} after the rules write: {e} — a stale versioned \
+            "bump graph_version on {db_shown:?} after the rules write: {e} — a stale versioned \
              rules.recall response could outlive this write; refusing to report the lane done"
         )
     })
@@ -502,22 +503,23 @@ pub fn fanout(
     // Lane 1: enforcement.
     let enforcement = match &targets.enforcement {
         EnforcementTarget::Cli { db } => {
+            let db_shown = wicked_apps_core::display_spec(db);
             {
                 let mut store = open_store(Some(db))
-                    .map_err(|e| anyhow::anyhow!("enforcement lane: open {db:?}: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("enforcement lane: open {db_shown:?}: {e}"))?;
                 write_graph_lane(&mut store, load, true)
-                    .map_err(|e| anyhow::anyhow!("enforcement lane {db:?}: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("enforcement lane {db_shown:?}: {e}"))?;
                 bump_graph_version(&mut store, db)
                     .map_err(|e| anyhow::anyhow!("enforcement lane: {e}"))?;
             } // write handle dropped before the smoke re-open
               // Re-open READ-ONLY — the exact open the gate hook itself performs (`open_store_ro`,
               // no WAL pragma, no schema DDL), so the smoke cannot repair what it is verifying.
             let store = wicked_apps_core::open_store_ro(Some(db))
-                .map_err(|e| anyhow::anyhow!("enforcement lane: re-open {db:?}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("enforcement lane: re-open {db_shown:?}: {e}"))?;
             let missing = smoke_graph_lane(&store, &rule_ids, &ruleset_domains, &policy_ids)?;
             if !missing.is_empty() {
                 anyhow::bail!(
-                    "enforcement lane smoke FAILED against {db:?}: missing {missing:?} — the \
+                    "enforcement lane smoke FAILED against {db_shown:?}: missing {missing:?} — the \
                      import did not land where the gate hook reads"
                 );
             }
@@ -544,21 +546,22 @@ pub fn fanout(
     // Lane 2: discovery — rules only, one copy per graph.
     let mut discovery = Vec::with_capacity(targets.discovery_dbs.len());
     for db in &targets.discovery_dbs {
+        let db_shown = wicked_apps_core::display_spec(db);
         {
             let mut store = open_store(Some(db))
-                .map_err(|e| anyhow::anyhow!("discovery lane: open {db:?}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("discovery lane: open {db_shown:?}: {e}"))?;
             write_graph_lane(&mut store, load, false)
-                .map_err(|e| anyhow::anyhow!("discovery lane {db:?}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("discovery lane {db_shown:?}: {e}"))?;
             bump_graph_version(&mut store, db)
                 .map_err(|e| anyhow::anyhow!("discovery lane: {e}"))?;
         }
         // Read-only re-open, same reasoning as the enforcement smoke.
         let store = wicked_apps_core::open_store_ro(Some(db))
-            .map_err(|e| anyhow::anyhow!("discovery lane: re-open {db:?}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("discovery lane: re-open {db_shown:?}: {e}"))?;
         let missing = smoke_graph_lane(&store, &rule_ids, &ruleset_domains, &[])?;
         if !missing.is_empty() {
             anyhow::bail!(
-                "discovery lane smoke FAILED against {db:?}: missing {missing:?} — the import did \
+                "discovery lane smoke FAILED against {db_shown:?}: missing {missing:?} — the import did \
                  not land where the worker's estate MCP reads"
             );
         }
@@ -571,17 +574,26 @@ pub fn fanout(
     // Lane 3: knowledge — rationale chunks, id-keyed.
     let mut knowledge = Vec::with_capacity(targets.knowledge_dbs.len());
     for db in &targets.knowledge_dbs {
+        let db_shown = wicked_apps_core::display_spec(db);
         {
-            let mut engine = KnowledgeEngine::open(db)
-                .map_err(|e| anyhow::anyhow!("knowledge lane: open {db:?}: {e}"))?;
+            let mut engine = KnowledgeEngine::open(db).map_err(|e| {
+                anyhow::anyhow!(
+                    "knowledge lane: open {db_shown:?}: {}",
+                    wicked_apps_core::scrub_spec(&e.to_string(), db)
+                )
+            })?;
             write_knowledge_lane(&mut engine, &load.rules, &targets.knowledge_scope, now)?;
         }
-        let mut engine = KnowledgeEngine::open(db)
-            .map_err(|e| anyhow::anyhow!("knowledge lane: re-open {db:?}: {e}"))?;
+        let mut engine = KnowledgeEngine::open(db).map_err(|e| {
+            anyhow::anyhow!(
+                "knowledge lane: re-open {db_shown:?}: {}",
+                wicked_apps_core::scrub_spec(&e.to_string(), db)
+            )
+        })?;
         let missing = smoke_knowledge_lane(&mut engine, &rule_ids, now)?;
         if !missing.is_empty() {
             anyhow::bail!(
-                "knowledge lane smoke FAILED against {db:?}: no recallable rationale for \
+                "knowledge lane smoke FAILED against {db_shown:?}: no recallable rationale for \
                  {missing:?} — the import did not land where guidance recall reads"
             );
         }
@@ -648,6 +660,34 @@ pub fn fanout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// core#2178: an enforcement target that is a credentialed Postgres URL never reaches the
+    /// fan-out's error.
+    #[test]
+    fn a_credentialed_target_never_reaches_a_fanout_error() {
+        const URL: &str = "postgres://wicked:s3cret@127.0.0.1:1/estate"; // ggignore: made-up test value
+        let load = RulesetLoad {
+            policies: vec![],
+            rules: vec![rule("PAT-001")],
+            groupings: vec![],
+        };
+        let targets = FanoutTargets {
+            scope: FanoutScope::Repo,
+            enforcement: EnforcementTarget::Cli {
+                db: URL.to_string(),
+            },
+            discovery_dbs: vec![URL.to_string()],
+            knowledge_dbs: vec![URL.to_string()],
+            knowledge_scope: "wiki:governance".to_string(),
+        };
+        let err = fanout(&load, &targets, "ruleset", 1_750_000_000).expect_err("no such store");
+        let err = format!("{err:#}");
+        assert!(
+            !err.contains("s3cret"),
+            "{}",
+            err.replace("s3cret", "<password>")
+        );
+    }
     use crate::conformance::RuleProvenance;
     use crate::Targets;
 

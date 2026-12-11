@@ -275,6 +275,8 @@ fn warn_bind_refused(run_id: &str, db: &str, why: &str) {
     // launcher-supplied value interpolated into a `why` escapes itself (the repo label does,
     // below). That was the gap in the first fix (Copilot on #300): escaping the two obvious
     // parameters while a third arrived pre-formatted through a different door.
+    // core#2178: a Postgres URL by its scheme only.
+    let db = wicked_apps_core::display_spec(db);
     let msg = format!(
         "wicked-core: run {run_id:?} is NOT bound to the project code graph {db:?} — {why}. Its \
          governed workers fall back to the run repo's OWN graph, or to no estate tools at all if \

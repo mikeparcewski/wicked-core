@@ -17,6 +17,36 @@ fn build(root: &Path, base: Option<&str>) -> String {
     build_with_id(root, base, 0)
 }
 
+/// core#2178: `seat-image --repo` on a credentialed Postgres store URL names it by its scheme only.
+#[test]
+fn seat_image_never_prints_a_store_password() {
+    let out = Command::new(env!("CARGO_BIN_EXE_wicked-core"))
+        .args([
+            "seat-image",
+            "--repo",
+            "r",
+            "--db",
+            "postgres://wicked:s3cret@127.0.0.1:1/estate", // ggignore: made-up test value
+        ])
+        .output()
+        .expect("seat-image runs");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+    assert!(
+        !said.contains("s3cret"),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+}
+
 /// [`build`], with the runtime reporting image id `id` for every image it has.
 fn build_with_id(root: &Path, base: Option<&str>, id: u32) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wicked-core"));

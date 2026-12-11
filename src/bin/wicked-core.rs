@@ -395,7 +395,7 @@ fn main() {
             Err(e) => {
                 eprintln!(
                     "wicked-core seat-image: cannot open the store at {}: {e}",
-                    db.escape_debug()
+                    wicked_apps_core::display_spec(&db).escape_debug()
                 );
                 std::process::exit(1);
             }
@@ -3157,7 +3157,7 @@ fn rules_retire_cmd(args: &[String]) {
                 "    {:<11} [{}] {} — {}{}",
                 lane.lane,
                 lane.transport,
-                lane.target,
+                wicked_apps_core::display_spec(&lane.target),
                 status,
                 if lane.verified { ", verified" } else { "" }
             );
