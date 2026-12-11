@@ -2855,12 +2855,15 @@ pub(super) fn apply_review(
 // ── T4: re-plan (DES-TEAMING-002 §8.7) ───────────────────────────────────────────────────────────
 
 /// The run's persisted graph key, for the graph a score reads.
-fn graph_key_for_run(store: &dyn GraphStore, session: &AgentSession) -> Option<String> {
+fn graph_key_for_run(
+    store: &dyn GraphStore,
+    session: &AgentSession,
+) -> Option<crate::code_graph::GraphId> {
     session
         .repo_ref
         .as_deref()
         .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
-        .map(|r| r.graph_key)
+        .map(|r| r.graph_id())
 }
 
 /// (T4) The supervisor's diff measurement (`Command::TeamRescored`): score it against the run's
@@ -2891,7 +2894,7 @@ pub(super) fn on_rescored(
     };
     let scored = crate::plan_gate::diff_score_for_run(
         paths,
-        graph_key.as_deref(),
+        graph_key.as_ref(),
         session.base_commit.as_deref(),
     );
     let score = scored.assessment.score;
@@ -3140,7 +3143,7 @@ pub(super) fn apply_scope(
         &pa_seat(&session),
         scope.ord,
         scope.last_attempt.unwrap_or(0),
-        graph_key.as_deref(),
+        graph_key.as_ref(),
         session.base_commit.as_deref(),
         // (round 2, M1) T4's diff re-score runs only for a teamed run (the supervisor measures
         // the settled diff); an un-teamed repo run's declared scope would never be corrected.
@@ -3533,7 +3536,7 @@ pub(super) fn apply_held_revision(
             .repo_ref
             .as_deref()
             .and_then(|id| crate::repo::get_repo(&*store, id).ok().flatten())
-            .map(|r| r.graph_key),
+            .map(|r| r.graph_id()),
         base_commit: session.base_commit.clone(),
     };
     for l in &prior.plan_lines {

@@ -970,34 +970,34 @@ pub(crate) fn launched_state(preset: &str) -> TeamPlanState {
     state
 }
 
-/// [`intent_score`] against the run's repo graph: the code graph identified by `graph_key`, read AT
+/// [`intent_score`] against the run's repo graph: the code graph identified by `graph`, read AT
 /// `base_commit` (S4's `graph_age` check), or its snapshot there (core#2093,
 /// [`crate::code_graph::graph_at_base`]). No repo, no base commit, no graph or an unreadable one
 /// is `Graph::Unavailable` with the reason, so a declared touch set fails closed at 100.
 pub(crate) fn intent_score_for_run(
     plan: &PlanSteps,
-    graph_key: Option<&str>,
+    graph: Option<&crate::code_graph::GraphId>,
     base_commit: Option<&str>,
 ) -> Scored {
     let unavailable = |why: String| intent_score(plan, Graph::Unavailable(why));
     if plan.touch.as_ref().is_none_or(|t| t.is_empty()) {
         return unavailable("no declared scope".into());
     }
-    let Some(key) = graph_key else {
+    let Some(id) = graph else {
         return unavailable("the run has no repo, so there is no graph to read".into());
     };
     let Some(base) = base_commit else {
         return unavailable("the run's base commit is unknown".into());
     };
-    let Some(db) = crate::code_graph::existing_code_graph(key) else {
-        return unavailable(format!("no code graph is indexed for {key}"));
+    let Some(db) = crate::code_graph::existing_code_graph(id) else {
+        return unavailable(format!("no code graph is indexed for {}", id.key));
     };
     // core#2093: a graph moved off the run's base since is read from its snapshot at the base.
     let db = match crate::code_graph::graph_at_base(&db, base) {
         Ok(db) => db,
         Err(why) => return unavailable(why),
     };
-    match wicked_apps_core::open_store_ro(Some(&db.to_string_lossy())) {
+    match wicked_apps_core::open_graph_ro(&db.to_string_lossy()) {
         Ok(store) => intent_score(
             plan,
             Graph::Ready {

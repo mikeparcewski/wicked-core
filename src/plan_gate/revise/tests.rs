@@ -573,7 +573,9 @@ fn a_first_creator_pa_change_is_scored_from_its_touch_and_held_as_first_creator(
         r#"[{"catalog":"build","id":"build"}]"#,
         Some(r#"["src/retire.ts"]"#),
         Some(ScoreScope {
-            graph_key: Some(crate::code_graph::mint_repo_graph_key("test-repo")),
+            graph_key: Some(crate::code_graph::GraphId::local(
+                &crate::code_graph::mint_repo_graph_key("test-repo"),
+            )),
             base_commit: None,
         }),
     );
@@ -634,7 +636,9 @@ fn continuing_a_delivering_ask_in_build_gains_the_deliver_step() {
         r#"[{"catalog":"build","id":"build"}]"#,
         Some(r#"["src/retire.ts"]"#),
         Some(ScoreScope {
-            graph_key: Some(crate::code_graph::mint_repo_graph_key("test-repo")),
+            graph_key: Some(crate::code_graph::GraphId::local(
+                &crate::code_graph::mint_repo_graph_key("test-repo"),
+            )),
             base_commit: None,
         }),
     );
@@ -813,7 +817,9 @@ fn held_first_creator(hc: &HumanConfirm) -> TeamPlanState {
         r#"[{"catalog":"build","id":"build"}]"#,
         Some(r#"["src/retire.ts"]"#),
         Some(ScoreScope {
-            graph_key: Some(crate::code_graph::mint_repo_graph_key("test-repo")),
+            graph_key: Some(crate::code_graph::GraphId::local(
+                &crate::code_graph::mint_repo_graph_key("test-repo"),
+            )),
             base_commit: None,
         }),
     );
@@ -975,7 +981,9 @@ fn a_first_creator_change_with_no_touch_fails_closed_with_the_pa_declared_no_sco
         r#"[{"catalog":"build","id":"build"}]"#,
         None,
         Some(ScoreScope {
-            graph_key: Some(crate::code_graph::mint_repo_graph_key("test-repo")),
+            graph_key: Some(crate::code_graph::GraphId::local(
+                &crate::code_graph::mint_repo_graph_key("test-repo"),
+            )),
             base_commit: Some("abc".into()),
         }),
     );
@@ -1237,7 +1245,9 @@ fn held_with(hc: &HumanConfirm, steps: &str) -> TeamPlanState {
         steps,
         Some(r#"["src/retire.ts"]"#),
         Some(ScoreScope {
-            graph_key: Some(crate::code_graph::mint_repo_graph_key("test-repo")),
+            graph_key: Some(crate::code_graph::GraphId::local(
+                &crate::code_graph::mint_repo_graph_key("test-repo"),
+            )),
             base_commit: None,
         }),
     );

@@ -666,7 +666,7 @@ pub(crate) enum Command {
         plan: crate::plan::PlanSteps,
         project_id: Option<String>,
         repo_ref: Option<String>,
-        graph_key: Option<String>,
+        graph_key: Option<crate::code_graph::GraphId>,
         base_commit: Option<String>,
         deliver_step: Option<crate::plan::PlanStep>,
         human_confirm: crate::domain::HumanConfirm,

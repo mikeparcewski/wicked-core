@@ -254,6 +254,13 @@ jobs:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_test
         run: cargo test --manifest-path crates/wicked-apps-core/Cargo.toml --features postgres
 
+      - name: cargo test wicked-core team graphs --features postgres (live Postgres, core#2173)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_test
+        run: |
+          cargo test --features postgres --lib team_pg_
+          cargo test --features postgres --test team_graph
+
   # core#1406: a seat's declared native addon (crew: better-sqlite3) is built in the seat's own claim
   # by the engine's build-pod script (tests/fixtures/native-build/better-sqlite3.sh, asserted byte
   # for byte against checks_container::native_build_script): offline, under the floor's own landrun

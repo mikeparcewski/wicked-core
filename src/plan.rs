@@ -3170,9 +3170,11 @@ mod tests {
             registered_at: 0,
             // Through the engine's ONE resolver, never a hand-join — a second spelling here is
             // exactly the FINDING-069 drift this fixture exists to test against.
-            code_graph_db: crate::code_graph::resolved_code_graph_db(&graph_key)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            code_graph_db: crate::code_graph::resolved_code_graph_db(
+                &crate::code_graph::GraphId::local(&graph_key),
+            )
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
             graph_key,
             findings: Vec::new(),
             seat_layers: Vec::new(),

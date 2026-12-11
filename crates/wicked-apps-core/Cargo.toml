@@ -10,7 +10,7 @@ publish = false
 default = []
 # Compile in estate's Postgres backend (pulls sqlx + tokio via wicked-estate-store).
 # Off by default: SQLite is the zero-infra default; Postgres is opt-in at build time.
-postgres = ["wicked-estate-store/postgres"]
+postgres = ["wicked-estate-store/postgres", "dep:sqlx", "dep:tokio"]
 
 [dependencies]
 wicked-estate-core = "0.40.0"
@@ -22,3 +22,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # Deterministic replay ids for dead-lettered events (`emit::replay_outbox`): the id of a replayed
 # EVENT node is the content hash of its spool line, so replaying the same line twice is a no-op.
 sha2 = "0.10"
+# core#2173: the team graph write lock (`lock_team_graph`), on estate's own pool and runtime. The
+# version and features estate-store already builds with, so nothing new is resolved.
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls"], optional = true }
+# core#2173 (coord R-B r2): the bound on a held lock's liveness check. The tokio estate-store
+# already builds (its runtime runs the check), so nothing new is resolved.
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }

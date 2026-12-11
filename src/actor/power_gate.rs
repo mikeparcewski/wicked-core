@@ -8,12 +8,15 @@
 use super::*;
 use crate::power::{Rigor, RigorChange};
 
-fn power_graph_key(store: &dyn GraphStore, session: &AgentSession) -> Option<String> {
+fn power_graph_key(
+    store: &dyn GraphStore,
+    session: &AgentSession,
+) -> Option<crate::code_graph::GraphId> {
     session
         .repo_ref
         .as_deref()
         .and_then(|id| crate::repo::get_repo(store, id).ok().flatten())
-        .map(|r| r.graph_key)
+        .map(|r| r.graph_id())
 }
 
 fn emit_change(subscribers: &mut crate::event_log::EventSink, run_id: &str, row: RigorChange) {
@@ -156,7 +159,7 @@ pub(super) fn on_checkpoint(
             signals,
             std::path::Path::new(&root),
             base,
-            graph_key.as_deref(),
+            graph_key.as_ref(),
         );
         Ok(crate::plan_gate::Scored {
             assessment,
@@ -175,7 +178,7 @@ pub(super) fn on_checkpoint(
     } else {
         Some(crate::plan_gate::diff_score_for_run(
             &report.paths,
-            graph_key.as_deref(),
+            graph_key.as_ref(),
             session.base_commit.as_deref(),
         ))
     };

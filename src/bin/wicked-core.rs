@@ -1277,8 +1277,17 @@ fn domain_graph_v3(
         fail("domain-graph: --repo-root is required: the model is judged against the checkout");
         return;
     };
+    // core#2173: run by hand on a team daemon's graph, it takes the graph's lock (an engine child
+    // has no team store: its Tool step holds the lock for it).
+    let _other_daemons = match wicked_apps_core::lock_team_graph(&store_path(args)) {
+        Ok(held) => held,
+        Err(e) => {
+            fail(&format!("domain-graph: {e:#}"));
+            return;
+        }
+    };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
-    let mut store = match wicked_apps_core::open_store(Some(&store_path(args))) {
+    let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("domain-graph: open store failed: {e}"));
@@ -1356,8 +1365,17 @@ fn domain_graph_retire(args: &[String], target: &str) {
         ));
         return;
     };
+    // core#2173: run by hand on a team daemon's graph, it takes the graph's lock (an engine child
+    // has no team store: its Tool step holds the lock for it).
+    let _other_daemons = match wicked_apps_core::lock_team_graph(&store_path(args)) {
+        Ok(held) => held,
+        Err(e) => {
+            fail(&format!("domain-graph: {e:#}"));
+            return;
+        }
+    };
     let _settle = wicked_core::RepoGraphWrite::begin(std::path::Path::new(&store_path(args)));
-    let mut store = match wicked_apps_core::open_store(Some(&store_path(args))) {
+    let mut store = match wicked_apps_core::open_graph_rw(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("domain-graph: open store failed: {e}"));
@@ -1391,7 +1409,7 @@ fn coverage_cmd(args: &[String]) {
     let json_stdout = args.iter().any(|a| a == "--json");
     // Read-only (core#1602): a seat reads the repo graph through a read grant, and a read-write
     // open sets WAL mode, which needs sidecar writes the seat no longer has.
-    let store = match wicked_apps_core::open_store_ro(Some(&store_path(args))) {
+    let store = match wicked_apps_core::open_graph_ro(&store_path(args)) {
         Ok(s) => s,
         Err(e) => {
             fail(&format!("coverage: open store failed: {e}"));
@@ -3240,9 +3258,12 @@ mod coverage_read_only_tests {
             .and_then(|rest| rest.split("\nfn ").next())
             .expect("coverage_cmd is in this file");
         assert!(
-            body.contains("open_store_ro("),
-            "coverage must read-only open"
+            body.contains("open_graph_ro("),
+            "coverage must read-only open (a file or a team graph)"
         );
-        assert!(!body.contains("open_store("), "coverage must not rw-open");
+        assert!(
+            !body.contains("open_store(") && !body.contains("open_graph_rw("),
+            "coverage must not rw-open"
+        );
     }
 }

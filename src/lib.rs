@@ -219,6 +219,120 @@ pub(crate) mod test_env {
     /// keeps a short one of its own.
     pub(crate) const PATIENT: std::time::Duration = std::time::Duration::from_secs(600);
 
+    /// core#2173: team mode is process-wide (`WICKED_STORE_URL`), so a team-mode test runs its
+    /// body in a child of this test binary with the variable set to `url`, never beside the
+    /// tests sharing this process. `true` in that child (run the body); in the parent `false`
+    /// once the child passed.
+    pub(crate) fn in_team_child(test: &str, url: &str) -> bool {
+        if std::env::var_os(TEAM_CHILD_ENV).is_some() {
+            return true;
+        }
+        let out = team_child(test, url).output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{test} in team mode:\n{said}"
+        );
+        false
+    }
+
+    /// The command that runs `test` alone in a child of this test binary in team mode on `url`
+    /// (a second daemon, for a test of two).
+    pub(crate) fn team_child(test: &str, url: &str) -> std::process::Command {
+        use wicked_apps_core::HardenedCommand;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .hardened()
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(TEAM_CHILD_ENV, "1")
+            .env(wicked_apps_core::STORE_URL_ENV, url);
+        child
+    }
+
+    /// [`in_team_child`] with no URL to give: `true` only inside such a child; otherwise the test
+    /// is skipped (it says so).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn in_team_child_already(test: &str) -> bool {
+        if std::env::var_os(TEAM_CHILD_ENV).is_some() {
+            return true;
+        }
+        eprintln!("skipping {test}: TEST_POSTGRES_URL is not set");
+        false
+    }
+
+    /// core#2173: `psql` on the live test database, for a test that plays another session.
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn psql(url: &str, sql: &str) -> std::process::Command {
+        use wicked_apps_core::HardenedCommand;
+        let mut c = std::process::Command::new("psql");
+        c.hardened().args([
+            "-X",
+            "-q",
+            "-t",
+            "-A",
+            "-v",
+            "ON_ERROR_STOP=1",
+            url,
+            "-c",
+            sql,
+        ]);
+        c
+    }
+
+    /// The schema a team graph spec names.
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn schema_of(spec: &str) -> String {
+        spec.split("schema=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("a schema")
+            .to_string()
+    }
+
+    /// core#2173 (coord R-B r2): the backends holding a run lease on the team graph `schema` at
+    /// `base`, read from `pg_locks` by the key's two halves; with `end`, the store ends each of
+    /// those sessions (as a restart, a terminated backend or a dropped connection does).
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(crate) fn lease_sessions(url: &str, schema: &str, base: &str, end: bool) -> Vec<String> {
+        let pick = if end {
+            "l.pid || ':' || pg_catalog.pg_terminate_backend(l.pid)"
+        } else {
+            "l.pid::text"
+        };
+        let out = psql(
+            url,
+            &format!(
+                "WITH k AS (SELECT pg_catalog.hashtextextended(\
+                 'wicked-core.graph-lease:{schema}:{base}', 0) AS h) \
+                 SELECT {pick} FROM pg_catalog.pg_locks l, k WHERE l.locktype = 'advisory' \
+                 AND l.granted AND l.objsubid = 1 AND l.classid = ((k.h >> 32) & 4294967295)::oid \
+                 AND l.objid = (k.h & 4294967295)::oid ORDER BY l.pid"
+            ),
+        )
+        .output()
+        .expect("psql");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if end {
+            assert!(rows.iter().all(|r| r.ends_with(":true")), "{rows:?}");
+        }
+        rows
+    }
+
+    const TEAM_CHILD_ENV: &str = "WICKED_CORE_TEAM_CHILD";
+
     /// Install an executable test stub (mode 0700) at `path` WITHOUT this process ever holding a
     /// writable descriptor to it. A stub written in-process can fail its first exec with
     /// `ETXTBSY` on Linux: a child that another test thread forks while the write is open keeps
@@ -270,8 +384,8 @@ pub use campaign::{
 };
 pub use cli_runner::{TASK_COMPLETED, TASK_DISPATCHED};
 pub use code_graph::{
-    index_repo, rank_symbols, recon_repo, repo_graph_root_for_store, CheckoutIndex, RankedSymbol,
-    RepoGraphWrite,
+    index_repo, rank_symbols, recon_repo, repo_graph_root_for_store, CheckoutIndex, GraphId,
+    RankedSymbol, RepoGraphWrite,
 };
 pub use command::InjectTarget;
 pub use container_floor::{
@@ -2322,7 +2436,7 @@ impl Core {
                 } else {
                     None
                 };
-                (Some(repo.graph_key), base)
+                (Some(repo.graph_id()), base)
             }
         };
         let (reply, rx) = channel();
