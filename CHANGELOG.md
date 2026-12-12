@@ -14,6 +14,19 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: each statement of a team graph read is bounded on the server.** The estate crates
+  now build from estate main 2b679442 (was 1824c6ee); requirements stay 0.40.0. Each statement of a
+  read-only Postgres store now runs at most 30 s on the server, or less when the connection sets a
+  lower `statement_timeout` (the lease check's own read keeps its 10 s). Writers keep the
+  connection's default. crew's native reads of a team graph (`repoGraphIndexed`,
+  `getRequirementsGraphForRepo`, through `open_graph(spec, write=false)`) stop at the first store
+  error, so on a store that stalls, the first cancelled statement ends the call with an error
+  (estate#753, for wicked-crew#2131). The bound is per statement, not per call. A call can still
+  take the statements that answered, up to 30 s waiting for a connection, one cancelled statement
+  and its client work. A slow store that never stalls is not bounded per call, and a server-side
+  timeout cannot fire on a dead network. Known limit (estate#753, W4): a long whole-table read on a
+  read-only store (`all_nodes`, `all_edges`, which ranked symbols read through), or a reader queued
+  behind a schema-upgrade table rewrite, can now fail at 30 s where it used to finish.
 - **Team mode: a mapping run held for its graph rides out a store error.** While a run's dispatch
   is held for its team graph's write lock, a re-take that gets an error back from the team store
   (the lock or lease ask, or the provenance read, failing) holds it again instead of failing the
