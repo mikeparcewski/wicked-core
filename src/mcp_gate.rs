@@ -870,7 +870,7 @@ impl McpToken {
     /// a prompt-injected judge above all, never carries it into a verdict, an event or a log.
     pub(crate) fn redact_in(&self, text: &mut String) {
         if text.contains(&self.value) {
-            *text = text.replace(&self.value, "wmt_***");
+            *text = without_token(text, &self.value);
         }
     }
 
@@ -1096,17 +1096,26 @@ fn resolve_bound(token: &str) -> Option<McpUnit> {
         .and_then(|slot| slot.as_ref().map(|(_, unit)| unit.clone()))
 }
 
+/// (core#2189) `text` with every copy of the token `value` cut to `wmt_***`.
+fn without_token(text: &str, value: &str) -> String {
+    text.replace(value, "wmt_***")
+}
+
 /// (core#2189) The verdict for a brokered call from a recall-only unit: a deny under
 /// [`RULE_RECALL_ONLY`], built before any store is opened, with nothing recorded (no claim id).
-/// The text names the subject and the unit, never the token.
-fn recall_only_deny(unit: &McpUnit, call: &McpCall) -> Result<McpVerdict, McpCallError> {
+/// The text names the subject and the unit, never the token: a judge that sends its own token as
+/// a name gets it back cut to `wmt_***`, and a malformed name is refused without echoing it.
+fn recall_only_deny(
+    token: &str,
+    unit: &McpUnit,
+    call: &McpCall,
+) -> Result<McpVerdict, McpCallError> {
     if !valid_name(&call.server) || !valid_name(&call.tool) {
-        return Err(McpCallError::BadRequest(format!(
-            "server and tool must be non-empty names of [A-Za-z0-9_.-] (got {:?} / {:?})",
-            call.server, call.tool
-        )));
+        return Err(McpCallError::BadRequest(
+            "server and tool must be non-empty names of [A-Za-z0-9_.-]".to_string(),
+        ));
     }
-    let subject = subject_of(&call.server, &call.tool);
+    let subject = without_token(&subject_of(&call.server, &call.tool), token);
     Ok(McpVerdict {
         decision: "deny",
         class: classify(call.annotations.as_ref(), call.class_override),
@@ -1133,7 +1142,7 @@ fn recall_only_deny(unit: &McpUnit, call: &McpCall) -> Result<McpVerdict, McpCal
 pub fn evaluate_mcp_call(token: &str, call: &McpCall) -> Result<McpVerdict, McpCallError> {
     let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
     if unit.recall_only {
-        return recall_only_deny(&unit, call);
+        return recall_only_deny(token, &unit, call);
     }
     let store = open_store_ro(Some(&unit.db_path))
         .map_err(|e| McpCallError::GuardError(format!("policy store open failed: {e}")))?;
@@ -1332,7 +1341,7 @@ pub fn list_mcp_tools_json(request_json: &str) -> Result<String, String> {
 pub fn judge_mcp_call(token: &str, call: &McpCall) -> Result<McpVerdict, McpCallError> {
     let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
     if unit.recall_only {
-        return recall_only_deny(&unit, call);
+        return recall_only_deny(token, &unit, call);
     }
     let store = open_store_ro(Some(&unit.db_path))
         .map_err(|e| McpCallError::GuardError(format!("policy store open failed: {e}")))?;
@@ -3795,6 +3804,33 @@ mod tests {
         .unwrap_err();
         assert!(matches!(bad, McpCallError::BadRequest(_)));
         assert!(!bad.to_string().contains(&t));
+        // A judge that sends its own token as a name, valid or malformed, never gets it echoed
+        // back in a verdict or an error (round-2 review).
+        for (server, tool) in [
+            ("jira".to_string(), t.clone()),
+            (t.clone(), "search".to_string()),
+            ("jira".to_string(), format!("{t} ")),
+            (format!("{t} "), "search".to_string()),
+        ] {
+            let echo = McpCall {
+                server,
+                tool,
+                ..read.clone()
+            };
+            for verdict in [evaluate_mcp_call(&t, &echo), judge_mcp_call(&t, &echo)] {
+                let text = match verdict {
+                    Ok(v) => {
+                        assert_eq!(v.decision, "deny");
+                        serde_json::to_string(&v).unwrap()
+                    }
+                    Err(e) => {
+                        assert!(matches!(e, McpCallError::BadRequest(_)), "{e}");
+                        e.to_string()
+                    }
+                };
+                assert!(!text.contains(&t), "the token was echoed back: {text}");
+            }
+        }
         assert!(!store.exists(), "the policy store was never opened");
         assert!(!decisions.exists(), "no claim was recorded");
         let _ = std::fs::remove_dir_all(&dir);
