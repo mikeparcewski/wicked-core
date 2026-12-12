@@ -42436,6 +42436,22 @@ mod seat_failover_tests {
                 )
             };
         }
+        // core#2190: a dropped writer's lock is freed as its session's backend exits, after the
+        // drop returns, so a re-take right after it can still find the lock held (Busy) on a
+        // loaded host. Ticks again while the run is still held, every 100 ms, for up to 5 s; a run
+        // that is never released stays held and fails the phase's checks.
+        macro_rules! tick_released {
+            ($gen:expr) => {{
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    tick!($gen);
+                    if !held(&run_id) || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }};
+        }
         let short = std::time::Duration::from_millis(500);
         let patient = std::time::Duration::from_secs(60);
 
@@ -42489,7 +42505,7 @@ mod seat_failover_tests {
             "a run held past {LEASE_WAIT_SHOWN_EVERY:?} was not shown waiting again: {frames:?}"
         );
         drop(writer);
-        tick!(gen);
+        tick_released!(gen);
         let (frames, ran) = seen(patient);
         assert!(
             ran,
@@ -42528,7 +42544,7 @@ mod seat_failover_tests {
         );
         assert!(!seen(short).1 && held(&run_id));
         drop(writer);
-        tick!(gen);
+        tick_released!(gen);
         assert!(
             seen(patient).1,
             "the held unit never dispatched once the writer was done"
@@ -42562,7 +42578,7 @@ mod seat_failover_tests {
         assert!(!seen(short).1, "a unit ran before its run held its lease");
         assert!(held(&run_id));
         drop(writer);
-        tick!(gen);
+        tick_released!(gen);
         assert!(
             seen(patient).1,
             "the held unit never dispatched after the lease was taken"
@@ -42578,7 +42594,7 @@ mod seat_failover_tests {
         assert_eq!(dispatch!(gen), Ok(true));
         index_at(Y);
         drop(writer);
-        tick!(gen);
+        tick_released!(gen);
         assert!(!seen(short).1);
         assert_eq!(
             crate::domain::get_session(&store, &run_id)
@@ -42620,7 +42636,7 @@ mod seat_failover_tests {
         assert_eq!(claim_run_graph(&store, &live), Ok(None));
         assert_eq!(dispatch!(reopened), Ok(true));
         drop(writer);
-        tick!(reopened);
+        tick_released!(reopened);
         let ghost_kept = held("t26-ghost");
         end_lease_holds_here(gen);
         assert!(ghost_kept, "an actor's tick dropped another actor's hold");

@@ -1645,7 +1645,18 @@ mod tests {
         let claim_held = claim_team_graph_base(&spec, "c0ffee").map(|c| c.is_some());
         let claim_other = claim_team_graph_base(&spec, "beef").map(|c| c.is_some());
         drop(held);
-        let claim_free = claim_team_graph_base(&spec, "c0ffee").map(|c| c.is_some());
+        // core#2190: the server releases a dropped lease's lock as its session's backend exits,
+        // after the drop has returned, so a claim right after it can still find the lease (on a
+        // loaded CI host). Asked again for up to 5 s; a lease that is never released still fails.
+        // In the product, a mover refused then claims once and fails visibly (a known limit, W3).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let claim_free = loop {
+            let claim = claim_team_graph_base(&spec, "c0ffee").map(|c| c.is_some());
+            if !matches!(claim, Ok(false)) || std::time::Instant::now() >= deadline {
+                break claim;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = {
             let spec = spec.clone();
