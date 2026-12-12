@@ -759,7 +759,8 @@ models = ["qwen3"]
     /// top-level `default` must come before the first `[[backend]]`).
     #[test]
     fn the_documented_example_parses_with_its_options_enabled() {
-        let readme = include_str!("../README.md");
+        // A Windows checkout may turn the README's line endings into CRLF.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
         let section = readme
             .split("**Local models for governed seats.**")
             .nth(1)
