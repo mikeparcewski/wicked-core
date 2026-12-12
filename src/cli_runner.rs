@@ -1060,7 +1060,8 @@ const UNOBSERVED_JUDGE_LAUNCH: &str =
 struct SeatRuleJudge<'a> {
     seats: &'a [crate::AgenticCli],
     runner: &'a dyn StepRunner,
-    parent_run_id: Option<&'a str>,
+    /// (core#2189) The run asking for judgment, with its scope: its judge's recall channel.
+    asking: Option<&'a crate::validator::Asking>,
     creator_providers: &'a [crate::observed_provider::Provider],
     /// (DES-STANDIN-001 §3.6, core#1944, core#1949) The judge stand-in's own record, when the
     /// check has one (the whole rotation, or its fallback once every real seat is lost): its prompt
@@ -1121,10 +1122,10 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
         // like it (only an operator's `clis.toml` can name one) never answers as it.
         if let Some(c) = self.stand_in.filter(|c| c.key == seat) {
             let prompt = format!("{}\n\n{prompt}", crate::standin::preface(None));
-            return crate::validator::run_rule_judge(&prompt, c, self.runner, self.parent_run_id);
+            return crate::validator::run_rule_judge(&prompt, c, self.runner, self.asking);
         }
         match self.seats.iter().find(|c| c.key == seat) {
-            Some(c) => crate::validator::run_rule_judge(prompt, c, self.runner, self.parent_run_id),
+            Some(c) => crate::validator::run_rule_judge(prompt, c, self.runner, self.asking),
             None => {
                 crate::rule_check::JudgeAnswer::SeatFailed(format!("`{seat}` is not on the roster"))
             }
@@ -2401,10 +2402,12 @@ pub(crate) fn delivery_rule_check(
     );
     let facts =
         crate::rule_check::job_facts(&[], ctx.project.as_deref(), ctx.repo.as_deref(), &change);
+    // (core#2189) A delivery context exists only on a run with in-process governance (team).
+    let asking = crate::validator::Asking::team(&ctx.run_id, ctx.project.clone(), ctx.repo.clone());
     let judge = SeatRuleJudge {
         seats: &ctx.pool,
         runner: &*ctx.runner,
-        parent_run_id: Some(&ctx.run_id),
+        asking: Some(&asking),
         creator_providers: &ctx.creator_providers,
         stand_in: None,
     };
@@ -2995,10 +2998,11 @@ fn run_rule_check_with(
         .filter(|r| crate::actor::RULE_INSTRUCTION_ACTIONS.contains(&r.action.as_str()))
         .cloned()
         .collect();
+    let asking = crate::validator::Asking::of(input);
     let judge = SeatRuleJudge {
         seats: &judge_seats,
         runner,
-        parent_run_id: Some(&input.run_id),
+        asking: Some(&asking),
         creator_providers: &creator_providers,
         stand_in: stand_in_seat.as_ref(),
     };

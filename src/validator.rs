@@ -3101,6 +3101,19 @@ impl Asking {
         }
     }
 
+    /// A team run (one with in-process governance) known by its id, project and repo: the
+    /// delivery-stage steering-rule judge asks for it.
+    pub(crate) fn team(run_id: &str, project: Option<String>, repo: Option<String>) -> Self {
+        Asking {
+            run_id: run_id.to_string(),
+            scope: Some(crate::mcp_gate::EstateScope {
+                project_id: project,
+                repo_id: repo,
+                code_graph_db: None,
+            }),
+        }
+    }
+
     /// A run known by id alone: its judge gets no recall channel.
     #[cfg(test)]
     pub(crate) fn run(run_id: &str) -> Self {
@@ -3672,13 +3685,13 @@ pub(crate) fn run_rule_judge(
     prompt: &str,
     seat: &AgenticCli,
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> crate::rule_check::JudgeAnswer {
     run_rule_judge_on(
         prompt,
         seat,
         runner,
-        parent_run_id,
+        asking,
         std::env::consts::OS,
         crate::container_floor::container_mode(),
     )
@@ -3689,7 +3702,7 @@ pub(crate) fn run_rule_judge_on(
     prompt: &str,
     seat: &AgenticCli,
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
     os: &str,
     container: bool,
 ) -> crate::rule_check::JudgeAnswer {
@@ -3702,7 +3715,8 @@ pub(crate) fn run_rule_judge_on(
     // with the one-shot cleanup, exactly as the default judge's call.
     let run_id = validator_run_id();
     let mut unit = WorkUnit::pending("validator-agent", "validator", 1, prompt.to_string());
-    unit.parent_run_id = parent_run_id.map(str::to_string);
+    // (core#2189, R-B r1) The asking run and its scope, so a team host judge gets its recall channel.
+    Asking::stamp(asking, &mut unit);
     unit.assigned_cli = Some(seat.key.clone());
     unit.assigned_invocation = Some(seat.headless_invocation.clone());
     // (core#1509) Never the daemon's whole turn ceiling: a hung judge ends `TimedOut` here.
@@ -9710,7 +9724,12 @@ mod budget_tests {
     fn a_rule_judge_carries_the_parent_run_id() {
         let seat = wicked_council::registry::builtin().remove(0);
         let runner = RecordingRunner(Default::default());
-        let _ = run_rule_judge("RULES: ...", &seat, &runner, Some("asking-run"));
+        let _ = run_rule_judge(
+            "RULES: ...",
+            &seat,
+            &runner,
+            Some(&Asking::run("asking-run")),
+        );
         let seen = runner.0.lock().unwrap();
         assert_eq!(seen[0].unit.parent_run_id.as_deref(), Some("asking-run"));
         assert_eq!(
@@ -9718,6 +9737,59 @@ mod budget_tests {
             Some(seat.key.as_str())
         );
         assert_ne!(seen[0].run_id, "asking-run");
+    }
+
+    /// core#2189 (R-B r1): the steering-rule judge's launch arms the same recall-only channel as
+    /// the gate judges, scoped to the run asking for judgment: the relay resolves the token to that
+    /// run's project and repo (no code graph), no other consumer sees it, a brokered call is denied,
+    /// and the token is dead once the judge's guards drop.
+    #[test]
+    fn a_rule_judge_launch_arms_a_recall_only_channel_scoped_to_its_asking_run() {
+        let seat = wicked_council::registry::builtin().remove(0);
+        let runner = RecordingRunner(Default::default());
+        let scope = crate::mcp_gate::EstateScope {
+            project_id: Some("proj-rule".to_string()),
+            repo_id: Some("repo-rule".to_string()),
+            code_graph_db: None,
+        };
+        let asking = Asking {
+            run_id: "asking-run".to_string(),
+            scope: Some(scope.clone()),
+        };
+        let _ = run_rule_judge("RULES: ...", &seat, &runner, Some(&asking));
+        let seen = runner.0.lock().unwrap();
+        // spawn-audit: test-only — never spawned; the test reads what the carrier armed.
+        let mut cmd = std::process::Command::new("true");
+        let (token, binding) = crate::mcp_gate::arm_judge_recall_channel_at(
+            &mut cmd,
+            &seen[0],
+            Some("http://127.0.0.1:60786".to_string()),
+            true,
+            false,
+        )
+        .expect("the steering-rule judge's launch arms a recall channel");
+        let resolved =
+            crate::mcp_gate::resolve_estate_scope(token.value()).expect("the relay resolves it");
+        assert_eq!(resolved.unit.run_id, "asking-run");
+        assert_eq!(resolved.scope, scope);
+        assert!(
+            crate::mcp_gate::resolve(token.value()).is_none(),
+            "recall only: an ask or the output gate refuses it"
+        );
+        let call: crate::mcp_gate::McpCall = serde_json::from_value(
+            serde_json::json!({"server": "jira", "tool": "create_issue", "registered": true}),
+        )
+        .unwrap();
+        let denied = crate::mcp_gate::evaluate_mcp_call(token.value(), &call).expect("a verdict");
+        assert_eq!(denied.decision, "deny");
+        assert_eq!(denied.rule_ids, vec!["engine:mcp-recall-only".to_string()]);
+        let value = token.value().to_string();
+        drop(binding);
+        drop(token);
+        assert!(
+            crate::mcp_gate::resolve_estate_scope(&value).is_err(),
+            "dead when the judge exits"
+        );
     }
 
     /// core#2189 (T1, T3): the gate judge on the REAL launcher (`WrappedCliStepRunner`), a probe CLI

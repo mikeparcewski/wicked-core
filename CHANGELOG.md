@@ -16,15 +16,19 @@ Two release tracks share this file, newest entry first regardless of track:
 
 - **Team mode: the engine's host judges recall team memory through crew's estate relay, with no
   password.** On a daemon whose memory, knowledge or xedge store is on Postgres, the agent gate judge,
-  the triage judge and the plan-gate send-back turn (ungoverned one-shots on the host floor) now get a
-  recall channel. They get a capability token and the broker URL, bound to the asking run's project
-  and repo, plus `WICKED_ESTATE_BROKER=1`, so garden's estate shim sends their memory, knowledge and
-  rules reads to crew's estate relay, the route a governed host seat uses. The token is recall-only:
-  every other brokered call is denied under `engine:mcp-recall-only` before any store is opened or
-  anything recorded. An ask, the output gate and a boundary escape refuse it as an unknown token, and
-  it dies when the judge exits. No password reaches a judge in its environment, its argv or its pins.
-  With no broker URL the judge gets no channel, says so on stderr, and its memory calls fail visibly
-  as before. Local (SQLite) mode is unchanged (core#2189).
+  the steering-rule judge, the triage judge and the plan-gate send-back turn (ungoverned one-shots on
+  the host floor) now get a recall channel. They get a capability token and the broker URL, bound to
+  the asking run's project and repo, plus `WICKED_ESTATE_BROKER=1`, so garden's estate shim sends
+  their memory, knowledge and rules reads to crew's estate relay, the route a governed host seat uses.
+  The token is recall-only: the engine denies every other brokered call under
+  `engine:mcp-recall-only` before it opens a store, and records no claim for it (crew's broker still
+  logs the refused call in its own call record). An ask, the output gate and a boundary escape refuse
+  it as an unknown token. The launcher revokes the token when the judge process has exited and its
+  output is drained; a descendant that leaves the judge's process group and keeps its output open
+  holds the token live until it closes (a known limit). The token is cut from the judge's output. No
+  password reaches a judge in its environment, its argv or its pins. With no broker URL the judge
+  gets no channel, says so on stderr, and its memory calls fail visibly as before. Local (SQLite)
+  mode is unchanged (core#2189).
 - **Team mode: a Postgres memory, knowledge or xedge pin reaches a host child without its
   password.** When the daemon's `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` or `WICKED_XEDGE_DB` (or a
   command's own value) is a `postgres://` spec, every host child the engine starts gets that spec with
