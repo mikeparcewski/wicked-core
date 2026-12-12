@@ -2150,10 +2150,9 @@ pub(crate) fn claude_seat_token(_gw: &Gw) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    // Every platform: the local-backend provision tests use it too (core#2204).
     struct TestDir(PathBuf);
 
-    #[cfg(unix)]
     impl TestDir {
         fn new() -> Self {
             let path =
@@ -2167,7 +2166,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
