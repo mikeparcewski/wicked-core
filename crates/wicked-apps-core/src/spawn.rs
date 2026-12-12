@@ -115,6 +115,53 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     "PGPASSWORD",
 ];
 
+/// (core#2174) The memory, knowledge and xedge store pins garden's `mem` backend reads on a seat.
+/// A local (SQLite) pin reaches a host seat by plain inheritance, on purpose. A POSTGRES pin names
+/// the shared team database, so it reaches every child CREDENTIAL-FREE ([`crate::without_password`]):
+/// the child authenticates from the host user's `.pgpass` or fails visibly at authentication, and
+/// never falls back to `WICKED_HOME`'s local stores (coord ruling). The daemon's own `PGPASSWORD`
+/// never reaches it ([`ENGINE_INTERNAL_ENV`]); only a child the engine hands a team graph gets the
+/// password. A governed seat reads those stores through crew's estate relay
+/// (`execute_wrapped::arm_worker_estate_relay`), and one with no relay is not launched. A
+/// container seat gets none of the three: its estate channel is crew's relay (`k8s::seat`).
+pub const DOMAIN_STORE_PIN_ENV: &[&str] =
+    &["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
+
+/// (core#2174) What a child gets for one domain-store pin `value` ([`DOMAIN_STORE_PIN_ENV`]):
+/// `Some(Some(pin))` for a Postgres pin, without its password; `Some(None)` (remove it) for a
+/// Postgres pin that is not UTF-8, which cannot be cleaned and which no opener reads; `None` for a
+/// local pin, which the child keeps as it is.
+pub fn domain_pin_for_child(value: &std::ffi::OsStr) -> Option<Option<String>> {
+    match value.to_str() {
+        Some(pin) if crate::is_pg_spec(pin) => Some(Some(crate::without_password(pin.trim()))),
+        Some(_) => None,
+        None if crate::is_pg_spec(&value.to_string_lossy()) => Some(None),
+        None => None,
+    }
+}
+
+/// (core#2174) This process's domain-store pins as a child must get them
+/// ([`domain_pin_for_child`]): a child built outside [`HardenedCommand::hardened`] (a PTY's
+/// `CommandBuilder`, an `env_clear`ed minimal environment) applies these itself.
+pub fn domain_pins_for_child() -> Vec<(&'static str, Option<String>)> {
+    DOMAIN_STORE_PIN_ENV
+        .iter()
+        .filter_map(|key| {
+            let pin = domain_pin_for_child(&std::env::var_os(key)?)?;
+            Some((*key, pin))
+        })
+        .collect()
+}
+
+/// (core#2174) Whether this process pins a memory, knowledge or xedge store on Postgres
+/// ([`DOMAIN_STORE_PIN_ENV`]): the pins [`HardenedCommand::hardened`] hands every child without
+/// their password.
+pub fn domain_pins_on_postgres() -> bool {
+    DOMAIN_STORE_PIN_ENV
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| crate::is_pg_spec(&v)))
+}
+
 /// The env var the engine's ACP spawn path resolves the persistent worker config home from
 /// (`wicked-core`'s `worker_config_home`): unset ⇒ `<home>/.wicked-worker`, set ⇒ that base.
 /// Owned HERE (below the root in the dependency graph) so the root's runtime resolution and the
@@ -1804,7 +1851,9 @@ pub fn hermetic_test_worker_home() -> std::path::PathBuf {
 /// each of the ~30 call sites to be restructured, and a migration that requires rewriting the call
 /// site is a migration that gets skipped.
 pub trait HardenedCommand {
-    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit.
+    /// Remove every [`ENGINE_INTERNAL_ENV`] variable from what this child would inherit, and hand
+    /// every [`DOMAIN_STORE_PIN_ENV`] pin whose value in this process is a Postgres spec without its
+    /// password (core#2174).
     ///
     /// Unconditional by design — it does not check whether the parent actually has them set. Whether
     /// the daemon's environment is clean today is an accident of how the operator started it, and
@@ -1816,6 +1865,24 @@ impl HardenedCommand for Command {
     fn hardened(&mut self) -> &mut Command {
         for key in ENGINE_INTERNAL_ENV {
             self.env_remove(key);
+        }
+        // core#2174: a Postgres memory/knowledge/xedge pin without its password. The pin is the
+        // command's own value when its site set one (a site that removed it keeps it removed),
+        // else the daemon's at spawn.
+        for key in DOMAIN_STORE_PIN_ENV {
+            let own = self
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+            let value = match own {
+                Some(own) => own,
+                None => std::env::var_os(key),
+            };
+            match value.and_then(|v| domain_pin_for_child(&v)) {
+                Some(Some(pin)) => self.env(key, pin),
+                Some(None) => self.env_remove(key),
+                None => self,
+            };
         }
         if is_git(self) {
             harden_git(self);

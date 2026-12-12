@@ -374,7 +374,7 @@ pub fn open_store_ro(path: Option<&str>) -> anyhow::Result<SqliteStore> {
 /// only, since it can carry a password), then the cause with every copy of the spec scrubbed the
 /// same way (`scrub_spec`). For a Postgres spec the driver only ever sees the URL estate splits off
 /// it (schema removed), so that URL is scrubbed first. A plain path is shown as it is.
-fn shown_open_error(what: &str, spec: &str, cause: &dyn std::fmt::Display) -> anyhow::Error {
+pub fn shown_open_error(what: &str, spec: &str, cause: &dyn std::fmt::Display) -> anyhow::Error {
     let mut cause = cause.to_string();
     if let Ok((url, _)) = wicked_estate_store::split_pg_spec(spec) {
         cause = wicked_estate_store::scrub_spec(&cause, &url);
@@ -699,6 +699,72 @@ fn percent_decoded(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
+}
+
+/// (core#2174, core#2178) `spec` without its password: a URL's userinfo password and any
+/// `password=` parameter go, and the user, host, port, database, schema and other parameters stay,
+/// so a record, a manifest or a child gets a spec that still names the store. Whoever opens a
+/// Postgres one authenticates from its own `PGPASSWORD` or `.pgpass` (a child the engine starts
+/// never holds the daemon's `PGPASSWORD`). A path, or a URL with no password, comes back as it is. A URL this cannot split cleanly comes back as [`display_spec`]'s scheme-only form, which
+/// opens nothing: an `@` after its authority, a parameter name that does not decode, a second `?`,
+/// or a control character (a URL parser drops a tab or line break, so `pass<TAB>word` would be
+/// read as `password`). `sslpassword`, the client key's passphrase, goes too.
+pub fn without_password(spec: &str) -> String {
+    let Some((scheme, rest)) = spec.split_once("://") else {
+        return spec.to_string();
+    };
+    if spec.chars().any(char::is_control) {
+        return display_spec(spec);
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (path, query, fragment) = {
+        let (before_frag, fragment) = match tail.split_once('#') {
+            Some((a, f)) => (a, Some(f)),
+            None => (tail, None),
+        };
+        match before_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q), fragment),
+            None => (before_frag, None, fragment),
+        }
+    };
+    // An `@` past the authority means the password held a `/`, `?` or `#`: no clean split.
+    if tail.contains('@') {
+        return display_spec(spec);
+    }
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+            format!("{user}@{host}")
+        }
+        None => authority.to_string(),
+    };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if let Some(query) = query {
+        if query.contains('?') {
+            return display_spec(spec);
+        }
+        let mut kept = Vec::new();
+        for pair in query.split('&') {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            match percent_decoded(key) {
+                Some(k)
+                    if k.eq_ignore_ascii_case("password")
+                        || k.eq_ignore_ascii_case("sslpassword") => {}
+                Some(_) => kept.push(pair),
+                None => return display_spec(spec),
+            }
+        }
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
 /// (core#2173) Whether a graph handle is a Postgres spec rather than a file path (in any letter
@@ -1761,6 +1827,166 @@ mod tests {
                 msg.replace("s3cret", "<password>")
             );
         }
+    }
+
+    /// core#2174 / core#2178: a spec loses its password and keeps everything else.
+    #[test]
+    fn a_spec_without_its_password_still_names_its_store() {
+        for (spec, want) in [
+            (
+                "postgres://u:s3cret@db:5432/team?schema=estate_memory&sslmode=require", // ggignore: made-up test value
+                "postgres://u@db:5432/team?schema=estate_memory&sslmode=require",
+            ),
+            (
+                "postgresql://u@db/team?Password=s3cret&schema=s", // ggignore: made-up test value
+                "postgresql://u@db/team?schema=s",
+            ),
+            (
+                "postgres://u@db/team?pass%77ord=s3cret", // ggignore: made-up test value
+                "postgres://u@db/team",
+            ),
+            (
+                "postgres://u@db:5432/team?schema=s",
+                "postgres://u@db:5432/team?schema=s",
+            ),
+            (
+                "http://crew:s3cret@127.0.0.1:1/api/v1",
+                "http://crew@127.0.0.1:1/api/v1",
+            ), // ggignore: made-up test value
+            ("/srv/state/memory.db", "/srv/state/memory.db"),
+            ("postgres://u:s3cr/et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u:s3cr?et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u:s3cr#et@db/team", "postgres://…"), // ggignore: made-up test value
+            ("postgres://u@db/team?pass%zzord=s3cret", "postgres://…"), // ggignore: made-up test value
+            // Review on #2174: what a URL parser reads differently is not split here.
+            (
+                "postgres://u@db/team?pass\tword=s3cret&schema=s", // ggignore: made-up test value
+                "postgres://…",
+            ),
+            (
+                "postgres://u@db/team?schema=s&pass\nword=s3cret", // ggignore: made-up test value
+                "postgres://…",
+            ),
+            ("postgres://u:s3cret\r@db/team", "postgres://…"), // ggignore: made-up test value
+            (
+                "postgres://u@db/team?sslmode=require?password=s3cret", // ggignore: made-up test value
+                "postgres://…",
+            ),
+            (
+                "postgres://u@db/team?sslpassword=s3cret&schema=s", // ggignore: made-up test value
+                "postgres://u@db/team?schema=s",
+            ),
+        ] {
+            assert_eq!(
+                without_password(spec),
+                want,
+                "{}",
+                spec.replace("s3cret", "<password>")
+            );
+        }
+    }
+
+    /// core#2174 (coord ruling on Condition A): a memory/knowledge/xedge pin that names a Postgres
+    /// store reaches every child credential-free (`hardened()`): its password never does, and the
+    /// child is never left on `WICKED_HOME`'s local stores. A local pin is inherited as it is.
+    #[test]
+    fn a_postgres_domain_store_pin_reaches_a_child_without_its_password() {
+        // It sets the environment: no test may connect meanwhile (glibc's resolver reads it).
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"];
+        let prior: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let handed = |cmd: &std::process::Command, key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        std::env::set_var(
+            "WICKED_MEMORY_DB",
+            "postgres://wicked:s3cret@db:5432/team?schema=estate_memory", // ggignore: made-up test value
+        );
+        std::env::set_var(
+            "WICKED_KNOWLEDGE_DB",
+            "postgresql://wicked@db:5432/team?schema=estate_knowledge",
+        );
+        std::env::set_var("WICKED_XEDGE_DB", "/srv/state/xedge.db");
+        let mut cmd = std::process::Command::new("true");
+        cmd.hardened();
+        // Review on #2174: a site's own pin is the one cleaned (or kept, when local); the
+        // daemon's never replaces it.
+        let mut own = std::process::Command::new("true");
+        own.env("WICKED_MEMORY_DB", "/srv/own/memory.db").env(
+            "WICKED_XEDGE_DB",
+            "postgres://wicked:s3cret@db:5432/team?schema=own_xedge", // ggignore: made-up test value
+        );
+        own.env_remove("WICKED_KNOWLEDGE_DB");
+        own.hardened();
+        // A Postgres pin that is not UTF-8 cannot be cleaned: the child does not get it.
+        #[cfg(unix)]
+        let unreadable = {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(
+                b"postgres://wicked:s3cret@db:5432/team?schema=x\xff", // ggignore: made-up test value
+            );
+            std::env::set_var("WICKED_XEDGE_DB", raw);
+            let mut cmd = std::process::Command::new("true");
+            cmd.hardened();
+            let got = handed(&cmd, "WICKED_XEDGE_DB");
+            std::env::set_var("WICKED_XEDGE_DB", "/srv/state/xedge.db");
+            got
+        };
+        let team = crate::spawn::domain_pins_on_postgres();
+        std::env::set_var("WICKED_MEMORY_DB", "/srv/state/memory.db");
+        std::env::remove_var("WICKED_KNOWLEDGE_DB");
+        let local = crate::spawn::domain_pins_on_postgres();
+        for (key, value) in keys.iter().zip(prior) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert_eq!(
+            handed(&cmd, "WICKED_MEMORY_DB"),
+            Some(Some(
+                "postgres://wicked@db:5432/team?schema=estate_memory".to_string()
+            )),
+            "a credentialed Postgres pin reaches the child without its password"
+        );
+        assert_eq!(
+            handed(&cmd, "WICKED_KNOWLEDGE_DB"),
+            Some(Some(
+                "postgresql://wicked@db:5432/team?schema=estate_knowledge".to_string()
+            )),
+            "a credential-free Postgres pin reaches the child as it is"
+        );
+        assert_eq!(
+            handed(&cmd, "WICKED_XEDGE_DB"),
+            None,
+            "a local pin is inherited, untouched"
+        );
+        assert!(team && !local);
+        assert_eq!(
+            handed(&own, "WICKED_MEMORY_DB"),
+            Some(Some("/srv/own/memory.db".to_string())),
+            "a site's own local pin is kept"
+        );
+        assert_eq!(
+            handed(&own, "WICKED_XEDGE_DB"),
+            Some(Some(
+                "postgres://wicked@db:5432/team?schema=own_xedge".to_string()
+            )),
+            "a site's own Postgres pin is cleaned"
+        );
+        assert_eq!(
+            handed(&own, "WICKED_KNOWLEDGE_DB"),
+            Some(None),
+            "a pin the site removed stays removed"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            unreadable,
+            Some(None),
+            "a non-UTF-8 Postgres pin is removed"
+        );
     }
 
     /// The cause is scrubbed too (review on #2176): a driver error that repeats the spec, or the

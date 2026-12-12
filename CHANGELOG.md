@@ -42,7 +42,46 @@ Two release tracks share this file, newest entry first regardless of track:
   one address are refused. Proven live on Rancher Desktop with the seat's opencode 2.0.25.
   `host.docker.internal` does not resolve on a macOS host running Rancher Desktop: write the host's
   own `127.0.0.1` URL.
-
+- **Team mode: the engine's host judges recall team memory through crew's estate relay, with no
+  password.** On a daemon whose memory, knowledge or xedge store is on Postgres, the agent gate judge,
+  the steering-rule judge, the triage judge and the plan-gate send-back turn (ungoverned one-shots on
+  the host floor) now get a recall channel. They get a capability token and the broker URL, bound to
+  the asking run's project and repo, plus `WICKED_ESTATE_BROKER=1`, so garden's estate shim sends
+  their memory, knowledge and rules reads to crew's estate relay, the route a governed host seat uses.
+  The token is recall-only: the engine denies every other brokered call under
+  `engine:mcp-recall-only` before it opens a store, and records no claim for it (crew's broker still
+  logs the refused call in its own call record). An ask, the output gate and a boundary escape refuse
+  it as an unknown token. The launcher revokes the token when the judge process has exited and its
+  output is drained; a descendant that leaves the judge's process group and keeps its output open
+  holds the token live until it closes (a known limit). The token is cut from the judge's output. No
+  password reaches a judge in its environment, its argv or its pins. With no broker URL the judge
+  gets no channel, says so on stderr, and its memory calls fail visibly as before. Local (SQLite)
+  mode is unchanged (core#2189).
+- **Team mode: a Postgres memory, knowledge or xedge pin reaches a host child without its
+  password.** When the daemon's `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` or `WICKED_XEDGE_DB` (or a
+  command's own value) is a `postgres://` spec, every host child the engine starts gets that spec with
+  the password removed (the userinfo password and any `password=` or `sslpassword=` parameter; host,
+  database and schema kept). That covers commands built with `hardened()`, terminal (PTY) children
+  and minimal-environment children (validator scripts, jailed Tool steps). A spec that cannot be
+  split cleanly is handed by its scheme only, and a Postgres pin that is not UTF-8 is not handed. The
+  daemon's own `PGPASSWORD` never reaches these children, so one reaches the team store only from the
+  host user's `.pgpass`, or fails at authentication. It never falls back to `WICKED_HOME`'s local
+  stores. A governed host seat with its MCP channel to crew armed also gets `WICKED_ESTATE_BROKER=1`,
+  so garden's estate shim relays those reads to crew. A governed host seat with no MCP channel is not
+  launched: the step fails and names the reason. A container seat gets none of the three pins, as
+  before. A local SQLite pin is inherited as before (core#2174).
+- **Governance: fan-out manifests, retire receipts and their output never hold a URL-form store
+  password.** `rules fanout` records every enforcement, discovery and knowledge target given as a
+  URL without its password, and prints the crew URL the same way. `rules retire` records each lane's
+  URL target without its password and prints it by its scheme only, whatever an older manifest
+  recorded. A note that still holds a
+  password in another spelling is withheld. `rules relink`, `rules eval` and `seat-image` name a
+  Postgres store by its scheme only, and `rules eval --import` refuses one. These commands open
+  their stores as SQLite files, so a Postgres target still fails; only what they record and print
+  changes (core#2178). Known limit (W5, not filed): a key/value DSN (`host=... password=...`) is
+  not a URL, so it comes back unchanged and a manifest or receipt keeps it as written, password
+  included. A domain pin written that way is not a Postgres pin either, and a child keeps it as a
+  local pin. estate opens such a spec as a SQLite file path, never as Postgres.
 - **Team mode: a relaunched run is never finished by its earlier life's held dispatch.** A mapping
   run held for its team graph's write lock, cancelled, and launched again under the same id before
   the next retry tick could be marked Completed with no work. The launch now drops this daemon's

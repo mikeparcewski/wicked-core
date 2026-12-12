@@ -3336,6 +3336,7 @@ mod tests {
             id: "u-gov".to_string(),
             session_id: "run-gov".to_string(),
             parent_run_id: None,
+            parent_scope: None,
             ord: 1,
             description: "a governed unit".to_string(),
             stage: Default::default(),
