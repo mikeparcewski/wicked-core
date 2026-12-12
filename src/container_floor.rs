@@ -2851,7 +2851,11 @@ impl GatewayLease {
         let (mut records, complete) =
             self.gw
                 .records(&self.since, &self.unit, self.arm_log_state.as_ref());
-        crate::seat_gateway::mark_local(&mut records, &self.local);
+        // The routes served now name a backend added or re-pointed while the unit ran.
+        let now = crate::seat_gateway::load_config(&self.gw.dir)
+            .map(|c| c.local_routes)
+            .unwrap_or_default();
+        crate::seat_gateway::mark_local(&mut records, &self.local, &now);
         self.revoke();
         GatewayObservation::new(records, complete, &self.run)
     }
@@ -2944,7 +2948,8 @@ fn gateway_route_defined(cli: &str, online: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+// Its callers are the Unix-only floor tests (`tests`).
+#[cfg(all(test, unix))]
 fn placeholder_handoff(
     cli: &str,
     sign_in: impl Into<crate::seat_credentials::SeatSignIn>,

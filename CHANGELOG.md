@@ -19,9 +19,12 @@ Two release tracks share this file, newest entry first regardless of track:
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
   or an in-cluster service (`http://<svc>.<ns>.svc:<port>/v1`), a model list and, optionally, a
   key named by reference (`key_env`, the name of a daemon env variable). A file that writes a key
-  inline, under any credential field name, is refused whole, and no error repeats a value. The
-  gateway serves each backend on its own listener (4100-4115): an OpenAI route proxied to the
-  backend, admitting only opencode units' keys, with the broker's key sent for a keyed backend and
+  inline, under any credential field name, is refused whole, and no error or warning repeats a
+  value from the file (a backend is named by its position). A Service that maps its port to another
+  pod port declares `target_port`, the port the gateway's egress admits. The gateway serves each
+  backend on its own listener (4100-4115), which it keeps while it stays declared: an OpenAI route
+  proxied to the backend that admits only the inference and model-list calls (a server's admin
+  API, such as Ollama's `/api/delete`, is refused at the gateway) and only opencode units' keys, with the broker's key sent for a keyed backend and
   nothing the seat sent as a credential going upstream. A host backend is reached at the address
   the gateway resolves for the host (no container alias is assumed). The backend's address appears
   only in the gateway's egress policy; a seat's only peer is still the gateway. opencode's brokered

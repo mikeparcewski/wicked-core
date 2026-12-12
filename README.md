@@ -207,23 +207,28 @@ OpenAI-compatible model servers (Ollama, LM Studio, vLLM, a llama.cpp server) to
 gateway proxies each backend, so a seat still reaches only the gateway:
 
 ```toml
+# default = "ollama/qwen3-coder:30b"     # optional: opencode's default model (before any [[backend]])
+
 [[backend]]
 name = "ollama"                          # opencode picks it as -m local-ollama/<model>
 base_url = "http://127.0.0.1:11434/v1"   # the URL that works on the daemon's host
 models = ["qwen3-coder:30b"]
 # key_env = "VLLM_API_KEY"               # optional: the NAME of the env variable holding the key
-
-# default = "ollama/qwen3-coder:30b"     # optional: opencode's default model
 ```
 
 Write `base_url` as it works on the host (`127.0.0.1` or `localhost`), never as a container
 alias. The gateway reaches the host at the address it resolves for it (`host.lima.internal` on
 Rancher Desktop), and `host.docker.internal` does not resolve on a macOS host running Rancher
 Desktop. An opencode you run yourself on the host uses the same `http://127.0.0.1:11434/v1`. An
-in-cluster server is `http://<service>.<namespace>.svc:<port>/v1`. A key is named by reference
-only: a file that writes one inline is refused whole. Each backend gets a gateway listener
-(4100-4115), the daemon re-reads the file on every gateway provision, and opencode seats get every
-backend as an enabled provider. With no sign-in, an opencode seat runs on these backends alone. A
+in-cluster server is `http://<service>.<namespace>.svc:<port>/v1`; when the Service maps that port
+to another pod port, add `target_port = <pod port>` (the gateway's egress policy admits the pod
+port). A key is named by reference only: a file that writes one inline is refused whole, and no
+error or warning repeats a value from the file (it names a backend by its position). A seat reaches
+only the inference and discovery calls (`POST /v1/chat/completions`, `/v1/completions`,
+`/v1/responses`, `/v1/embeddings` and `GET /v1/models`); a server's own admin API, such as
+Ollama's `/api/delete` or `/api/pull`, is refused at the gateway. Each backend gets a gateway
+listener (4100-4115) that it keeps while it stays declared, the daemon re-reads the file on every
+gateway provision, and opencode seats get every backend as an enabled provider. With no sign-in, an opencode seat runs on these backends alone. A
 unit's gateway evidence names the backend and model it ran on (`local:<name>`), and the roster
 lists them as opencode's `local_models`.
 

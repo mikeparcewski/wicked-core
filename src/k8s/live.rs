@@ -3412,21 +3412,42 @@ fn local_model_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
 /// Ollama on the host's loopback) is served as a gateway route. From a seat pod, a request to
 /// `agw:4100` with an opencode unit's key reaches it (the unit header removed, the broker's key
 /// sent for a keyed backend, nothing for an unkeyed one); a wrong key is refused; the backend's
-/// own address is refused from the seat while the gateway reaches it; and the gateway's record
-/// names the backend and the model.
+/// own address is refused from the seat while the gateway reaches it; a server's admin API is
+/// refused at the gateway without reaching it; and the gateway's record names the backend and
+/// the model.
+///
+/// It runs the seat's real opencode, so it needs an opencode seat image already in the store:
+/// `WICKED_K8S_LIVE_OPENCODE_IMAGE`, else `WICKED_K8S_LIVE_SEAT_IMAGE` when that is an opencode
+/// seat image (the default seat image is codex's, which has no opencode).
 #[test]
 fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
     let Some((admin_ctx, seat_image)) = live() else {
         return;
     };
+    let seat_image = std::env::var("WICKED_K8S_LIVE_OPENCODE_IMAGE")
+        .ok()
+        .or_else(|| {
+            seat_image
+                .starts_with("wicked-seat-opencode:")
+                .then_some(seat_image)
+        })
+        .expect(
+            "this test runs opencode: set WICKED_K8S_LIVE_OPENCODE_IMAGE (or \
+             WICKED_K8S_LIVE_SEAT_IMAGE) to an opencode seat image",
+        );
     let t0 = std::time::Instant::now();
-    // The floor image must already be in the store: this test never builds (or pulls) one.
+    // The floor and seat images must already be in the store: this test never builds (or pulls)
+    // one.
     let rt = crate::container_floor::runtime().expect("the image builder answers");
     let floor = std::env::var("WICKED_K8S_LIVE_FLOOR_IMAGE")
         .unwrap_or_else(|_| crate::container_floor::floor_image_tag());
     assert!(
         crate::container_floor::image_present(&rt, &floor),
         "floor image {floor} is not in the store (set WICKED_K8S_LIVE_FLOOR_IMAGE)"
+    );
+    assert!(
+        crate::container_floor::image_present(&rt, &seat_image),
+        "seat image {seat_image} is not in the store"
     );
     let home =
         std::env::temp_dir().join(format!("wicked-k8s-live-{}", uuid::Uuid::new_v4().simple()));
@@ -3600,12 +3621,28 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
     }
     assert!(ready, "the seat pod did not run");
     eprintln!("[{:>5.1}s] seat pod running", t0.elapsed().as_secs_f64());
+    // The seat image's CLI answers before anything depends on it.
+    let version = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        "opencode --version 2>&1",
+        None,
+    );
+    let version_text = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    assert!(
+        version.ok() && !version_text.is_empty(),
+        "opencode does not run in {seat_image}: {version_text} {}",
+        version.err_text()
+    );
+    eprintln!("seat opencode: {version_text}");
 
-    // A chat completion from the seat, as opencode's OpenAI-compatible provider sends it.
-    let ask = |port: u16, unit_key: &str| -> String {
+    // A call from the seat, as opencode's OpenAI-compatible provider sends a chat completion.
+    let call = |method: &str, path: &str, port: u16, unit_key: &str| -> String {
         let body = r#"{"model":"qwen3-coder:30b","messages":[{"role":"user","content":"hi"}]}"#;
         let req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: agw:{port}\r\n{}: {unit_key}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: agw:{port}\r\n{}: {unit_key}\r\n\
              Authorization: Bearer PLACEHOLDER-not-a-key\r\ncontent-type: application/json\r\n\
              content-length: {}\r\nconnection: close\r\n\r\n{body}",
             crate::seat_gateway::UNIT_HEADER,
@@ -3632,6 +3669,7 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
         }
         out
     };
+    let ask = |port: u16, unit_key: &str| call("POST", "/v1/chat/completions", port, unit_key);
     let keyed = ask(4100, &unit.key);
     assert!(
         keyed.starts_with("HTTP/1.1 200") && keyed.contains("local-hello"),
@@ -3674,6 +3712,29 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
         1,
         "a refused call reached the backend"
     );
+    // A server's own admin API (Ollama's), another method or another path, with a valid key:
+    // refused at the gateway, never reaching either backend.
+    for (method, path) in [
+        ("DELETE", "/api/delete"),
+        ("POST", "/api/pull"),
+        ("GET", "/api/tags"),
+        ("GET", "/v1/chat/completions"),
+        ("POST", "/v1/load_lora_adapter"),
+    ] {
+        for port in [4100, 4101] {
+            let r = call(method, path, port, &unit.key);
+            assert!(
+                r.starts_with("HTTP/1.1 404"),
+                "{method} {path} on agw:{port} was not refused: {}",
+                r.lines().next().unwrap_or("")
+            );
+        }
+    }
+    assert_eq!(
+        (seen.lock().unwrap().len(), open_seen.lock().unwrap().len()),
+        (1, 1),
+        "a call outside the inference API reached a backend"
+    );
 
     // The backend's own address: the gateway reaches it, a seat does not.
     let listens = w(
@@ -3705,7 +3766,7 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
     );
     let mut records =
         crate::seat_gateway::parse_records(&String::from_utf8_lossy(&logs.stdout), "u1");
-    crate::seat_gateway::mark_local(&mut records, &config.local_routes);
+    crate::seat_gateway::mark_local(&mut records, &config.local_routes, &[]);
     let ok: Vec<_> = records.iter().filter(|r| r.status == 200).collect();
     assert_eq!(ok.len(), 2, "{records:?}");
     for r in &ok {
@@ -3763,18 +3824,6 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
     );
     assert!(gov.ok(), "{}", gov.err_text());
     let before = open_seen.lock().unwrap().len();
-    let version = exec(
-        &engine,
-        &ns,
-        "seat-1",
-        "seat",
-        "opencode --version 2>&1 | head -1",
-        None,
-    );
-    eprintln!(
-        "seat opencode: {}",
-        String::from_utf8_lossy(&version.stdout).trim()
-    );
     let oc = exec(
         &engine,
         &ns,

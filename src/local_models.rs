@@ -5,27 +5,35 @@
 //! (like `WICKED_SEAT_EGRESS_HOSTS`: replaced, never merged):
 //!
 //! ```toml
+//! # default = "ollama/qwen3-coder:30b"     # optional: opencode's default model (top level,
+//!                                          # so before the first [[backend]])
 //! [[backend]]
 //! name = "ollama"                          # opencode provider id `local-ollama`
 //! base_url = "http://127.0.0.1:11434/v1"   # the URL that works ON THE HOST
 //! models = ["qwen3-coder:30b"]
 //! # key_env = "VLLM_API_KEY"               # optional: the NAME of a daemon env variable
-//!
-//! # default = "ollama/qwen3-coder:30b"     # optional: opencode's default model
+//! # target_port = 8000                     # a service base_url only: the pods' port when
+//!                                          # the Service maps its port to another one
 //! ```
 //!
 //! A seat never reaches the backend itself: the gateway proxies `http://agw:<port>/v1` to it, and
 //! the backend's address is only in the gateway's own egress policy. A loopback or host-alias base
 //! URL means a port on the daemon's host, which the gateway reaches at the address it resolves
 //! for the host ([`crate::seat_gateway::HOST_ALIASES`]); no alias is ever assumed. A key is named
-//! by reference only: a file that writes one inline is refused whole, and no error names a value.
+//! by reference only: a file that writes one inline is refused whole, and no error or warning
+//! repeats a value from the file (a backend is named by its position).
+//!
+//! A seat reaches only the inference and discovery calls of the OpenAI API on a backend
+//! ([`crate::seat_gateway::LOCAL_ROUTE_CALLS`]): a server's own admin API (Ollama's
+//! `/api/delete`, `/api/pull`, ...) is refused at the gateway.
 
 use std::path::Path;
 
 /// The env variable naming the operator's local-backends file.
 pub(crate) const LOCAL_MODELS_ENV: &str = "WICKED_LOCAL_MODELS_FILE";
-/// The gateway listener of the first declared backend; the N-th declared backend (0-based)
-/// listens on `FIRST_PORT + N`. The whole block is a seat port (`container_floor::GATEWAY_PORTS`).
+/// The first gateway listener of the block local backends listen on. A backend keeps its port
+/// while it stays declared (`seat_gateway::provision_config`); the whole block is a seat port
+/// (`container_floor::GATEWAY_PORTS`).
 pub(crate) const FIRST_PORT: u16 = 4100;
 /// At most this many backends (the port block 4100-4115).
 pub(crate) const MAX_BACKENDS: usize = 16;
@@ -41,10 +49,41 @@ pub(crate) enum Target {
     Host { port: u16 },
     /// An in-cluster Service: `<svc>.<namespace>.svc[.cluster.local]:<port>`.
     Service {
+        /// The host as the operator wrote it (the gateway's upstream).
         host: String,
+        service: String,
         namespace: String,
         port: u16,
+        /// The port the Service's pods listen on (its `targetPort`; `port` when not declared):
+        /// the gateway's egress policy admits this one, since it applies after the Service's
+        /// address is translated to a pod's.
+        target_port: u16,
     },
+}
+
+impl Target {
+    /// Two targets name one server: one host port, or one Service port however its host is
+    /// spelled (`svc.ns.svc` and `svc.ns.svc.cluster.local` are one Service).
+    fn same_server(&self, other: &Target) -> bool {
+        match (self, other) {
+            (Target::Host { port: a }, Target::Host { port: b }) => a == b,
+            (
+                Target::Service {
+                    service: s1,
+                    namespace: n1,
+                    port: p1,
+                    ..
+                },
+                Target::Service {
+                    service: s2,
+                    namespace: n2,
+                    port: p2,
+                    ..
+                },
+            ) => (s1, n1, p1) == (s2, n2, p2),
+            _ => false,
+        }
+    }
 }
 
 /// One declared backend, validated.
@@ -134,9 +173,9 @@ pub(crate) fn from_file(path: &Path) -> Result<LocalModels, String> {
     parse(&text)
 }
 
-/// Validate the file's text. Errors name a backend by its position (and its name once that is
-/// valid) and a field by its name; they never repeat a value, since a mistyped file may hold a
-/// key where a name was meant.
+/// Validate the file's text. Errors name a backend by its position and a field by its name; they
+/// never repeat a value (not even a valid-looking name), since a mistyped file may hold a key
+/// where a name was meant.
 pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
     // toml's own error text quotes the source line; only the line number is kept.
     let table: toml::Table = toml::from_str(text).map_err(|e| {
@@ -194,19 +233,23 @@ pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
         )));
     }
     for (i, b) in out.backends.iter().enumerate() {
-        if out.backends[..i].iter().any(|o| o.name == b.name) {
+        if let Some(j) = out.backends[..i].iter().position(|o| o.name == b.name) {
             return Err(refused(format!(
-                "backend {} repeats the name \"{}\"",
+                "backend {} repeats the name of backend {}",
                 i + 1,
-                b.name
+                j + 1
             )));
         }
         // One backend per server: the gateway's record names a backend by the address it sent
-        // the request to, so two names for one address could not be told apart.
-        if let Some(o) = out.backends[..i].iter().find(|o| o.target == b.target) {
+        // the request to, so two names for one server could not be told apart.
+        if let Some(j) = out.backends[..i]
+            .iter()
+            .position(|o| o.target.same_server(&b.target))
+        {
             return Err(refused(format!(
-                "backend \"{}\" has the same base_url as backend \"{}\"; declare one server once",
-                b.name, o.name
+                "backend {} has the same server as backend {} (base_url); declare one server once",
+                i + 1,
+                j + 1
             )));
         }
     }
@@ -237,9 +280,13 @@ fn inline(backend: Option<usize>, field: &str) -> String {
 fn backend(i: usize, t: &toml::Table) -> Result<Backend, String> {
     let at = |why: String| refused(format!("backend {i}: {why}"));
     for field in t.keys() {
-        if !matches!(field.as_str(), "name" | "base_url" | "models" | "key_env") {
+        if !matches!(
+            field.as_str(),
+            "name" | "base_url" | "models" | "key_env" | "target_port"
+        ) {
             return Err(at(
-                "it has an unknown setting (allowed: name, base_url, models, key_env)".into(),
+                "it has an unknown setting (allowed: name, base_url, models, key_env, target_port)"
+                    .into(),
             ));
         }
     }
@@ -257,9 +304,24 @@ fn backend(i: usize, t: &toml::Table) -> Result<Backend, String> {
                 .into(),
         ));
     }
-    let at = |why: String| refused(format!("backend {i} (\"{name}\"): {why}"));
     let url = string("base_url")?.ok_or_else(|| at("`base_url` is missing".into()))?;
-    let target = target(url).map_err(at)?;
+    let mut target = target(url).map_err(at)?;
+    match (t.get("target_port"), &mut target) {
+        (None, _) => {}
+        (Some(toml::Value::Integer(p)), Target::Service { target_port, .. }) => {
+            *target_port = u16::try_from(*p)
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| at("`target_port` must be a port (1-65535)".into()))?;
+        }
+        (Some(toml::Value::Integer(_)), Target::Host { .. }) => {
+            return Err(at(
+                "`target_port` applies to a service base_url only (a host port is reached as is)"
+                    .into(),
+            ))
+        }
+        (Some(_), _) => return Err(at("`target_port` must be a port (1-65535)".into())),
+    }
     let models = match t.get("models") {
         Some(toml::Value::Array(items)) if !items.is_empty() => items
             .iter()
@@ -365,15 +427,18 @@ fn target(url: &str) -> Result<Target, String> {
     match service {
         Some((svc, ns)) if dns_label(svc) && dns_label(ns) => Ok(Target::Service {
             host: host.clone(),
+            service: svc.to_string(),
             namespace: ns.to_string(),
             port,
+            target_port: port,
         }),
         _ => Err(SHAPE.into()),
     }
 }
 
 /// The gateway route of each declared backend that can be served now, the keys to place in the
-/// broker (`(file, value)`, held in memory only) and one warning per backend left out. `host_ip`:
+/// broker (`(file, value)`, held in memory only) and one warning per backend left out (naming it
+/// by position, never by a value from the file). `host_ip`:
 /// the daemon host as the gateway reaches it (`None`: unresolved, so host backends are left out).
 /// `env`: the daemon's env lookup (a key variable that is unset or empty leaves its backend out).
 pub(crate) fn routes(
@@ -393,9 +458,9 @@ pub(crate) fn routes(
             (Target::Host { port }, Some(ip)) => format!("{ip}:{port}"),
             (Target::Host { .. }, None) => {
                 warnings.push(format!(
-                    "{LOCAL_MODELS_ENV}: backend \"{}\" is not served: the gateway could not \
+                    "{LOCAL_MODELS_ENV}: backend {} is not served: the gateway could not \
                      resolve the daemon's host",
-                    b.name
+                    i + 1
                 ));
                 continue;
             }
@@ -407,9 +472,9 @@ pub(crate) fn routes(
                 Some(v) => Some(v.trim().to_string()),
                 None => {
                     warnings.push(format!(
-                        "{LOCAL_MODELS_ENV}: backend \"{}\" is not served: its key variable \
-                         {var} is unset or empty",
-                        b.name
+                        "{LOCAL_MODELS_ENV}: backend {} is not served: the variable its \
+                         key_env names is unset or empty in the daemon's environment",
+                        i + 1
                     ));
                     continue;
                 }
@@ -429,17 +494,19 @@ pub(crate) fn routes(
     (routes, keys, warnings)
 }
 
-/// The in-cluster services the declared backends name, `(namespace, port)`: the gateway's egress
-/// policy admits each.
+/// The in-cluster services the declared backends name, `(namespace, pod port)`: the gateway's
+/// egress policy admits each (the Service's `targetPort`, which the policy sees).
 pub(crate) fn service_ports(models: &LocalModels) -> Vec<(String, u16)> {
     let mut out: Vec<(String, u16)> = Vec::new();
     for b in &models.backends {
         if let Target::Service {
-            namespace, port, ..
+            namespace,
+            target_port,
+            ..
         } = &b.target
         {
-            if !out.iter().any(|(n, p)| n == namespace && p == port) {
-                out.push((namespace.clone(), *port));
+            if !out.iter().any(|(n, p)| n == namespace && p == target_port) {
+                out.push((namespace.clone(), *target_port));
             }
         }
     }
@@ -523,10 +590,14 @@ models = ["qwen3-coder:30b", "llama3.3"]
         assert_eq!(served[0].upstream, "192.168.5.2:11434");
         assert_eq!(served[0].port, 4100);
         assert!(!served[0].keyed);
-        // Unresolved host: the backend is left out, with a warning naming it.
+        // Unresolved host: the backend is left out, with a warning naming its position.
         let (served, _, warnings) = routes(&parse(OLLAMA).unwrap(), None, |_| None);
         assert!(served.is_empty());
-        assert!(warnings[0].contains("\"ollama\""), "{warnings:?}");
+        assert!(
+            warnings[0].contains("backend 1 is not served"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("ollama"), "{warnings:?}");
     }
 
     #[test]
@@ -548,8 +619,10 @@ key_env = "VLLM_API_KEY"
             m.backends[1].target,
             Target::Service {
                 host: "vllm.models.svc.cluster.local".into(),
+                service: "vllm".into(),
                 namespace: "models".into(),
-                port: 8000
+                port: 8000,
+                target_port: 8000,
             }
         );
         assert_eq!(m.default, Some(("vllm".into(), "qwen3".into())));
@@ -574,7 +647,141 @@ key_env = "VLLM_API_KEY"
         assert_eq!(served.len(), 1);
         assert_eq!(served[0].port, 4100);
         assert!(keys.is_empty());
-        assert!(warnings[0].contains("VLLM_API_KEY"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("backend 2 is not served"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("key_env"), "{warnings:?}");
+        assert!(!warnings[0].contains("VLLM_API_KEY"), "{warnings:?}");
+    }
+
+    /// core#2204 review: a Service whose port maps to another pod port declares it, and the
+    /// gateway's egress admits the pod port (the policy applies after the Service's translation).
+    #[test]
+    fn a_service_target_port_is_what_the_gateway_egress_admits() {
+        let svc = |extra: &str| {
+            format!(
+                "[[backend]]\nname = \"vllm\"\nbase_url = \"http://vllm.models.svc:80/v1\"\n\
+                 models = [\"qwen3\"]\n{extra}"
+            )
+        };
+        let m = parse(&svc("target_port = 8000\n")).unwrap();
+        assert_eq!(service_ports(&m), vec![("models".to_string(), 8000)]);
+        let (served, _, _) = routes(&m, None, |_| None);
+        // The gateway still sends to the Service's own port; only its egress names the pod's.
+        assert_eq!(served[0].upstream, "vllm.models.svc:80");
+        // Not declared: the Service's port.
+        let m = parse(&svc("")).unwrap();
+        assert_eq!(service_ports(&m), vec![("models".to_string(), 80)]);
+        for bad in [
+            "target_port = 0",
+            "target_port = 70000",
+            "target_port = \"8000\"",
+        ] {
+            let e = parse(&svc(&format!("{bad}\n"))).unwrap_err();
+            assert!(e.contains("`target_port`"), "{bad}: {e}");
+        }
+        let e = parse(&format!("{OLLAMA}target_port = 8000\n")).unwrap_err();
+        assert!(e.contains("service base_url only"), "{e}");
+    }
+
+    /// core#2204 review: one Service is one server however its host is spelled, so a second name
+    /// for it is refused like a repeated host port.
+    #[test]
+    fn a_service_short_and_full_name_are_one_server() {
+        let text = r#"
+[[backend]]
+name = "a"
+base_url = "http://vllm.models.svc:8000/v1"
+models = ["qwen3"]
+[[backend]]
+name = "b"
+base_url = "http://vllm.models.svc.cluster.local:8000/v1"
+models = ["qwen3"]
+"#;
+        let e = parse(text).unwrap_err();
+        assert!(
+            e.contains("backend 2 has the same server as backend 1"),
+            "{e}"
+        );
+        // Another port or another namespace is another server.
+        assert!(parse(&text.replace("cluster.local:8000", "cluster.local:8001")).is_ok());
+        assert!(parse(&text.replace("vllm.models.svc.cluster", "vllm.other.svc.cluster")).is_ok());
+    }
+
+    /// core#2204 review: a key can be made only of the characters a name or a variable name
+    /// allows; pasted there, it is still never repeated by an error or a warning.
+    #[test]
+    fn a_key_that_looks_like_a_name_or_variable_is_never_repeated() {
+        let lower = "q7xk2mv9ab3n"; // ggignore: made-up test value
+        let upper = "Q7XK2MV9AB3NZT"; // ggignore: made-up test value
+                                      // As a name, with every later check failing in turn.
+        for rest in [
+            "",
+            "base_url = \"http://127.0.0.1:11434\"\n",
+            "base_url = \"http://127.0.0.1:11434/v1\"\n",
+            "base_url = \"http://127.0.0.1:11434/v1\"\nmodels = [\"a b\"]\n",
+            "base_url = \"http://127.0.0.1:11434/v1\"\nmodels = [\"a\", \"a\"]\n",
+            "base_url = \"http://127.0.0.1:11434/v1\"\nmodels = [\"a\"]\nkey_env = \"x\"\n",
+        ] {
+            let text = format!("[[backend]]\nname = \"{lower}\"\n{rest}");
+            let e = parse(&text).unwrap_err();
+            assert!(!e.contains(lower), "the value leaked: {e}");
+        }
+        // A repeated name, and a second name for one server.
+        let one = format!(
+            "[[backend]]\nname = \"{lower}\"\nbase_url = \"http://127.0.0.1:11434/v1\"\n\
+             models = [\"a\"]\n"
+        );
+        for text in [
+            format!("{one}{one}"),
+            format!("{one}{}", one.replace(lower, "other")),
+            format!("{}{one}", one.replace(lower, "other")),
+        ] {
+            let e = parse(&text).unwrap_err();
+            assert!(!e.contains(lower), "the value leaked: {e}");
+        }
+        // As a key_env whose variable is unset, and as a name with no resolved host.
+        let m = parse(&format!("{one}key_env = \"{upper}\"\n")).unwrap();
+        let (_, keys, warnings) = routes(&m, Some("10.0.0.9"), |_| None);
+        assert!(keys.is_empty());
+        let (_, _, unresolved) = routes(&m, None, |_| None);
+        for w in warnings.iter().chain(&unresolved) {
+            assert!(
+                !w.contains(upper) && !w.contains(lower),
+                "the value leaked: {w}"
+            );
+        }
+        assert_eq!(warnings.len() + unresolved.len(), 2);
+    }
+
+    /// core#2204 review: the README's example parses, with its optional lines enabled too (the
+    /// top-level `default` must come before the first `[[backend]]`).
+    #[test]
+    fn the_documented_example_parses_with_its_options_enabled() {
+        let readme = include_str!("../README.md");
+        let section = readme
+            .split("**Local models for governed seats.**")
+            .nth(1)
+            .expect("the README section");
+        let toml_block = section
+            .split("```toml\n")
+            .nth(1)
+            .and_then(|b| b.split("```").next())
+            .expect("the README example");
+        let plain = parse(toml_block).unwrap();
+        assert_eq!(plain.default, None);
+        let enabled: String = toml_block
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest) if rest.starts_with("default") => rest,
+                _ => l,
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(enabled, toml_block, "the example shows an optional default");
+        let m = parse(&enabled).unwrap();
+        assert!(m.default.is_some(), "{enabled}");
     }
 
     /// T4 (core#2204): a key written inline, under any credential field name, refuses the whole
@@ -655,7 +862,7 @@ key_env = "VLLM_API_KEY"
             "repeated name"
         );
         let twice = format!("{OLLAMA}{}", OLLAMA.replace("\"ollama\"", "\"again\""));
-        assert!(parse(&twice).unwrap_err().contains("same base_url"));
+        assert!(parse(&twice).unwrap_err().contains("same server"));
         assert!(parse(&format!("default = \"ollama/nope\"\n{OLLAMA}")).is_err());
         let many: String = (0..17)
             .map(|i| OLLAMA.replace("\"ollama\"", &format!("\"b{i}\"")))
