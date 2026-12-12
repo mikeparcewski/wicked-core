@@ -332,18 +332,22 @@ const CLAUDE_SETUP_TOKEN_PATH: &str = "claude/wicked-setup-token";
 
 /// (core#2202) The first lines of a login container's sign-in, before its CLI starts: a wicked line, so a terminal that
 /// attached is never blank (crew closes a sign-in terminal that shows nothing within its bound as one that never
-/// attached), then a bounded check (`curl -q -I -m 10`: no curlrc, headers only) that the container reaches the vendor's sign-in host. When it does not, the
-/// script names the failed step on the terminal, leaves [`LOGIN_ERROR_FILE`] (`unreachable <class>`, read by ingest:
-/// [`login_error`]) in the CLI's home and exits 3 without starting the CLI. With no `curl` in the image (an
-/// operator's base) the check is skipped. Any HTTP answer counts as reached. No `@` (see `bare`).
+/// attached), then a bounded check (`curl -q -I -m 10`: no curlrc, headers only) that the container reaches the vendor's
+/// sign-in host. Only a network-level failure blocks: DNS (curl exit 6), a refused or unreachable connection (7) or no
+/// answer in time (28). Then the script names the failed step on the terminal, leaves [`LOGIN_ERROR_FILE`]
+/// (`unreachable <class>`, read by ingest: [`login_error`]) in the CLI's home and exits 3 without starting the CLI.
+/// A TLS or certificate failure does not block (R-B fold): behind TLS inspection the CLI may trust the proxy's CA through
+/// its own settings (claude reads NODE_EXTRA_CA_CERTS, curl does not), so the script prints one wicked warning and starts
+/// the CLI. Any other curl failure and any HTTP answer count as reached. With no `curl` in the image (an operator's
+/// base) the check is skipped. No `@` (see `bare`).
 macro_rules! login_preflight {
     ($cli:literal, $host:literal, $home:literal) => {
         concat!(
             "printf '%s\\n' 'wicked: starting the ", $cli, " sign-in in its login container (checking that it reaches ", $host, ")'; \
 if command -v curl >/dev/null 2>&1; then curl -q -sS -I -o /dev/null -m 10 https://", $host, "/ >/dev/null 2>&1; r=$?; \
-case $r in 0) w=;; 6) w=dns; m='its DNS lookup failed';; 7) w=connect; m='the connection was refused or blocked';; \
-28) w=timeout; m='no answer within 10 s';; 35|51|53|54|58|59|60|77|80|82|83|90|91) w=tls; m='the TLS handshake failed';; \
-*) w=other; m=\"curl exit $r\";; esac; \
+w=; case $r in 6) w=dns; m='its DNS lookup failed';; 7) w=connect; m='the connection was refused or blocked';; \
+28) w=timeout; m='no answer within 10 s';; 35|51|53|54|58|59|60|77|80|82|83|90|91) printf '%s\\n' \"wicked: could not verify ", $host, "'s \
+certificate with curl; continuing. If the sign-in fails, check your proxy's CA settings\";; esac; \
 if [ -n \"$w\" ]; then (umask 077 && mkdir -p \"", $home, "\" && printf 'unreachable %s\\n' \"$w\" > \"", $home, "/wicked-login-error\") 2>/dev/null; \
 printf 'wicked: the login container cannot reach ", $host, " (%s), so the sign-in cannot start; check the cluster network policy, DNS, proxy or CA settings\\n' \
 \"$m\" >&2; exit 3; fi; fi; \
@@ -375,8 +379,6 @@ fn login_error(cli: &str, body: &[u8]) -> Option<String> {
         "unreachable dns" => "its DNS lookup failed",
         "unreachable connect" => "the connection was refused or blocked",
         "unreachable timeout" => "no answer within 10 s",
-        "unreachable tls" => "the TLS handshake failed",
-        "unreachable other" => "curl could not connect",
         _ => return None,
     };
     Some(format!(
@@ -3849,14 +3851,6 @@ mod tests {
                 "no answer within 10 s",
                 "timeout",
             ),
-            (
-                "copilot",
-                "COPILOT_HOME",
-                "github.com",
-                60,
-                "the TLS handshake failed",
-                "tls",
-            ),
         ];
         for (n, (cli, var, host, code, named, class)) in cases.into_iter().enumerate() {
             let case = format!("{cli} curl exit {code}");
@@ -3956,6 +3950,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// core#2202 R-B fold: only a network-level failure (DNS, connect, timeout) blocks a sign-in. Behind TLS inspection
+    /// the CLI may trust the proxy's CA through its own settings (claude: NODE_EXTRA_CA_CERTS) where curl does not, so a
+    /// TLS or certificate failure prints one wicked warning and starts the CLI, and any other curl failure counts as
+    /// reached. Neither leaves a blocking reason for ingest.
+    #[cfg(unix)]
+    #[test]
+    fn a_tls_or_other_curl_failure_warns_and_still_starts_the_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        use wicked_apps_core::HardenedCommand;
+        let root = std::env::temp_dir().join(format!(
+            "wicked-login-preflight-tls-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // (cli, its home variable, the vendor host, curl's exit, whether the certificate warning shows)
+        let cases = [
+            (
+                "claude",
+                "CLAUDE_CONFIG_DIR",
+                "platform.claude.com",
+                60,
+                true,
+            ),
+            ("copilot", "COPILOT_HOME", "github.com", 60, true),
+            ("copilot", "COPILOT_HOME", "github.com", 35, true),
+            ("copilot", "COPILOT_HOME", "github.com", 77, true),
+            ("copilot", "COPILOT_HOME", "github.com", 52, false),
+            ("copilot", "COPILOT_HOME", "github.com", 56, false),
+        ];
+        for (n, (cli, var, host, code, warns)) in cases.into_iter().enumerate() {
+            let case = format!("{cli} curl exit {code}");
+            let bin = root.join(format!("bin-{n}"));
+            let home = root.join(format!("home-{n}/{cli}"));
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            // A reason an earlier failed attempt left is cleared once the CLI starts.
+            std::fs::write(home.join(LOGIN_ERROR_FILE), b"unreachable dns\n").unwrap();
+            stub_curl(&bin, code);
+            std::fs::write(
+                bin.join(cli),
+                "#!/bin/sh\n: > \"$(dirname \"$0\")/cli.ran\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(bin.join(cli), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let argv = login_command(cli);
+            let out = std::process::Command::new(argv[0])
+                .hardened()
+                .args(&argv[1..])
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env(var, &home)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                bin.join("cli.ran").exists(),
+                "{case}: the CLI did not start: {stdout} {stderr}"
+            );
+            assert!(!stderr.contains("cannot reach"), "{case}: {stderr}");
+            assert!(
+                !home.join(LOGIN_ERROR_FILE).exists(),
+                "{case}: a blocking reason was left"
+            );
+            let warning = format!(
+                "wicked: could not verify {host}'s certificate with curl; continuing. If the sign-in fails, check your proxy's CA settings"
+            );
+            assert_eq!(stdout.contains(&warning), warns, "{case}: {stdout}");
+            if cli == "copilot" {
+                assert!(out.status.success(), "{case}: {:?}", out.status);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// core#2202: only the exact shapes the preflight writes become a reason; anything else at that path (a vendor CLI
     /// could write there) is never repeated, and a CLI with no preflight has none.
     #[cfg(unix)]
@@ -3964,11 +4044,14 @@ mod tests {
         assert!(login_error("claude", b"unreachable dns\n")
             .unwrap()
             .contains("could not reach platform.claude.com (its DNS lookup failed)"));
-        assert!(login_error("copilot", b"unreachable other")
+        assert!(login_error("copilot", b"unreachable timeout")
             .unwrap()
-            .contains("could not reach github.com (curl could not connect)"));
+            .contains("could not reach github.com (no answer within 10 s)"));
         for body in [
             &b"unreachable"[..],
+            // R-B fold: a TLS failure no longer blocks, so its old shapes are no reason.
+            b"unreachable tls\n",
+            b"unreachable other\n",
             b"unreachable dns extra",
             b"sk-ant-oat01-FAKE",
             b"\xff\xfe",
