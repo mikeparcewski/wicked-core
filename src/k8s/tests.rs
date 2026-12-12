@@ -390,10 +390,10 @@ fn k8s_the_gateway_reaches_the_internet_and_named_host_ports_only() {
     let e = render::gateway_egress(
         "dns",
         "o",
-        &[HostPort {
+        &[render::GatewayUpstream::Host(HostPort {
             ip: "192.168.5.2".into(),
             port: 8711,
-        }],
+        })],
     );
     let rules = e["spec"]["egress"].as_array().unwrap();
     let internet = &rules[0]["to"][0]["ipBlock"];
@@ -1408,4 +1408,80 @@ fn arm_admission_holds_the_lifecycle_lock_through_creation() {
         blocked,
         "creation must hold the lifecycle lock until admission returns"
     );
+}
+
+/// T2 / T5 (core#2204): a local model backend is reachable only by the gateway. A host backend
+/// is one `/32` host-port rule and a service backend one namespace-and-port rule, both in the
+/// GATEWAY's egress; a seat's egress still has a single peer (the gateway pods, on the seat
+/// ports, which include the local listeners 4100-4115) and never names the backend, so a seat's
+/// direct request to the backend matches no policy and is refused by the default deny.
+#[test]
+fn k8s_a_local_backend_is_reachable_by_the_gateway_only() {
+    let upstreams = [
+        render::GatewayUpstream::Host(HostPort {
+            ip: "192.168.5.2".into(),
+            port: 11434,
+        }),
+        render::GatewayUpstream::Service {
+            namespace: "models".into(),
+            port: 8000,
+        },
+    ];
+    let docs = cluster::daemon_docs(&gw(), &upstreams);
+    let named = |name: &str| {
+        docs.iter()
+            .find(|d| d["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone()
+    };
+    let egress = named("gateway-egress");
+    let rules = egress["spec"]["egress"].as_array().unwrap();
+    let host = &rules[rules.len() - 2];
+    assert_eq!(host["to"][0]["ipBlock"]["cidr"], "192.168.5.2/32");
+    assert_eq!(host["ports"], json!([{"protocol": "TCP", "port": 11434}]));
+    let service = rules.last().unwrap();
+    assert_eq!(
+        service["to"],
+        json!([{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "models"}}}])
+    );
+    assert_eq!(service["ports"], json!([{"protocol": "TCP", "port": 8000}]));
+    // The seats' side: one peer, the gateway, on the seat ports; the backend never appears.
+    let seat = render::seat_egress("run-ns", "o", "dns1", render::seat_gateway_ports());
+    let seat_rules = seat["spec"]["egress"].as_array().unwrap();
+    assert_eq!(seat_rules.len(), 1);
+    assert_eq!(
+        seat_rules[0]["to"][0]["podSelector"]["matchLabels"][ROLE_LABEL],
+        "gateway"
+    );
+    let text = seat.to_string();
+    for absent in ["192.168.5.2", "11434", "models", "8000", "ipBlock"] {
+        assert!(
+            !text.contains(absent),
+            "{absent} in the seat policy: {text}"
+        );
+    }
+    let ports = render::seat_gateway_ports();
+    for p in 4100..=4115 {
+        assert!(ports.contains(&p), "{p}");
+    }
+    assert_eq!(
+        crate::local_models::FIRST_PORT as usize + crate::local_models::MAX_BACKENDS - 1,
+        4115
+    );
+    // The gateway Service exposes the local listeners too (a seat reaches agw by its address).
+    let svc = docs
+        .iter()
+        .find(|d| d["kind"] == "Service" && d["metadata"]["name"] == render::GATEWAY_NAME)
+        .unwrap();
+    let svc_ports: Vec<u64> = svc["spec"]["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["port"].as_u64().unwrap())
+        .collect();
+    assert!(
+        svc_ports.contains(&4100) && svc_ports.contains(&4115),
+        "{svc_ports:?}"
+    );
+    assert!(!svc_ports.contains(&11434));
 }

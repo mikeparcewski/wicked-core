@@ -1418,6 +1418,24 @@ fn init_broker_script(config: &crate::seat_gateway::GatewayConfig) -> String {
             }
         }
     }
+    // (core#2204) A local backend's key file: kept for a keyed backend still served, removed for
+    // one the operator dropped or un-keyed (its key leaves the broker with it).
+    let keep: Vec<String> = config
+        .local_routes
+        .iter()
+        .filter(|r| r.keyed)
+        .map(|r| crate::local_models::key_file(&r.name))
+        .filter(|f| plain_name(f).is_ok())
+        .collect();
+    let case = if keep.is_empty() {
+        String::new()
+    } else {
+        format!("{}) ;; ", keep.join("|"))
+    };
+    s.push_str(&format!(
+        " for f in /broker/local.*.key; do [ -e \"$f\" ] || continue; \
+         case \"${{f##*/}}\" in {case}*) rm -f \"$f\";; esac; done;"
+    ));
     s
 }
 
@@ -1461,6 +1479,75 @@ fn host_ports() -> Vec<u16> {
         v.push(p);
     }
     v
+}
+
+/// (core#2204) The local backends this provision serves: the operator's declaration, or NONE when
+/// the file is refused or unreadable (fail closed for local backends; the brokered routes are not
+/// affected), with the reason on stderr.
+fn declared_local() -> crate::local_models::LocalModels {
+    local_or_none(crate::local_models::from_env())
+}
+
+fn local_or_none(
+    declared: Result<crate::local_models::LocalModels, String>,
+) -> crate::local_models::LocalModels {
+    declared.unwrap_or_else(|e| {
+        eprintln!("wicked-core: {e}");
+        crate::local_models::LocalModels::default()
+    })
+}
+
+/// The daemon host ports the gateway's egress admits: the engine's own (hook relay, crew) and
+/// each declared local host backend's.
+fn wanted_host_ports(local: &crate::local_models::LocalModels) -> Vec<u16> {
+    let mut want = host_ports();
+    for p in crate::local_models::host_ports(local) {
+        if !want.contains(&p) {
+            want.push(p);
+        }
+    }
+    want
+}
+
+/// (core#2204 R-B) The host rules the gateway's egress carries, computed from what is wanted now
+/// (replace, never merge): on the resolved address `ip`, exactly `want`; before it is resolved,
+/// the `granted` rules whose port is still wanted, so a removed backend's rule goes at once.
+/// Sorted, so an unchanged set compares equal.
+pub(crate) fn host_rules(granted: &[HostPort], want: &[u16], ip: Option<&str>) -> Vec<HostPort> {
+    let mut out: Vec<HostPort> = match ip {
+        Some(ip) => want
+            .iter()
+            .map(|port| HostPort {
+                ip: ip.to_string(),
+                port: *port,
+            })
+            .collect(),
+        None => granted
+            .iter()
+            .filter(|h| want.contains(&h.port))
+            .cloned()
+            .collect(),
+    };
+    out.sort_by(|a, b| (&a.ip, a.port).cmp(&(&b.ip, b.port)));
+    out.dedup();
+    out
+}
+
+/// The gateway's private upstreams: the host rules and each declared in-cluster backend's
+/// namespace and pod port.
+fn gateway_upstreams(
+    host: &[HostPort],
+    local: &crate::local_models::LocalModels,
+) -> Vec<render::GatewayUpstream> {
+    host.iter()
+        .cloned()
+        .map(render::GatewayUpstream::Host)
+        .chain(
+            crate::local_models::service_ports(local)
+                .into_iter()
+                .map(|(namespace, port)| render::GatewayUpstream::Service { namespace, port }),
+        )
+        .collect()
 }
 
 /// Probe the hook relay and the MCP broker from the gateway's own network namespace and record
@@ -1540,9 +1627,17 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
     let existing = kube
         .get_json(Some(&ns), "networkpolicy", "gateway-egress")
         .map_err(|e| (FloorUnarmed::ClusterUnreachable, e))?;
-    let mut host: Vec<HostPort> = existing.as_ref().map(render_host_ports).unwrap_or_default();
-    let want = host_ports();
-    cluster::apply_gateway(kube, &spec, &host).map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
+    let granted: Vec<HostPort> = existing.as_ref().map(render_host_ports).unwrap_or_default();
+    // (core#2204) The operator's local model backends, read on every provision (a removed one
+    // is no longer served, and loses its listener and its egress rule).
+    let local = declared_local();
+    let want = wanted_host_ports(&local);
+    // Replace, never merge: only the rules still wanted are applied, even before the host's
+    // address is resolved.
+    let mut host = host_rules(&granted, &want, None);
+    let upstreams = |host: &[HostPort]| gateway_upstreams(host, &local);
+    cluster::apply_gateway(kube, &spec, &upstreams(&host))
+        .map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
     let pod = cluster::writer_pod(kube, &ns, READY_TIMEOUT).map_err(gwerr)?;
     if cluster_pending {
         // The Deployment now runs on the rotated token: the owed rotation is paid.
@@ -1563,31 +1658,43 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
     };
     let ip = host_ip(&gw);
     if let Some(ip) = &ip {
-        let missing: Vec<u16> = want
-            .iter()
-            .copied()
-            .filter(|p| !host.iter().any(|h| &h.ip == ip && h.port == *p))
-            .collect();
-        if !missing.is_empty() {
-            host.retain(|h| &h.ip == ip);
-            host.extend(missing.into_iter().map(|port| HostPort {
-                ip: ip.clone(),
-                port,
-            }));
-            cluster::apply_gateway(kube, &spec, &host)
+        let fresh = host_rules(&granted, &want, Some(ip));
+        if fresh != host {
+            host = fresh;
+            cluster::apply_gateway(kube, &spec, &upstreams(&host))
                 .map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
         }
         probe_routes(&gw, ip);
     }
-    let mut config =
-        crate::seat_gateway::provision_config(dir, crate::seat_gateway::egress_hosts_from_env())
-            .map_err(gwerr)?;
+    let (local_routes, local_keys, warnings) =
+        crate::local_models::routes(&local, ip.as_deref(), |var| std::env::var(var).ok());
+    for w in &warnings {
+        eprintln!("wicked-core: {w}");
+    }
+    let local_default = local
+        .default
+        .as_ref()
+        .filter(|(name, _)| local_routes.iter().any(|r| &r.name == name))
+        .map(|(name, model)| format!("{name}/{model}"));
+    let mut config = crate::seat_gateway::provision_config(
+        dir,
+        crate::seat_gateway::egress_hosts_from_env(),
+        local_routes,
+        local_default,
+    )
+    .map_err(gwerr)?;
     let r = gw.exec(&init_broker_script(&config), None, EXEC_TIMEOUT);
     if !r.ok() {
         return Err(gwerr(format!(
             "could not initialize the broker: {}",
             r.err_text()
         )));
+    }
+    // (core#2204) Each keyed backend's key, read from the daemon's env by the name the operator
+    // gave, goes to the broker over the writer's stdin (never an argv, a config or a seat).
+    for (file, key) in &local_keys {
+        gw.write_file(Volume::Broker, file, key.as_bytes())
+            .map_err(gwerr)?;
     }
     let owned = crate::seat_gateway::OWNED
         .lock()
@@ -1679,7 +1786,12 @@ pub(crate) fn attach(
             let existing = kube
                 .get_json(Some(&ns), "networkpolicy", "gateway-egress")
                 .map_err(unreachable)?;
-            let host: Vec<HostPort> = existing.as_ref().map(render_host_ports).unwrap_or_default();
+            let granted: Vec<HostPort> =
+                existing.as_ref().map(render_host_ports).unwrap_or_default();
+            // (core#2204) Only the rules still wanted, like `ensure` (a removed local backend's
+            // rule is not re-applied).
+            let local = declared_local();
+            let host = host_rules(&granted, &wanted_host_ports(&local), None);
             let spec = GatewaySpec {
                 namespace: ns.clone(),
                 owner: kube.owner.clone(),
@@ -1687,6 +1799,7 @@ pub(crate) fn attach(
                 writer_image: crate::seat_gateway::HELPER_IMAGE.into(),
                 boot: boot_token(dir, false).map_err(gwerr)?,
             };
+            let host = gateway_upstreams(&host, &local);
             let (deployment, rest): (Vec<_>, Vec<_>) = cluster::daemon_docs(&spec, &host)
                 .into_iter()
                 .partition(|d| d["kind"] == "Deployment");
@@ -2037,10 +2150,9 @@ pub(crate) fn claude_seat_token(_gw: &Gw) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    // Every platform: the local-backend provision tests use it too (core#2204).
     struct TestDir(PathBuf);
 
-    #[cfg(unix)]
     impl TestDir {
         fn new() -> Self {
             let path =
@@ -2054,7 +2166,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -2938,5 +3049,177 @@ esac
         ] {
             assert!(LogState::from_pod(&pod).is_none());
         }
+    }
+
+    /// core#2204 R-B: what one provision serves after the operator's declaration changes from two
+    /// host backends (11434, 1234) to `next`: the egress rules (before and after the host's
+    /// address is resolved), and the served config's binds. `granted` is the egress the gateway
+    /// held before (both backends' rules and the engine's own crew port).
+    fn provision_after(
+        next: Result<crate::local_models::LocalModels, String>,
+    ) -> (
+        Vec<HostPort>,
+        Vec<HostPort>,
+        serde_json::Value,
+        serde_json::Value,
+    ) {
+        let ip = "192.168.5.2";
+        let host = |port| HostPort {
+            ip: ip.into(),
+            port,
+        };
+        let granted = vec![host(11434), host(1234), host(7710)];
+        let local = local_or_none(next);
+        let mut want = vec![7710];
+        want.extend(crate::local_models::host_ports(&local));
+        let before = host_rules(&granted, &want, None);
+        let after = host_rules(&granted, &want, Some(ip));
+        let egress = render::gateway_egress("ns", "owner", &gateway_upstreams(&after, &local));
+        let dir = TestDir::new();
+        let two = crate::local_models::parse(
+            "[[backend]]\nname = \"ollama\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodels = [\"m\"]\n\
+             [[backend]]\nname = \"studio\"\nbase_url = \"http://127.0.0.1:1234/v1\"\nmodels = [\"m\"]\n",
+        )
+        .unwrap();
+        let (served, _, _) = crate::local_models::routes(&two, Some(ip), |_| None);
+        crate::seat_gateway::provision_config(dir.path(), vec![], served, None).unwrap();
+        let (routes, _, _) = crate::local_models::routes(&local, Some(ip), |_| None);
+        let config =
+            crate::seat_gateway::provision_config(dir.path(), vec![], routes, None).unwrap();
+        (before, after, egress, crate::seat_gateway::render(&config))
+    }
+
+    fn assert_backend_gone(
+        port: u16,
+        listener: u16,
+        (before, after, egress, served): &(
+            Vec<HostPort>,
+            Vec<HostPort>,
+            serde_json::Value,
+            serde_json::Value,
+        ),
+    ) {
+        for rules in [before, after] {
+            assert!(!rules.iter().any(|h| h.port == port), "{rules:?}");
+            assert!(
+                rules.iter().any(|h| h.port == 7710),
+                "the engine's own rule: {rules:?}"
+            );
+        }
+        let text = egress.to_string();
+        assert!(
+            !text.contains(&format!("\"port\":{port}")),
+            "the removed backend's egress rule is still applied: {text}"
+        );
+        assert!(text.contains("\"port\":7710"), "{text}");
+        let binds = served["binds"].as_array().unwrap();
+        assert!(
+            !binds.iter().any(|b| b["port"] == listener),
+            "the removed backend's listener is still served"
+        );
+        // The brokered routes are untouched.
+        let brokered = binds
+            .iter()
+            .filter(|b| !(4100..4116).contains(&b["port"].as_u64().unwrap_or(0)))
+            .count();
+        assert!(brokered >= 3, "{binds:?}");
+    }
+
+    /// core#2204 R-B: a backend removed from the declaration loses its egress rule and its
+    /// listener at the next provision; the backend still declared keeps both.
+    #[test]
+    fn a_removed_local_backend_loses_its_egress_rule_and_listener() {
+        let one = crate::local_models::parse(
+            "[[backend]]\nname = \"ollama\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodels = [\"m\"]\n",
+        );
+        let out = provision_after(one);
+        assert_backend_gone(1234, 4101, &out);
+        assert!(out.1.iter().any(|h| h.port == 11434), "{:?}", out.1);
+        assert!(out.3["binds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["port"] == 4100));
+    }
+
+    /// core#2204 R-B: an empty declaration serves no local backend: no local egress rule, no
+    /// local listener.
+    #[test]
+    fn an_empty_local_declaration_leaves_no_local_rule_or_listener() {
+        let out = provision_after(crate::local_models::parse(""));
+        assert_backend_gone(1234, 4101, &out);
+        assert_backend_gone(11434, 4100, &out);
+    }
+
+    /// core#2204 R-B: a refused (invalid) declaration fails closed for local backends: none is
+    /// served and none keeps its egress rule, while the brokered routes stay.
+    #[test]
+    fn an_invalid_local_declaration_fails_closed_for_local_backends_only() {
+        let refused = crate::local_models::parse("[[backend]]\nname = 1\n");
+        assert!(refused.is_err());
+        let out = provision_after(refused);
+        assert_backend_gone(1234, 4101, &out);
+        assert_backend_gone(11434, 4100, &out);
+    }
+
+    /// T2 (core#2204): the broker init keeps the key file of each keyed local backend still
+    /// served and removes every other local key (a backend dropped or un-keyed takes its key with
+    /// it); provider files are untouched. Run in a real shell against a scratch broker dir.
+    #[cfg(unix)]
+    #[test]
+    fn broker_init_keeps_served_local_keys_and_removes_the_rest() {
+        use wicked_apps_core::HardenedCommand as _;
+        let dir = TestDir::new();
+        let broker = dir.path().join("broker");
+        std::fs::create_dir_all(&broker).unwrap();
+        for f in [
+            "local.ollama.key",
+            "local.vllm.key",
+            "local.gone.key",
+            "openai.key",
+        ] {
+            std::fs::write(broker.join(f), "x").unwrap();
+        }
+        let route = |name: &str, keyed: bool| crate::seat_gateway::LocalRoute {
+            name: name.into(),
+            port: 4100,
+            upstream: "10.0.0.9:8000".into(),
+            keyed,
+            models: vec!["m".into()],
+        };
+        let config = crate::seat_gateway::GatewayConfig {
+            local_routes: vec![route("ollama", false), route("vllm", true)],
+            ..Default::default()
+        };
+        let script =
+            init_broker_script(&config).replace("/broker/", &format!("{}/", broker.display()));
+        let out = std::process::Command::new("sh")
+            .hardened()
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut left: Vec<String> = std::fs::read_dir(&broker)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.starts_with("local."))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["local.vllm.key"]);
+        assert!(broker.join("openai.key").exists());
+        // No local route at all: every local key goes.
+        let script = init_broker_script(&crate::seat_gateway::GatewayConfig::default())
+            .replace("/broker/", &format!("{}/", broker.display()));
+        let out = std::process::Command::new("sh")
+            .hardened()
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!broker.join("local.vllm.key").exists());
     }
 }

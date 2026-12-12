@@ -14,6 +14,34 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
+  servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
+  Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
+  or an in-cluster service (`http://<svc>.<ns>.svc:<port>/v1`), a model list and, optionally, a
+  key named by reference (`key_env`, the name of a daemon env variable). A file that writes a key
+  inline, under any credential field name, is refused whole, and no error or warning repeats a
+  value from the file (a backend is named by its position). A Service that maps its port to another
+  pod port declares `target_port`, the port the gateway's egress admits. The gateway serves each
+  backend on its own listener (4100-4115), which it keeps while it stays declared: an OpenAI route
+  proxied to the backend that admits only the inference and model-list calls (a server's admin
+  API, such as Ollama's `/api/delete`, is refused at the gateway) and only opencode units' keys,
+  with the broker's key sent for a keyed backend and nothing the seat sent as a credential going
+  upstream. A host backend is reached at the address
+  the gateway resolves for the host (no container alias is assumed). The backend's address appears
+  only in the gateway's egress policy, which every provision recomputes from the current
+  declaration: a removed backend loses its listener and its egress rule, and a refused or
+  unreadable file serves no local backend at all (the brokered routes are untouched). A seat's only
+  peer is still the gateway. opencode's brokered
+  `opencode.json` gets each backend as an enabled `local-<name>` provider (opencode's bundled
+  OpenAI-compatible provider, so nothing is installed at run time), selectable with `-m`. The
+  governance document (`OPENCODE_CONFIG_CONTENT`) is unchanged. An opencode seat with no sign-in
+  runs on the local backends alone, and an expired or unreadable sign-in still refuses. A unit's
+  gateway evidence names the backend (`local_backend`) beside the model, by the name the gateway's
+  own record carries for the listener that served the request (whatever its upstream was then),
+  its launch receipt calls the provider `local:<name>`, and the roster lists opencode's `local_models`. Two backends at
+  one address are refused. Proven live on Rancher Desktop with the seat's opencode 2.0.25.
+  `host.docker.internal` does not resolve on a macOS host running Rancher Desktop: write the host's
+  own `127.0.0.1` URL.
 - **Sign-in: a login container says what it is doing, and names a vendor it cannot reach.** claude's and copilot's login container sign-ins now first print `wicked: starting the <cli> sign-in in its login container (checking that it reaches <host>)`. Then a bounded check (`curl -q -I -m 10`: no curlrc, headers only, any HTTP answer counts) tests that the container reaches the vendor's sign-in host (platform.claude.com, github.com). Only a network-level failure blocks: when the DNS lookup fails, the connection is refused or unreachable, or nothing answers within 10 s, the terminal names the failed step with the settings to check (network policy, DNS, proxy, CA), and the CLI never starts. A TLS or certificate failure does not block, because behind TLS inspection the CLI may trust the proxy's CA through its own settings (claude reads `NODE_EXTRA_CA_CERTS`, curl does not): the terminal prints one wicked warning and the CLI starts. Any other curl failure counts as reached. Ingest then reports `the <cli> login container could not reach <host> (...)` instead of a bare "signed out". A terminal that attached is never blank, so crew's no-output bound can tell a terminal that never attached apart from a slow CLI. An image without `curl` (an operator's base) skips the check. Known limit: a proxy that answers DNS but silently drops the vendor host is reported only after the 10 s timeout, by name. Refs core#2202.
 - **Team mode: the engine's host judges recall team memory through crew's estate relay, with no
   password.** On a daemon whose memory, knowledge or xedge store is on Postgres, the agent gate judge,

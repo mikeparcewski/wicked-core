@@ -3320,3 +3320,532 @@ HTTPServer(('127.0.0.1',8998),H).serve_forever()
         }
     }
 }
+
+/// (core#2204) An OpenAI-compatible stand-in for a local model server (Ollama) on the host's
+/// loopback: answers every request with one chat completion and keeps each request's head.
+fn local_model_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                match conn.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i + 4);
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                match conn.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let streamed = String::from_utf8_lossy(&buf[head_end..]).contains("\"stream\":true");
+            keep.lock().unwrap().push(head);
+            if streamed {
+                // The OpenAI streaming shape opencode's provider reads: chunks, then [DONE].
+                let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+                    format!(
+                        "data: {}\n\n",
+                        serde_json::json!({
+                            "id": "chatcmpl-local", "object": "chat.completion.chunk", "created": 1,
+                            "model": "qwen3-coder:30b",
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+                        })
+                    )
+                };
+                let body = format!(
+                    "{}{}{}data: [DONE]\n\n",
+                    chunk(
+                        serde_json::json!({"role": "assistant", "content": ""}),
+                        serde_json::Value::Null
+                    ),
+                    chunk(
+                        serde_json::json!({"content": "local-hello"}),
+                        serde_json::Value::Null
+                    ),
+                    chunk(serde_json::json!({}), serde_json::json!("stop")),
+                );
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
+            let body = serde_json::json!({
+                "id": "chatcmpl-local", "object": "chat.completion", "created": 1,
+                "model": "qwen3-coder:30b",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "local-hello"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+            })
+            .to_string();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (port, seen)
+}
+
+/// core#2204 end to end on a real cluster: an operator-declared local backend (a stand-in for
+/// Ollama on the host's loopback) is served as a gateway route. From a seat pod, a request to
+/// `agw:4100` with an opencode unit's key reaches it (the unit header removed, the broker's key
+/// sent for a keyed backend, nothing for an unkeyed one); a wrong key is refused; the backend's
+/// own address is refused from the seat while the gateway reaches it; a server's admin API is
+/// refused at the gateway without reaching it; and the gateway's record names the backend and
+/// the model.
+///
+/// It runs the seat's real opencode, so it needs an opencode seat image already in the store:
+/// `WICKED_K8S_LIVE_OPENCODE_IMAGE`, else `WICKED_K8S_LIVE_SEAT_IMAGE` when that is an opencode
+/// seat image (the default seat image is codex's, which has no opencode).
+#[test]
+fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
+    let Some((admin_ctx, seat_image)) = live() else {
+        return;
+    };
+    let seat_image = std::env::var("WICKED_K8S_LIVE_OPENCODE_IMAGE")
+        .ok()
+        .or_else(|| {
+            seat_image
+                .starts_with("wicked-seat-opencode:")
+                .then_some(seat_image)
+        })
+        .expect(
+            "this test runs opencode: set WICKED_K8S_LIVE_OPENCODE_IMAGE (or \
+             WICKED_K8S_LIVE_SEAT_IMAGE) to an opencode seat image",
+        );
+    let t0 = std::time::Instant::now();
+    // The floor and seat images must already be in the store: this test never builds (or pulls)
+    // one.
+    let rt = crate::container_floor::runtime().expect("the image builder answers");
+    let floor = std::env::var("WICKED_K8S_LIVE_FLOOR_IMAGE")
+        .unwrap_or_else(|_| crate::container_floor::floor_image_tag());
+    assert!(
+        crate::container_floor::image_present(&rt, &floor),
+        "floor image {floor} is not in the store (set WICKED_K8S_LIVE_FLOOR_IMAGE)"
+    );
+    assert!(
+        crate::container_floor::image_present(&rt, &seat_image),
+        "seat image {seat_image} is not in the store"
+    );
+    let home =
+        std::env::temp_dir().join(format!("wicked-k8s-live-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut admin = resolve_settings(
+        &home,
+        None,
+        None,
+        Some(&admin_ctx),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        crate::validator::find_on_path,
+    )
+    .expect("kubectl and the admin context");
+    admin.owner = owner_id(&home);
+    let _cleanup = Uninstall(admin.clone());
+    cluster::install(&admin, &home).expect("cluster install");
+    let engine = resolve_settings(
+        &home,
+        None,
+        None,
+        None,
+        None,
+        crate::validator::find_on_path,
+    )
+    .expect("the engine's own kubeconfig");
+    cluster::probe(&engine).expect("the engine answers");
+    eprintln!("[{:>5.1}s] installed", t0.elapsed().as_secs_f64());
+
+    let (stub_port, seen) = local_model_stub();
+    // A second server for the unkeyed backend: one backend per address.
+    let (open_port, open_seen) = local_model_stub();
+    let dns = daemon_namespace_name(&engine.owner);
+    let spec = GatewaySpec {
+        namespace: dns.clone(),
+        owner: engine.owner.clone(),
+        image: crate::seat_gateway::GATEWAY_IMAGE.into(),
+        writer_image: crate::seat_gateway::HELPER_IMAGE.into(),
+        boot: "local-live".into(),
+    };
+    cluster::apply_gateway(&engine, &spec, &[]).expect("gateway objects");
+    let writer = cluster::writer_pod(&engine, &dns, Duration::from_secs(120)).expect("writer");
+    let w = |script: &str, stdin: Option<&[u8]>| {
+        let mut args = vec!["exec"];
+        if stdin.is_some() {
+            args.push("-i");
+        }
+        args.extend(["-c", "writer", writer.as_str(), "--", "sh", "-c", script]);
+        engine.call(Some(&dns), &args, stdin, Duration::from_secs(60))
+    };
+    // The daemon host as the gateway reaches it: the first host alias the cluster resolves.
+    let host_ip = crate::seat_gateway::HOST_ALIASES
+        .iter()
+        .find_map(|alias| {
+            let r = w(&format!("nslookup {alias} 2>/dev/null"), None);
+            super::gw::parse_nslookup(&String::from_utf8_lossy(&r.stdout))
+        })
+        .expect("a host alias resolves from the gateway");
+    cluster::apply_gateway(
+        &engine,
+        &spec,
+        &[
+            render::GatewayUpstream::Host(render::HostPort {
+                ip: host_ip.clone(),
+                port: stub_port,
+            }),
+            render::GatewayUpstream::Host(render::HostPort {
+                ip: host_ip.clone(),
+                port: open_port,
+            }),
+        ],
+    )
+    .expect("gateway egress to the backend");
+    let models = vec!["qwen3-coder:30b".to_string()];
+    let upstream = format!("{host_ip}:{stub_port}");
+    let open_upstream = format!("{host_ip}:{open_port}");
+    let unit = crate::seat_gateway::UnitKey::new("local-live", "u1", "opencode");
+    let claude = crate::seat_gateway::UnitKey::new("local-live", "u2", "claude");
+    let config = crate::seat_gateway::GatewayConfig {
+        units: vec![unit.clone(), claude.clone()],
+        local_routes: vec![
+            crate::seat_gateway::LocalRoute {
+                name: "stub".into(),
+                port: 4100,
+                upstream: upstream.clone(),
+                keyed: true,
+                models: models.clone(),
+            },
+            crate::seat_gateway::LocalRoute {
+                name: "open".into(),
+                port: 4101,
+                upstream: open_upstream.clone(),
+                keyed: false,
+                models,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut touch = String::from("set -e; umask 077;");
+    for r in &config.providers {
+        if let Some(f) = r.credential_file.file_name().and_then(|f| f.to_str()) {
+            touch.push_str(&format!(" [ -e /broker/{f} ] || : > /broker/{f};"));
+        }
+    }
+    assert!(w(&touch, None).ok(), "broker files");
+    let key = "made-up-local-backend-key"; // ggignore: a made-up test value
+    let put = w(
+        "umask 077; cat > /broker/local.stub.key",
+        Some(key.as_bytes()),
+    );
+    assert!(put.ok(), "{}", put.err_text());
+    let body = serde_json::to_vec(&crate::seat_gateway::render(&config)).unwrap();
+    let publish = w(
+        "umask 077; cat > /cfg/.config.json.new && mv /cfg/.config.json.new /cfg/config.json",
+        Some(&body),
+    );
+    assert!(publish.ok(), "{}", publish.err_text());
+    assert!(
+        w("printf local-live > /cfg/boot", None).ok(),
+        "the boot token"
+    );
+    let gw =
+        cluster::gateway_ready(&engine, &dns, Duration::from_secs(120)).expect("gateway serves");
+    eprintln!(
+        "[{:>5.1}s] gateway {} serves the local routes",
+        t0.elapsed().as_secs_f64(),
+        gw.pod
+    );
+
+    let run = format!("live-{}", uuid::Uuid::new_v4().simple());
+    let ns = cluster::ensure_run(&engine, &run, &RunBudget::default(), "1Gi").expect("run ns");
+    let tree = PathBuf::from("/home/live/.wicked/repos/x/wt").join(&run);
+    let sb = SeatPod {
+        name: "seat-1".into(),
+        namespace: ns.clone(),
+        owner: engine.owner.clone(),
+        run_label: label_value(&run),
+        unit_label: "u1".into(),
+        boot: boot_id().into(),
+        role: "seat".into(),
+        image: seat_image.clone(),
+        floor_image: floor.clone(),
+        workdir: tree.clone(),
+        mounts: vec![ReplicaMount {
+            path: tree.clone(),
+            rw: true,
+        }],
+        memory_limit: "1Gi".into(),
+        memory_request: "256Mi".into(),
+        cpu_request: "100m".into(),
+        gateway_ip: Some(gw.service_ip.clone()),
+        shutdown_time: rfc3339_after(Duration::from_secs(15 * 60)),
+        deadline_secs: 15 * 60,
+        scope: None,
+        view: None,
+        deps: Vec::new(),
+    };
+    engine
+        .apply(&[render::seat_sandbox(&sb).unwrap()])
+        .expect("seat sandbox");
+    let t_seat = std::time::Instant::now();
+    let mut ready = false;
+    while t_seat.elapsed() < Duration::from_secs(180) {
+        let pods = engine
+            .list_owned(Some(&ns), "pods", &[(UNIT_LABEL, "u1")])
+            .unwrap();
+        if cluster::running_pod(&pods).is_some() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(ready, "the seat pod did not run");
+    eprintln!("[{:>5.1}s] seat pod running", t0.elapsed().as_secs_f64());
+    // The seat image's CLI answers before anything depends on it.
+    let version = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        "opencode --version 2>&1",
+        None,
+    );
+    let version_text = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    assert!(
+        version.ok() && !version_text.is_empty(),
+        "opencode does not run in {seat_image}: {version_text} {}",
+        version.err_text()
+    );
+    eprintln!("seat opencode: {version_text}");
+
+    // A call from the seat, as opencode's OpenAI-compatible provider sends a chat completion.
+    let call = |method: &str, path: &str, port: u16, unit_key: &str| -> String {
+        let body = r#"{"model":"qwen3-coder:30b","messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: agw:{port}\r\n{}: {unit_key}\r\n\
+             Authorization: Bearer PLACEHOLDER-not-a-key\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            crate::seat_gateway::UNIT_HEADER,
+            body.len()
+        );
+        let r = exec(
+            &engine,
+            &ns,
+            "seat-1",
+            "seat",
+            // stdin stays open while the answer comes back (nc stops reading at its EOF).
+            &format!(
+                "{{ /floor/busybox cat; /floor/busybox sleep 6; }} | /floor/busybox nc -w 10 agw {port}"
+            ),
+            Some(req.as_bytes()),
+        );
+        let out = String::from_utf8_lossy(&r.stdout).to_string();
+        if out.is_empty() {
+            eprintln!(
+                "seat request to agw:{port}: no answer (exit ok={}, {})",
+                r.ok(),
+                r.err_text()
+            );
+        }
+        out
+    };
+    let ask = |port: u16, unit_key: &str| call("POST", "/v1/chat/completions", port, unit_key);
+    let keyed = ask(4100, &unit.key);
+    assert!(
+        keyed.starts_with("HTTP/1.1 200") && keyed.contains("local-hello"),
+        "the keyed local route did not answer: {keyed} (backend saw {} requests)",
+        seen.lock().unwrap().len()
+    );
+    let open = ask(4101, &unit.key);
+    assert!(
+        open.starts_with("HTTP/1.1 200") && open.contains("local-hello"),
+        "the unkeyed local route did not answer: {open}"
+    );
+    let mut heads = seen.lock().unwrap().clone();
+    heads.extend(open_seen.lock().unwrap().iter().cloned());
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    let unit_header = format!("{}:", crate::seat_gateway::UNIT_HEADER);
+    for head in &heads {
+        assert!(
+            !head.contains(&unit_header),
+            "the unit header went upstream: {head}"
+        );
+        assert!(
+            !head.contains("placeholder-not-a-key"),
+            "the seat's bearer went upstream: {head}"
+        );
+    }
+    assert!(
+        heads[0].contains(&format!("authorization: bearer {key}")),
+        "the broker's key was not sent: {}",
+        heads[0].lines().next().unwrap_or("")
+    );
+    assert!(
+        !heads[1].contains("authorization:"),
+        "an unkeyed backend got a bearer"
+    );
+    // A claude unit's key, or none, is refused on a local route.
+    let refused = ask(4100, &claude.key);
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a refused call reached the backend"
+    );
+    // A server's own admin API (Ollama's), another method or another path, with a valid key:
+    // refused at the gateway, never reaching either backend.
+    for (method, path) in [
+        ("DELETE", "/api/delete"),
+        ("POST", "/api/pull"),
+        ("GET", "/api/tags"),
+        ("GET", "/v1/chat/completions"),
+        ("POST", "/v1/load_lora_adapter"),
+    ] {
+        for port in [4100, 4101] {
+            let r = call(method, path, port, &unit.key);
+            assert!(
+                r.starts_with("HTTP/1.1 404"),
+                "{method} {path} on agw:{port} was not refused: {}",
+                r.lines().next().unwrap_or("")
+            );
+        }
+    }
+    assert_eq!(
+        (seen.lock().unwrap().len(), open_seen.lock().unwrap().len()),
+        (1, 1),
+        "a call outside the inference API reached a backend"
+    );
+
+    // The backend's own address: the gateway reaches it, a seat does not.
+    let listens = w(
+        &format!("if nc -w 3 {host_ip} {stub_port} </dev/null >/dev/null 2>&1; then echo open; else echo closed; fi"),
+        None,
+    );
+    assert_eq!(String::from_utf8_lossy(&listens.stdout).trim(), "open");
+    let direct = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        &format!("if /floor/busybox nc -w 3 {host_ip} {stub_port} </dev/null >/dev/null 2>&1; then echo open; else echo closed; fi"),
+        None,
+    );
+    assert!(direct.ok(), "{}", direct.err_text());
+    assert_eq!(
+        String::from_utf8_lossy(&direct.stdout).trim(),
+        "closed",
+        "a seat reached the local backend directly"
+    );
+
+    // The gateway's record names the backend and the model (the unit's evidence and receipt).
+    let logs = engine.call(
+        Some(&dns),
+        &["logs", gw.pod.as_str(), "-c", "gateway"],
+        None,
+        Duration::from_secs(30),
+    );
+    // Named by the gateway itself (`wicked_local`, from the admitting key on that listener).
+    let records = crate::seat_gateway::parse_records(&String::from_utf8_lossy(&logs.stdout), "u1");
+    let ok: Vec<_> = records.iter().filter(|r| r.status == 200).collect();
+    assert_eq!(ok.len(), 2, "{records:?}");
+    for r in &ok {
+        let want = match r.local_backend.as_deref() {
+            Some("stub") => &upstream,
+            Some("open") => &open_upstream,
+            other => panic!("unnamed local record: {other:?}"),
+        };
+        assert_eq!(r.endpoint.as_deref(), Some(want.as_str()));
+        assert_eq!(r.model.as_deref(), Some("qwen3-coder:30b"));
+    }
+    assert_eq!(
+        crate::observed_provider::providers_of(&records),
+        Some(vec!["local:open".to_string(), "local:stub".to_string()])
+    );
+    // The seat's real opencode, on the brokered opencode.json the engine renders for a unit with
+    // no sign-in and these local routes, under the governance document: `-m local-open/<model>`
+    // reaches the local backend through the gateway.
+    let files = crate::seat_credentials::seat_files_with_local(
+        "opencode",
+        &crate::seat_credentials::SeatSignIn {
+            kind: None,
+            subscriptions: Vec::new(),
+        },
+        &unit.key,
+        "",
+        crate::seat_credentials::LocalProviders {
+            routes: &config.local_routes,
+            default: None,
+        },
+    );
+    let put = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        "mkdir -p /tmp/oc/home /tmp/oc/work && cat > /tmp/oc/opencode.json",
+        Some(files[0].1.as_bytes()),
+    );
+    assert!(put.ok(), "{}", put.err_text());
+    let governance = crate::registry_records()
+        .into_iter()
+        .find(|c| c.key == "opencode")
+        .and_then(|c| c.acp)
+        .and_then(|a| a.acp_governance_env)
+        .expect("opencode's governance document")
+        .1;
+    let gov = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        "cat > /tmp/oc/gov.json",
+        Some(governance.as_bytes()),
+    );
+    assert!(gov.ok(), "{}", gov.err_text());
+    let before = open_seen.lock().unwrap().len();
+    let oc = exec(
+        &engine,
+        &ns,
+        "seat-1",
+        "seat",
+        "cd /tmp/oc/work && HOME=/tmp/oc/home XDG_CONFIG_HOME=/tmp/oc/config \
+         XDG_DATA_HOME=/tmp/oc/data XDG_STATE_HOME=/tmp/oc/state \
+         OPENCODE_CONFIG=/tmp/oc/opencode.json OPENCODE_CONFIG_CONTENT=\"$(cat /tmp/oc/gov.json)\" \
+         OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
+         OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+         /floor/busybox timeout 50 opencode run -m local-open/qwen3-coder:30b 'Reply with one word.' 2>&1 | tail -n 15",
+        None,
+    )
+    .stdout;
+    let oc = String::from_utf8_lossy(&oc).to_string();
+    let reached = open_seen.lock().unwrap()[before..].to_vec();
+    eprintln!("seat opencode output (tail): {oc}");
+    assert!(
+        reached
+            .iter()
+            .any(|h| h.starts_with("post /v1/chat/completions")),
+        "opencode did not reach the local backend through the gateway: {oc}"
+    );
+    assert!(cluster::delete_run(&engine, &run, true).unwrap());
+    eprintln!("[{:>5.1}s] done", t0.elapsed().as_secs_f64());
+}

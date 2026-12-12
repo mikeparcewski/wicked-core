@@ -2146,10 +2146,17 @@ pub(crate) fn seat_sign_in(
             sign_in_from_files(cli, &files, now)
                 .ok_or_else(|| format!("{cli}: the broker holds no usable sign-in"))
         }
-        BrokerStatus::SignedOut => Err(format!("{cli} is not signed in")),
+        BrokerStatus::SignedOut => Err(not_signed_in(cli)),
         BrokerStatus::Expired => Err(format!("{cli}'s sign-in has expired")),
         BrokerStatus::Unknown(why) => Err(format!("{cli}'s sign-in could not be read: {why}")),
     }
+}
+
+/// [`seat_sign_in`]'s answer for an agent the broker holds no sign-in for (never an expired,
+/// unreadable or unsettled one): (core#2204) an opencode seat with the operator's local model
+/// backends runs on those alone.
+pub(crate) fn not_signed_in(cli: &str) -> String {
+    format!("{cli} is not signed in")
 }
 
 /// The token a claude seat signed in with OAuth passes through (core#1024): the operator's own

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::render::{self, GatewaySpec, HostPort, RunBudget};
+use super::render::{self, GatewaySpec, RunBudget};
 use super::{
     daemon_namespace_name, run_namespace_name, Kube, AGENT_SANDBOX_IMAGE, AGENT_SANDBOX_NAMESPACE,
     AGENT_SANDBOX_SHA256, OWNER_LABEL, OWN_CONTEXT, ROLE_LABEL,
@@ -645,7 +645,7 @@ pub(crate) struct DaemonGateway {
 
 /// Everything of the daemon namespace besides what `install` made: its policies, the gateway's
 /// volumes, Deployment and Service.
-pub(crate) fn daemon_docs(g: &GatewaySpec, host: &[HostPort]) -> Vec<Value> {
+pub(crate) fn daemon_docs(g: &GatewaySpec, host: &[render::GatewayUpstream]) -> Vec<Value> {
     let ports = render::seat_gateway_ports();
     vec![
         render::default_deny(&g.namespace, &g.owner),
@@ -663,7 +663,11 @@ pub(crate) fn daemon_docs(g: &GatewaySpec, host: &[HostPort]) -> Vec<Value> {
 
 /// Apply the daemon's gateway objects (idempotent). The gateway container waits for its first
 /// config: publish it through [`writer_pod`], then [`gateway_ready`].
-pub(crate) fn apply_gateway(kube: &Kube, g: &GatewaySpec, host: &[HostPort]) -> Result<(), String> {
+pub(crate) fn apply_gateway(
+    kube: &Kube,
+    g: &GatewaySpec,
+    host: &[render::GatewayUpstream],
+) -> Result<(), String> {
     kube.apply(&daemon_docs(g, host))
 }
 

@@ -74,6 +74,7 @@ mod install_fence;
 mod interaction;
 mod k8s;
 mod knowledge;
+mod local_models;
 #[cfg(test)]
 mod lockstep;
 mod mcp_gate;
@@ -99,6 +100,33 @@ pub fn boot_seeded_rule_ids() -> anyhow::Result<std::collections::BTreeSet<Strin
         .chain(editor_gate::editor_default_rules()?)
         .map(|r| r.id)
         .collect())
+}
+#[cfg(test)]
+mod roster_local_models_tests {
+    /// T8 (core#2204): the launcher's roster names opencode's local models (as `-m` takes them)
+    /// on opencode only, and nothing when none are declared; a roster handed back still parses.
+    #[test]
+    fn the_roster_names_opencodes_local_models() {
+        let roster = super::registry_roster();
+        let local = vec!["local-ollama/qwen3-coder:30b".to_string()];
+        let json = super::roster_json_with_local(&roster, &local);
+        for seat in json.as_array().unwrap() {
+            if seat["key"] == "opencode" {
+                assert_eq!(seat["local_models"], serde_json::json!(local));
+            } else {
+                assert!(seat.get("local_models").is_none(), "{}", seat["key"]);
+            }
+        }
+        assert!(json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == "opencode"));
+        let back: Vec<super::AgenticCli> = serde_json::from_value(json).unwrap();
+        assert_eq!(back.len(), roster.len());
+        let none = super::roster_json_with_local(&roster, &[]);
+        assert!(!none.to_string().contains("local_models"));
+    }
 }
 #[cfg(test)]
 mod codegraph_gate_tests;
@@ -886,6 +914,35 @@ pub fn registry_roster() -> Vec<AgenticCli> {
             c
         })
         .collect()
+}
+
+/// [`registry_roster`] as the launcher's wire JSON (what `registryRoster()` hands crew), with each
+/// seat that runs on the operator's local model backends carrying `local_models`: the
+/// `local-<backend>/<model>` ids its `-m` takes (core#2204), read from `WICKED_LOCAL_MODELS_FILE`
+/// per call. Additive and computed: absent when none are declared or the file is refused, and
+/// never read back from a roster (an `AgenticCli` ignores it).
+pub fn registry_roster_json() -> serde_json::Value {
+    let local = local_models::from_env()
+        .map(|m| local_models::opencode_model_ids(&m))
+        .unwrap_or_default();
+    roster_json_with_local(&registry_roster(), &local)
+}
+
+fn roster_json_with_local(roster: &[AgenticCli], local: &[String]) -> serde_json::Value {
+    let mut value = serde_json::to_value(roster).unwrap_or_else(|_| serde_json::json!([]));
+    if local.is_empty() {
+        return value;
+    }
+    for seat in value.as_array_mut().into_iter().flatten() {
+        let runs_local = seat
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|k| seat_gateway::LOCAL_ROUTE_SEATS.contains(&k));
+        if runs_local {
+            seat["local_models"] = serde_json::json!(local);
+        }
+    }
+    value
 }
 
 use command::Command;

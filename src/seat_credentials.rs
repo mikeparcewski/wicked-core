@@ -216,11 +216,40 @@ fn chatgpt_placeholder_jwt() -> String {
 /// ([`placeholder_files`]) with each subscription's entries merged in. Only constant placeholders
 /// land in a CLI's credential store; the unit's key is written beside each route's URL (pi's
 /// `models.json` headers), never into the store (DES-SEAT-LOGIN-SUBSCRIPTIONS decision 3).
+#[cfg(test)]
 pub(crate) fn seat_files(
     cli: &str,
     sign_in: &SeatSignIn,
     unit_key: &str,
     gateway_url: &str,
+) -> Vec<(PathBuf, String)> {
+    seat_files_with_local(cli, sign_in, unit_key, gateway_url, LocalProviders::NONE)
+}
+
+/// (core#2204) The operator's local model backends a seat is handed, as served by the gateway:
+/// opencode gets one provider per route. Any other CLI ignores them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LocalProviders<'a> {
+    pub(crate) routes: &'a [crate::seat_gateway::LocalRoute],
+    /// `<backend>/<model>`: opencode's default model when set.
+    pub(crate) default: Option<&'a str>,
+}
+
+impl LocalProviders<'_> {
+    #[cfg(test)]
+    pub(crate) const NONE: LocalProviders<'static> = LocalProviders {
+        routes: &[],
+        default: None,
+    };
+}
+
+/// [`seat_files`] with the gateway's local routes (core#2204).
+pub(crate) fn seat_files_with_local(
+    cli: &str,
+    sign_in: &SeatSignIn,
+    unit_key: &str,
+    gateway_url: &str,
+    local: LocalProviders<'_>,
 ) -> Vec<(PathBuf, String)> {
     let mut files = sign_in
         .kind
@@ -232,7 +261,8 @@ pub(crate) fn seat_files(
         } else {
             opencode_files(files, &sign_in.subscriptions, unit_key)
         };
-        return opencode_pin_to_routes(files);
+        let files = opencode_local_providers(files, local.routes, unit_key);
+        return opencode_pin_to_routes(files, local);
     }
     if cli != "pi" {
         return files;
@@ -411,7 +441,14 @@ pub(crate) const OPENCODE_ROUTE_MODELS: &[(&str, &str)] = &[
 /// URL such as `api.anthropic.com`): the gateway refused that direct egress, no request reached a
 /// route, and every opencode unit exited 1 on ECONNRESET. A unit's own `-m` still wins, but only
 /// among the enabled providers. A config with no gateway provider is left as it is.
-fn opencode_pin_to_routes(mut files: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+///
+/// (core#2204) The operator's local backends join the enabled providers (after the subscription
+/// routes). The default model is the operator's local default when set, else the subscription
+/// route's, else the first local model.
+fn opencode_pin_to_routes(
+    mut files: Vec<(PathBuf, String)>,
+    local: LocalProviders<'_>,
+) -> Vec<(PathBuf, String)> {
     let Some(i) = files
         .iter()
         .position(|(p, _)| p == Path::new("opencode.json"))
@@ -421,17 +458,35 @@ fn opencode_pin_to_routes(mut files: Vec<(PathBuf, String)>) -> Vec<(PathBuf, St
     let Ok(mut config) = serde_json::from_str::<Value>(&files[i].1) else {
         return files;
     };
-    let routed: Vec<&str> = OPENCODE_ROUTE_MODELS
+    let mut routed: Vec<String> = OPENCODE_ROUTE_MODELS
         .iter()
         .map(|(id, _)| *id)
         .filter(|id| config["provider"].get(*id).is_some())
+        .map(str::to_string)
         .collect();
-    let Some(model) = routed.first().and_then(|first| {
+    let subscription_model = routed.first().and_then(|first| {
         OPENCODE_ROUTE_MODELS
             .iter()
             .find(|(id, _)| id == first)
-            .map(|(_, m)| *m)
-    }) else {
+            .map(|(_, m)| m.to_string())
+    });
+    let local_served: Vec<&crate::seat_gateway::LocalRoute> = local
+        .routes
+        .iter()
+        .filter(|r| config["provider"].get(r.provider_id()).is_some())
+        .collect();
+    routed.extend(local_served.iter().map(|r| r.provider_id()));
+    let local_default = local.default.and_then(|d| {
+        let (name, model) = d.split_once('/')?;
+        local_served
+            .iter()
+            .find(|r| r.name == name && r.models.iter().any(|m| m == model))
+            .map(|r| format!("{}/{model}", r.provider_id()))
+    });
+    let first_local = local_served
+        .first()
+        .and_then(|r| r.models.first().map(|m| format!("{}/{m}", r.provider_id())));
+    let Some(model) = local_default.or(subscription_model).or(first_local) else {
         return files;
     };
     config["enabled_providers"] = json!(routed);
@@ -441,6 +496,49 @@ fn opencode_pin_to_routes(mut files: Vec<(PathBuf, String)>) -> Vec<(PathBuf, St
     config["autoupdate"] = json!(false);
     config["share"] = json!("disabled");
     files[i].1 = config.to_string();
+    files
+}
+
+/// (core#2204) One opencode provider per local route: opencode's bundled OpenAI-compatible
+/// provider (`@ai-sdk/openai-compatible` maps to its native `@opencode/ai/providers/
+/// openai-compatible` in 2.0.25 and 2.5.1, so nothing is installed at run time) at the route's
+/// gateway listener, the unit's key in its header and a placeholder bearer. Built only from the
+/// validated route, so the operator's file can add no other key to the seat's config; the
+/// governance document (`OPENCODE_CONFIG_CONTENT`) is not touched.
+fn opencode_local_providers(
+    mut files: Vec<(PathBuf, String)>,
+    routes: &[crate::seat_gateway::LocalRoute],
+    unit_key: &str,
+) -> Vec<(PathBuf, String)> {
+    if routes.is_empty() {
+        return files;
+    }
+    let mut config = match files
+        .iter()
+        .position(|(p, _)| p == Path::new("opencode.json"))
+    {
+        Some(i) => serde_json::from_str(&files.remove(i).1).unwrap_or_else(|_| json!({})),
+        None => json!({}),
+    };
+    for route in routes {
+        let models: serde_json::Map<String, Value> = route
+            .models
+            .iter()
+            .map(|m| (m.clone(), json!({"name": m})))
+            .collect();
+        config["provider"][route.provider_id()] = json!({
+            "npm": "@ai-sdk/openai-compatible",
+            "name": format!("{} (local)", route.name),
+            "options": {
+                "baseURL": format!("{}/v1", route.gateway_url()),
+                "apiKey": "PLACEHOLDER-not-a-key",
+                "headers": {crate::seat_gateway::UNIT_HEADER: unit_key}
+            },
+            "models": models
+        });
+    }
+    // `opencode.json` stays first: the runner points OPENCODE_CONFIG at the first file.
+    files.insert(0, (PathBuf::from("opencode.json"), config.to_string()));
     files
 }
 
@@ -941,5 +1039,182 @@ mod tests {
         let files = placeholder_files("codex", CredentialKind::CodexApiKey, unusual, URL);
         let value: Value = serde_json::from_str(&files[0].1).unwrap();
         assert_eq!(value["OPENAI_API_KEY"], unusual);
+    }
+
+    fn ollama_route() -> crate::seat_gateway::LocalRoute {
+        crate::seat_gateway::LocalRoute {
+            name: "ollama".into(),
+            port: 4100,
+            upstream: "192.168.5.2:11434".into(),
+            keyed: false,
+            models: vec!["qwen3-coder:30b".into(), "llama3.3".into()],
+        }
+    }
+
+    fn opencode_config(files: &[(PathBuf, String)]) -> Value {
+        assert_eq!(
+            files[0].0,
+            PathBuf::from("opencode.json"),
+            "opencode.json stays first"
+        );
+        serde_json::from_str(&files[0].1).unwrap()
+    }
+
+    /// T3 (core#2204): a declared local backend is an enabled opencode provider at its gateway
+    /// listener (never the backend's own address), on opencode's bundled OpenAI-compatible
+    /// provider, the unit's key in its header; a unit's `-m local-ollama/<model>` picks it.
+    #[test]
+    fn opencode_gets_each_local_backend_as_an_enabled_provider_behind_the_gateway() {
+        let routes = [ollama_route()];
+        let local = LocalProviders {
+            routes: &routes,
+            default: None,
+        };
+        let sign_in = SeatSignIn {
+            kind: None,
+            subscriptions: vec![Subscription::OpencodeChatgpt],
+        };
+        let files = seat_files_with_local("opencode", &sign_in, KEY, "", local);
+        let config = opencode_config(&files);
+        let provider = &config["provider"]["local-ollama"];
+        assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(provider["options"]["baseURL"], "http://agw:4100/v1");
+        assert_eq!(
+            provider["options"]["headers"][crate::seat_gateway::UNIT_HEADER],
+            KEY
+        );
+        assert_eq!(provider["options"]["apiKey"], "PLACEHOLDER-not-a-key");
+        assert_eq!(
+            provider["models"],
+            json!({"qwen3-coder:30b": {"name": "qwen3-coder:30b"}, "llama3.3": {"name": "llama3.3"}})
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|(_, body)| body.contains("192.168.5.2") || body.contains("11434")),
+            "the backend's own address never reaches a seat"
+        );
+        // Enabled next to the subscription route, which keeps the default model.
+        assert_eq!(
+            config["enabled_providers"],
+            json!(["openai", "local-ollama"])
+        );
+        assert_eq!(config["model"], "openai/gpt-5.5");
+        // The subscription's own entries are untouched.
+        assert_eq!(
+            config["provider"]["openai"]["options"]["baseURL"],
+            "http://agw:4009/backend-api/codex"
+        );
+    }
+
+    /// T3: the default model is the operator's local default when set, else the subscription
+    /// route's, else the first local model (an opencode seat with no sign-in runs on its local
+    /// backends alone).
+    #[test]
+    fn opencode_default_model_rules_with_local_backends() {
+        let routes = [ollama_route()];
+        let with_default = LocalProviders {
+            routes: &routes,
+            default: Some("ollama/llama3.3"),
+        };
+        let subs = SeatSignIn {
+            kind: None,
+            subscriptions: vec![Subscription::OpencodeChatgpt],
+        };
+        let config = opencode_config(&seat_files_with_local(
+            "opencode",
+            &subs,
+            KEY,
+            "",
+            with_default,
+        ));
+        assert_eq!(config["model"], "local-ollama/llama3.3");
+        assert_eq!(config["small_model"], "local-ollama/llama3.3");
+        // Local only: no sign-in at all.
+        let none = SeatSignIn {
+            kind: None,
+            subscriptions: Vec::new(),
+        };
+        let only = LocalProviders {
+            routes: &routes,
+            default: None,
+        };
+        let files = seat_files_with_local("opencode", &none, KEY, "", only);
+        assert_eq!(files.len(), 1, "no credential rows: nothing is signed in");
+        let config = opencode_config(&files);
+        assert_eq!(config["enabled_providers"], json!(["local-ollama"]));
+        assert_eq!(config["model"], "local-ollama/qwen3-coder:30b");
+        assert_eq!(config["autoupdate"], false);
+        assert_eq!(config["share"], "disabled");
+        // A default naming a model the backend does not serve falls back.
+        let stale = LocalProviders {
+            routes: &routes,
+            default: Some("ollama/gone"),
+        };
+        let config = opencode_config(&seat_files_with_local("opencode", &none, KEY, "", stale));
+        assert_eq!(config["model"], "local-ollama/qwen3-coder:30b");
+        // No local route and no sign-in: nothing, as before.
+        assert!(seat_files_with_local("opencode", &none, KEY, "", LocalProviders::NONE).is_empty());
+        // Another CLI never gets them.
+        let pi = seat_files_with_local("pi", &CredentialKind::ProviderKey.into(), KEY, URL, only);
+        assert!(!pi.iter().any(|(_, b)| b.contains("local-ollama")));
+    }
+
+    /// T3: the seat's `opencode.json` carries providers and the model pin only: no permission,
+    /// agent, MCP, plugin or mode key, whatever the operator declared, so it cannot weaken the
+    /// governance document that loads after it (`OPENCODE_CONFIG_CONTENT`, left untouched).
+    #[test]
+    fn local_providers_add_no_policy_key_to_opencode_json() {
+        let routes = [ollama_route()];
+        let local = LocalProviders {
+            routes: &routes,
+            default: Some("ollama/llama3.3"),
+        };
+        for sign_in in [
+            SeatSignIn {
+                kind: None,
+                subscriptions: Vec::new(),
+            },
+            SeatSignIn {
+                kind: Some(CredentialKind::ProviderKey),
+                subscriptions: vec![
+                    Subscription::OpencodeChatgpt,
+                    Subscription::OpencodeCopilot,
+                    Subscription::OpencodeAnthropicKey,
+                ],
+            },
+        ] {
+            let config = opencode_config(&seat_files_with_local(
+                "opencode", &sign_in, KEY, URL, local,
+            ));
+            let keys: Vec<&str> = config
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            for k in &keys {
+                assert!(
+                    [
+                        "provider",
+                        "enabled_providers",
+                        "model",
+                        "small_model",
+                        "autoupdate",
+                        "share"
+                    ]
+                    .contains(k),
+                    "unexpected top-level key {k} in the seat's opencode.json"
+                );
+            }
+            for (id, provider) in config["provider"].as_object().unwrap() {
+                for k in provider.as_object().unwrap().keys() {
+                    assert!(
+                        ["npm", "name", "options", "models"].contains(&k.as_str()),
+                        "{id}: unexpected provider key {k}"
+                    );
+                }
+            }
+        }
     }
 }
