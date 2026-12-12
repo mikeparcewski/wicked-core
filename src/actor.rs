@@ -43375,6 +43375,7 @@ mod seat_failover_tests {
             attempt: 0,
             since_ms: 0,
             shown: std::time::Instant::now(),
+            erroring_since: None,
         };
         lease_held().insert((gen, run.clone(), 0), hold());
         lease_held().insert((other, run.clone(), 0), hold());
