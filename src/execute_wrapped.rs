@@ -5204,10 +5204,26 @@ impl WrappedCliStepRunner {
                 .as_ref()
                 .and_then(|g| g.code_graph_db.as_deref());
             let container_seat = uses_container_seat(runs_in_seat(input), container);
-            arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some(), container_seat);
-            if let Some(why) =
-                team_graph_relay_refusal(run_graph, mcp_channel.is_some(), container_seat)
-            {
+            arm_worker_estate_relay(
+                &mut cmd,
+                run_graph,
+                wicked_apps_core::spawn::domain_pins_on_postgres(),
+                mcp_channel.is_some(),
+                container_seat,
+            );
+            // core#2173 (5b): a host seat on a team graph needs the relay; core#2174 (coord
+            // Condition A): never a governed host seat on local stores.
+            let refusal =
+                team_graph_relay_refusal(run_graph, mcp_channel.is_some(), container_seat).or_else(
+                    || {
+                        seat_domain_store_refusal(
+                            wicked_apps_core::spawn::domain_pins_on_postgres(),
+                            mcp_channel.is_some(),
+                            input.governance.is_some() && !container_seat,
+                        )
+                    },
+                );
+            if let Some(why) = refusal {
                 return StepOutput {
                     output: format!("(the seat's launch was refused: {why})"),
                     ..posture_refusal(input, &why)
@@ -6452,6 +6468,24 @@ fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
     }
 }
 
+/// core#2174 (coord Condition A): why a GOVERNED HOST seat is not launched: the daemon keeps its
+/// memory, knowledge or xedge store on Postgres (`team_domain_stores`) and the seat has no MCP
+/// channel to crew: its pins reach it without their password, so the relay is its only working
+/// route to those stores, and it is never left on `WICKED_HOME`'s local ones. `None` when it
+/// launches.
+fn seat_domain_store_refusal(
+    team_domain_stores: bool,
+    broker_armed: bool,
+    governed_host_seat: bool,
+) -> Option<String> {
+    (team_domain_stores && !broker_armed && governed_host_seat).then(|| {
+        "this daemon keeps its memory, knowledge or xedge store on the team database, and this \
+         governed seat has no MCP channel to crew to reach it through the estate relay, so it is \
+         not launched (it holds no password for that store, and is never pointed at local stores)"
+            .to_string()
+    })
+}
+
 /// core#2173 (5b): the estate relay marker ([`crate::gate_hook::ESTATE_BROKER_ENV`]) for a governed
 /// seat (of any CLI) whose repo graph is a TEAM graph, set only when the unit's MCP channel to crew is armed
 /// (`broker_armed`): garden's shim then sends its graph reads to crew's estate relay, which scopes
@@ -6460,14 +6494,19 @@ fn arm_worker_estate_channel(cmd: &mut Command, gov: &GovLaunch) {
 /// a seat. A CONTAINER seat (`container_seat`) never gets the marker here: its gateway route alone
 /// decides it after this ([`container_mcp_env`]), and a container with no gateway lease (an offline
 /// seat) has no route, so no relay to reach.
+///
+/// core#2174: the same marker when the daemon pins its memory, knowledge or xedge store on Postgres
+/// (`team_domain_stores`): `hardened()` hands the seat those pins without their password, and the
+/// marker sends garden's shim to crew's relay for them instead.
 fn arm_worker_estate_relay(
     cmd: &mut Command,
     code_graph_db: Option<&str>,
+    team_domain_stores: bool,
     broker_armed: bool,
     container_seat: bool,
 ) {
     let team_graph = code_graph_db.is_some_and(wicked_apps_core::is_pg_spec);
-    if team_graph && broker_armed && !container_seat {
+    if (team_graph || team_domain_stores) && broker_armed && !container_seat {
         cmd.env(crate::gate_hook::ESTATE_BROKER_ENV, "1");
     } else {
         cmd.env_remove(crate::gate_hook::ESTATE_BROKER_ENV);
@@ -17071,7 +17110,13 @@ mod tests {
             let mut cmd = Command::new("true");
             cmd.hardened();
             arm_worker_estate_channel(&mut cmd, gov);
-            arm_worker_estate_relay(&mut cmd, gov.code_graph_db.as_deref(), broker_armed, false);
+            arm_worker_estate_relay(
+                &mut cmd,
+                gov.code_graph_db.as_deref(),
+                false,
+                broker_armed,
+                false,
+            );
             cmd.get_envs()
                 .map(|(k, v)| {
                     (
@@ -17131,23 +17176,65 @@ mod tests {
             );
         }
 
-        // R-A (codex P2): a CONTAINER seat on a team graph with a broker channel gets no marker
-        // here; only its gateway route sets one, and a container with no gateway lease (offline)
-        // has none, so a daemon's marker never reaches it either.
-        let mut cmd = Command::new("true");
-        cmd.hardened();
-        cmd.env(marker, "1");
-        arm_worker_estate_relay(&mut cmd, Some(spec), true, true);
-        let got = cmd
-            .get_envs()
-            .find(|(k, _)| *k == std::ffi::OsStr::new(marker))
-            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
-        assert_eq!(got, Some(None), "a container seat's marker is removed");
+        // core#2174 (coord Condition A): with those pins on Postgres, a governed host seat with no
+        // broker channel is refused with a named reason; a seat with one, an ungoverned unit and a
+        // container seat are not.
+        let why = seat_domain_store_refusal(true, false, true).unwrap_or_default();
+        assert!(
+            why.contains("team") && why.contains("relay"),
+            "a governed host seat with no relay was launched: {why:?}"
+        );
+        for (stores, broker, governed_host) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                seat_domain_store_refusal(stores, broker, governed_host),
+                None,
+                "{stores} {broker} {governed_host}"
+            );
+        }
+
+        // core#2174: a daemon whose memory/knowledge/xedge pins are on Postgres marks every
+        // governed seat with a broker channel, whatever its graph; never one without a channel.
+        for graph in [Some("/abs/state/repo-graphs/k/estate.db"), None] {
+            for (broker_armed, want) in [(true, Some("1".to_string())), (false, None)] {
+                let mut cmd = Command::new("true");
+                cmd.hardened();
+                arm_worker_estate_relay(&mut cmd, graph, true, broker_armed, false);
+                let got = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == std::ffi::OsStr::new(marker))
+                    .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+                assert_eq!(got, want, "{graph:?} broker {broker_armed}");
+            }
+        }
+
+        // R-A (codex P2): a CONTAINER seat with a broker channel gets no marker here, on a team
+        // graph or with Postgres domain pins; only its gateway route sets one, and a container with
+        // no gateway lease (offline) has none, so a daemon's marker never reaches it either.
+        for (graph, stores) in [(Some(spec), false), (None, true)] {
+            let mut cmd = Command::new("true");
+            cmd.hardened();
+            cmd.env(marker, "1");
+            arm_worker_estate_relay(&mut cmd, graph, stores, true, true);
+            let got = cmd
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(marker))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(
+                got,
+                Some(None),
+                "a container seat's marker is removed: {graph:?} {stores}"
+            );
+        }
 
         // The launcher decides the marker after the broker channel and before the container
         // route (which sets or removes it for a container seat). Production code only, as in
         // `the_launcher_wires_the_worker_estate_channel`.
-        let src = include_str!("execute_wrapped.rs");
+        // Its needles span lines: a Windows checkout ends them with CRLF.
+        let src = include_str!("execute_wrapped.rs").replace("\r\n", "\n");
         let production = src.split("#[cfg(test)]").next().expect("production prefix");
         let at = |needle: &str| {
             production
@@ -17158,13 +17245,20 @@ mod tests {
         // `gov_env`, so a governed codex host seat is decided the same way.
         let channel = at("crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input)");
         let graph = at("let run_graph = input");
-        let relay = at(
-            "arm_worker_estate_relay(&mut cmd, run_graph, mcp_channel.is_some(), container_seat);",
-        );
-        // The seat kind is the launcher's own container predicate, decided before the relay.
+        // The relay call itself (the refusal below passes the same predicate first).
+        let relay =
+            at("arm_worker_estate_relay(\n                &mut cmd,\n                run_graph,");
+        // The seat kind is the launcher's own container predicate, decided before the relay and
+        // passed to it.
         let kind = at("let container_seat = uses_container_seat(runs_in_seat(input), container);");
-        assert!(kind < relay, "{kind} {relay}");
+        let passed = at("mcp_channel.is_some(),\n                container_seat,\n            );");
+        assert!(kind < relay && relay < passed, "{kind} {relay} {passed}");
         let route = at("container_mcp_env(crate::seat_gateway::mcp_route_ready())");
+        let refused = at("seat_domain_store_refusal(");
+        assert!(
+            relay < refused && refused < route,
+            "the launcher decides the refusal after the relay marker and before the container route"
+        );
         assert!(
             channel < graph && graph < relay && relay < route,
             "{channel} {graph} {relay} {route}"

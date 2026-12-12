@@ -1594,11 +1594,19 @@ pub(crate) fn without_vanished_masks(wrapper: &[String]) -> Vec<String> {
 
 /// Apply the cross-platform env FLOOR: clear the child environment, then re-add only the non-secret
 /// allowlist ([`ENV_PASSTHROUGH`]) copied from the current process. Drops API keys / tokens / etc.
+/// (core#2174) A Postgres memory, knowledge or xedge pin is handed again without its password, as
+/// `hardened()` hands one, so the child reaches the team store or fails there, and never falls back
+/// to the local stores under `HOME`. A local pin is not passed, as before.
 pub(crate) fn apply_minimal_env(cmd: &mut Command) {
     cmd.env_clear();
     for key in ENV_PASSTHROUGH {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
+        }
+    }
+    for (key, pin) in wicked_apps_core::spawn::domain_pins_for_child() {
+        if let Some(pin) = pin {
+            cmd.env(key, pin);
         }
     }
 }
@@ -4590,6 +4598,45 @@ mod tests {
     // cargo runs every module's tests in one process, in parallel, so an unguarded `set_var` here
     // is visible to every other test in the binary that reads it, not only the sibling below.
     use crate::test_env::ENV_LOCK;
+
+    /// core#2174 (review): a minimal environment is `env_clear`ed after `hardened()`, so it hands a
+    /// Postgres domain-store pin again, without its password: the child never lands on the local
+    /// stores under `HOME`. A local pin is not passed, as before.
+    #[test]
+    fn a_minimal_env_keeps_a_postgres_domain_pin_without_its_password() {
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let prior: Vec<_> = ["WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        std::env::set_var(
+            "WICKED_XEDGE_DB",
+            "postgres://wicked:s3cret@127.0.0.1:1/w?schema=estate_xedge", // ggignore: made-up test value
+        );
+        std::env::set_var("WICKED_KNOWLEDGE_DB", "/srv/state/knowledge.db");
+        // spawn-audit: test-only — never spawned: the test reads the environment
+        // `apply_minimal_env` builds (an env_clear and its allowlist).
+        let mut cmd = Command::new("true");
+        apply_minimal_env(&mut cmd);
+        for (key, value) in prior {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        let handed = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            handed("WICKED_XEDGE_DB"),
+            Some(Some(
+                "postgres://wicked@127.0.0.1:1/w?schema=estate_xedge".to_string()
+            ))
+        );
+        assert_eq!(handed("WICKED_KNOWLEDGE_DB"), None);
+    }
 
     /// core#166, both halves — the same shape as
     /// `execute_wrapped::tests::no_worker_inherits_an_estate_store_through_the_environment`.

@@ -635,14 +635,16 @@ pub fn load_corpus(
             let Some(db) = knowledge_db.filter(|p| !p.is_empty()) else {
                 anyhow::bail!("corpus scope {scope:?} needs a knowledge db (--knowledge-db)");
             };
+            let db_shown = wicked_apps_core::display_spec(db);
             if !Path::new(db).is_file() {
                 anyhow::bail!(
-                    "no knowledge store at {db:?} — import the corpus first \
-                     (wicked-core rules eval --import <name> <dir> --knowledge-db {db})"
+                    "no knowledge store at {db_shown:?} — import the corpus first \
+                     (wicked-core rules eval --import <name> <dir> --knowledge-db {db_shown})"
                 );
             }
-            let store = SqliteStore::open_readonly(db)
-                .map_err(|e| anyhow::anyhow!("open knowledge store read-only at {db:?}: {e}"))?;
+            let store = SqliteStore::open_readonly(db).map_err(|e| {
+                anyhow::anyhow!("open knowledge store read-only at {db_shown:?}: {e}")
+            })?;
             let query = SymbolQuery {
                 kinds: vec![NodeKind::Other(KClass::Chunk.as_kind().to_string())],
                 ..Default::default()
@@ -712,14 +714,26 @@ pub fn import_corpus(
         anyhow::bail!("corpus import for {name:?} has no samples");
     }
     validate_corpus(samples)?;
+    let knowledge_db_shown = wicked_apps_core::display_spec(knowledge_db);
+    // core#2178 (review on #2174): the corpus store is a SQLite file. A Postgres URL is refused
+    // before anything is created: read as a path, its userinfo would become a directory name.
+    if wicked_apps_core::is_pg_spec(knowledge_db) {
+        anyhow::bail!(
+            "the eval corpus store is a SQLite file; {knowledge_db_shown:?} is a Postgres URL"
+        );
+    }
     let scope = format!("{EVAL_SCOPE_PREFIX}{name}");
 
     if let Some(parent) = Path::new(knowledge_db)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow::anyhow!("create knowledge db directory {parent:?}: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create knowledge db directory {:?}: {e}",
+                wicked_apps_core::display_spec(&parent.to_string_lossy())
+            )
+        })?;
     }
     // Replace, not append: purge any prior docs in this scope before writing the new batch.
     // KnowledgeEngine stores the scope in node.metadata["scope"] (not node.scope), so we mirror
@@ -747,7 +761,7 @@ pub fn import_corpus(
     }
     {
         let mut engine = KnowledgeEngine::open(knowledge_db)
-            .map_err(|e| anyhow::anyhow!("open knowledge store at {knowledge_db:?}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("open knowledge store at {knowledge_db_shown:?}: {e}"))?;
         for sample in samples {
             let kn = KNode {
                 id: sample_chunk_id(name, &sample.id),
@@ -771,7 +785,7 @@ pub fn import_corpus(
         let sym = chunk_symbol(&sample_chunk_id(name, &sample.id));
         if store.get_node(&sym)?.is_none() {
             anyhow::bail!(
-                "import verify failed: sample {:?} is not durable in {knowledge_db:?}",
+                "import verify failed: sample {:?} is not durable in {knowledge_db_shown:?}",
                 sample.id
             );
         }
@@ -1133,13 +1147,14 @@ pub const MEMORY_RECALL_TOKEN_BUDGET: usize = 2000;
 /// in memory (`MemoryEngine::open` would reconcile it on disk). Default embedder, as estate's
 /// MCP server uses.
 pub fn open_memory_ro(memory_db: &str) -> anyhow::Result<wicked_estate_memory::MemoryEngine> {
+    let memory_db_shown = wicked_apps_core::display_spec(memory_db);
     if !Path::new(memory_db).is_file() {
-        anyhow::bail!("memory store {memory_db:?} does not exist");
+        anyhow::bail!("memory store {memory_db_shown:?} does not exist");
     }
     let store = SqliteStore::open_readonly(memory_db)
-        .map_err(|e| anyhow::anyhow!("open memory store read-only at {memory_db:?}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("open memory store read-only at {memory_db_shown:?}: {e}"))?;
     wicked_estate_memory::MemoryEngine::with_backend(Box::new(store), ":memory:")
-        .map_err(|e| anyhow::anyhow!("open memory store at {memory_db:?}: {e}"))
+        .map_err(|e| anyhow::anyhow!("open memory store at {memory_db_shown:?}: {e}"))
 }
 
 /// Does one surfaced memory match an expectation (`id:<id>` exact, else a content substring)?
@@ -1456,6 +1471,49 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// core#2178: a credentialed Postgres knowledge or memory store never reaches an eval error.
+    #[test]
+    fn a_credentialed_store_never_reaches_an_eval_error() {
+        const URL: &str = "postgres://wicked:s3cret@127.0.0.1:1/estate"; // ggignore: made-up test value
+        let scope = load_corpus(&CorpusSource::Scope("x".into()), Some(URL))
+            .expect_err("no knowledge store")
+            .to_string();
+        let memory = open_memory_ro(URL)
+            .err()
+            .expect("no memory store")
+            .to_string();
+        // Review on #2174: an import is refused before it creates anything (read as a path, the
+        // URL's userinfo would be a directory under the working directory).
+        let samples = [sample(
+            "pg-refused",
+            SampleKind::Good,
+            "development",
+            "build",
+            "Bash",
+            &[],
+            "git status",
+        )];
+        let import = import_corpus(URL, "pg", &samples, 1_000)
+            .expect_err("a Postgres corpus store is refused")
+            .to_string();
+        assert!(
+            import.contains("SQLite file"),
+            "{}",
+            import.replace("s3cret", "<password>")
+        );
+        assert!(
+            !Path::new("postgres:").exists(),
+            "the import created a directory from the URL"
+        );
+        for err in [scope, memory, import] {
+            assert!(
+                !err.contains("s3cret"),
+                "{}",
+                err.replace("s3cret", "<password>")
+            );
+        }
+    }
     use crate::conformance::{register_rule, ConfSeverity, RuleType};
     use crate::domain::{Policy, Severity, Trigger};
     use crate::engine::register_policy;
