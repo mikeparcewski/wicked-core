@@ -5336,6 +5336,12 @@ impl WrappedCliStepRunner {
                     crate::headless::settle_cut_off_turn(&seen, code, out, &cli_key);
                 }
             }
+            // core#2189: the seat's token never leaves in its output (a prompt-injected judge could
+            // print it). It is revoked just below; the text shows `wmt_***`.
+            if let (Some((token, _)), Ok((_, out, err, ..))) = (&mcp_channel, &mut bounded) {
+                token.redact_in(out);
+                token.redact_in(err);
+            }
             drop(mcp_channel);
             match bounded {
                 // FINDING-100. A unit may background work and return — domain-extraction's extract

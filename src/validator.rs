@@ -9724,11 +9724,15 @@ mod budget_tests {
     /// as its seat. On a team daemon (its memory pin and store URL on Postgres, a password in each,
     /// the daemon's own `PGPASSWORD`, no `.pgpass` for the host user) the judge gets the relay marker
     /// and a recall token, and no password reaches its env or argv (the probe counts the made-up
-    /// value; only counts leave it). The token is dead once the judge exits. In local mode (a SQLite
-    /// pin) the same call arms nothing: no marker and no token.
+    /// value; only counts leave it). While the judge runs, its call reaches a stand-in broker at the
+    /// URL it was handed, where the token resolves exactly as crew's estate relay resolves it (the
+    /// asking run's project and repo, no code graph) and any other brokered call is denied. The token
+    /// is cut from the judge's output and dead once it exits. In local mode (SQLite pins) the same
+    /// call arms nothing: no marker, no token, no call.
     #[cfg(unix)]
     #[test]
     fn a_team_judge_recalls_through_the_relay_and_never_sees_the_store_password() {
+        use std::io::{Read, Write};
         let _guard = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|p| p.into_inner());
@@ -9746,7 +9750,11 @@ mod budget_tests {
                  echo \"BROKER=[${{WICKED_ESTATE_BROKER-UNSET}}] TOKEN=[${{WICKED_MCP_TOKEN:+SET}}] \
                  PGPW=[${{PGPASSWORD+SET}}] URL=[${{WICKED_STORE_URL+SET}}] \
                  RT=[${{WICKED_RUNTIME+SET}}] HITS=[$hits/$argv]\" > '{report}'\n\
-                 printf 'PASS\\nthe work meets it\\nPASS\\n'\n",
+                 if [ -n \"${{WICKED_MCP_TOKEN-}}\" ]; then curl -s --max-time 10 -X POST \
+                 -H 'content-type: application/json' --data \
+                 \"{{\\\"token\\\":\\\"$WICKED_MCP_TOKEN\\\",\\\"subject\\\":\\\"mcp:estate/memory.recall\\\"}}\" \
+                 \"$WICKED_CREW_URL/api/v1/mcp/call\" >/dev/null; fi\n\
+                 printf 'PASS\\nthe work meets it (%s)\\nPASS\\n' \"${{WICKED_MCP_TOKEN-none}}\"\n",
                 token = token_file.display(),
                 report = report.display(),
             ),
@@ -9754,6 +9762,8 @@ mod budget_tests {
         .unwrap();
         let keys = [
             "WICKED_MEMORY_DB",
+            "WICKED_KNOWLEDGE_DB",
+            "WICKED_XEDGE_DB",
             "WICKED_STORE_URL",
             "WICKED_RUNTIME",
             "PGPASSWORD",
@@ -9773,9 +9783,54 @@ mod budget_tests {
                 code_graph_db: None,
             }),
         };
-        let judge = |memory_pin: &str| -> (bool, String, String) {
+        // The stand-in broker: one call, answered while the judge is still running. It resolves the
+        // token as the relay does and asks the brokered-call gate about a non-estate tool.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let broker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let (mut conn, _) = loop {
+                match listener.accept() {
+                    Ok(c) => break c,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    Err(_) => return None,
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&req).contains("}") {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let body: serde_json::Value =
+                serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).ok()?;
+            let token = body["token"].as_str()?.to_string();
+            let scope = crate::mcp_gate::resolve_estate_scope(&token);
+            let other = crate::mcp_gate::evaluate_mcp_call(
+                &token,
+                &serde_json::from_value(serde_json::json!({
+                    "server": "jira", "tool": "create_issue", "registered": true
+                }))
+                .unwrap(),
+            )
+            .map(|v| (v.decision, v.rule_ids));
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+            Some((body["subject"].as_str().map(str::to_string), scope, other))
+        });
+        let judge = |memory_pin: &str, broker_url: &str| -> (bool, String, String, String) {
             let _ = std::fs::remove_file(&report);
             let _ = std::fs::remove_file(&token_file);
+            std::env::remove_var("WICKED_KNOWLEDGE_DB");
+            std::env::remove_var("WICKED_XEDGE_DB");
             std::env::set_var("WICKED_MEMORY_DB", memory_pin);
             std::env::set_var(
                 "WICKED_STORE_URL",
@@ -9784,19 +9839,24 @@ mod budget_tests {
             std::env::set_var("WICKED_RUNTIME", "team");
             std::env::set_var("PGPASSWORD", "pw-2189-x"); // ggignore: made-up test value
             std::env::set_var("PGPASSFILE", dir.join("no-pgpass"));
-            std::env::set_var(crate::mcp_gate::CREW_URL_ENV, "http://127.0.0.1:60785");
+            std::env::set_var(crate::mcp_gate::CREW_URL_ENV, broker_url);
             let runner = crate::execute_wrapped::WrappedCliStepRunner::default();
             let (verdict, _) =
                 agent_validate_with_refusals("c", "w", &[], &roster, &runner, Some(&asking));
-            let pass = verdict.map(|v| v.pass).unwrap_or(false);
+            let (pass, reasoning) = verdict.map(|v| (v.pass, v.reasoning)).unwrap_or_default();
             (
                 pass,
+                reasoning,
                 std::fs::read_to_string(&report).unwrap_or_default(),
                 std::fs::read_to_string(&token_file).unwrap_or_default(),
             )
         };
-        let team = judge("postgres://wicked:pw-2189-x@127.0.0.1:1/wicked?schema=estate_memory"); // ggignore: made-up test value
-        let local = judge(&dir.join("memory.db").to_string_lossy());
+        let team = judge(
+            "postgres://wicked:pw-2189-x@127.0.0.1:1/wicked?schema=estate_memory", // ggignore: made-up test value
+            &url,
+        );
+        let relayed = broker.join().unwrap();
+        let local = judge(&dir.join("memory.db").to_string_lossy(), &url);
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),
@@ -9805,20 +9865,40 @@ mod budget_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
 
-        let (pass, seen, token) = team;
+        let (pass, reasoning, seen, token) = team;
         assert!(pass, "the probe judge passed the work");
         assert_eq!(
             seen.trim(),
             "BROKER=[1] TOKEN=[SET] PGPW=[] URL=[] RT=[] HITS=[0/0]",
-            "a team judge recalls through the relay and holds no password"
+            "a team judge gets the relay and holds no password"
         );
         assert!(token.starts_with("wmt_"));
+        let (subject, scope, other) = relayed.expect("the judge called the broker it was handed");
+        assert_eq!(subject.as_deref(), Some("mcp:estate/memory.recall"));
+        let scope = scope.expect("the live judge's token resolves at the relay");
+        assert_eq!(scope.unit.run_id, "run-2189");
+        assert_eq!(
+            scope.scope,
+            crate::mcp_gate::EstateScope {
+                project_id: Some("proj-2189".to_string()),
+                repo_id: Some("repo-2189".to_string()),
+                code_graph_db: None,
+            }
+        );
+        assert_eq!(
+            other.expect("a verdict"),
+            ("deny", vec![crate::mcp_gate::RULE_RECALL_ONLY.to_string()])
+        );
+        assert!(
+            !reasoning.contains(&token) && reasoning.contains("wmt_***"),
+            "the token is cut from the judge's output"
+        );
         assert_eq!(
             crate::mcp_gate::resolve_estate_scope(&token),
             Err(crate::mcp_gate::McpCallError::InvalidToken),
             "the judge's token is dead once it exits"
         );
-        let (pass, seen, token) = local;
+        let (pass, _, seen, token) = local;
         assert!(pass);
         assert_eq!(
             seen.trim(),

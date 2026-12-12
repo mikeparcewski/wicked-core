@@ -866,6 +866,14 @@ impl McpToken {
         McpToken { value }
     }
 
+    /// (core#2189) Cut this token's value from `text` (a seat's output), so a seat that printed it,
+    /// a prompt-injected judge above all, never carries it into a verdict, an event or a log.
+    pub(crate) fn redact_in(&self, text: &mut String) {
+        if text.contains(&self.value) {
+            *text = text.replace(&self.value, "wmt_***");
+        }
+    }
+
     /// The token's value, as the worker's env carries it.
     #[cfg(test)]
     pub(crate) fn value(&self) -> &str {
