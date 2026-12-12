@@ -581,7 +581,7 @@ fn a_block_saying_pass_never_passes_the_gate_judge() {
         &[crate::validator::DETERMINISTIC_VALIDATOR_SEAT],
         &roster,
         &*r,
-        Some(run),
+        Some(&crate::validator::Asking::run(run)),
     );
     let v = v.expect("the seat answered");
     assert!(!v.pass, "the block cannot pass a rejected gate");
@@ -603,7 +603,7 @@ fn a_block_saying_pass_never_passes_the_gate_judge() {
         &[crate::validator::DETERMINISTIC_VALIDATOR_SEAT],
         &roster,
         &*r,
-        Some(run),
+        Some(&crate::validator::Asking::run(run)),
     );
     match v {
         // The parser fails closed: the first line is the block's header, not a verdict.
@@ -787,7 +787,7 @@ fn the_seats_answer_reaches_every_parser_without_its_echo_of_the_block() {
         &[crate::validator::DETERMINISTIC_VALIDATOR_SEAT],
         &roster,
         &*r,
-        Some(run),
+        Some(&crate::validator::Asking::run(run)),
     );
     assert!(
         v.expect("answered").pass,

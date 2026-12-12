@@ -596,7 +596,7 @@ fn agent_judge_with_bus(
             excluded,
             roster,
             runner,
-            Some(&input.run_id),
+            Some(&crate::validator::Asking::of(input)),
         );
     };
     let mut eligible = crate::validator::distinct_judge_keys(excluded, roster);
@@ -5366,7 +5366,7 @@ fn fallback_judge(
     runner: &dyn StepRunner,
     note_refusals: &RefusalSink<'_>,
     emit_delta: &DeltaSink,
-    parent_run_id: Option<&str>,
+    asking: Option<&crate::validator::Asking>,
 ) -> FallbackJudge {
     if candidates.is_empty() {
         return FallbackJudge::NoCandidate;
@@ -5412,7 +5412,7 @@ fn fallback_judge(
             excluded,
             std::slice::from_ref(seat),
             runner,
-            parent_run_id,
+            asking,
         );
         note_refusals(&refused);
         match verdict {
@@ -5499,7 +5499,7 @@ fn judge_error_or_fallback(
     runner: &dyn StepRunner,
     note_refusals: &RefusalSink<'_>,
     emit_delta: &DeltaSink,
-    parent_run_id: Option<&str>,
+    asking: Option<&crate::validator::Asking>,
 ) -> crate::validator::AgentVerdict {
     // (core#1543) The rotation ran out of INDEPENDENT judges: the ladder continues the same search
     // over the fallback seats; only when it runs out too does the gate hold.
@@ -5550,7 +5550,7 @@ fn judge_error_or_fallback(
         runner,
         note_refusals,
         emit_delta,
-        parent_run_id,
+        asking,
     );
     // The hold names the rotation's own same-provider approvals too, not only the ladder's.
     let preferred_refusals = match &independent {
@@ -6895,6 +6895,8 @@ fn run_unit_and_judge_in<'scope, 'env>(
     // record, against the criterion of the judge it stands in for (pinned or default). Its own
     // path: no identity or provider fence, stamped not distinct; the fold records its binding.
     // `None` with no offer, or a base with no record (fail closed: no invocation, no judge).
+    // (core#1413, core#2189) Every judge of this unit serves its run, and recalls in its scope.
+    let asking = crate::validator::Asking::of(input);
     let stand_in_judge_on = |criterion: &str| -> Option<crate::validator::AgentVerdict> {
         let b = stand_in_offer?;
         let work = stand_in_work.as_deref()?;
@@ -6907,7 +6909,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     criterion,
                     work,
                     &**runner,
-                    Some(&input.run_id),
+                    Some(&asking),
                 )
             });
         note_refusals(&refused);
@@ -7066,7 +7068,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     ),
                     None => FallbackJudge::NoCandidate,
                 };
@@ -7272,7 +7274,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     );
                     // (DES-STANDIN-001 §3.6) Every real judge failed as a seat and no fallback
                     // answered: a consented stand-in judges. A verdict-less answer stays the
@@ -7391,7 +7393,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     ),
                     None => FallbackJudge::NoCandidate,
                 };
@@ -7421,7 +7423,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                             &excluded,
                             roster,
                             &**runner,
-                            Some(&input.run_id),
+                            Some(&asking),
                         )
                     });
                 // As on the pinned path, a cold provider observation can undo only the
@@ -7448,7 +7450,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                                 &excluded,
                                 roster,
                                 &**runner,
-                                Some(&input.run_id),
+                                Some(&asking),
                             )
                         });
                     verdict = retried;
@@ -7498,7 +7500,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                             &**runner,
                             &note_refusals,
                             emit_delta,
-                            Some(&input.run_id),
+                            Some(&asking),
                         );
                         // As on the pinned path: every real judge failed as a seat and no
                         // fallback answered, so the consented stand-in judges. A verdict-less
