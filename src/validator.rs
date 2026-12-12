@@ -1594,11 +1594,19 @@ pub(crate) fn without_vanished_masks(wrapper: &[String]) -> Vec<String> {
 
 /// Apply the cross-platform env FLOOR: clear the child environment, then re-add only the non-secret
 /// allowlist ([`ENV_PASSTHROUGH`]) copied from the current process. Drops API keys / tokens / etc.
+/// (core#2174) A Postgres memory, knowledge or xedge pin is handed again without its password, as
+/// `hardened()` hands one, so the child reaches the team store or fails there, and never falls back
+/// to the local stores under `HOME`. A local pin is not passed, as before.
 pub(crate) fn apply_minimal_env(cmd: &mut Command) {
     cmd.env_clear();
     for key in ENV_PASSTHROUGH {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
+        }
+    }
+    for (key, pin) in wicked_apps_core::spawn::domain_pins_for_child() {
+        if let Some(pin) = pin {
+            cmd.env(key, pin);
         }
     }
 }
@@ -3066,6 +3074,62 @@ pub fn agent_validate(
     agent_validate_with_refusals(criterion, work, excluded_seats, roster, runner, None).0
 }
 
+/// (core#1413, core#2189) The run an engine judge serves: its id, and its estate scope (the asking
+/// run's project and repo) for the judge's recall channel to crew's estate relay
+/// (`mcp_gate::arm_judge_recall_channel`). `scope` is `None` when the asking run is not known to
+/// be governed; the judge then gets no recall channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Asking {
+    pub run_id: String,
+    pub scope: Option<crate::mcp_gate::EstateScope>,
+}
+
+impl Asking {
+    /// The run `input` belongs to, with the project and repo of its governance (never a code graph:
+    /// a judge recalls, it does not read the graph through the relay).
+    pub(crate) fn of(input: &StepInput) -> Self {
+        Asking {
+            run_id: input.run_id.clone(),
+            scope: input
+                .governance
+                .as_ref()
+                .map(|g| crate::mcp_gate::EstateScope {
+                    project_id: g.project_id.clone(),
+                    repo_id: g.repo_id.clone(),
+                    code_graph_db: None,
+                }),
+        }
+    }
+
+    /// A team run (one with in-process governance) known by its id, project and repo: the
+    /// delivery-stage steering-rule judge asks for it.
+    pub(crate) fn team(run_id: &str, project: Option<String>, repo: Option<String>) -> Self {
+        Asking {
+            run_id: run_id.to_string(),
+            scope: Some(crate::mcp_gate::EstateScope {
+                project_id: project,
+                repo_id: repo,
+                code_graph_db: None,
+            }),
+        }
+    }
+
+    /// A run known by id alone: its judge gets no recall channel.
+    #[cfg(test)]
+    pub(crate) fn run(run_id: &str) -> Self {
+        Asking {
+            run_id: run_id.to_string(),
+            scope: None,
+        }
+    }
+
+    /// Stamp the asking run on a judge's unit.
+    fn stamp(asking: Option<&Asking>, unit: &mut WorkUnit) {
+        unit.parent_run_id = asking.map(|a| a.run_id.clone());
+        unit.parent_scope = asking.and_then(|a| a.scope.clone());
+    }
+}
+
 /// [`agent_validate`], also reporting every `(seat key, output tail)` the rotation passed over
 /// because the seat REFUSED to run (review of #449, RT-1) — the caller classifies an
 /// authentication refusal and benches the seat for the run, so the next unit's judge does not
@@ -3076,7 +3140,7 @@ pub(crate) fn agent_validate_with_refusals(
     excluded_seats: &[&str],
     roster: &[AgenticCli],
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> (anyhow::Result<AgentVerdict>, Vec<(String, String)>) {
     let refused: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
     let verdict = agent_validate_inner(
@@ -3090,7 +3154,7 @@ pub(crate) fn agent_validate_with_refusals(
                 .borrow_mut()
                 .push((seat.to_string(), out.to_string()));
         },
-        parent_run_id,
+        asking,
     );
     (verdict, refused.into_inner())
 }
@@ -3102,7 +3166,7 @@ fn agent_validate_inner(
     roster: &[AgenticCli],
     runner: &dyn StepRunner,
     on_refusal: &dyn Fn(&str, &str),
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> anyhow::Result<AgentVerdict> {
     // Teardown must happen on EVERY exit — verdict, rotation-exhausted bail, cancellation. Compute
     // first, release after, so no `?` or `bail!` can skip it and leak a CLI process.
@@ -3115,7 +3179,7 @@ fn agent_validate_inner(
         roster,
         runner,
         on_refusal,
-        parent_run_id,
+        asking,
     );
     runner.on_run_complete(&run_id);
     out
@@ -3211,7 +3275,7 @@ pub(crate) fn judge_on_stand_in(
     criterion: &str,
     work: &str,
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> (anyhow::Result<AgentVerdict>, Vec<(String, String)>) {
     let run_id = validator_run_id();
     let prompt = format!(
@@ -3220,7 +3284,7 @@ pub(crate) fn judge_on_stand_in(
         judge_prompt(criterion, work)
     );
     let mut unit = WorkUnit::pending("validator-agent", "validator", 1, prompt);
-    unit.parent_run_id = parent_run_id.map(str::to_string);
+    Asking::stamp(asking, &mut unit);
     unit.assigned_cli = Some(binding.key.clone());
     unit.assigned_invocation = Some(invocation.to_string());
     let mut out = runner.run_unit(&build_validator_input(&run_id, unit.clone()));
@@ -3298,7 +3362,7 @@ fn agent_validate_in(
     roster: &[AgenticCli],
     runner: &dyn StepRunner,
     on_refusal: &dyn Fn(&str, &str),
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> anyhow::Result<AgentVerdict> {
     // The reply must commit TWICE — opening line and FINAL line, the same word both times. A model
     // that reasons its way to the other answer has to change both, and one that changes neither but
@@ -3310,8 +3374,9 @@ fn agent_validate_in(
     // distinct from the deterministic author when the roster allows (a real second identity); otherwise
     // it falls back to the single default runner (`claude -p`) — distinct prompt, same runner.
     let mut base_unit = WorkUnit::pending("validator-agent", "validator", 1, prompt);
-    // (core#1413) Every seat in the rotation serves the same asking run.
-    base_unit.parent_run_id = parent_run_id.map(str::to_string);
+    // (core#1413) Every seat in the rotation serves the same asking run (core#2189: and recalls in
+    // its scope).
+    Asking::stamp(asking, &mut base_unit);
 
     // ROTATION (core#132): try each identity-distinct seat in preference order. A seat whose CLI
     // cannot RUN — not on PATH, refuses to start, dies before producing output — is an
@@ -3620,13 +3685,13 @@ pub(crate) fn run_rule_judge(
     prompt: &str,
     seat: &AgenticCli,
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> crate::rule_check::JudgeAnswer {
     run_rule_judge_on(
         prompt,
         seat,
         runner,
-        parent_run_id,
+        asking,
         std::env::consts::OS,
         crate::container_floor::container_mode(),
     )
@@ -3637,7 +3702,7 @@ pub(crate) fn run_rule_judge_on(
     prompt: &str,
     seat: &AgenticCli,
     runner: &dyn StepRunner,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
     os: &str,
     container: bool,
 ) -> crate::rule_check::JudgeAnswer {
@@ -3650,7 +3715,8 @@ pub(crate) fn run_rule_judge_on(
     // with the one-shot cleanup, exactly as the default judge's call.
     let run_id = validator_run_id();
     let mut unit = WorkUnit::pending("validator-agent", "validator", 1, prompt.to_string());
-    unit.parent_run_id = parent_run_id.map(str::to_string);
+    // (core#2189, R-B r1) The asking run and its scope, so a team host judge gets its recall channel.
+    Asking::stamp(asking, &mut unit);
     unit.assigned_cli = Some(seat.key.clone());
     unit.assigned_invocation = Some(seat.headless_invocation.clone());
     // (core#1509) Never the daemon's whole turn ceiling: a hung judge ends `TimedOut` here.
@@ -3745,7 +3811,7 @@ pub fn triage_failure(
     roster: &[AgenticCli],
     runner: &dyn StepRunner,
     triage_ctx: &str,
-    parent_run_id: Option<&str>,
+    asking: Option<&Asking>,
 ) -> anyhow::Result<(TriageDecision, String)> {
     let prompt = format!(
         "You are an execution-failure triage judge for a CLI-agent orchestrator. A worker \
@@ -3766,7 +3832,7 @@ pub fn triage_failure(
          OUTPUT:\n```\n{failure_output}\n```"
     );
     let mut unit = WorkUnit::pending("triage-agent", "triage", 1, prompt);
-    unit.parent_run_id = parent_run_id.map(str::to_string);
+    Asking::stamp(asking, &mut unit);
     // Never the failed CLI itself — it may be the broken component.
     let excluded = [failed_cli];
     match select_agent_seat(&excluded, roster) {
@@ -4590,6 +4656,45 @@ mod tests {
     // cargo runs every module's tests in one process, in parallel, so an unguarded `set_var` here
     // is visible to every other test in the binary that reads it, not only the sibling below.
     use crate::test_env::ENV_LOCK;
+
+    /// core#2174 (review): a minimal environment is `env_clear`ed after `hardened()`, so it hands a
+    /// Postgres domain-store pin again, without its password: the child never lands on the local
+    /// stores under `HOME`. A local pin is not passed, as before.
+    #[test]
+    fn a_minimal_env_keeps_a_postgres_domain_pin_without_its_password() {
+        let _guard = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let prior: Vec<_> = ["WICKED_KNOWLEDGE_DB", "WICKED_XEDGE_DB"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        std::env::set_var(
+            "WICKED_XEDGE_DB",
+            "postgres://wicked:s3cret@127.0.0.1:1/w?schema=estate_xedge", // ggignore: made-up test value
+        );
+        std::env::set_var("WICKED_KNOWLEDGE_DB", "/srv/state/knowledge.db");
+        // spawn-audit: test-only — never spawned: the test reads the environment
+        // `apply_minimal_env` builds (an env_clear and its allowlist).
+        let mut cmd = Command::new("true");
+        apply_minimal_env(&mut cmd);
+        for (key, value) in prior {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        let handed = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            handed("WICKED_XEDGE_DB"),
+            Some(Some(
+                "postgres://wicked@127.0.0.1:1/w?schema=estate_xedge".to_string()
+            ))
+        );
+        assert_eq!(handed("WICKED_KNOWLEDGE_DB"), None);
+    }
 
     /// core#166, both halves — the same shape as
     /// `execute_wrapped::tests::no_worker_inherits_an_estate_store_through_the_environment`.
@@ -9452,7 +9557,7 @@ mod budget_tests {
             "the criterion",
             "the work",
             &runner,
-            Some("run-1"),
+            Some(&Asking::run("run-1")),
         );
         let v = verdict.expect("a verdict");
         assert!(v.pass);
@@ -9619,7 +9724,12 @@ mod budget_tests {
     fn a_rule_judge_carries_the_parent_run_id() {
         let seat = wicked_council::registry::builtin().remove(0);
         let runner = RecordingRunner(Default::default());
-        let _ = run_rule_judge("RULES: ...", &seat, &runner, Some("asking-run"));
+        let _ = run_rule_judge(
+            "RULES: ...",
+            &seat,
+            &runner,
+            Some(&Asking::run("asking-run")),
+        );
         let seen = runner.0.lock().unwrap();
         assert_eq!(seen[0].unit.parent_run_id.as_deref(), Some("asking-run"));
         assert_eq!(
@@ -9629,14 +9739,266 @@ mod budget_tests {
         assert_ne!(seen[0].run_id, "asking-run");
     }
 
+    /// core#2189 (R-B r1): the steering-rule judge's launch arms the same recall-only channel as
+    /// the gate judges, scoped to the run asking for judgment: the relay resolves the token to that
+    /// run's project and repo (no code graph), no other consumer sees it, a brokered call is denied,
+    /// and the token is dead once the judge's guards drop.
+    #[test]
+    fn a_rule_judge_launch_arms_a_recall_only_channel_scoped_to_its_asking_run() {
+        let seat = wicked_council::registry::builtin().remove(0);
+        let runner = RecordingRunner(Default::default());
+        let scope = crate::mcp_gate::EstateScope {
+            project_id: Some("proj-rule".to_string()),
+            repo_id: Some("repo-rule".to_string()),
+            code_graph_db: None,
+        };
+        let asking = Asking {
+            run_id: "asking-run".to_string(),
+            scope: Some(scope.clone()),
+        };
+        let _ = run_rule_judge("RULES: ...", &seat, &runner, Some(&asking));
+        let seen = runner.0.lock().unwrap();
+        // spawn-audit: test-only — never spawned; the test reads what the carrier armed.
+        let mut cmd = std::process::Command::new("true");
+        let (token, binding) = crate::mcp_gate::arm_judge_recall_channel_at(
+            &mut cmd,
+            &seen[0],
+            Some("http://127.0.0.1:60786".to_string()),
+            true,
+            false,
+        )
+        .expect("the steering-rule judge's launch arms a recall channel");
+        let resolved =
+            crate::mcp_gate::resolve_estate_scope(token.value()).expect("the relay resolves it");
+        assert_eq!(resolved.unit.run_id, "asking-run");
+        assert_eq!(resolved.scope, scope);
+        assert!(
+            crate::mcp_gate::resolve(token.value()).is_none(),
+            "recall only: an ask or the output gate refuses it"
+        );
+        let call: crate::mcp_gate::McpCall = serde_json::from_value(
+            serde_json::json!({"server": "jira", "tool": "create_issue", "registered": true}),
+        )
+        .unwrap();
+        let denied = crate::mcp_gate::evaluate_mcp_call(token.value(), &call).expect("a verdict");
+        assert_eq!(denied.decision, "deny");
+        assert_eq!(denied.rule_ids, vec!["engine:mcp-recall-only".to_string()]);
+        let value = token.value().to_string();
+        drop(binding);
+        drop(token);
+        assert!(
+            crate::mcp_gate::resolve_estate_scope(&value).is_err(),
+            "dead when the judge exits"
+        );
+    }
+
+    /// core#2189 (T1, T3): the gate judge on the REAL launcher (`WrappedCliStepRunner`), a probe CLI
+    /// as its seat. On a team daemon (its memory pin and store URL on Postgres, a password in each,
+    /// the daemon's own `PGPASSWORD`, no `.pgpass` for the host user) the judge gets the relay marker
+    /// and a recall token, and no password reaches its env or argv (the probe counts the made-up
+    /// value; only counts leave it). While the judge runs, its call reaches a stand-in broker at the
+    /// URL it was handed, where the token resolves exactly as crew's estate relay resolves it (the
+    /// asking run's project and repo, no code graph) and any other brokered call is denied. The token
+    /// is cut from the judge's output and dead once it exits. In local mode (SQLite pins) the same
+    /// call arms nothing: no marker, no token, no call.
+    #[cfg(unix)]
+    #[test]
+    fn a_team_judge_recalls_through_the_relay_and_never_sees_the_store_password() {
+        use std::io::{Read, Write};
+        let _guard = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicked-judge-recall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (probe, report, token_file) =
+            (dir.join("probe.sh"), dir.join("report"), dir.join("token"));
+        std::fs::write(
+            &probe,
+            format!(
+                "hits=$(env | grep -c 'pw-2189-x')\n\
+                 argv=$(printf '%s\\n' \"$@\" | grep -c 'pw-2189-x')\n\
+                 printf '%s' \"${{WICKED_MCP_TOKEN-}}\" > '{token}'\n\
+                 echo \"BROKER=[${{WICKED_ESTATE_BROKER-UNSET}}] TOKEN=[${{WICKED_MCP_TOKEN:+SET}}] \
+                 PGPW=[${{PGPASSWORD+SET}}] URL=[${{WICKED_STORE_URL+SET}}] \
+                 RT=[${{WICKED_RUNTIME+SET}}] HITS=[$hits/$argv]\" > '{report}'\n\
+                 if [ -n \"${{WICKED_MCP_TOKEN-}}\" ]; then curl -s --max-time 10 -X POST \
+                 -H 'content-type: application/json' --data \
+                 \"{{\\\"token\\\":\\\"$WICKED_MCP_TOKEN\\\",\\\"subject\\\":\\\"mcp:estate/memory.recall\\\"}}\" \
+                 \"$WICKED_CREW_URL/api/v1/mcp/call\" >/dev/null; fi\n\
+                 printf 'PASS\\nthe work meets it (%s)\\nPASS\\n' \"${{WICKED_MCP_TOKEN-none}}\"\n",
+                token = token_file.display(),
+                report = report.display(),
+            ),
+        )
+        .unwrap();
+        let keys = [
+            "WICKED_MEMORY_DB",
+            "WICKED_KNOWLEDGE_DB",
+            "WICKED_XEDGE_DB",
+            "WICKED_STORE_URL",
+            "WICKED_RUNTIME",
+            "PGPASSWORD",
+            "PGPASSFILE",
+            crate::mcp_gate::CREW_URL_ENV,
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        let mut probe_seat = wicked_council::registry::builtin().remove(0);
+        probe_seat.key = "probe".to_string();
+        probe_seat.headless_invocation = format!("/bin/sh {} {{PROMPT}}", probe.display());
+        let roster = vec![probe_seat];
+        let asking = Asking {
+            run_id: "run-2189".to_string(),
+            scope: Some(crate::mcp_gate::EstateScope {
+                project_id: Some("proj-2189".to_string()),
+                repo_id: Some("repo-2189".to_string()),
+                code_graph_db: None,
+            }),
+        };
+        // The stand-in broker: one call, answered while the judge is still running. It resolves the
+        // token as the relay does and asks the brokered-call gate about a non-estate tool.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let broker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let (mut conn, _) = loop {
+                match listener.accept() {
+                    Ok(c) => break c,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    Err(_) => return None,
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&req).contains("}") {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let body: serde_json::Value =
+                serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).ok()?;
+            let token = body["token"].as_str()?.to_string();
+            let scope = crate::mcp_gate::resolve_estate_scope(&token);
+            let other = crate::mcp_gate::evaluate_mcp_call(
+                &token,
+                &serde_json::from_value(serde_json::json!({
+                    "server": "jira", "tool": "create_issue", "registered": true
+                }))
+                .unwrap(),
+            )
+            .map(|v| (v.decision, v.rule_ids));
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+            Some((body["subject"].as_str().map(str::to_string), scope, other))
+        });
+        let judge = |memory_pin: &str, broker_url: &str| -> (bool, String, String, String) {
+            let _ = std::fs::remove_file(&report);
+            let _ = std::fs::remove_file(&token_file);
+            std::env::remove_var("WICKED_KNOWLEDGE_DB");
+            std::env::remove_var("WICKED_XEDGE_DB");
+            std::env::set_var("WICKED_MEMORY_DB", memory_pin);
+            std::env::set_var(
+                "WICKED_STORE_URL",
+                "postgres://wicked:pw-2189-x@127.0.0.1:1/wicked?schema=estate_graph", // ggignore: made-up test value
+            );
+            std::env::set_var("WICKED_RUNTIME", "team");
+            std::env::set_var("PGPASSWORD", "pw-2189-x"); // ggignore: made-up test value
+            std::env::set_var("PGPASSFILE", dir.join("no-pgpass"));
+            std::env::set_var(crate::mcp_gate::CREW_URL_ENV, broker_url);
+            let runner = crate::execute_wrapped::WrappedCliStepRunner::default();
+            let (verdict, _) =
+                agent_validate_with_refusals("c", "w", &[], &roster, &runner, Some(&asking));
+            let (pass, reasoning) = verdict.map(|v| (v.pass, v.reasoning)).unwrap_or_default();
+            (
+                pass,
+                reasoning,
+                std::fs::read_to_string(&report).unwrap_or_default(),
+                std::fs::read_to_string(&token_file).unwrap_or_default(),
+            )
+        };
+        let team = judge(
+            "postgres://wicked:pw-2189-x@127.0.0.1:1/wicked?schema=estate_memory", // ggignore: made-up test value
+            &url,
+        );
+        let relayed = broker.join().unwrap();
+        let local = judge(&dir.join("memory.db").to_string_lossy(), &url);
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (pass, reasoning, seen, token) = team;
+        assert!(pass, "the probe judge passed the work");
+        assert_eq!(
+            seen.trim(),
+            "BROKER=[1] TOKEN=[SET] PGPW=[] URL=[] RT=[] HITS=[0/0]",
+            "a team judge gets the relay and holds no password"
+        );
+        assert!(token.starts_with("wmt_"));
+        let (subject, scope, other) = relayed.expect("the judge called the broker it was handed");
+        assert_eq!(subject.as_deref(), Some("mcp:estate/memory.recall"));
+        let scope = scope.expect("the live judge's token resolves at the relay");
+        assert_eq!(scope.unit.run_id, "run-2189");
+        assert_eq!(
+            scope.scope,
+            crate::mcp_gate::EstateScope {
+                project_id: Some("proj-2189".to_string()),
+                repo_id: Some("repo-2189".to_string()),
+                code_graph_db: None,
+            }
+        );
+        assert_eq!(
+            other.expect("a verdict"),
+            ("deny", vec![crate::mcp_gate::RULE_RECALL_ONLY.to_string()])
+        );
+        assert!(
+            !reasoning.contains(&token) && reasoning.contains("wmt_***"),
+            "the token is cut from the judge's output"
+        );
+        assert_eq!(
+            crate::mcp_gate::resolve_estate_scope(&token),
+            Err(crate::mcp_gate::McpCallError::InvalidToken),
+            "the judge's token is dead once it exits"
+        );
+        let (pass, _, seen, token) = local;
+        assert!(pass);
+        assert_eq!(
+            seen.trim(),
+            "BROKER=[UNSET] TOKEN=[] PGPW=[] URL=[] RT=[] HITS=[0/0]",
+            "local mode arms nothing"
+        );
+        assert!(token.is_empty());
+    }
+
+    /// core#2189 (T2): the judges and triage also carry the asking run's scope, what their recall
+    /// channel binds to; the re-probe serves the run but recalls nothing, so it carries none.
     #[test]
     fn default_judges_and_triage_carry_the_parent_run_id() {
         let seat = wicked_council::registry::builtin().remove(0);
         let runner = RecordingRunner(Default::default());
+        let scope = crate::mcp_gate::EstateScope {
+            project_id: Some("proj-1".to_string()),
+            repo_id: Some("repo-1".to_string()),
+            code_graph_db: None,
+        };
         for parent in [Some("asking-run"), None] {
+            let asking = parent.map(|run_id| Asking {
+                run_id: run_id.to_string(),
+                scope: Some(scope.clone()),
+            });
             let roster = std::slice::from_ref(&seat);
-            let _ = agent_validate_with_refusals("c", "w", &[], roster, &runner, parent);
-            let _ = agent_validate_with_refusals("c", "w", &[], &[], &runner, parent);
+            let _ = agent_validate_with_refusals("c", "w", &[], roster, &runner, asking.as_ref());
+            let _ = agent_validate_with_refusals("c", "w", &[], &[], &runner, asking.as_ref());
             triage_failure(
                 "failed",
                 "work",
@@ -9645,7 +10007,7 @@ mod budget_tests {
                 &[],
                 &runner,
                 "ctx",
-                parent,
+                asking.as_ref(),
             )
             .expect("the triage seat answered");
             reprobe_seat(&seat.key, &seat, &runner, parent).expect("the probe seat answered");
@@ -9653,8 +10015,15 @@ mod budget_tests {
         let seen = runner.0.lock().unwrap();
         assert_eq!(seen.len(), 8);
         for (inputs, parent) in seen.chunks(4).zip([Some("asking-run"), None]) {
-            for input in inputs {
+            for (i, input) in inputs.iter().enumerate() {
                 assert_eq!(input.unit.parent_run_id.as_deref(), parent);
+                let judge = i < 3;
+                assert_eq!(
+                    input.unit.parent_scope.as_ref(),
+                    (judge && parent.is_some()).then_some(&scope),
+                    "unit {} ({i})",
+                    input.unit.id
+                );
             }
         }
     }

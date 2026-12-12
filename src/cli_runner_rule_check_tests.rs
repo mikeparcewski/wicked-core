@@ -1913,7 +1913,7 @@ fn a_consented_judge_stand_in_is_not_demoted_by_shared_provider_history_2105() {
     let judge = SeatRuleJudge {
         seats: &pool,
         runner: &runner,
-        parent_run_id: None,
+        asking: None,
         creator_providers: &providers,
         stand_in: Some(&offered),
     };
@@ -4784,7 +4784,7 @@ fn each_judge_call_is_judged_on_its_own_launches_2128() {
     let judge = SeatRuleJudge {
         seats: &seats,
         runner: &runner,
-        parent_run_id: None,
+        asking: None,
         creator_providers: &work,
         stand_in: None,
     };

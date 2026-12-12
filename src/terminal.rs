@@ -235,6 +235,14 @@ pub(crate) fn spawn_pty(
     for key in wicked_apps_core::spawn::ENGINE_INTERNAL_ENV {
         builder.env_remove(key);
     }
+    // core#2174 (review): and a Postgres memory, knowledge or xedge pin without its password, as
+    // `hardened()` hands one.
+    for (key, pin) in wicked_apps_core::spawn::domain_pins_for_child() {
+        match pin {
+            Some(pin) => builder.env(key, pin),
+            None => builder.env_remove(key),
+        }
+    }
 
     let mut child = pair
         .slave

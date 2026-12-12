@@ -229,6 +229,91 @@ fn crew_api_enforcement_emits_the_post_payload_and_pending_manifest() {
     );
 }
 
+/// core#2178 (review on #2174): a crew URL with a password is printed, and recorded, without it.
+#[test]
+fn a_credentialed_crew_target_is_never_printed() {
+    let base = scratch("crew-api-password");
+    let ruleset = write_ruleset(&base);
+    let manifest_path = base.join("m.json");
+    let out = Command::new(BIN)
+        .args([
+            "rules",
+            "fanout",
+            ruleset.to_str().unwrap(),
+            "--enforcement-crew-api",
+            "http://crew:s3cret@127.0.0.1:7901/api/v1", // ggignore: made-up test value
+            "--discovery-db",
+            base.join("repo-a.db").to_str().unwrap(),
+            "--knowledge-db",
+            base.join("knowledge.db").to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rules fanout");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+    assert!(
+        said.contains("to http://crew@127.0.0.1:7901/api/v1/governance/policies"),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    for text in [&said, &manifest] {
+        assert!(
+            !text.contains("s3cret"),
+            "{}",
+            text.replace("s3cret", "<password>")
+        );
+    }
+}
+
+/// core#2174 (review): `rules relink` names a Postgres knowledge or xedge pin by its scheme only
+/// when it cannot open it.
+#[test]
+fn rules_relink_never_prints_a_store_password() {
+    let base = scratch("relink-password");
+    const URL: &str = "postgres://wicked:s3cret@127.0.0.1:1/estate?schema=estate_knowledge"; // ggignore: made-up test value
+    let out = Command::new(BIN)
+        .current_dir(&base)
+        .env("WICKED_HOME", base.join("home"))
+        .args([
+            "rules",
+            "relink",
+            "--db",
+            base.join("graph.db").to_str().unwrap(),
+            "--knowledge",
+            URL,
+            "--xedge",
+            URL,
+        ])
+        .output()
+        .expect("run rules relink");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && said.contains("rules relink: open knowledge store"),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+    assert!(
+        !said.contains("s3cret"),
+        "{}",
+        said.replace("s3cret", "<password>")
+    );
+}
+
 /// Argument hygiene mirrors `rules ingest`: a flag-shaped value and a missing enforcement target
 /// both refuse loudly instead of writing the wrong store.
 #[test]

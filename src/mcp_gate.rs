@@ -77,6 +77,10 @@ pub(crate) const RULE_UNREGISTERED: &str = "engine:mcp-unregistered";
 /// First use of a server (or of a tool whose schema changed) waits for the operator, in every mode.
 pub(crate) const RULE_FIRST_USE: &str = "engine:mcp-first-use";
 
+/// (core#2189) An engine judge's recall channel ([`arm_judge_recall_channel`]) called a tool through
+/// the broker. Its token reaches crew's estate relay and nothing else.
+pub(crate) const RULE_RECALL_ONLY: &str = "engine:mcp-recall-only";
+
 /// D-7 (DES-APPS-001 §5.2, K0; narrowed by DES-KNOWLEDGE-DATA-001 §9.3): a unit of an Apps run
 /// (`apps-turn`, `apps-publish`) — builder, reviewer, QE executor, QE reviewer, or the check Tool's
 /// token — calls and lists NO `write` or `destructive` tool (an action), registered or not, in any
@@ -280,6 +284,12 @@ pub(crate) struct McpUnit {
     /// (DES-APPS-001 K0) The Apps preset the unit's run is, from its governance context: `Some`
     /// ⇒ D-7, every write or destructive call and listing is denied ([`RULE_APPS_NO_SOURCE_TOOL`]).
     pub apps: Option<String>,
+    /// (core#2189) An engine judge's recall channel ([`arm_judge_recall_channel`]): the token reaches
+    /// crew's estate relay ([`resolve_estate_scope`]) and nothing else. [`resolve`] never returns
+    /// such a unit, so every other token consumer (asks, the output gate, a boundary escape) refuses
+    /// it as an unknown token, and a brokered call or tool list is refused before any store is
+    /// opened or anything recorded ([`recall_only_deny`]).
+    pub recall_only: bool,
 }
 
 /// The run facts crew's estate relay scopes a unit's estate calls by (core#1018), copied from the
@@ -328,6 +338,45 @@ impl McpUnit {
                 })
                 .unwrap_or_default(),
             apps: input.governance.as_ref().and_then(|g| g.apps.clone()),
+            recall_only: false,
+        }
+    }
+
+    /// (core#2189) The unit an engine judge's recall channel is bound to: the ASKING run
+    /// (`parent_run_id`, so crew's call log, run fence and visible set apply to that run), ord 0 (no
+    /// real unit's, so no unit's MCP budget is shared), the judge's seat, and the asking run's
+    /// project and repo with no code graph (recall, never graph reads). No policy store and no
+    /// decisions log: a recall-only unit is refused before either would be read or written.
+    pub(crate) fn judge(
+        input: &crate::workflow::StepInput,
+        parent_run_id: &str,
+        scope: &EstateScope,
+    ) -> Self {
+        McpUnit {
+            run_id: parent_run_id.to_string(),
+            attempt: 0,
+            ord: 0,
+            scope: crate::scope::resolve_scope(input.entity_mode, parent_run_id, &input.unit.id),
+            phase: crate::scope::unit_phase(0),
+            phase_id: String::new(),
+            catalog: String::new(),
+            role: input.unit.role,
+            posture: WritePosture::ReadOnly,
+            seat: input
+                .unit
+                .assigned_cli
+                .clone()
+                .unwrap_or_else(|| "claude".to_string()),
+            mode: McpMode::Ask,
+            decisions_path: PathBuf::new(),
+            db_path: String::new(),
+            estate: EstateScope {
+                project_id: nonblank(scope.project_id.as_deref()),
+                repo_id: nonblank(scope.repo_id.as_deref()),
+                code_graph_db: None,
+            },
+            apps: None,
+            recall_only: true,
         }
     }
 }
@@ -817,6 +866,14 @@ impl McpToken {
         McpToken { value }
     }
 
+    /// (core#2189) Cut this token's value from `text` (a seat's output), so a seat that printed it,
+    /// a prompt-injected judge above all, never carries it into a verdict, an event or a log.
+    pub(crate) fn redact_in(&self, text: &mut String) {
+        if text.contains(&self.value) {
+            *text = without_token(text, &self.value);
+        }
+    }
+
     /// The token's value, as the worker's env carries it.
     #[cfg(test)]
     pub(crate) fn value(&self) -> &str {
@@ -904,6 +961,90 @@ fn arm_worker_mcp_channel_at(
     Some((token, binding))
 }
 
+/// (core#2189) Whether `input` is one of the engine's host judges that may get a recall channel:
+/// the agent gate judge (`validator`), the triage judge and the plan-gate send-back turn, each
+/// ungoverned and carrying its asking run. A validator-authoring call shares the `validator`
+/// session but is handed no asking run's scope ([`crate::domain::WorkUnit::parent_scope`]).
+fn is_recall_judge(input: &crate::workflow::StepInput) -> bool {
+    input.governance.is_none()
+        && matches!(
+            input.unit.session_id.as_str(),
+            "validator" | "triage" | crate::execute_wrapped::SEND_BACK_SESSION
+        )
+}
+
+/// (core#2189) Arm an engine judge's recall channel: on a daemon whose memory, knowledge or xedge
+/// store is on Postgres (`wicked_apps_core::spawn::domain_pins_on_postgres`), a host judge
+/// ([`is_recall_judge`]) holds no password for it (`hardened()` hands those pins without one), so
+/// its route to team memory is crew's estate relay, the one a governed host seat uses. Mint a token,
+/// bind it to [`McpUnit::judge`] (recall only) and hand the judge the token and the broker URL; the
+/// launcher then sets the relay marker (`execute_wrapped::arm_worker_estate_relay`). The guards must
+/// live until the judge process ends, and dropping them revokes the token.
+///
+/// `None` (nothing armed, nothing minted) in local mode, on a container seat (its gateway route
+/// decides), for any other unit, and when the judge has no asking run's scope or the daemon no
+/// broker URL; those last two say so on stderr, since the judge's memory calls then fail visibly
+/// (`domains_unavailable`), never through a password.
+pub(crate) fn arm_judge_recall_channel(
+    cmd: &mut std::process::Command,
+    input: &crate::workflow::StepInput,
+    container_seat: bool,
+) -> Option<(McpToken, McpBinding)> {
+    arm_judge_recall_channel_at(
+        cmd,
+        input,
+        daemon_crew_url(),
+        wicked_apps_core::spawn::domain_pins_on_postgres(),
+        container_seat,
+    )
+}
+
+/// [`arm_judge_recall_channel`] with the broker URL and the store mode injected.
+pub(crate) fn arm_judge_recall_channel_at(
+    cmd: &mut std::process::Command,
+    input: &crate::workflow::StepInput,
+    crew_url: Option<String>,
+    team_domain_stores: bool,
+    container_seat: bool,
+) -> Option<(McpToken, McpBinding)> {
+    if !team_domain_stores || container_seat || !is_recall_judge(input) {
+        return None;
+    }
+    let parent = input
+        .unit
+        .parent_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    let url = crew_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let (parent, scope, url) = match (parent, input.unit.parent_scope.as_ref(), url) {
+        (Some(p), Some(s), Some(u)) => (p, s, u),
+        (p, s, u) => {
+            let why = if u.is_none() {
+                "this daemon has no broker URL"
+            } else if p.is_none() || s.is_none() {
+                "the judge was started with no asking run's scope"
+            } else {
+                "unknown"
+            };
+            eprintln!(
+                "wicked-core: the {} judge has no recall channel to crew's estate relay ({why}); its \
+                 memory and knowledge calls fail visibly, and it holds no password for the team store",
+                input.unit.id
+            );
+            return None;
+        }
+    };
+    let token = McpToken::mint();
+    for (k, v) in token.worker_env(Some(&url)) {
+        cmd.env(k, v);
+    }
+    let binding = token.bind(McpUnit::judge(input, parent, scope));
+    Some((token, binding))
+}
+
 /// A Tool unit's armed channel: the token, its binding (both live until the command exits) and
 /// the env to hand the command.
 pub(crate) type ToolChannel = (McpToken, McpBinding, Vec<(String, String)>);
@@ -940,16 +1081,69 @@ pub(crate) fn arm_tool_unit_channel_at(
     Some((token, binding, env))
 }
 
+/// The unit `token` is bound to, for every consumer but the estate relay and the brokered-call
+/// entries: a recall-only unit (core#2189) is not returned, so an ask, the output gate or a boundary
+/// escape refuses a judge's token as unknown, and opens and records nothing.
 pub(crate) fn resolve(token: &str) -> Option<McpUnit> {
+    resolve_bound(token).filter(|unit| !unit.recall_only)
+}
+
+/// The unit `token` is bound to, recall-only units included: only for [`resolve_estate_scope`] and
+/// the brokered-call entries, which refuse a recall-only unit themselves ([`recall_only_deny`]).
+fn resolve_bound(token: &str) -> Option<McpUnit> {
     lock_registry()
         .get(token)
         .and_then(|slot| slot.as_ref().map(|(_, unit)| unit.clone()))
 }
 
+/// (core#2189) `text` with every copy of the token `value` cut to `wmt_***`.
+fn without_token(text: &str, value: &str) -> String {
+    text.replace(value, "wmt_***")
+}
+
+/// (core#2189) The verdict for a brokered call from a recall-only unit: a deny under
+/// [`RULE_RECALL_ONLY`], built before any store is opened, with nothing recorded (no claim id).
+/// The text names the subject and the unit, never the token: a judge that sends its own token as
+/// a name gets it back cut to `wmt_***`, and a malformed name is refused without echoing it.
+fn recall_only_deny(
+    token: &str,
+    unit: &McpUnit,
+    call: &McpCall,
+) -> Result<McpVerdict, McpCallError> {
+    if !valid_name(&call.server) || !valid_name(&call.tool) {
+        return Err(McpCallError::BadRequest(
+            "server and tool must be non-empty names of [A-Za-z0-9_.-]".to_string(),
+        ));
+    }
+    let subject = without_token(&subject_of(&call.server, &call.tool), token);
+    Ok(McpVerdict {
+        decision: "deny",
+        class: classify(call.annotations.as_ref(), call.class_override),
+        rule_ids: vec![RULE_RECALL_ONLY.to_string()],
+        obligations: Vec::new(),
+        reason: Some(format!(
+            "mcp: `{subject}` is refused: this is an engine judge's recall channel, which reaches \
+             crew's estate relay (memory, knowledge and rules reads) and no other tool"
+        )),
+        remedy: Some(
+            "judge from the criterion and the work in your prompt; recall memory and knowledge \
+             through the estate relay"
+                .to_string(),
+        ),
+        claim_id: String::new(),
+        unit: unit.unit_ref(),
+        subject,
+        first_use_only: false,
+    })
+}
+
 /// Judge and RECORD one brokered call. The claim is appended to the unit's decisions log with the
 /// subject as its tool annotation; a failed append refuses the call (D-3).
 pub fn evaluate_mcp_call(token: &str, call: &McpCall) -> Result<McpVerdict, McpCallError> {
-    let unit = resolve(token).ok_or(McpCallError::InvalidToken)?;
+    let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
+    if unit.recall_only {
+        return recall_only_deny(token, &unit, call);
+    }
     let store = open_store_ro(Some(&unit.db_path))
         .map_err(|e| McpCallError::GuardError(format!("policy store open failed: {e}")))?;
     let (verdict, claim) = evaluate(&store, &unit, call, crate::clock::eval_now())?;
@@ -1077,12 +1271,19 @@ pub struct McpToolList {
 /// that fires without arguments) is left out. PURE: no claim is appended, nothing is recorded, so a
 /// list is never mistaken for a call.
 pub fn list_mcp_tools(token: &str, calls: &[McpCall]) -> Result<McpToolList, McpCallError> {
-    let unit = resolve(token).ok_or(McpCallError::InvalidToken)?;
+    let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
     if calls.len() > PREVIEW_MAX_CALLS {
         return Err(McpCallError::BadRequest(format!(
             "a tool list judges at most {PREVIEW_MAX_CALLS} tools (got {})",
             calls.len()
         )));
+    }
+    // (core#2189) A judge's recall channel can call no listed tool, so it lists none; no store opens.
+    if unit.recall_only {
+        return Ok(McpToolList {
+            unit: unit.unit_ref(),
+            tools: Vec::new(),
+        });
     }
     let store = open_store_ro(Some(&unit.db_path))
         .map_err(|e| McpCallError::GuardError(format!("policy store open failed: {e}")))?;
@@ -1138,7 +1339,10 @@ pub fn list_mcp_tools_json(request_json: &str) -> Result<String, String> {
 /// switches must not leave a waiting-for-approval claim on the unit. The tool list
 /// ([`list_mcp_tools`]) still judges with no arguments.
 pub fn judge_mcp_call(token: &str, call: &McpCall) -> Result<McpVerdict, McpCallError> {
-    let unit = resolve(token).ok_or(McpCallError::InvalidToken)?;
+    let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
+    if unit.recall_only {
+        return recall_only_deny(token, &unit, call);
+    }
     let store = open_store_ro(Some(&unit.db_path))
         .map_err(|e| McpCallError::GuardError(format!("policy store open failed: {e}")))?;
     let (verdict, _claim) = evaluate(&store, &unit, call, crate::clock::eval_now())?;
@@ -1180,7 +1384,8 @@ pub struct EstateUnitScope {
 /// graph, as the carrier bound them — nothing the worker sends. PURE: nothing is judged or
 /// recorded (crew records the relayed call in its call log, as it does every brokered call).
 pub fn resolve_estate_scope(token: &str) -> Result<EstateUnitScope, McpCallError> {
-    let unit = resolve(token).ok_or(McpCallError::InvalidToken)?;
+    // (core#2189) A judge's recall channel resolves here, and only here.
+    let unit = resolve_bound(token).ok_or(McpCallError::InvalidToken)?;
     Ok(EstateUnitScope {
         unit: unit.unit_ref(),
         scope: unit.estate.clone(),
@@ -1285,6 +1490,7 @@ pub(crate) fn preview_unit(cell: &McpPreviewCell, db_path: &str) -> Result<McpUn
         db_path: db_path.to_string(),
         estate: EstateScope::default(),
         apps: None,
+        recall_only: false,
     })
 }
 
@@ -1513,6 +1719,7 @@ mod tests {
             db_path: String::new(),
             estate: EstateScope::default(),
             apps: None,
+            recall_only: false,
         }
     }
 
@@ -3373,5 +3580,259 @@ mod tests {
         let err = list_mcp_tools_json("{}").unwrap_err();
         assert!(err.starts_with("bad_request:"), "{err}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// core#2189: an engine judge's unit as the launcher sees it: ungoverned, its session, its seat,
+    /// and (when given) the asking run and its scope.
+    fn judge_input(
+        session: &str,
+        asking: Option<(&str, EstateScope)>,
+    ) -> crate::workflow::StepInput {
+        let mut u = crate::domain::WorkUnit::pending("validator-agent", session, 1, "judge it");
+        u.assigned_cli = Some("pi".to_string());
+        if let Some((run, scope)) = asking {
+            u.parent_run_id = Some(run.to_string());
+            u.parent_scope = Some(scope);
+        }
+        crate::workflow::StepInput {
+            base_commit: None,
+            run_id: "validator-1a2b".to_string(),
+            unit_ix: 0,
+            attempt: 0,
+            unit: u,
+            workflow_id: "wf-validator".to_string(),
+            entity_mode: crate::scope::EntityMode::Isolated,
+            workdir: None,
+            governance: None,
+            prior_outputs: vec![],
+            elicitation_epoch: 0,
+            process_gen: None,
+            launch_seq: 0,
+            required_skills: Vec::new(),
+        }
+    }
+
+    fn asking_scope() -> EstateScope {
+        EstateScope {
+            project_id: Some("proj-2189".to_string()),
+            repo_id: Some("repo-2189".to_string()),
+            // A caller's graph never reaches a judge's channel: it recalls, it does not read the graph.
+            code_graph_db: Some("postgres://u@h:5432/db?schema=estate_graph__x".to_string()),
+        }
+    }
+
+    fn env_of(cmd: &std::process::Command) -> HashMap<String, String> {
+        cmd.get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect()
+    }
+
+    /// core#2189 (T1, unit half): on a team daemon each host judge (gate judge, triage, send-back)
+    /// gets a recall channel: the token and the broker URL, bound to the ASKING run's project and repo
+    /// with no code graph, which is what crew's estate relay resolves. It lives exactly as long as the
+    /// guards (the judge process): dropped, the token is dead for every consumer.
+    #[test]
+    fn a_team_host_judge_gets_a_recall_channel_bound_to_its_asking_run() {
+        let url = Some("http://127.0.0.1:60785".to_string());
+        for session in [
+            "validator",
+            "triage",
+            crate::execute_wrapped::SEND_BACK_SESSION,
+        ] {
+            let input = judge_input(session, Some(("run-2189", asking_scope())));
+            // spawn-audit: test-only — never spawned; the test reads the env the carrier armed.
+            let mut cmd = std::process::Command::new("true");
+            let (token, binding) =
+                arm_judge_recall_channel_at(&mut cmd, &input, url.clone(), true, false)
+                    .unwrap_or_else(|| panic!("{session}: armed"));
+            let env = env_of(&cmd);
+            assert_eq!(env.get(TOKEN_ENV).map(String::as_str), Some(token.value()));
+            assert_eq!(env.get(CREW_URL_ENV), url.as_ref());
+            assert_eq!(
+                env.len(),
+                2,
+                "{session}: the channel sets the token and the URL only"
+            );
+            let scope = resolve_estate_scope(token.value()).expect("the relay resolves it");
+            assert_eq!(scope.unit.run_id, "run-2189", "{session}");
+            assert_eq!((scope.unit.ord, scope.unit.attempt), (0, 0));
+            assert_eq!(scope.unit.seat, "pi");
+            assert_eq!(
+                scope.scope,
+                EstateScope {
+                    project_id: Some("proj-2189".to_string()),
+                    repo_id: Some("repo-2189".to_string()),
+                    code_graph_db: None,
+                }
+            );
+            // No other consumer sees it: an ask or the output gate refuses it as unknown.
+            assert!(resolve(token.value()).is_none(), "{session}");
+            let value = token.value().to_string();
+            drop(binding);
+            drop(token);
+            assert_eq!(
+                resolve_estate_scope(&value),
+                Err(McpCallError::InvalidToken)
+            );
+            assert!(
+                resolve_bound(&value).is_none(),
+                "{session}: dead when the judge exits"
+            );
+        }
+    }
+
+    /// core#2189 (T3, T4): nothing is minted or set in local mode, on a container seat, for any
+    /// other unit, or with no broker URL or asking scope. The command's env is left as it was.
+    #[test]
+    fn no_recall_channel_outside_a_team_host_judge_with_its_asking_run() {
+        let url = Some("http://127.0.0.1:60785".to_string());
+        let judge = judge_input("validator", Some(("run-2189", asking_scope())));
+        let mut governed = judge.clone();
+        governed.governance = Some(crate::workflow::GovernanceContext {
+            db_path: "/abs/estate.db".to_string(),
+            code_graph_db: None,
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            optional_read_roots: Vec::new(),
+            project_id: None,
+            repo_id: None,
+            seat_layers_off: Vec::new(),
+            seat_base_image: None,
+            seat_memory: None,
+            human_confirm: HumanConfirm::All,
+            apps: None,
+        });
+        let cases: Vec<(&str, crate::workflow::StepInput, Option<String>, bool, bool)> = vec![
+            ("local mode", judge.clone(), url.clone(), false, false),
+            ("container seat", judge.clone(), url.clone(), true, true),
+            ("no broker URL", judge.clone(), None, true, false),
+            (
+                "blank broker URL",
+                judge.clone(),
+                Some("  ".to_string()),
+                true,
+                false,
+            ),
+            (
+                "no asking run",
+                judge_input("validator", None),
+                url.clone(),
+                true,
+                false,
+            ),
+            ("a governed unit", governed, url.clone(), true, false),
+            (
+                "a work unit",
+                judge_input("s", Some(("run-2189", asking_scope()))),
+                url.clone(),
+                true,
+                false,
+            ),
+            (
+                "a council ballot",
+                judge_input("council", Some(("run-2189", asking_scope()))),
+                url.clone(),
+                true,
+                false,
+            ),
+        ];
+        for (case, input, url, team, container) in cases {
+            // spawn-audit: test-only — never spawned; the test reads the env the carrier armed.
+            let mut cmd = std::process::Command::new("true");
+            assert!(
+                arm_judge_recall_channel_at(&mut cmd, &input, url, team, container).is_none(),
+                "{case}"
+            );
+            assert!(env_of(&cmd).is_empty(), "{case}: nothing set");
+        }
+    }
+
+    /// core#2189 (T5): a recall-only token is refused wherever it is served: a brokered call or a
+    /// data-source judgment gets a deny under `engine:mcp-recall-only`, the tool list is empty, and
+    /// the output gate, a boundary escape and an ask refuse it as an unknown token. None of them opens
+    /// the policy store or writes a claim, and no answer carries the token.
+    #[test]
+    fn a_recall_only_token_is_refused_everywhere_and_opens_and_records_nothing() {
+        let dir = std::env::temp_dir().join(format!("wicked-recall-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("policies.db");
+        let decisions = dir.join("decisions.jsonl");
+        let input = judge_input("triage", Some(("run-2189", asking_scope())));
+        let mut unit = McpUnit::judge(&input, "run-2189", &asking_scope());
+        // Pointed at real paths, so an open or an append would leave a file behind.
+        unit.db_path = store.to_string_lossy().into_owned();
+        unit.decisions_path = decisions.clone();
+        let token = McpToken::mint();
+        let _binding = token.bind(unit);
+        let t = token.value().to_string();
+        let write = call("create_issue", None);
+        let read = call("search", read_only());
+
+        for c in [&write, &read] {
+            for verdict in [evaluate_mcp_call(&t, c), judge_mcp_call(&t, c)] {
+                let v = verdict.expect("a verdict, not an error");
+                assert_eq!(v.decision, "deny");
+                assert_eq!(v.rule_ids, vec![RULE_RECALL_ONLY.to_string()]);
+                assert_eq!(v.claim_id, "", "nothing recorded");
+                assert_eq!(v.unit.run_id, "run-2189");
+                let wire = serde_json::to_string(&v).unwrap();
+                assert!(!wire.contains(&t), "the verdict never carries the token");
+            }
+        }
+        let listed = list_mcp_tools(&t, &[write.clone(), read.clone()]).expect("a list");
+        assert!(listed.tools.is_empty());
+        assert_eq!(
+            output::evaluate_mcp_output(&t, &read, "rows").unwrap_err(),
+            McpCallError::InvalidToken
+        );
+        assert_eq!(
+            record_mcp_boundary_escape(&t, "mcp:jira/search", "left its host").unwrap_err(),
+            McpCallError::InvalidToken
+        );
+        let ask = crate::ask::ask_unit_json(&t).unwrap_err();
+        assert!(ask.starts_with("invalid_token"), "{ask}");
+        assert!(!ask.contains(&t), "an error never carries the token");
+        // A malformed call is still a bad request, and says so without the token.
+        let bad = evaluate_mcp_call(
+            &t,
+            &McpCall {
+                tool: "no spaces".to_string(),
+                ..read.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(bad, McpCallError::BadRequest(_)));
+        assert!(!bad.to_string().contains(&t));
+        // A judge that sends its own token as a name, valid or malformed, never gets it echoed
+        // back in a verdict or an error (round-2 review).
+        for (server, tool) in [
+            ("jira".to_string(), t.clone()),
+            (t.clone(), "search".to_string()),
+            ("jira".to_string(), format!("{t} ")),
+            (format!("{t} "), "search".to_string()),
+        ] {
+            let echo = McpCall {
+                server,
+                tool,
+                ..read.clone()
+            };
+            for verdict in [evaluate_mcp_call(&t, &echo), judge_mcp_call(&t, &echo)] {
+                let text = match verdict {
+                    Ok(v) => {
+                        assert_eq!(v.decision, "deny");
+                        serde_json::to_string(&v).unwrap()
+                    }
+                    Err(e) => {
+                        assert!(matches!(e, McpCallError::BadRequest(_)), "{e}");
+                        e.to_string()
+                    }
+                };
+                assert!(!text.contains(&t), "the token was echoed back: {text}");
+            }
+        }
+        assert!(!store.exists(), "the policy store was never opened");
+        assert!(!decisions.exists(), "no claim was recorded");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

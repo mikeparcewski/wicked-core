@@ -596,7 +596,7 @@ fn agent_judge_with_bus(
             excluded,
             roster,
             runner,
-            Some(&input.run_id),
+            Some(&crate::validator::Asking::of(input)),
         );
     };
     let mut eligible = crate::validator::distinct_judge_keys(excluded, roster);
@@ -1060,7 +1060,8 @@ const UNOBSERVED_JUDGE_LAUNCH: &str =
 struct SeatRuleJudge<'a> {
     seats: &'a [crate::AgenticCli],
     runner: &'a dyn StepRunner,
-    parent_run_id: Option<&'a str>,
+    /// (core#2189) The run asking for judgment, with its scope: its judge's recall channel.
+    asking: Option<&'a crate::validator::Asking>,
     creator_providers: &'a [crate::observed_provider::Provider],
     /// (DES-STANDIN-001 §3.6, core#1944, core#1949) The judge stand-in's own record, when the
     /// check has one (the whole rotation, or its fallback once every real seat is lost): its prompt
@@ -1121,10 +1122,10 @@ impl crate::rule_check::RuleJudge for SeatRuleJudge<'_> {
         // like it (only an operator's `clis.toml` can name one) never answers as it.
         if let Some(c) = self.stand_in.filter(|c| c.key == seat) {
             let prompt = format!("{}\n\n{prompt}", crate::standin::preface(None));
-            return crate::validator::run_rule_judge(&prompt, c, self.runner, self.parent_run_id);
+            return crate::validator::run_rule_judge(&prompt, c, self.runner, self.asking);
         }
         match self.seats.iter().find(|c| c.key == seat) {
-            Some(c) => crate::validator::run_rule_judge(prompt, c, self.runner, self.parent_run_id),
+            Some(c) => crate::validator::run_rule_judge(prompt, c, self.runner, self.asking),
             None => {
                 crate::rule_check::JudgeAnswer::SeatFailed(format!("`{seat}` is not on the roster"))
             }
@@ -2401,10 +2402,12 @@ pub(crate) fn delivery_rule_check(
     );
     let facts =
         crate::rule_check::job_facts(&[], ctx.project.as_deref(), ctx.repo.as_deref(), &change);
+    // (core#2189) A delivery context exists only on a run with in-process governance (team).
+    let asking = crate::validator::Asking::team(&ctx.run_id, ctx.project.clone(), ctx.repo.clone());
     let judge = SeatRuleJudge {
         seats: &ctx.pool,
         runner: &*ctx.runner,
-        parent_run_id: Some(&ctx.run_id),
+        asking: Some(&asking),
         creator_providers: &ctx.creator_providers,
         stand_in: None,
     };
@@ -2995,10 +2998,11 @@ fn run_rule_check_with(
         .filter(|r| crate::actor::RULE_INSTRUCTION_ACTIONS.contains(&r.action.as_str()))
         .cloned()
         .collect();
+    let asking = crate::validator::Asking::of(input);
     let judge = SeatRuleJudge {
         seats: &judge_seats,
         runner,
-        parent_run_id: Some(&input.run_id),
+        asking: Some(&asking),
         creator_providers: &creator_providers,
         stand_in: stand_in_seat.as_ref(),
     };
@@ -5366,7 +5370,7 @@ fn fallback_judge(
     runner: &dyn StepRunner,
     note_refusals: &RefusalSink<'_>,
     emit_delta: &DeltaSink,
-    parent_run_id: Option<&str>,
+    asking: Option<&crate::validator::Asking>,
 ) -> FallbackJudge {
     if candidates.is_empty() {
         return FallbackJudge::NoCandidate;
@@ -5412,7 +5416,7 @@ fn fallback_judge(
             excluded,
             std::slice::from_ref(seat),
             runner,
-            parent_run_id,
+            asking,
         );
         note_refusals(&refused);
         match verdict {
@@ -5499,7 +5503,7 @@ fn judge_error_or_fallback(
     runner: &dyn StepRunner,
     note_refusals: &RefusalSink<'_>,
     emit_delta: &DeltaSink,
-    parent_run_id: Option<&str>,
+    asking: Option<&crate::validator::Asking>,
 ) -> crate::validator::AgentVerdict {
     // (core#1543) The rotation ran out of INDEPENDENT judges: the ladder continues the same search
     // over the fallback seats; only when it runs out too does the gate hold.
@@ -5550,7 +5554,7 @@ fn judge_error_or_fallback(
         runner,
         note_refusals,
         emit_delta,
-        parent_run_id,
+        asking,
     );
     // The hold names the rotation's own same-provider approvals too, not only the ladder's.
     let preferred_refusals = match &independent {
@@ -6895,6 +6899,8 @@ fn run_unit_and_judge_in<'scope, 'env>(
     // record, against the criterion of the judge it stands in for (pinned or default). Its own
     // path: no identity or provider fence, stamped not distinct; the fold records its binding.
     // `None` with no offer, or a base with no record (fail closed: no invocation, no judge).
+    // (core#1413, core#2189) Every judge of this unit serves its run, and recalls in its scope.
+    let asking = crate::validator::Asking::of(input);
     let stand_in_judge_on = |criterion: &str| -> Option<crate::validator::AgentVerdict> {
         let b = stand_in_offer?;
         let work = stand_in_work.as_deref()?;
@@ -6907,7 +6913,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     criterion,
                     work,
                     &**runner,
-                    Some(&input.run_id),
+                    Some(&asking),
                 )
             });
         note_refusals(&refused);
@@ -7066,7 +7072,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     ),
                     None => FallbackJudge::NoCandidate,
                 };
@@ -7272,7 +7278,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     );
                     // (DES-STANDIN-001 §3.6) Every real judge failed as a seat and no fallback
                     // answered: a consented stand-in judges. A verdict-less answer stays the
@@ -7391,7 +7397,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         &**runner,
                         &note_refusals,
                         emit_delta,
-                        Some(&input.run_id),
+                        Some(&asking),
                     ),
                     None => FallbackJudge::NoCandidate,
                 };
@@ -7421,7 +7427,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                             &excluded,
                             roster,
                             &**runner,
-                            Some(&input.run_id),
+                            Some(&asking),
                         )
                     });
                 // As on the pinned path, a cold provider observation can undo only the
@@ -7448,7 +7454,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                                 &excluded,
                                 roster,
                                 &**runner,
-                                Some(&input.run_id),
+                                Some(&asking),
                             )
                         });
                     verdict = retried;
@@ -7498,7 +7504,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                             &**runner,
                             &note_refusals,
                             emit_delta,
-                            Some(&input.run_id),
+                            Some(&asking),
                         );
                         // As on the pinned path: every real judge failed as a seat and no
                         // fallback answered, so the consented stand-in judges. A verdict-less

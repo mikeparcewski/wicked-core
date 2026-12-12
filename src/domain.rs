@@ -1191,6 +1191,11 @@ pub struct WorkUnit {
     /// (core#1413) The asking run, only on engine-internal session units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
+    /// (core#2189) The asking run's estate scope (its project and repo), set only on the engine's
+    /// host judges (the agent gate judge, the triage judge and the send-back turn): what a judge's
+    /// recall channel is bound to (`mcp_gate::arm_judge_recall_channel`). Never persisted.
+    #[serde(skip)]
+    pub parent_scope: Option<crate::mcp_gate::EstateScope>,
     /// 1-based order in the plan.
     pub ord: u32,
     /// The unit's description (becomes the gate's governance `work` context).
@@ -2057,6 +2062,7 @@ impl WorkUnit {
             id: id.into(),
             session_id: session_id.into(),
             parent_run_id: None,
+            parent_scope: None,
             ord,
             stage: StageKind::classify(&description),
             description,
