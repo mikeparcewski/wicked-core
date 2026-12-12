@@ -689,10 +689,16 @@ mod tests {
             argv[head.len()..head.len() + 6],
             ["exec", "-it", SESSION, "-c", "login", "--"].map(String::from)
         );
-        assert_eq!(
-            argv[head.len() + 6..],
-            ["copilot", "login", "--device-code"].map(String::from)
+        let command = &argv[head.len() + 6..];
+        assert_eq!(command[..2], ["sh", "-c"].map(String::from));
+        assert_eq!(command[3], "wicked-login");
+        // core#2202: copilot's device flow runs behind the login preflight.
+        assert!(
+            command[2].ends_with("exec copilot login --device-code"),
+            "{}",
+            command[2]
         );
+        assert!(command[2].starts_with("printf '%s\\n' 'wicked: starting the copilot sign-in"));
     }
 
     /// B-4: the container floor's helper journals cannot settle on the cluster (their helpers
