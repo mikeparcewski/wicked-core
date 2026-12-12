@@ -14,6 +14,10 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Team mode: a relaunched run is never finished by its earlier life's held dispatch.** A mapping
+  run held for its team graph's write lock, cancelled, and launched again under the same id before
+  the next retry tick could be marked Completed with no work. The launch now drops this daemon's
+  held dispatches of that id, as it drops the earlier life's dispatch probes (core#2190).
 - **Team mode: each statement of a team graph read is bounded on the server.** The estate crates
   now build from estate main 2b679442 (was 1824c6ee); requirements stay 0.40.0. Each statement of a
   read-only Postgres store now runs at most 30 s on the server, or less when the connection sets a
