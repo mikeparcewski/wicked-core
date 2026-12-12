@@ -165,6 +165,25 @@ fn gov_off_notice(path: &str) -> String {
 /// runs with cwd = the worktree, so a relative `.wicked-estate/graph.db` would open the wrong/empty
 /// store (finding #6). A non-file store surfaces a LOUD one-time operator notice (council [3]/[13]) so a
 /// silently-ungoverned run is not mistaken for a governed one.
+/// (core#2189) The run an engine judge started on the actor (the triage judge, a plan-gate
+/// send-back turn) serves: its id, and its project and repo when the run's units are governed
+/// (`in_process_governance`, the gate `dispatch_unit` arms them by), from the session as
+/// `dispatch_unit` reads them. That scope is what the judge's recall channel to crew's estate relay
+/// binds to (`mcp_gate::arm_judge_recall_channel`); never a code graph.
+pub(crate) fn judge_asking(
+    run_id: &str,
+    session: &crate::domain::AgentSession,
+) -> crate::validator::Asking {
+    crate::validator::Asking {
+        run_id: run_id.to_string(),
+        scope: in_process_governance().map(|_| crate::mcp_gate::EstateScope {
+            project_id: session.project_id.clone(),
+            repo_id: session.repo_ref.clone(),
+            code_graph_db: None,
+        }),
+    }
+}
+
 pub(crate) fn in_process_governance() -> Option<crate::workflow::GovernanceContext> {
     let path = GOV_DB_PATH.with(|c| c.borrow().clone())?;
     if path == ":memory:" || path.contains("://") {
@@ -9229,6 +9248,7 @@ fn apply_step_result(
                 crate::run_context::publish(&run_id, session.run_context.as_ref());
                 let runner2 = crate::run_context::Stamping::wrap(runner.clone(), &run_id, unit.ord);
                 let run_id2 = run_id.clone();
+                let asking = judge_asking(&run_id, &session);
                 let unit_ix2 = output.unit_ix;
                 let attempt2 = output.attempt;
                 let desc = unit.description.clone();
@@ -9257,7 +9277,7 @@ fn apply_step_result(
                             &eligible_registry_roster(&run_roster_keys, &benched_keys),
                             &*runner2,
                             &ctx,
-                            Some(&run_id2),
+                            Some(&asking),
                         )
                     }));
                     let (decision, analysis) = match result {
@@ -20225,6 +20245,8 @@ fn start_send_back(
     let tx = self_tx.clone();
     let runner = runner.clone();
     let rid = run_id.to_string();
+    // (core#2189) The lead recalls in the held run's scope through its recall channel.
+    let asking = judge_asking(run_id, &session);
     std::thread::spawn(move || {
         let mut unit = crate::domain::WorkUnit::pending(
             "send-back",
@@ -20234,6 +20256,7 @@ fn start_send_back(
         );
         // (core#1413) The lead's re-plan belongs to the held run.
         unit.parent_run_id = Some(rid.clone());
+        unit.parent_scope = asking.scope;
         unit.assigned_cli = Some(lead);
         unit.assigned_invocation = Some(invocation);
         let input = StepInput {
@@ -28939,6 +28962,7 @@ mod substance_gate_tests {
             db_path: db.to_string_lossy().into_owned(),
             estate: Default::default(),
             apps: None,
+            recall_only: false,
         });
         let verdict = crate::mcp_gate::evaluate_mcp_call_json(
             &serde_json::json!({
@@ -40770,6 +40794,7 @@ mod seat_failover_tests {
                 db_path: String::new(),
                 estate: Default::default(),
                 apps: None,
+                recall_only: false,
             },
             crate::AskRequest {
                 question: "pick one".into(),

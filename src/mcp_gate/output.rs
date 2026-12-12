@@ -190,6 +190,7 @@ mod tests {
             db_path: String::new(),
             estate: crate::mcp_gate::EstateScope::default(),
             apps: None,
+            recall_only: false,
         }
     }
 

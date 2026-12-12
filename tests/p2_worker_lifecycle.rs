@@ -82,6 +82,7 @@ mod tests {
             id: format!("u-test-{ord}"),
             session_id: "sess-p2wl".to_string(),
             parent_run_id: None,
+            parent_scope: None,
             ord,
             description: description.to_string(),
             stage: StageKind::Build,

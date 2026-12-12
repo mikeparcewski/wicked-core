@@ -68,6 +68,7 @@ mod tests {
             id: format!("u-opapi-{ord}"),
             session_id: "s-opapi".to_string(),
             parent_run_id: None,
+            parent_scope: None,
             ord,
             description: desc.to_string(),
             stage: StageKind::Build,

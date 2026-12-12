@@ -5196,14 +5196,20 @@ impl WrappedCliStepRunner {
             // and the broker's URL, on every seat — the broker, not the seat, is where an MCP call
             // is governed. Bound until the worker exits (the guard drops after `run_bounded`); an
             // ungoverned unit or a daemon with no broker gets neither variable.
-            let mcp_channel = crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input);
+            let container_seat = uses_container_seat(runs_in_seat(input), container);
+            // core#2189: an engine judge (gate judge, triage, send-back) is ungoverned, so it gets no
+            // unit channel; on a team daemon it gets a recall-only one instead, its route to team
+            // memory through crew's estate relay (it holds no password for that store).
+            let mcp_channel =
+                crate::mcp_gate::arm_worker_mcp_channel(&mut cmd, input).or_else(|| {
+                    crate::mcp_gate::arm_judge_recall_channel(&mut cmd, input, container_seat)
+                });
             // The run's graph from the unit's governance, not the claude hook's launch record:
             // a governed seat of any CLI on a team graph reads it through the relay.
             let run_graph = input
                 .governance
                 .as_ref()
                 .and_then(|g| g.code_graph_db.as_deref());
-            let container_seat = uses_container_seat(runs_in_seat(input), container);
             arm_worker_estate_relay(
                 &mut cmd,
                 run_graph,
@@ -5329,6 +5335,12 @@ impl WrappedCliStepRunner {
                 if let Ok((code, out, ..)) = &mut bounded {
                     crate::headless::settle_cut_off_turn(&seen, code, out, &cli_key);
                 }
+            }
+            // core#2189: the seat's token never leaves in its output (a prompt-injected judge could
+            // print it). It is revoked just below; the text shows `wmt_***`.
+            if let (Some((token, _)), Ok((_, out, err, ..))) = (&mcp_channel, &mut bounded) {
+                token.redact_in(out);
+                token.redact_in(err);
             }
             drop(mcp_channel);
             match bounded {

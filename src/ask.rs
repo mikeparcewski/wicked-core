@@ -499,6 +499,7 @@ mod tests {
             db_path: String::new(),
             estate: Default::default(),
             apps: None,
+            recall_only: false,
         }
     }
     struct Fixture {

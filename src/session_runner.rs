@@ -861,6 +861,7 @@ mod tests {
             id: "u-test".to_string(),
             session_id: "sess-test".to_string(),
             parent_run_id: None,
+            parent_scope: None,
             ord: 1,
             description: description.to_string(),
             stage: StageKind::Build,
