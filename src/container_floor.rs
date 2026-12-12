@@ -56,7 +56,8 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// ChatGPT 4002, pi 4003, opencode 4004, Claude OAuth 4005, the subscription routes 4006-4012
 /// ([`crate::seat_credentials::SUBSCRIPTION_ROUTES`]), agy's Gemini API key 4013
 /// ([`crate::seat_gateway::GEMINI_PORT`]), the ask MCP 8700 and the gate hook 8711
-/// ([`crate::seat_gateway`], [`crate::hook_relay`]). Each route admits only its owner agent's
+/// ([`crate::seat_gateway`], [`crate::hook_relay`]), and the local model backends 4100-4115
+/// ([`crate::local_models`], core#2204). Each route admits only its owner agent's
 /// unit keys, so a reachable port is not a usable credential.
 pub(crate) const GATEWAY_PORTS: &[u16] = &[
     3000,
@@ -74,6 +75,24 @@ pub(crate) const GATEWAY_PORTS: &[u16] = &[
     4011,
     4012,
     crate::seat_gateway::GEMINI_PORT,
+    // (core#2204) The operator's local model backends' listeners, the whole block
+    // (`local_models::FIRST_PORT`, `MAX_BACKENDS`): a port with no backend has no listener.
+    4100,
+    4101,
+    4102,
+    4103,
+    4104,
+    4105,
+    4106,
+    4107,
+    4108,
+    4109,
+    4110,
+    4111,
+    4112,
+    4113,
+    4114,
+    4115,
     8700,
     crate::hook_relay::HOOK_PORT,
 ];
@@ -2797,6 +2816,9 @@ pub(crate) struct GatewayLease {
     pub(crate) unit: String,
     run: String,
     since: String,
+    /// (core#2204) The local routes the gateway served at arm: a record to one of their upstreams
+    /// names that backend.
+    local: Vec<crate::seat_gateway::LocalRoute>,
 }
 
 /// Evidence may be partial; only complete logs establish providers (core#1546).
@@ -2826,9 +2848,10 @@ impl GatewayLease {
     /// Revoke the seat's key and return what the gateway recorded for it (model requests:
     /// status, model, tool calls, text, usage — never a credential).
     pub(crate) fn release(mut self) -> GatewayObservation {
-        let (records, complete) =
+        let (mut records, complete) =
             self.gw
                 .records(&self.since, &self.unit, self.arm_log_state.as_ref());
+        crate::seat_gateway::mark_local(&mut records, &self.local);
         self.revoke();
         GatewayObservation::new(records, complete, &self.run)
     }
@@ -2870,6 +2893,38 @@ impl Drop for GatewayLease {
     }
 }
 
+/// (core#2204) The local routes (and default model) the daemon's gateway serves, for a seat that
+/// runs on them (opencode); none for every other seat or when the served config is unreadable.
+fn local_routes_for(
+    cli: &str,
+    dir: &Path,
+) -> (Vec<crate::seat_gateway::LocalRoute>, Option<String>) {
+    if !crate::seat_gateway::LOCAL_ROUTE_SEATS.contains(&cli) {
+        return (Vec::new(), None);
+    }
+    crate::seat_gateway::load_config(dir)
+        .map(|c| (c.local_routes, c.local_default))
+        .unwrap_or_default()
+}
+
+/// (core#2204) A seat with local routes and NO sign-in runs on the local routes alone; an expired,
+/// unreadable or unsettled sign-in still refuses, as does a signed-out seat with no local route.
+fn sign_in_or_local(
+    cli: &str,
+    sign_in: Result<crate::seat_credentials::SeatSignIn, String>,
+    has_local: bool,
+) -> Result<crate::seat_credentials::SeatSignIn, String> {
+    match sign_in {
+        Err(e) if has_local && e == crate::seat_login::not_signed_in(cli) => {
+            Ok(crate::seat_credentials::SeatSignIn {
+                kind: None,
+                subscriptions: Vec::new(),
+            })
+        }
+        other => other,
+    }
+}
+
 /// Pure handoff used by arm: mint the unit placeholder, render its files, and register exactly
 /// what the CLI will send. Keeping the raw key local avoids accidentally registering just the
 /// signature segment of a Codex JWT.
@@ -2889,11 +2944,29 @@ fn gateway_route_defined(cli: &str, online: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn placeholder_handoff(
     cli: &str,
     sign_in: impl Into<crate::seat_credentials::SeatSignIn>,
     run: &str,
     unit: &str,
+) -> SeatCredential {
+    placeholder_handoff_with(
+        cli,
+        sign_in,
+        run,
+        unit,
+        crate::seat_credentials::LocalProviders::NONE,
+    )
+}
+
+/// [`placeholder_handoff`] with the gateway's local routes (core#2204; opencode reads them).
+fn placeholder_handoff_with(
+    cli: &str,
+    sign_in: impl Into<crate::seat_credentials::SeatSignIn>,
+    run: &str,
+    unit: &str,
+    local: crate::seat_credentials::LocalProviders<'_>,
 ) -> SeatCredential {
     let sign_in = sign_in.into();
     let mut key = crate::seat_gateway::UnitKey::new(run, unit, cli);
@@ -2901,7 +2974,8 @@ fn placeholder_handoff(
         .kind
         .map(|kind| crate::seat_gateway::credential_gateway_url(cli, kind))
         .unwrap_or_default();
-    let files = crate::seat_credentials::seat_files(cli, &sign_in, &key.key, &url);
+    let files =
+        crate::seat_credentials::seat_files_with_local(cli, &sign_in, &key.key, &url, local);
     if let Some(kind) = sign_in.kind {
         key.bearer = crate::seat_credentials::sent_bearer(cli, kind, &key.key);
         key.key = key.bearer.clone();
@@ -3400,9 +3474,15 @@ pub(crate) fn arm_noting(
                     });
                 }
                 let down = |e: String| (FloorUnarmed::GatewayUnavailable, e);
+                // (core#2204) The operator's local model backends, as this ensure served them.
+                let (local_routes, local_default) = local_routes_for(cli, dir);
                 // The agent's sign-in, read from the broker the gateway alone mounts.
-                let kind = crate::k8s::gw::seat_sign_in(&gw, cli)
-                    .map_err(|e| (FloorUnarmed::AgentSignedOut, e))?;
+                let kind = sign_in_or_local(
+                    cli,
+                    crate::k8s::gw::seat_sign_in(&gw, cli),
+                    !local_routes.is_empty(),
+                )
+                .map_err(|e| (FloorUnarmed::AgentSignedOut, e))?;
                 if cli == "agy" {
                     let api_key =
                         kind.kind == Some(crate::seat_credentials::CredentialKind::GeminiApiKey);
@@ -3430,7 +3510,16 @@ pub(crate) fn arm_noting(
                 .then(|| crate::seat_gateway::copilot_account(dir));
                 let oauth = cli == "claude"
                     && kind.kind == Some(crate::seat_credentials::CredentialKind::ClaudeOauth);
-                let (key, mut env, files) = placeholder_handoff(cli, kind, run_id, &unit);
+                let (key, mut env, files) = placeholder_handoff_with(
+                    cli,
+                    kind,
+                    run_id,
+                    &unit,
+                    crate::seat_credentials::LocalProviders {
+                        routes: &local_routes,
+                        default: local_default.as_deref(),
+                    },
+                );
                 if oauth {
                     // core#1024: the operator's own setup-token, passed through; it reaches the pod
                     // only in the unit env file, over exec stdin (never an argv).
@@ -3454,6 +3543,7 @@ pub(crate) fn arm_noting(
                     unit,
                     run: run_id.to_string(),
                     since,
+                    local: local_routes.clone(),
                 };
                 crate::k8s::gw::register_live(&gw, key.clone()).map_err(down)?;
                 crate::k8s::clock::mark("key_register");
@@ -7040,6 +7130,46 @@ esac
         for cli in ["claude", "codex", "pi", "opencode", "copilot"] {
             assert!(gateway_route_defined(cli, true).is_ok(), "{cli}");
         }
+    }
+
+    /// T7 (core#2204): an opencode seat with local routes and no sign-in runs on them alone; an
+    /// expired or unreadable sign-in still refuses, and so does a signed-out seat with no local
+    /// route. A signed-in seat keeps its sign-in.
+    #[test]
+    fn a_signed_out_opencode_runs_on_local_routes_and_nothing_else_is_relaxed() {
+        use crate::seat_credentials::{CredentialKind, SeatSignIn};
+        let out = || Err(crate::seat_login::not_signed_in("opencode"));
+        assert_eq!(
+            sign_in_or_local("opencode", out(), true),
+            Ok(SeatSignIn {
+                kind: None,
+                subscriptions: Vec::new()
+            })
+        );
+        assert_eq!(
+            sign_in_or_local("opencode", out(), false),
+            Err("opencode is not signed in".to_string())
+        );
+        for other in [
+            "opencode's sign-in has expired",
+            "opencode's sign-in could not be read: broker down",
+            "opencode's sign-in could not be settled: x",
+        ] {
+            assert_eq!(
+                sign_in_or_local("opencode", Err(other.to_string()), true),
+                Err(other.to_string())
+            );
+        }
+        let signed: SeatSignIn = CredentialKind::ProviderKey.into();
+        assert_eq!(
+            sign_in_or_local("opencode", Ok(signed.clone()), true),
+            Ok(signed)
+        );
+        // Only the seats a local route admits read them.
+        let dir =
+            std::env::temp_dir().join(format!("wicked-local-{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(local_routes_for("claude", &dir), (Vec::new(), None));
+        assert_eq!(local_routes_for("opencode", &dir), (Vec::new(), None));
     }
 
     #[test]

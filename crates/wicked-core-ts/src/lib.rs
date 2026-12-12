@@ -1143,10 +1143,11 @@ impl Core {
     }
 
     /// The production council roster (built-ins ∪ the user's `~/.config/wicked-council/clis.toml`),
-    /// as a JSON array of `AgenticCli` — pass straight into `launchRun`'s `clisJson`.
+    /// as a JSON array of `AgenticCli` — pass straight into `launchRun`'s `clisJson`. (core#2204)
+    /// A seat that runs on the operator's local model backends carries `local_models`.
     #[napi]
     pub fn registry_roster() -> napi::Result<String> {
-        serde_json::to_string(&wicked_core::registry_roster()).map_err(err)
+        serde_json::to_string(&wicked_core::registry_roster_json()).map_err(err)
     }
 
     /// (core#769, crew Agents page A5) The engine's worktree bench as a pure predicate: given a

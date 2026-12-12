@@ -1089,6 +1089,12 @@ governance_floor = false
             doc["agent"]["build"]["permission"], doc["permission"],
             "every governance rule is restated on agent.build: {env_val}"
         );
+        // core#2204: the governance document is byte-for-byte the core#911 one; the local model
+        // providers ride the brokered `opencode.json`, never this document.
+        assert_eq!(
+            env_val,
+            r#"{"$schema":"https://opencode.ai/config.json","permission":{"read":"ask","edit":"ask","bash":"ask","task":"deny","execute":"deny"},"agent":{"build":{"permission":{"read":"ask","edit":"ask","bash":"ask","task":"deny","execute":"deny"}}}}"#
+        );
         assert_eq!(
             opencode.verified_version.as_deref(),
             Some("opencode v2.0.25"),

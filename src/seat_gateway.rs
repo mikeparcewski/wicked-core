@@ -87,6 +87,86 @@ pub(crate) struct GatewayConfig {
     /// folded into [`Self::chatgpt_accounts`] on load and never written again.
     #[serde(default, rename = "chatgpt_account", skip_serializing)]
     pub(crate) legacy_chatgpt_account: Option<String>,
+    /// (core#2204) The operator's local model backends this daemon serves
+    /// ([`crate::local_models`]), replaced on every provision like [`Self::egress_hosts`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) local_routes: Vec<LocalRoute>,
+    /// (core#2204) opencode's default model among them, `<backend>/<model>`; `None` = the
+    /// subscription default, else the first local model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_default: Option<String>,
+}
+
+/// (core#2204) One operator-declared local model backend as a gateway route: the listener seats
+/// reach (`http://agw:<port>/v1`) and the upstream only the gateway reaches. Never a credential:
+/// a keyed backend's key is in the broker file [`crate::local_models::key_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalRoute {
+    pub(crate) name: String,
+    pub(crate) port: u16,
+    /// `ip:port` (the daemon host as the gateway resolved it) or `<service host>:port`.
+    pub(crate) upstream: String,
+    /// The broker holds a key for it, sent upstream as the bearer.
+    pub(crate) keyed: bool,
+    pub(crate) models: Vec<String>,
+}
+
+/// (core#2204) The seats whose unit keys a local route admits.
+pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode"];
+
+impl LocalRoute {
+    /// The listener a seat reaches the backend at.
+    pub(crate) fn gateway_url(&self) -> String {
+        format!("http://agw:{}", self.port)
+    }
+
+    /// The opencode provider id (`local-<name>`).
+    pub(crate) fn provider_id(&self) -> String {
+        format!("{}{}", crate::local_models::PROVIDER_PREFIX, self.name)
+    }
+
+    fn render(&self, units: &[UnitKey], key_of: impl Fn(&UnitKey) -> Value) -> Value {
+        let keys: Vec<Value> = units
+            .iter()
+            .filter(|u| LOCAL_ROUTE_SEATS.contains(&u.seat.as_str()))
+            .map(key_of)
+            .collect();
+        let mut policies = json!({
+            "apiKey": {
+                "mode": "strict",
+                "location": {"header": {"name": UNIT_HEADER}},
+                "keys": keys
+            },
+            "ai": {"routes": {
+                "/v1/chat/completions": "completions",
+                "/v1/responses": "responses",
+                "*": "passthrough"
+            }}
+        });
+        if self.keyed {
+            // The broker's key replaces the seat's placeholder bearer (the spike's proven shape).
+            policies["backendAuth"] = json!({"key": {"value": {"file": format!(
+                "/broker/{}",
+                crate::local_models::key_file(&self.name)
+            )}}});
+            policies["requestHeaderModifier"] = json!({"remove": [UNIT_HEADER]});
+        } else {
+            // No key: nothing the seat sent as a credential goes upstream.
+            policies["requestHeaderModifier"] = json!({"remove": [UNIT_HEADER, "authorization"]});
+        }
+        json!({
+            "port": self.port,
+            "listeners": [{ "routes": [{
+                "policies": policies,
+                // Plain http to the backend (no backendTLS): it is on the host or in the cluster.
+                "backends": [{"ai": {
+                    "name": self.provider_id(),
+                    "provider": {"openAI": {}},
+                    "hostOverride": self.upstream
+                }}]
+            }]}]
+        })
+    }
 }
 
 /// The route file codex's ChatGPT sign-in is served from (the legacy account's owner).
@@ -406,6 +486,8 @@ impl Default for GatewayConfig {
             copilot_hosts: Default::default(),
             copilot_models: Default::default(),
             legacy_chatgpt_account: None,
+            local_routes: Vec::new(),
+            local_default: None,
         }
     }
 }
@@ -600,6 +682,12 @@ pub(crate) fn render(config: &GatewayConfig) -> Value {
             })
         })
         .collect();
+    binds.extend(
+        config
+            .local_routes
+            .iter()
+            .map(|route| route.render(&config.units, key_of)),
+    );
     binds.push(json!({"port": 3000, "tunnelProtocol": "connect", "listeners": []}));
     // Crew's MCP broker: only the unit-token broker/ask routes (the token is the
     // credential, verified by the engine); every other broker route stays unreachable.
@@ -1562,13 +1650,20 @@ pub(crate) fn reconcile_routes(config: &mut GatewayConfig) {
 /// The allowlist is replaced, never merged: the persisted one is an earlier daemon's, and keeping
 /// it froze the first daemon's (usually empty) list, so a later `WICKED_SEAT_EGRESS_HOSTS` was
 /// ignored and every allowed host was refused. A host dropped from it is refused.
+///
+/// (core#2204) The local routes and default model are replaced the same way: a backend the
+/// operator removed is no longer served.
 pub(crate) fn provision_config(
     dir: &Path,
     egress_hosts: Vec<String>,
+    local_routes: Vec<LocalRoute>,
+    local_default: Option<String>,
 ) -> Result<GatewayConfig, String> {
     let mut config = load_config(dir)?;
     reconcile_routes(&mut config);
     config.egress_hosts = egress_hosts;
+    config.local_routes = local_routes;
+    config.local_default = local_default;
     let mut settings = config.clone();
     settings.units.clear();
     atomic_json(&dir.join("config/gateway.json"), &settings)?;
@@ -1591,6 +1686,21 @@ pub(crate) struct GatewayRecord {
     pub(crate) input_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
     pub(crate) text: Vec<String>,
+    /// (core#2204) The operator-declared local backend the request went to (its `endpoint` is
+    /// that backend's upstream), so the unit's evidence names the local model it ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_backend: Option<String>,
+}
+
+/// (core#2204) Name each record whose upstream is one of `local`'s backends.
+pub(crate) fn mark_local(records: &mut [GatewayRecord], local: &[LocalRoute]) {
+    for r in records {
+        if let Some(e) = r.endpoint.as_deref() {
+            if let Some(route) = local.iter().find(|l| l.upstream == e) {
+                r.local_backend = Some(route.name.clone());
+            }
+        }
+    }
 }
 
 /// True only when the line has no provider/unit key shape. Conservatively reject even partial
@@ -1628,6 +1738,7 @@ pub(crate) fn parse_records(log: &str, unit_key_name_or_unit: &str) -> Vec<Gatew
                 input_tokens: None,
                 output_tokens: None,
                 text: Vec::new(),
+                local_backend: None,
             };
             if !redact_check(&serde_json::to_string(&record).ok()?) {
                 return None;
@@ -2336,6 +2447,8 @@ mod tests {
             copilot_hosts: Default::default(),
             copilot_models: Default::default(),
             legacy_chatgpt_account: None,
+            local_routes: Vec::new(),
+            local_default: None,
         }
     }
 
@@ -3174,7 +3287,7 @@ mod tests {
         configure_gateway(&temp.0, &stale).unwrap();
         let hosts = parse_egress_hosts(" index.crates.io, ,static.crates.io ");
         assert_eq!(hosts, ["index.crates.io", "static.crates.io"]);
-        let config = provision_config(&temp.0, hosts.clone()).unwrap();
+        let config = provision_config(&temp.0, hosts.clone(), Vec::new(), None).unwrap();
         persist_units(&temp.0, &config).unwrap();
         let served = json_file(&temp.0.join("config/config.json"));
         assert_eq!(
@@ -3206,7 +3319,7 @@ mod tests {
             "a persisted route override is kept"
         );
         // Only named hosts: one the daemon no longer names loses its route (none = no route).
-        let config = provision_config(&temp.0, parse_egress_hosts("")).unwrap();
+        let config = provision_config(&temp.0, parse_egress_hosts(""), Vec::new(), None).unwrap();
         persist_units(&temp.0, &config).unwrap();
         assert_eq!(
             json_file(&temp.0.join("config/config.json"))["tcpRoutes"],
@@ -3491,6 +3604,7 @@ mod tests {
                 input_tokens: Some(14),
                 output_tokens: Some(7),
                 text: vec![],
+                local_backend: None,
             }]
         );
         assert_eq!(parse_records(ACCESS_LOG, "unit-1"), records);
@@ -3558,6 +3672,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 text: vec![],
+                local_backend: None,
             }]
         );
     }
@@ -3649,7 +3764,175 @@ mod tests {
                 input_tokens: Some(0),
                 output_tokens: Some(9),
                 text: vec!["hello".into(), "world".into()],
+                local_backend: None,
             }]
+        );
+    }
+
+    fn local_route(name: &str, port: u16, upstream: &str, keyed: bool) -> LocalRoute {
+        LocalRoute {
+            name: name.into(),
+            port,
+            upstream: upstream.into(),
+            keyed,
+            models: vec!["qwen3-coder:30b".into()],
+        }
+    }
+
+    fn local_bind(rendered: &Value, port: u16) -> Value {
+        rendered["binds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["port"] == port)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// T1 (core#2204): a declared Ollama backend renders as its own listener: an OpenAI `ai`
+    /// backend overridden to the backend's address over plain http, admitting only opencode
+    /// units' keys (from `x-wicked-unit`), with nothing the seat sent as a credential going
+    /// upstream; a keyed backend gets the broker's key file, never a value.
+    #[test]
+    fn a_declared_local_backend_renders_as_a_gateway_route() {
+        let mut config = plain_config();
+        config.units.push(UnitKey::new("run-a", "7", "opencode"));
+        config.local_routes = vec![
+            local_route("ollama", 4100, "192.168.5.2:11434", false),
+            local_route("vllm", 4101, "vllm.models.svc.cluster.local:8000", true),
+        ];
+        let rendered = render(&config);
+        let route = &local_bind(&rendered, 4100)["listeners"][0]["routes"][0];
+        assert_eq!(
+            route["backends"],
+            json!([{"ai": {
+                "name": "local-ollama",
+                "provider": {"openAI": {}},
+                "hostOverride": "192.168.5.2:11434"
+            }}])
+        );
+        let policies = &route["policies"];
+        assert_eq!(policies["apiKey"]["mode"], "strict");
+        assert_eq!(
+            policies["apiKey"]["location"],
+            json!({"header": {"name": UNIT_HEADER}})
+        );
+        let keys = policies["apiKey"]["keys"].as_array().unwrap();
+        assert_eq!(
+            keys.len(),
+            1,
+            "only the opencode unit, never claude's: {keys:?}"
+        );
+        assert_eq!(keys[0]["metadata"]["seat"], "opencode");
+        assert!(policies.get("backendAuth").is_none());
+        assert!(policies.get("backendTLS").is_none());
+        assert_eq!(
+            policies["requestHeaderModifier"]["remove"],
+            json!([UNIT_HEADER, "authorization"])
+        );
+        assert_eq!(
+            policies["ai"]["routes"]["/v1/chat/completions"],
+            "completions"
+        );
+        let keyed = &local_bind(&rendered, 4101)["listeners"][0]["routes"][0];
+        assert_eq!(
+            keyed["policies"]["backendAuth"],
+            json!({"key": {"value": {"file": "/broker/local.vllm.key"}}})
+        );
+        assert_eq!(
+            keyed["policies"]["requestHeaderModifier"]["remove"],
+            json!([UNIT_HEADER])
+        );
+        assert_eq!(
+            keyed["backends"][0]["ai"]["hostOverride"],
+            "vllm.models.svc.cluster.local:8000"
+        );
+        // With no local route, no listener in the block.
+        let plain = render(&plain_config());
+        for port in 4100..4116 {
+            assert!(local_bind(&plain, port).is_null(), "{port}");
+        }
+    }
+
+    /// T1: each provision serves exactly this daemon's declared backends (a removed one is no
+    /// longer served), and the persisted settings hold routes, never a key.
+    #[test]
+    fn provision_replaces_the_local_routes_and_persists_no_key() {
+        let temp = TempDir::new();
+        configure_gateway(&temp.0, &plain_config()).unwrap();
+        let first = vec![
+            local_route("ollama", 4100, "192.168.5.2:11434", false),
+            local_route("vllm", 4101, "vllm.models.svc:8000", true),
+        ];
+        let config = provision_config(
+            &temp.0,
+            vec![],
+            first.clone(),
+            Some("ollama/qwen3-coder:30b".into()),
+        )
+        .unwrap();
+        assert_eq!(config.local_routes, first);
+        let settings = fs::read_to_string(temp.0.join("config/gateway.json")).unwrap();
+        assert!(settings.contains("local_routes"), "{settings}");
+        assert!(!settings.contains("made-up"), "{settings}");
+        assert_eq!(load_config(&temp.0).unwrap().local_routes, first);
+        assert_eq!(
+            load_config(&temp.0).unwrap().local_default.as_deref(),
+            Some("ollama/qwen3-coder:30b")
+        );
+        let config = provision_config(&temp.0, vec![], first[..1].to_vec(), None).unwrap();
+        assert_eq!(config.local_routes, first[..1]);
+        persist_units(&temp.0, &config).unwrap();
+        let served = json_file(&temp.0.join("config/config.json"));
+        assert!(!local_bind(&served, 4100).is_null());
+        assert!(
+            local_bind(&served, 4101).is_null(),
+            "a removed backend is no longer served"
+        );
+        let config = provision_config(&temp.0, vec![], Vec::new(), None).unwrap();
+        assert!(config.local_routes.is_empty());
+        assert!(!fs::read_to_string(temp.0.join("config/gateway.json"))
+            .unwrap()
+            .contains("local_routes"));
+    }
+
+    /// T6 (core#2204): a request the gateway sent to a local backend names that backend in the
+    /// unit's evidence and its receipt (`local:<name>`), beside the model it ran.
+    #[test]
+    fn a_local_backends_records_and_receipt_name_it_and_its_model() {
+        let line = |endpoint: &str, model: &str| {
+            json!({
+                "scope": "request", "wicked_unit": "7", "wicked_run": "run-a",
+                "endpoint": endpoint, "http.status": 200, "llm_model": model
+            })
+            .to_string()
+        };
+        let log = format!(
+            "{}\n{}\n",
+            line("192.168.5.2:11434", "qwen3-coder:30b"),
+            line("chatgpt.com:443", "gpt-5.5")
+        );
+        let mut records = parse_records(&log, "7");
+        mark_local(
+            &mut records,
+            &[local_route("ollama", 4100, "192.168.5.2:11434", false)],
+        );
+        assert_eq!(records[0].local_backend.as_deref(), Some("ollama"));
+        assert_eq!(records[0].model.as_deref(), Some("qwen3-coder:30b"));
+        assert_eq!(records[1].local_backend, None);
+        let evidence = serde_json::to_value(&records[0]).unwrap();
+        assert_eq!(evidence["local_backend"], "ollama");
+        assert_eq!(evidence["model"], "qwen3-coder:30b");
+        assert!(serde_json::to_value(&records[1])
+            .unwrap()
+            .get("local_backend")
+            .is_none());
+        assert_eq!(
+            crate::observed_provider::providers_of(&records),
+            Some(vec![
+                "chatgpt.com:443".to_string(),
+                "local:ollama".to_string()
+            ])
         );
     }
 }

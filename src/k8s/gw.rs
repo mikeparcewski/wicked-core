@@ -1418,6 +1418,24 @@ fn init_broker_script(config: &crate::seat_gateway::GatewayConfig) -> String {
             }
         }
     }
+    // (core#2204) A local backend's key file: kept for a keyed backend still served, removed for
+    // one the operator dropped or un-keyed (its key leaves the broker with it).
+    let keep: Vec<String> = config
+        .local_routes
+        .iter()
+        .filter(|r| r.keyed)
+        .map(|r| crate::local_models::key_file(&r.name))
+        .filter(|f| plain_name(f).is_ok())
+        .collect();
+    let case = if keep.is_empty() {
+        String::new()
+    } else {
+        format!("{}) ;; ", keep.join("|"))
+    };
+    s.push_str(&format!(
+        " for f in /broker/local.*.key; do [ -e \"$f\" ] || continue; \
+         case \"${{f##*/}}\" in {case}*) rm -f \"$f\";; esac; done;"
+    ));
     s
 }
 
@@ -1541,8 +1559,35 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
         .get_json(Some(&ns), "networkpolicy", "gateway-egress")
         .map_err(|e| (FloorUnarmed::ClusterUnreachable, e))?;
     let mut host: Vec<HostPort> = existing.as_ref().map(render_host_ports).unwrap_or_default();
-    let want = host_ports();
-    cluster::apply_gateway(kube, &spec, &host).map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
+    // (core#2204) The operator's local model backends, read on every provision (a removed one
+    // is no longer served). A refused file serves none and says why; it never stops the gateway.
+    let local = crate::local_models::from_env().unwrap_or_else(|e| {
+        eprintln!("wicked-core: {e}");
+        crate::local_models::LocalModels::default()
+    });
+    let mut want = host_ports();
+    for p in crate::local_models::host_ports(&local) {
+        if !want.contains(&p) {
+            want.push(p);
+        }
+    }
+    let services = crate::local_models::service_ports(&local);
+    let upstreams = |host: &[HostPort]| -> Vec<render::GatewayUpstream> {
+        host.iter()
+            .cloned()
+            .map(render::GatewayUpstream::Host)
+            .chain(
+                services
+                    .iter()
+                    .map(|(namespace, port)| render::GatewayUpstream::Service {
+                        namespace: namespace.clone(),
+                        port: *port,
+                    }),
+            )
+            .collect()
+    };
+    cluster::apply_gateway(kube, &spec, &upstreams(&host))
+        .map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
     let pod = cluster::writer_pod(kube, &ns, READY_TIMEOUT).map_err(gwerr)?;
     if cluster_pending {
         // The Deployment now runs on the rotated token: the owed rotation is paid.
@@ -1574,20 +1619,40 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
                 ip: ip.clone(),
                 port,
             }));
-            cluster::apply_gateway(kube, &spec, &host)
+            cluster::apply_gateway(kube, &spec, &upstreams(&host))
                 .map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
         }
         probe_routes(&gw, ip);
     }
-    let mut config =
-        crate::seat_gateway::provision_config(dir, crate::seat_gateway::egress_hosts_from_env())
-            .map_err(gwerr)?;
+    let (local_routes, local_keys, warnings) =
+        crate::local_models::routes(&local, ip.as_deref(), |var| std::env::var(var).ok());
+    for w in &warnings {
+        eprintln!("wicked-core: {w}");
+    }
+    let local_default = local
+        .default
+        .as_ref()
+        .filter(|(name, _)| local_routes.iter().any(|r| &r.name == name))
+        .map(|(name, model)| format!("{name}/{model}"));
+    let mut config = crate::seat_gateway::provision_config(
+        dir,
+        crate::seat_gateway::egress_hosts_from_env(),
+        local_routes,
+        local_default,
+    )
+    .map_err(gwerr)?;
     let r = gw.exec(&init_broker_script(&config), None, EXEC_TIMEOUT);
     if !r.ok() {
         return Err(gwerr(format!(
             "could not initialize the broker: {}",
             r.err_text()
         )));
+    }
+    // (core#2204) Each keyed backend's key, read from the daemon's env by the name the operator
+    // gave, goes to the broker over the writer's stdin (never an argv, a config or a seat).
+    for (file, key) in &local_keys {
+        gw.write_file(Volume::Broker, file, key.as_bytes())
+            .map_err(gwerr)?;
     }
     let owned = crate::seat_gateway::OWNED
         .lock()
@@ -1687,6 +1752,10 @@ pub(crate) fn attach(
                 writer_image: crate::seat_gateway::HELPER_IMAGE.into(),
                 boot: boot_token(dir, false).map_err(gwerr)?,
             };
+            let host: Vec<render::GatewayUpstream> = host
+                .into_iter()
+                .map(render::GatewayUpstream::Host)
+                .collect();
             let (deployment, rest): (Vec<_>, Vec<_>) = cluster::daemon_docs(&spec, &host)
                 .into_iter()
                 .partition(|d| d["kind"] == "Deployment");
@@ -2938,5 +3007,66 @@ esac
         ] {
             assert!(LogState::from_pod(&pod).is_none());
         }
+    }
+
+    /// T2 (core#2204): the broker init keeps the key file of each keyed local backend still
+    /// served and removes every other local key (a backend dropped or un-keyed takes its key with
+    /// it); provider files are untouched. Run in a real shell against a scratch broker dir.
+    #[cfg(unix)]
+    #[test]
+    fn broker_init_keeps_served_local_keys_and_removes_the_rest() {
+        use wicked_apps_core::HardenedCommand as _;
+        let dir = TestDir::new();
+        let broker = dir.path().join("broker");
+        std::fs::create_dir_all(&broker).unwrap();
+        for f in [
+            "local.ollama.key",
+            "local.vllm.key",
+            "local.gone.key",
+            "openai.key",
+        ] {
+            std::fs::write(broker.join(f), "x").unwrap();
+        }
+        let route = |name: &str, keyed: bool| crate::seat_gateway::LocalRoute {
+            name: name.into(),
+            port: 4100,
+            upstream: "10.0.0.9:8000".into(),
+            keyed,
+            models: vec!["m".into()],
+        };
+        let config = crate::seat_gateway::GatewayConfig {
+            local_routes: vec![route("ollama", false), route("vllm", true)],
+            ..Default::default()
+        };
+        let script =
+            init_broker_script(&config).replace("/broker/", &format!("{}/", broker.display()));
+        let out = std::process::Command::new("sh")
+            .hardened()
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut left: Vec<String> = std::fs::read_dir(&broker)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.starts_with("local."))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["local.vllm.key"]);
+        assert!(broker.join("openai.key").exists());
+        // No local route at all: every local key goes.
+        let script = init_broker_script(&crate::seat_gateway::GatewayConfig::default())
+            .replace("/broker/", &format!("{}/", broker.display()));
+        let out = std::process::Command::new("sh")
+            .hardened()
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!broker.join("local.vllm.key").exists());
     }
 }

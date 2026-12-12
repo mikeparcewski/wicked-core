@@ -14,6 +14,27 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
+  servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
+  Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
+  or an in-cluster service (`http://<svc>.<ns>.svc:<port>/v1`), a model list and, optionally, a
+  key named by reference (`key_env`, the name of a daemon env variable). A file that writes a key
+  inline, under any credential field name, is refused whole, and no error repeats a value. The
+  gateway serves each backend on its own listener (4100-4115): an OpenAI route proxied to the
+  backend, admitting only opencode units' keys, with the broker's key sent for a keyed backend and
+  nothing the seat sent as a credential going upstream. A host backend is reached at the address
+  the gateway resolves for the host (no container alias is assumed). The backend's address appears
+  only in the gateway's egress policy; a seat's only peer is still the gateway. opencode's brokered
+  `opencode.json` gets each backend as an enabled `local-<name>` provider (opencode's bundled
+  OpenAI-compatible provider, so nothing is installed at run time), selectable with `-m`. The
+  governance document (`OPENCODE_CONFIG_CONTENT`) is unchanged. An opencode seat with no sign-in
+  runs on the local backends alone, and an expired or unreadable sign-in still refuses. A unit's
+  gateway evidence names the backend (`local_backend`) beside the model, its launch receipt calls
+  the provider `local:<name>`, and the roster lists opencode's `local_models`. Two backends at
+  one address are refused. Proven live on Rancher Desktop with the seat's opencode 2.0.25.
+  `host.docker.internal` does not resolve on a macOS host running Rancher Desktop: write the host's
+  own `127.0.0.1` URL.
+
 - **Team mode: a relaunched run is never finished by its earlier life's held dispatch.** A mapping
   run held for its team graph's write lock, cancelled, and launched again under the same id before
   the next retry tick could be marked Completed with no work. The launch now drops this daemon's

@@ -240,20 +240,37 @@ pub(crate) struct HostPort {
     pub(crate) port: u16,
 }
 
+/// A private upstream the gateway's egress names: a port on the host, or (core#2204) a port of
+/// the pods of one cluster namespace (an operator's in-cluster model backend's Service).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GatewayUpstream {
+    Host(HostPort),
+    Service { namespace: String, port: u16 },
+}
+
 /// The gateway's egress: the internet (model APIs, the CONNECT allowlist's hosts) but no
 /// private or cluster range; cluster DNS (it resolves upstream names; seats do not); and the
-/// named host ports.
-pub(crate) fn gateway_egress(daemon_ns: &str, owner: &str, host: &[HostPort]) -> Value {
+/// named host ports and service namespaces. Seats never get these rules (their only peer is the
+/// gateway, [`seat_egress`]).
+pub(crate) fn gateway_egress(daemon_ns: &str, owner: &str, upstreams: &[GatewayUpstream]) -> Value {
     let mut egress = vec![
         json!({"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": PRIVATE_RANGES}}],
                "ports": [{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 80}]}),
         dns_rule(),
     ];
-    for h in host {
-        egress.push(json!({
-            "to": [{"ipBlock": {"cidr": format!("{}/32", h.ip)}}],
-            "ports": [{"protocol": "TCP", "port": h.port}],
-        }));
+    for u in upstreams {
+        egress.push(match u {
+            GatewayUpstream::Host(h) => json!({
+                "to": [{"ipBlock": {"cidr": format!("{}/32", h.ip)}}],
+                "ports": [{"protocol": "TCP", "port": h.port}],
+            }),
+            GatewayUpstream::Service { namespace, port } => json!({
+                "to": [{"namespaceSelector": {"matchLabels": {
+                    "kubernetes.io/metadata.name": namespace
+                }}}],
+                "ports": [{"protocol": "TCP", "port": port}],
+            }),
+        });
     }
     json!({
         "apiVersion": "networking.k8s.io/v1",

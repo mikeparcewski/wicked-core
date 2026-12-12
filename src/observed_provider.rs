@@ -20,9 +20,16 @@ pub(crate) fn providers_of(
 ) -> Option<Vec<Provider>> {
     let mut out: Vec<Provider> = Vec::new();
     for r in records.iter().filter(|r| (200..300).contains(&r.status)) {
-        if let Some(e) = r.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
-            if !out.iter().any(|o| o == e) {
-                out.push(e.to_string());
+        // (core#2204) A request to an operator-declared local backend is that backend, by name
+        // (`local:<name>`), not its host address.
+        let provider = match (&r.local_backend, r.endpoint.as_deref()) {
+            (Some(name), _) => Some(format!("local:{name}")),
+            (None, Some(e)) if !e.trim().is_empty() => Some(e.to_string()),
+            _ => None,
+        };
+        if let Some(p) = provider {
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
     }
@@ -325,6 +332,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             text: Vec::new(),
+            local_backend: None,
         }
     }
 
