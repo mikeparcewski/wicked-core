@@ -3764,9 +3764,8 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
         None,
         Duration::from_secs(30),
     );
-    let mut records =
-        crate::seat_gateway::parse_records(&String::from_utf8_lossy(&logs.stdout), "u1");
-    crate::seat_gateway::mark_local(&mut records, &config.local_routes, &[]);
+    // Named by the gateway itself (`wicked_local`, from the admitting key on that listener).
+    let records = crate::seat_gateway::parse_records(&String::from_utf8_lossy(&logs.stdout), "u1");
     let ok: Vec<_> = records.iter().filter(|r| r.status == 200).collect();
     assert_eq!(ok.len(), 2, "{records:?}");
     for r in &ok {

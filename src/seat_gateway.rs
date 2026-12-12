@@ -138,10 +138,16 @@ impl LocalRoute {
     }
 
     fn render(&self, units: &[UnitKey], key_of: impl Fn(&UnitKey) -> Value) -> Value {
+        // Each admitted key carries this backend's NAME (`apiKey.local`), so the gateway's own
+        // record of a request names the backend that served it, whatever its upstream was then.
         let keys: Vec<Value> = units
             .iter()
             .filter(|u| LOCAL_ROUTE_SEATS.contains(&u.seat.as_str()))
-            .map(key_of)
+            .map(|u| {
+                let mut key = key_of(u);
+                key["metadata"]["local"] = Value::String(self.name.clone());
+                key
+            })
             .collect();
         let mut policies = json!({
             "apiKey": {
@@ -764,6 +770,7 @@ pub(crate) fn render(config: &GatewayConfig) -> Value {
             "wicked_unit": "default(apiKey.unit, \"none\")",
             "wicked_run": "default(apiKey.run, \"none\")",
             "wicked_seat": "default(apiKey.seat, \"none\")",
+            "wicked_local": "default(apiKey.local, \"none\")",
             "llm_model": "llm.requestModel",
             "llm_tools": "llm.toolCalls",
             "llm_text": "llm.completion",
@@ -1737,23 +1744,12 @@ pub(crate) struct GatewayRecord {
     pub(crate) input_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
     pub(crate) text: Vec<String>,
-    /// (core#2204) The operator-declared local backend the request went to (its `endpoint` is
-    /// that backend's upstream), so the unit's evidence names the local model it ran on.
+    /// (core#2204) The operator-declared local backend that served the request, by NAME, from the
+    /// gateway's own record (`wicked_local`: the admitting key's `local` metadata on that
+    /// backend's listener, as served at that moment), so the unit's evidence names the local
+    /// model it ran on whatever upstream the name pointed at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_backend: Option<String>,
-}
-
-/// (core#2204) Name each record whose upstream is one of `local`'s backends. The routes the unit
-/// armed with name it first; `now` (the routes served when the unit ends) names a backend the
-/// operator added or re-pointed while the unit ran, so a served request is never left unnamed.
-pub(crate) fn mark_local(records: &mut [GatewayRecord], local: &[LocalRoute], now: &[LocalRoute]) {
-    for r in records {
-        if let Some(e) = r.endpoint.as_deref() {
-            if let Some(route) = local.iter().chain(now).find(|l| l.upstream == e) {
-                r.local_backend = Some(route.name.clone());
-            }
-        }
-    }
 }
 
 /// True only when the line has no provider/unit key shape. Conservatively reject even partial
@@ -1791,7 +1787,10 @@ pub(crate) fn parse_records(log: &str, unit_key_name_or_unit: &str) -> Vec<Gatew
                 input_tokens: None,
                 output_tokens: None,
                 text: Vec::new(),
-                local_backend: None,
+                local_backend: v["wicked_local"]
+                    .as_str()
+                    .filter(|n| *n != "none" && !n.is_empty())
+                    .map(str::to_string),
             };
             if !redact_check(&serde_json::to_string(&record).ok()?) {
                 return None;
@@ -2604,6 +2603,7 @@ mod tests {
         assert_eq!(rendered["config"], fixture["config"]);
         let mut expected_log = fixture["frontendPolicies"].clone();
         expected_log["accessLog"]["add"]["wicked_seat"] = json!("default(apiKey.seat, \"none\")");
+        expected_log["accessLog"]["add"]["wicked_local"] = json!("default(apiKey.local, \"none\")");
         assert_eq!(rendered["frontendPolicies"], expected_log);
         let mut expected_bind = fixture["binds"][0].clone();
         expected_bind["listeners"][0]["routes"][0]["policies"]["apiKey"]["keys"][0]["metadata"]
@@ -3877,6 +3877,23 @@ mod tests {
             "only the opencode unit, never claude's: {keys:?}"
         );
         assert_eq!(keys[0]["metadata"]["seat"], "opencode");
+        // The backend's NAME rides on the key it admits (the record's `wicked_local`), and no
+        // other route's key carries one.
+        assert_eq!(keys[0]["metadata"]["local"], "ollama");
+        assert!(rendered["binds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| !(4100..4116).contains(&b["port"].as_u64().unwrap_or(0)))
+            .flat_map(|b| b["listeners"][0]["routes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default())
+            .flat_map(|r| r["policies"]["apiKey"]["keys"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default())
+            .all(|k| k["metadata"].get("local").is_none()));
         assert!(policies.get("backendAuth").is_none());
         assert!(policies.get("backendTLS").is_none());
         assert_eq!(
@@ -4084,35 +4101,59 @@ key_env = "VLLM_API_KEY"
         assert_eq!(c.local_routes.last().map(|r| r.port), Some(4100));
     }
 
-    /// T6 (core#2204): a request the gateway sent to a local backend names that backend in the
+    /// T6 (core#2204): a request a local backend's listener served names that backend in the
     /// unit's evidence and its receipt (`local:<name>`), beside the model it ran.
+    ///
+    /// R-B: the name comes from the gateway's own record (`wicked_local`, the admitting key's
+    /// metadata on that listener), never from the endpoint: a unit spanning two repoints of one
+    /// backend (A, then B, then C) has every request named `local:<name>`, and the provider
+    /// comparison never sees a raw local endpoint.
     #[test]
     fn a_local_backends_records_and_receipt_name_it_and_its_model() {
-        let line = |endpoint: &str, model: &str| {
+        let mut config = plain_config();
+        config.units.push(UnitKey::new("run-a", "7", "opencode"));
+        let line = |rendered: &Value, endpoint: &str, model: &str| {
+            // The gateway's access log: `wicked_local` is the `add` field's expression evaluated on
+            // the admitting key of the listener that served the request.
+            let key = &local_bind(rendered, 4100)["listeners"][0]["routes"][0]["policies"]
+                ["apiKey"]["keys"][0];
+            assert_eq!(
+                rendered["frontendPolicies"]["accessLog"]["add"]["wicked_local"],
+                "default(apiKey.local, \"none\")"
+            );
             json!({
                 "scope": "request", "wicked_unit": "7", "wicked_run": "run-a",
+                "wicked_local": key["metadata"]["local"],
                 "endpoint": endpoint, "http.status": 200, "llm_model": model
             })
             .to_string()
         };
-        let log = format!(
-            "{}\n{}\n",
-            line("192.168.5.2:11434", "qwen3-coder:30b"),
-            line("chatgpt.com:443", "gpt-5.5")
+        let mut log = String::new();
+        for upstream in ["192.168.5.2:11434", "192.168.5.2:1234", "192.168.5.2:8080"] {
+            config.local_routes = vec![local_route("ollama", 4100, upstream, false)];
+            let rendered = render(&config);
+            log.push_str(&line(&rendered, upstream, "qwen3-coder:30b"));
+            log.push('\n');
+        }
+        log.push_str(
+            &json!({
+                "scope": "request", "wicked_unit": "7", "wicked_run": "run-a",
+                "wicked_local": "none",
+                "endpoint": "chatgpt.com:443", "http.status": 200, "llm_model": "gpt-5.5"
+            })
+            .to_string(),
         );
-        let mut records = parse_records(&log, "7");
-        mark_local(
-            &mut records,
-            &[local_route("ollama", 4100, "192.168.5.2:11434", false)],
-            &[],
-        );
-        assert_eq!(records[0].local_backend.as_deref(), Some("ollama"));
-        assert_eq!(records[0].model.as_deref(), Some("qwen3-coder:30b"));
-        assert_eq!(records[1].local_backend, None);
+        let records = parse_records(&log, "7");
+        assert_eq!(records.len(), 4);
+        for r in &records[..3] {
+            assert_eq!(r.local_backend.as_deref(), Some("ollama"), "{r:?}");
+            assert_eq!(r.model.as_deref(), Some("qwen3-coder:30b"));
+        }
+        assert_eq!(records[3].local_backend, None);
         let evidence = serde_json::to_value(&records[0]).unwrap();
         assert_eq!(evidence["local_backend"], "ollama");
         assert_eq!(evidence["model"], "qwen3-coder:30b");
-        assert!(serde_json::to_value(&records[1])
+        assert!(serde_json::to_value(&records[3])
             .unwrap()
             .get("local_backend")
             .is_none());
@@ -4123,23 +4164,5 @@ key_env = "VLLM_API_KEY"
                 "local:ollama".to_string()
             ])
         );
-        // A backend the operator re-pointed or added while the unit ran is named from the routes
-        // served when it ends; the routes it armed with win where both name an upstream.
-        let log = format!(
-            "{}\n{}\n",
-            line("192.168.5.2:1234", "llama3.3"),
-            line("192.168.5.2:11434", "qwen3-coder:30b")
-        );
-        let mut records = parse_records(&log, "7");
-        mark_local(
-            &mut records,
-            &[local_route("ollama", 4100, "192.168.5.2:11434", false)],
-            &[
-                local_route("studio", 4100, "192.168.5.2:1234", false),
-                local_route("renamed", 4101, "192.168.5.2:11434", false),
-            ],
-        );
-        assert_eq!(records[0].local_backend.as_deref(), Some("studio"));
-        assert_eq!(records[1].local_backend.as_deref(), Some("ollama"));
     }
 }

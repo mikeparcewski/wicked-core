@@ -2816,9 +2816,6 @@ pub(crate) struct GatewayLease {
     pub(crate) unit: String,
     run: String,
     since: String,
-    /// (core#2204) The local routes the gateway served at arm: a record to one of their upstreams
-    /// names that backend.
-    local: Vec<crate::seat_gateway::LocalRoute>,
 }
 
 /// Evidence may be partial; only complete logs establish providers (core#1546).
@@ -2848,14 +2845,9 @@ impl GatewayLease {
     /// Revoke the seat's key and return what the gateway recorded for it (model requests:
     /// status, model, tool calls, text, usage — never a credential).
     pub(crate) fn release(mut self) -> GatewayObservation {
-        let (mut records, complete) =
+        let (records, complete) =
             self.gw
                 .records(&self.since, &self.unit, self.arm_log_state.as_ref());
-        // The routes served now name a backend added or re-pointed while the unit ran.
-        let now = crate::seat_gateway::load_config(&self.gw.dir)
-            .map(|c| c.local_routes)
-            .unwrap_or_default();
-        crate::seat_gateway::mark_local(&mut records, &self.local, &now);
         self.revoke();
         GatewayObservation::new(records, complete, &self.run)
     }
@@ -3548,7 +3540,6 @@ pub(crate) fn arm_noting(
                     unit,
                     run: run_id.to_string(),
                     since,
-                    local: local_routes.clone(),
                 };
                 crate::k8s::gw::register_live(&gw, key.clone()).map_err(down)?;
                 crate::k8s::clock::mark("key_register");
