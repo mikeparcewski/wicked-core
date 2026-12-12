@@ -558,15 +558,25 @@ const _: () = assert!(THRESHOLDS.bands.len() == THRESHOLDS.floors.len());
 /// start; the graph is whatever onboarding indexed the registered root at, which the base lift
 /// (`RunBase::lifted`) can leave behind. Anything but equality is stale, and stale scores 100.
 pub(crate) fn graph_age<S: GraphRead + ?Sized>(store: &S, base_commit: &str) -> GraphAge {
-    let (indexed, dirty) = match store.repo_info() {
-        Err(e) => return GraphAge::Missing(format!("repo info unreadable: {e}")),
-        Ok(None) => return GraphAge::Missing("the graph records no repo info".into()),
+    graph_age_of(store.repo_info(), base_commit)
+        .unwrap_or_else(|e| GraphAge::Missing(format!("repo info unreadable: {e}")))
+}
+
+/// [`graph_age`] from the graph's repo info as read: `Err` when the read itself failed (core#2191:
+/// a store that did not answer is not a graph that records nothing).
+pub(crate) fn graph_age_of<E: std::fmt::Display>(
+    info: Result<Option<wicked_estate_core::RepoInfo>, E>,
+    base_commit: &str,
+) -> Result<GraphAge, String> {
+    let (indexed, dirty) = match info {
+        Err(e) => return Err(e.to_string()),
+        Ok(None) => return Ok(GraphAge::Missing("the graph records no repo info".into())),
         Ok(Some(info)) => match info.commit {
             Some(c) if !c.is_empty() => (c, info.dirty),
-            _ => return GraphAge::Missing("the graph records no commit".into()),
+            _ => return Ok(GraphAge::Missing("the graph records no commit".into())),
         },
     };
-    if indexed == base_commit && dirty {
+    Ok(if indexed == base_commit && dirty {
         GraphAge::Dirty {
             indexed,
             base: base_commit.to_string(),
@@ -578,7 +588,7 @@ pub(crate) fn graph_age<S: GraphRead + ?Sized>(store: &S, base_commit: &str) -> 
             indexed,
             base: base_commit.to_string(),
         }
-    }
+    })
 }
 
 /// Read C, R, span, contract and test gap for `diff` from the graph.

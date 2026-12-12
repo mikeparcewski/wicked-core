@@ -18,6 +18,33 @@ Two release tracks share this file, newest entry first regardless of track:
   run held for its team graph's write lock, cancelled, and launched again under the same id before
   the next retry tick could be marked Completed with no work. The launch now drops this daemon's
   held dispatches of that id, as it drops the earlier life's dispatch probes (core#2190).
+- **Team mode: each statement of a team graph read is bounded on the server.** The estate crates
+  now build from estate main 2b679442 (was 1824c6ee); requirements stay 0.40.0. Each statement of a
+  read-only Postgres store now runs at most 30 s on the server, or less when the connection sets a
+  lower `statement_timeout` (the lease check's own read keeps its 10 s). Writers keep the
+  connection's default. crew's native reads of a team graph (`repoGraphIndexed`,
+  `getRequirementsGraphForRepo`, through `open_graph(spec, write=false)`) stop at the first store
+  error, so on a store that stalls, the first cancelled statement ends the call with an error
+  (estate#753, for wicked-crew#2131). The bound is per statement, not per call. A call can still
+  take the statements that answered, up to 30 s waiting for a connection, one cancelled statement
+  and its client work. A slow store that never stalls is not bounded per call, and a server-side
+  timeout cannot fire on a dead network. Known limit (estate#753, W4): a long whole-table read on a
+  read-only store (`all_nodes`, `all_edges`, which ranked symbols read through), or a reader queued
+  behind a schema-upgrade table rewrite, can now fail at 30 s where it used to finish.
+- **Team mode: a mapping run held for its graph rides out a store error.** While a run's dispatch
+  is held for its team graph's write lock, a re-take that gets an error back from the team store
+  (the lock or lease ask, or the provenance read, failing) holds it again instead of failing the
+  run, and shows it waiting for its store (the frame never names the store). If the store has not
+  answered for 60 s, the run fails as before. An ask or a read the store does not answer in time
+  (10 s for an ask, 12 s for the read) still fails the run, so a silent store holds up the engine
+  once per run, not every few seconds. A lease taken whose read then fails is dropped. A first
+  re-take's store error still refuses the run (core#2191).
+- **Team mode: a host seat reads its team graph through crew's estate relay.** A governed host seat
+  whose repo graph is a Postgres team graph never gets `WICKED_ESTATE_DB=<spec>` or the team store's
+  password. With its MCP channel to crew armed it gets `WICKED_ESTATE_BROKER=1`, so garden's estate
+  shim relays its graph reads to crew; crew serving a team graph from the relay is a separate crew
+  change. With no broker channel such a seat is refused before it starts, with the reason, so it
+  never reads a local graph instead. A file graph is handed as before (core#2173).
 - **Team mode: a mapping run is no longer failed because a writer holds its graph.** When a run
   takes its team graph lease again (at boot, once its worktree is ready, or on resume) while a
   writer holds the graph's write lock, the run is no longer failed or refused. The writer can be a
