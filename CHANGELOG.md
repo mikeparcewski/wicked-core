@@ -14,6 +14,10 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.0-rc.1** — 2026-12-12. Release candidate for 0.19.0, published on the npm dist-tag `next`; `latest` stays at 0.18.11.
+
+  It carries every [Unreleased] entry below, built against wicked-estate 0.40.0-rc.2 (the `[patch.crates-io]` revs point at the estate `v0.40.0-rc.2` tag commit). Install it with `npm install wicked-core-ts@next` or the exact version. The final 0.19.0 follows once the candidate passes certification. Refs [wicked-crew#1130](https://github.com/mikeparcewski/wicked-crew/issues/1130).
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
