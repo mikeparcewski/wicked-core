@@ -563,3 +563,40 @@ fn abandon_finishes_an_interrupted_publication_first() {
     assert_eq!(read_session(&dir, "claude").unwrap(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// core#2202: a login container whose preflight could not reach its vendor left only its reason in the store; ingest
+/// reports that reason by name (not a bare "not signed in"), and touches no broker file. A store with anything else
+/// at that path gives the old error, never the bytes.
+#[test]
+fn ingest_names_the_vendor_a_login_container_could_not_reach() {
+    let (io, dir) = (MemIo::default(), temp_dir());
+    prepare_login_argv(&io, &dir, "claude").unwrap();
+    io.seed_login(
+        &dir,
+        "claude",
+        &format!("claude/{LOGIN_ERROR_FILE}"),
+        b"unreachable dns\n",
+    );
+    let err = ingest_and_route(&io, &dir, "claude").unwrap_err();
+    assert!(
+        err.contains("the claude login container could not reach platform.claude.com (its DNS lookup failed)"),
+        "{err}"
+    );
+    assert_eq!(io.broker_file("anthropic.token"), None);
+
+    let (io, dir2) = (MemIo::default(), temp_dir());
+    prepare_login_argv(&io, &dir2, "claude").unwrap();
+    io.seed_login(
+        &dir2,
+        "claude",
+        &format!("claude/{LOGIN_ERROR_FILE}"),
+        b"sk-ant-oat01-FAKE-not-a-reason",
+    );
+    let err = ingest_and_route(&io, &dir2, "claude").unwrap_err();
+    assert!(
+        !err.contains("FAKE") && !err.contains("could not reach"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
