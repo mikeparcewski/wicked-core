@@ -353,9 +353,11 @@ rm -f \"", $home, "/wicked-login-error\" 2>/dev/null; "
 }
 
 /// The file a login container's preflight leaves in the CLI's home when the vendor is unreachable ([`login_preflight`]).
+#[cfg(unix)]
 pub(crate) const LOGIN_ERROR_FILE: &str = "wicked-login-error";
 
 /// The vendor host a login container's preflight checks, per CLI ([`login_preflight`]).
+#[cfg(unix)]
 fn login_host(cli: &str) -> Option<&'static str> {
     match cli {
         "claude" => Some("platform.claude.com"),
@@ -366,6 +368,7 @@ fn login_host(cli: &str) -> Option<&'static str> {
 
 /// The reason a login container's preflight recorded (pure): `Some` only for the exact shape the script writes, so
 /// whatever else a vendor CLI could leave at that path is never repeated.
+#[cfg(unix)]
 fn login_error(cli: &str, body: &[u8]) -> Option<String> {
     let host = login_host(cli)?;
     let why = match std::str::from_utf8(body).ok()?.trim_end_matches('\n') {
@@ -384,6 +387,7 @@ fn login_error(cli: &str, body: &[u8]) -> Option<String> {
 
 /// The reason a login container's preflight left in its store ([`login_error`]), if any. A read that fails is no
 /// reason: the caller's own error stands.
+#[cfg(unix)] // core#2202 review r2: read only by `ingest`, which (like `BrokerIo`) is unix-only.
 fn preflight_refusal(io: &dyn BrokerIo, cli: &str, volume: &str) -> Option<String> {
     let (_, home) = login_homes(cli).first()?;
     login_host(cli)?;
@@ -3954,6 +3958,7 @@ mod tests {
 
     /// core#2202: only the exact shapes the preflight writes become a reason; anything else at that path (a vendor CLI
     /// could write there) is never repeated, and a CLI with no preflight has none.
+    #[cfg(unix)]
     #[test]
     fn a_login_error_is_read_only_in_the_preflight_s_own_shape() {
         assert!(login_error("claude", b"unreachable dns\n")
