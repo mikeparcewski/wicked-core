@@ -332,7 +332,7 @@ const CLAUDE_SETUP_TOKEN_PATH: &str = "claude/wicked-setup-token";
 
 /// (core#2202) The first lines of a login container's sign-in, before its CLI starts: a wicked line, so a terminal that
 /// attached is never blank (crew closes a sign-in terminal that shows nothing within its bound as one that never
-/// attached), then a bounded check that the container reaches the vendor's sign-in host. When it does not, the
+/// attached), then a bounded check (`curl -q -I -m 10`: no curlrc, headers only) that the container reaches the vendor's sign-in host. When it does not, the
 /// script names the failed step on the terminal, leaves [`LOGIN_ERROR_FILE`] (`unreachable <class>`, read by ingest:
 /// [`login_error`]) in the CLI's home and exits 3 without starting the CLI. With no `curl` in the image (an
 /// operator's base) the check is skipped. Any HTTP answer counts as reached. No `@` (see `bare`).
@@ -340,12 +340,12 @@ macro_rules! login_preflight {
     ($cli:literal, $host:literal, $home:literal) => {
         concat!(
             "printf '%s\\n' 'wicked: starting the ", $cli, " sign-in in its login container (checking that it reaches ", $host, ")'; \
-if command -v curl >/dev/null 2>&1; then curl -sS -o /dev/null -m 10 https://", $host, "/ >/dev/null 2>&1; r=$?; \
+if command -v curl >/dev/null 2>&1; then curl -q -sS -I -o /dev/null -m 10 https://", $host, "/ >/dev/null 2>&1; r=$?; \
 case $r in 0) w=;; 6) w=dns; m='its DNS lookup failed';; 7) w=connect; m='the connection was refused or blocked';; \
 28) w=timeout; m='no answer within 10 s';; 35|51|53|54|58|59|60|77|80|82|83|90|91) w=tls; m='the TLS handshake failed';; \
 *) w=other; m=\"curl exit $r\";; esac; \
 if [ -n \"$w\" ]; then (umask 077 && mkdir -p \"", $home, "\" && printf 'unreachable %s\\n' \"$w\" > \"", $home, "/wicked-login-error\") 2>/dev/null; \
-printf 'wicked: the login container cannot reach ", $host, " (%s); the cluster network policy or DNS blocks it, so the sign-in cannot start\\n' \
+printf 'wicked: the login container cannot reach ", $host, " (%s), so the sign-in cannot start; check the cluster network policy, DNS, proxy or CA settings\\n' \
 \"$m\" >&2; exit 3; fi; fi; \
 rm -f \"", $home, "/wicked-login-error\" 2>/dev/null; "
         )
@@ -377,8 +377,8 @@ fn login_error(cli: &str, body: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "the {cli} login container could not reach {host} ({why}): the cluster's network policy or DNS blocks it, \
-         so the sign-in never started"
+        "the {cli} login container could not reach {host} ({why}), so the sign-in never started; check the \
+         cluster's network policy, DNS, proxy or CA settings"
     ))
 }
 
@@ -3901,8 +3901,12 @@ mod tests {
             );
             assert!(!bin.join("cli.ran").exists(), "{case}: the CLI started");
             let args = std::fs::read_to_string(bin.join("curl.args")).unwrap();
+            // codex r1: no curlrc (`-q` first), headers only, one bounded attempt.
+            assert!(args.starts_with("-q "), "{case}: {args}");
             assert!(
-                args.contains("-m 10") && args.contains(&format!("https://{host}/")),
+                args.contains(" -I ")
+                    && args.contains("-m 10")
+                    && args.contains(&format!("https://{host}/")),
                 "{case}: {args}"
             );
             let left = std::fs::read(home.join(LOGIN_ERROR_FILE)).unwrap();
