@@ -987,11 +987,11 @@ pub fn append_record(path: &Path, record: &serde_json::Value) -> std::io::Result
 /// count primitive, so this loads the event nodes; the governance store is small (thousands, not
 /// millions) and the caller caches.
 pub fn count_events(store: &dyn GraphRead) -> anyhow::Result<usize> {
-    let nodes = store.find_symbols(&SymbolQuery {
+    // A count, never the payloads (a shared store holds the whole team's events).
+    Ok(store.count_symbols(&SymbolQuery {
         kinds: vec![NodeKind::Other(EVENT.to_string())],
         ..Default::default()
-    })?;
-    Ok(nodes.len())
+    })?)
 }
 
 /// The outcome of [`copy_events`]: EVENT nodes read from the source, the ones the target already

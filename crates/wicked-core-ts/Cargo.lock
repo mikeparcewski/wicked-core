@@ -3449,6 +3449,7 @@ name = "wicked-apps-core"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

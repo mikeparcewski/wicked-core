@@ -14,7 +14,12 @@
 //! Content: a `.json` file's parsed value rides in the node (`content`), a small text file's text does, anything
 //! larger or binary carries its hash and size only (`content: null`) and stays where it is (the committed branch or
 //! the evidence directory). A symlink is never followed and never ingested (counted), so the walk can not be aimed at
-//! a file outside the tree.
+//! a file outside the tree: every file is opened with `O_NOFOLLOW | O_NONBLOCK` and judged by the OPENED handle (a
+//! regular file, one pass for the hash, the size and the inline content), so a link or FIFO planted after the check
+//! cannot be read or block the worker; a directory is re-checked against the root just before it is listed. The
+//! intended use is after the writer has finished (a QE unit has settled); a tree still being written is read as it is.
+//! The store redacts token-shaped strings in node metadata on write (estate's `scrub_node`), so the stored `content`
+//! of a file that carries one differs from the file; the `sha256` and `bytes` always describe the file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,13 +37,15 @@ pub const TEAM_RECORD: &str = "team_record";
 /// What to ingest and how.
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
-    /// What the tree is, e.g. `qe-ledger`, `vault`, `learnings`: the first part of every record id.
+    /// What the tree is, e.g. `qe-ledger`, `vault`, `learnings`: the first part of every record id. One plain path
+    /// segment (`[A-Za-z0-9._-]+`).
     pub label: String,
-    /// Whose tree it is, e.g. the crew run id: the second part of every record id.
+    /// Whose tree it is, e.g. the crew run id: the second part of every record id. One plain path segment.
     pub scope: String,
     /// A text or JSON file up to this many bytes carries its content in the node (default 256 KiB).
     pub inline_max: u64,
-    /// A file larger than this is recorded by hash and size only, and not read into memory (default 64 MiB).
+    /// A file larger than this is REFUSED (reported in `failed`, not ingested), and is never read past this many
+    /// bytes (default 64 MiB).
     pub hash_max: u64,
 }
 
@@ -72,7 +79,19 @@ pub struct IngestReport {
 }
 
 const MAX_FILES: usize = 200_000;
+/// Directories and files together: the budget on the WALK (a directory of millions of entries is cut, not listed).
+const MAX_ENTRIES: usize = 500_000;
+/// Entries read from one directory before it is cut.
+const MAX_DIR_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 12;
+
+fn plain_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
 
 fn hex16(d: &[u8]) -> String {
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
@@ -90,34 +109,83 @@ pub fn ingest_tree(
     to: &mut dyn GraphStore,
     dry_run: bool,
 ) -> anyhow::Result<IngestReport> {
+    if !plain_segment(&opts.label) || !plain_segment(&opts.scope) {
+        anyhow::bail!("the label and the scope must each be one plain path segment ([A-Za-z0-9._-], not starting with a dot)");
+    }
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| anyhow::anyhow!("cannot read the ingest root: {}", e.kind()))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         anyhow::bail!("the ingest root is not a plain directory");
     }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| anyhow::anyhow!("cannot resolve the ingest root: {}", e.kind()))?;
     let mut report = IngestReport {
         dry_run,
         ..Default::default()
     };
+    let mut visited = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+        // A directory swapped for a link since it was queued would list somewhere else: it must still resolve
+        // inside the root.
+        match std::fs::canonicalize(&dir) {
+            Ok(c) if c.starts_with(&canonical_root) => {}
+            _ => {
+                report.failed.push((
+                    rel_of(root, &dir),
+                    "directory is not inside the ingest root".to_string(),
+                ));
+                continue;
+            }
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
             Err(e) => {
-                let rel = rel_of(root, &dir);
-                report
-                    .failed
-                    .push((rel, format!("directory not readable: {}", e.kind())));
+                report.failed.push((
+                    rel_of(root, &dir),
+                    format!("directory not readable: {}", e.kind()),
+                ));
                 continue;
             }
         };
+        let mut entries = Vec::new();
+        for item in rd {
+            if entries.len() >= MAX_DIR_ENTRIES {
+                report.truncated = true;
+                break;
+            }
+            match item {
+                Ok(e) => entries.push(e),
+                Err(e) => report.failed.push((
+                    rel_of(root, &dir),
+                    format!("directory entry not readable: {}", e.kind()),
+                )),
+            }
+        }
         entries.sort_by_key(|e| e.file_name());
-        // Pushed in reverse so the walk visits in name order (a stable, repeatable report).
         let mut subdirs = Vec::new();
         for entry in entries {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                report.truncated = true;
+                break;
+            }
             let path = entry.path();
-            let Ok(m) = std::fs::symlink_metadata(&path) else {
+            let rel = rel_of(root, &path);
+            if path.file_name().and_then(|n| n.to_str()).is_none() {
+                report
+                    .failed
+                    .push((rel, "name is not valid UTF-8: not ingested".to_string()));
                 continue;
+            }
+            let m = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    report
+                        .failed
+                        .push((rel, format!("not readable: {}", e.kind())));
+                    continue;
+                }
             };
             let ft = m.file_type();
             if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
@@ -137,7 +205,6 @@ pub fn ingest_tree(
                 continue;
             }
             report.files += 1;
-            let rel = rel_of(root, &path);
             let source = rel.split('/').next().unwrap_or("").to_string();
             let counts = report.by_source.entry(source).or_insert((0, 0));
             counts.0 += 1;
@@ -151,6 +218,9 @@ pub fn ingest_tree(
             }
         }
         stack.extend(subdirs.into_iter().rev());
+        if visited > MAX_ENTRIES {
+            break;
+        }
     }
     Ok(report)
 }
@@ -169,42 +239,80 @@ fn rel_of(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Open `path` as a regular file and nothing else: a final-component link is refused by the open itself and a FIFO
+/// cannot block it (Unix); the opened handle, not an earlier `lstat`, decides that it is a regular file.
+fn open_regular(path: &Path) -> Result<std::fs::File, String> {
+    let mut oo = std::fs::OpenOptions::new();
+    oo.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let f = oo
+        .open(path)
+        .map_err(|e| format!("not readable: {}", e.kind()))?;
+    match f.metadata() {
+        Ok(m) if m.is_file() => Ok(f),
+        Ok(_) => Err("not a regular file".to_string()),
+        Err(e) => Err(format!("not readable: {}", e.kind())),
+    }
+}
+
 fn ingest_file(
     path: &Path,
     rel: &str,
-    len: u64,
+    listed_len: u64,
     opts: &IngestOptions,
     to: &mut dyn GraphStore,
     dry_run: bool,
 ) -> Result<Outcome, String> {
-    // Hash by streaming: a large file is never held whole.
-    let digest = {
+    // A file the listing already showed as over the cap is refused without opening it.
+    if listed_len > opts.hash_max {
+        return Err(format!("larger than {} bytes: not ingested", opts.hash_max));
+    }
+    // ONE pass over ONE opened file: the hash, the size and the bounded inline content all come from the same
+    // bytes, so the node can never describe one version under another's identity, and a file that grows is read
+    // no further than the cap.
+    let f = open_regular(path)?;
+    let (digest, total, head) = {
         use std::io::Read;
-        let mut f = std::fs::File::open(path).map_err(|e| format!("not readable: {}", e.kind()))?;
+        let mut limited = f.take(opts.hash_max.saturating_add(1));
         let mut h = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
-        let mut read_total = 0u64;
+        let mut total = 0u64;
+        let mut head: Vec<u8> = Vec::new();
         loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("read failed: {}", e.kind()))?;
+            let n = match limited.read(&mut buf) {
+                Ok(n) => n,
+                // A non-blocking descriptor with nothing to read yet: a regular file never does this; a
+                // file replaced by something that does is not ours to wait for.
+                Err(e) => return Err(format!("read failed: {}", e.kind())),
+            };
             if n == 0 {
                 break;
             }
             h.update(&buf[..n]);
-            read_total += n as u64;
-            if read_total > opts.hash_max {
-                return Err(format!("larger than {} bytes: not ingested", opts.hash_max));
-            }
+            let room = (opts.inline_max as usize + 1).saturating_sub(head.len());
+            head.extend_from_slice(&buf[..n.min(room)]);
+            total += n as u64;
         }
-        h.finalize()
+        if total > opts.hash_max {
+            return Err(format!("larger than {} bytes: not ingested", opts.hash_max));
+        }
+        (h.finalize(), total, head)
     };
     let sha_full: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let id = record_id(&opts.label, &opts.scope, rel, &hex16(&digest));
     let symbol = synthetic_symbol(TEAM_RECORD, &id);
     if to
         .get_node(&symbol)
-        .map_err(|e| format!("store read failed: {e}"))?
+        .map_err(|e| {
+            format!(
+                "store read failed: {}",
+                crate::emit::redact_userinfo(&e.to_string())
+            )
+        })?
         .is_some()
     {
         return Ok(Outcome::Present);
@@ -212,19 +320,16 @@ fn ingest_file(
     if dry_run {
         return Ok(Outcome::Landed);
     }
-    let (content_kind, content) = if len <= opts.inline_max {
-        match std::fs::read(path) {
-            Ok(bytes) => match std::str::from_utf8(&bytes) {
-                Ok(text) if rel.ends_with(".json") => {
-                    match serde_json::from_str::<serde_json::Value>(text) {
-                        Ok(v) => ("json", v),
-                        Err(_) => ("text", serde_json::Value::String(text.to_string())),
-                    }
+    let (content_kind, content) = if total <= opts.inline_max {
+        match std::str::from_utf8(&head) {
+            Ok(text) if rel.ends_with(".json") => {
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(v) => ("json", v),
+                    Err(_) => ("text", serde_json::Value::String(text.to_string())),
                 }
-                Ok(text) => ("text", serde_json::Value::String(text.to_string())),
-                Err(_) => ("binary", serde_json::Value::Null),
-            },
-            Err(e) => return Err(format!("read failed: {}", e.kind())),
+            }
+            Ok(text) => ("text", serde_json::Value::String(text.to_string())),
+            Err(_) => ("binary", serde_json::Value::Null),
         }
     } else {
         ("large", serde_json::Value::Null)
@@ -241,9 +346,11 @@ fn ingest_file(
     m.insert("scope".to_string(), opts.scope.clone().into());
     m.insert("rel".to_string(), rel.to_string().into());
     m.insert("sha256".to_string(), sha_full.into());
-    m.insert("bytes".to_string(), serde_json::json!(len));
+    m.insert("bytes".to_string(), serde_json::json!(total));
     m.insert("content_kind".to_string(), content_kind.into());
     m.insert("content".to_string(), content);
+    // Same id means same label, scope, path and bytes, so two hosts racing here write the same node: an upsert
+    // over an identical record is not an overwrite of anything different.
     to.upsert_nodes(std::slice::from_ref(&node)).map_err(|e| {
         format!(
             "store write failed: {}",
@@ -256,12 +363,11 @@ fn ingest_file(
 /// Count of `team_record` nodes on `store` (the read side, for a before/after comparison).
 pub fn count_records(store: &dyn GraphRead) -> anyhow::Result<usize> {
     use wicked_estate_core::SymbolQuery;
-    Ok(store
-        .find_symbols(&SymbolQuery {
-            kinds: vec![NodeKind::Other(TEAM_RECORD.to_string())],
-            ..Default::default()
-        })?
-        .len())
+    // A count, never the payloads: a store of inline records is large.
+    Ok(store.count_symbols(&SymbolQuery {
+        kinds: vec![NodeKind::Other(TEAM_RECORD.to_string())],
+        ..Default::default()
+    })?)
 }
 
 #[cfg(test)]
@@ -410,11 +516,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Links are never followed or ingested; a non-directory root is refused; a file over the hash cap is
-    /// reported, not read.
+    /// Links are never followed or ingested: the file a link points at is perfectly ingestible (default caps), and
+    /// still never lands; a link as the root, and a non-directory root, are refused.
     #[cfg(unix)]
     #[test]
-    fn links_are_skipped_the_root_must_be_a_plain_directory_and_huge_files_are_refused() {
+    fn links_are_never_followed_and_the_root_must_be_a_plain_directory() {
         let root = tree("c");
         write_ledger(&root);
         let outside = tree("c-outside");
@@ -422,20 +528,17 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("dirlink")).unwrap();
         let mut store = SqliteStore::in_memory().unwrap();
-        let mut opts = IngestOptions::new("qe-ledger", "c1");
-        opts.hash_max = 8;
+        let opts = IngestOptions::new("qe-ledger", "c1");
         let r = ingest_tree(&root, &opts, &mut store, false).unwrap();
-        assert_eq!(r.skipped_links, 2);
-        assert!(r
-            .failed
-            .iter()
-            .any(|(rel, why)| rel == "verdicts/v1.json" && why.contains("not ingested")));
+        assert_eq!((r.skipped_links, r.ingested), (2, 5));
         let dump =
             serde_json::to_string(&store.find_symbols(&Default::default()).unwrap()).unwrap();
         assert!(
             !dump.contains("not for the team"),
             "a link's target is never read"
         );
+        // The opener itself refuses a link even if one is swapped in after the listing.
+        assert!(open_regular(&root.join("link.txt")).is_err());
         assert!(ingest_tree(&root.join("config.json"), &opts, &mut store, false).is_err());
         let link_root = tree("c-linkroot");
         std::os::unix::fs::symlink(&root, link_root.join("r")).unwrap();
@@ -446,6 +549,102 @@ mod tests {
         for d in [&root, &outside, &link_root] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// A file over the cap is refused with a reason (never read past the cap, never partly recorded) and the
+    /// rest still land.
+    #[test]
+    fn a_file_over_the_cap_is_refused_and_the_rest_land() {
+        let root = tree("cap");
+        write_ledger(&root);
+        let mut opts = IngestOptions::new("qe-ledger", "c1");
+        opts.hash_max = 40;
+        let mut store = SqliteStore::in_memory().unwrap();
+        let r = ingest_tree(&root, &opts, &mut store, false).unwrap();
+        assert!(
+            r.failed
+                .iter()
+                .any(|(rel, why)| rel == "verdicts/v1.json" && why.contains("not ingested")),
+            "{:?}",
+            r.failed
+        );
+        assert_eq!(r.ingested + r.failed.len(), 5);
+        assert!(r.ingested >= 1, "the small files still landed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store that refuses writes: every file is reported with a reason and none is lost; the same tree run
+    /// again against a store that accepts lands exactly the files that failed.
+    #[test]
+    fn a_refusing_store_fails_files_individually_and_a_retry_lands_them() {
+        let root = tree("retry");
+        write_ledger(&root);
+        let dir = tree("retry-db");
+        let db = dir.join("t.db");
+        drop(crate::open_store(Some(db.to_str().unwrap())).unwrap());
+        let mut ro = crate::open_store_ro(Some(db.to_str().unwrap())).unwrap();
+        let opts = IngestOptions::new("qe-ledger", "c1");
+        let first = ingest_tree(&root, &opts, &mut ro, false).unwrap();
+        assert_eq!((first.ingested, first.failed.len()), (0, 5));
+        assert!(first
+            .failed
+            .iter()
+            .all(|(_, why)| why.starts_with("store write failed")));
+        let mut rw = crate::open_store(Some(db.to_str().unwrap())).unwrap();
+        let second = ingest_tree(&root, &opts, &mut rw, false).unwrap();
+        assert_eq!(
+            (second.ingested, second.already_present, second.failed.len()),
+            (5, 0, 0)
+        );
+        assert_eq!(count_records(&rw).unwrap(), 5);
+        for d in [&root, &dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The label and scope are single plain path segments (two different tuples can never share an id), a file
+    /// name that is not UTF-8 is reported (never merged with another), a FIFO planted in the tree neither blocks
+    /// nor is ingested, and a file the opened handle shows to be other than regular is refused.
+    #[cfg(unix)]
+    #[test]
+    fn hostile_names_and_special_files_are_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tree("d");
+        write_ledger(&root);
+        let mut store = SqliteStore::in_memory().unwrap();
+        assert!(ingest_tree(&root, &IngestOptions::new("a", "b/c"), &mut store, false).is_err());
+        assert!(ingest_tree(&root, &IngestOptions::new("a/b", "c"), &mut store, false).is_err());
+        assert!(ingest_tree(&root, &IngestOptions::new("", "c"), &mut store, false).is_err());
+        let bad = std::ffi::OsStr::from_bytes(b"bad-\xff\xfe.json");
+        // Some filesystems (APFS) refuse a non-UTF-8 name outright: nothing to ingest then.
+        let bad_created = std::fs::write(root.join(bad), b"{}").is_ok();
+        let fifo = root.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let r = ingest_tree(
+            &root,
+            &IngestOptions::new("qe-ledger", "c1"),
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a FIFO never blocks the walk"
+        );
+        assert_eq!(r.ingested, 5, "only the ledger's own files landed");
+        assert_eq!(r.skipped_links, 1, "the FIFO is not a file or a directory");
+        if bad_created {
+            assert!(
+                r.failed
+                    .iter()
+                    .any(|(_, why)| why.contains("not valid UTF-8")),
+                "{:?}",
+                r.failed
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Against a real Postgres (`TEST_POSTGRES_URL`): the same tree lands on a team schema once, a second run

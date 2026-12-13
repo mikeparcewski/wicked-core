@@ -1436,6 +1436,12 @@ impl Core {
         dry_run: bool,
     ) -> AsyncTask<CoreTask> {
         task(move || {
+            // The target is a TEAM store; a local path is never a destination for the team's records.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the copy target must be a postgres:// team store spec"
+                )));
+            }
             let from = wicked_apps_core::open_store_any_ro(Some(from_db.as_str())).map_err(err)?;
             // A dry run never creates the target. A schema that holds no complete store is counted as
             // empty and SAID so (`target_missing`): it can also be a store missing a table, which a real
@@ -1479,6 +1485,13 @@ impl Core {
         dry_run: bool,
     ) -> AsyncTask<CoreTask> {
         task(move || {
+            // The target is a TEAM store: a path would let the writer create or migrate a SQLite file, possibly
+            // inside the tree being read.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the ingest target must be a postgres:// team store spec"
+                )));
+            }
             let mut target_missing = false;
             let mut to = if dry_run {
                 match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
