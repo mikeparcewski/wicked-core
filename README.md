@@ -253,6 +253,13 @@ local-first stack for AI coding agents anchored by
 [wicked-bus](https://github.com/mikeparcewski/wicked-bus) (the event substrate), and
 [wicked-crew](https://github.com/mikeparcewski/wicked-crew) (the workflow governor, which drives this engine).
 
+## Changelog entries
+
+Every PR adds one `changelog.d/<slug>.md` fragment (`category: fixed`, then the text) and never edits
+`CHANGELOG.md`, so PRs do not conflict on it. Docs-only and bot PRs are exempt; see
+[`changelog.d/README.md`](changelog.d/README.md). The release step starts with
+`node scripts/changelog-fragments.mjs flush`.
+
 ## License
 
 MIT © Michael Parcewski <mike.parcewski@gmail.com> — see [LICENSE](./LICENSE).
