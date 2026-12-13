@@ -319,89 +319,28 @@ pub(crate) fn carried_keys(
         .collect()
 }
 
-/// Generic filler a finding line is full of: shared by unrelated findings, so it proves nothing.
-const FILLER: &[&str] = &[
-    "still",
-    "that",
-    "this",
-    "with",
-    "from",
-    "have",
-    "does",
-    "doesn",
-    "when",
-    "then",
-    "than",
-    "there",
-    "their",
-    "into",
-    "only",
-    "also",
-    "been",
-    "were",
-    "will",
-    "would",
-    "should",
-    "could",
-    "test",
-    "tests",
-    "regression",
-    "missing",
-    "case",
-    "cases",
-    "code",
-    "line",
-    "lines",
-    "item",
-    "items",
-    "file",
-    "files",
-    "fail",
-    "fails",
-    "failed",
-    "found",
-    "again",
-    "issue",
-    "problem",
-    "not",
-    "the",
-    "and",
-    "for",
-    "are",
-    "but",
-    "has",
-    "its",
-    "any",
-    "all",
-    "one",
-    "no",
-];
-
-/// The words of an item line that carry its meaning: lowercase alphanumeric runs of 4+ characters
-/// after the `ITEM n: FAIL` head, minus [`FILLER`].
-fn item_words(line: &str) -> std::collections::HashSet<String> {
-    let body = line.split_once(':').map_or(line, |(_, r)| r);
-    body.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4 && !FILLER.contains(w))
-        .map(str::to_string)
-        .collect()
+/// (core#2230) A finding line, normalized for comparison: case-folded, whitespace collapsed,
+/// trailing punctuation stripped.
+fn normalized(line: &str) -> String {
+    line.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| c.is_ascii_punctuation() || c == '—' || c == '…')
+        .trim_end()
+        .to_string()
 }
 
-/// (core#2230) Whether a re-raised FAIL line is the carried finding again, in other words: it
-/// shares at least TWO meaningful words and at least a third of the smaller line's. A line with
-/// fewer than two meaningful words cannot be proven the same finding, so it is not (fails closed:
-/// the gate opens as before).
+/// (core#2230) Whether a re-raised FAIL line IS the carried line again: equal after
+/// [`normalized`]. Anything reworded or extended is not (fails closed: the gate opens as before).
 fn same_finding(carried: &str, raised: &str) -> bool {
-    let (a, b) = (item_words(carried), item_words(raised));
-    let shared = a.intersection(&b).count();
-    shared >= 2 && shared * 3 >= a.len().min(b.len())
+    normalized(carried) == normalized(raised)
 }
 
 /// (core#2230) Whether a NOT-PASS `verdict` only re-raises items this unit's operator already
 /// landed as carried: it has at least one FAIL item line, and every FAIL item (a) has its identity
 /// in `carried` ([`carried_key`]: same number under the same criterion and amendments) and (b) is
-/// the same finding as the carried line of that number ([`same_finding`]). A verdict with no item
+/// the carried line of that number again, word for word ([`same_finding`]). A verdict with no item
 /// lines never inherits, nor does a new item or a new defect under a carried item's number.
 pub(crate) fn inherited_carried(
     carried: &[String],
@@ -1465,9 +1404,9 @@ mod tests {
     }
 
     /// (core#2230) Identity: the item number under the same criterion and amendments, and the
-    /// same finding in other words (two meaningful words shared, filler ignored); no item lines, a
-    /// new item, a new defect under the carried number, a changed criterion or a duplicate ITEM n
-    /// never inherits.
+    /// carried line's own text again (case, spacing and trailing punctuation aside). A reworded
+    /// or extended line, a new item, a new defect under the carried number, a changed criterion,
+    /// a verdict with no item lines or a duplicate ITEM n never inherits.
     #[test]
     fn a_carried_item_is_inherited_only_under_the_same_words() {
         let intent = "Done when:\n- one\n- two\n";
@@ -1476,54 +1415,51 @@ mod tests {
         assert_eq!(keys.len(), 1);
         let lines = carried_items(landed);
         let inh = |intent: &str, v: &str| inherited_carried(&keys, &lines, intent, &[], v);
-        let again = "ITEM 1: FAIL — the nested anchor still omits a shared line\nITEM 2: PASS\nVERDICT: FAIL";
-        assert!(inh(intent, again), "a true re-wording still matches");
-        assert!(
-            !inh(intent, "ITEM 2: FAIL — no\nVERDICT: FAIL"),
-            "a new item"
-        );
+        let same = "ITEM 1:  fail — A line shared with a nested anchor is omitted.\nITEM 2: PASS\nVERDICT: FAIL";
+        assert!(inh(intent, same), "equal text inherits");
+        for reworded in [
+            "ITEM 1: FAIL — the nested anchor still omits a shared line",
+            "ITEM 1: FAIL — a line shared with a nested anchor is omitted and the save drops data",
+            "ITEM 1: FAIL — a line shared with a nested anchor is omitted when saving",
+        ] {
+            let v = format!("{reworded}\nVERDICT: FAIL");
+            assert!(!inh(intent, &v), "{reworded}");
+        }
         assert!(
             !inh(
                 intent,
-                "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"
+                "ITEM 2: FAIL — a line shared with a nested anchor is omitted\nVERDICT: FAIL"
             ),
-            "a new defect under the carried number"
+            "same text, another number"
         );
+        assert!(!inh(
+            intent,
+            "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"
+        ));
         assert!(
-            !inh("Done when:\n- one changed\n- two\n", again),
+            !inh("Done when:\n- one changed\n- two\n", same),
             "a changed criterion"
         );
         assert!(!inh(intent, "no items\nVERDICT: FAIL"));
-        assert!(!inherited_carried(&[], &lines, intent, &[], again));
-        // Duplicate ITEM 1 (one matching, one new): ambiguous, refused.
-        let dup = format!("{again}\nITEM 1: FAIL — saving corrupts the file");
+        assert!(!inherited_carried(&[], &lines, intent, &[], same));
+        let dup = format!("{same}\nITEM 1: FAIL — saving corrupts the file");
         assert!(!inh(intent, &dup), "{dup}");
     }
 
-    /// (core#2230, R-B r2) Generic filler shared by unrelated findings is not the same finding.
+    /// (core#2230) Shared filler is not the same finding; only the same text is.
     #[test]
-    fn shared_filler_words_do_not_make_one_finding() {
+    fn only_the_same_text_is_the_same_finding() {
         assert!(!same_finding(
             "ITEM 1: FAIL — still no regression test",
             "ITEM 1: FAIL — still corrupts saved data on reload"
         ));
-        assert!(
-            !same_finding(
-                "ITEM 1: FAIL — still no regression test",
-                "ITEM 1: FAIL — still no regression test for the new handler"
-            ),
-            "fewer than two meaningful words cannot be proven the same"
-        );
+        assert!(!same_finding(
+            "ITEM 1: FAIL — still no regression test",
+            "ITEM 1: FAIL — still no regression test for the new handler"
+        ));
         assert!(same_finding(
             "ITEM 2: FAIL — the prompt drops a verb",
-            "ITEM 2: FAIL — the prompt still drops a verb"
+            "item 2: FAIL —  The prompt drops a  verb."
         ));
-        assert!(
-            !same_finding(
-                "ITEM 3: FAIL — nested anchor omitted",
-                "ITEM 3: FAIL — nested loops slow everything"
-            ),
-            "one shared meaningful word is not enough"
-        );
     }
 }

@@ -30884,11 +30884,11 @@ mod request_changes_tests {
             (store, subs, run_id)
         };
 
-        // The same items again, in new words: inherited.
+        // The same items again (equal text): inherited.
         let (mut store, mut subs, run_id) = land("same");
         let again =
-            "Reviewed again.\nITEM 1: FAIL — the nested anchor still omits a shared line\nITEM 2: \
-                     FAIL — the prompt still drops a verb\nVERDICT: FAIL";
+            "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
+                     FAIL — the prompt drops a verb.\nVERDICT: FAIL";
         let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
         assert!(
             !matches!(applied, StepApplied::Paused),
