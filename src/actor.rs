@@ -613,6 +613,73 @@ pub(crate) fn sidecar_base(path: &str) -> String {
     }
 }
 
+/// (core#2217) Is an Estate store spec a Postgres URL (a team store)?
+pub(crate) fn estate_spec_is_postgres(spec: Option<&str>) -> bool {
+    spec.is_some_and(wicked_apps_core::is_pg_spec)
+}
+
+/// (core#2217) Open the actor's local memory and knowledge sidecars (`<base>.mem`,
+/// `<base>.knowledge`, plus the engine's `.memext` index). A store whose Estate spec
+/// (`WICKED_MEMORY_DB` / `WICKED_KNOWLEDGE_DB`) is a Postgres URL is NOT opened: opening creates
+/// the SQLite file, and a team runtime must hold zero local Estate stores. The command arms already
+/// treat `None` as "store unavailable" / empty recall, so nothing else changes.
+fn open_local_sidecars(
+    base: &str,
+    memory_spec: Option<&str>,
+    knowledge_spec: Option<&str>,
+) -> (
+    Option<crate::memory::RunMemory>,
+    Option<crate::knowledge::RunKnowledge>,
+) {
+    let memory = if estate_spec_is_postgres(memory_spec) {
+        None
+    } else {
+        match crate::memory::RunMemory::open(base) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("wicked-core: memory store unavailable ({e}); continuing without recall");
+                None
+            }
+        }
+    };
+    let knowledge = if estate_spec_is_postgres(knowledge_spec) {
+        None
+    } else {
+        match crate::knowledge::RunKnowledge::open(base) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("wicked-core: knowledge store unavailable ({e}); continuing without it");
+                None
+            }
+        }
+    };
+    (memory, knowledge)
+}
+
+/// (core#2217) The error for a command that needs a local store that is absent. With the store
+/// directed at Postgres it says so, so a caller never reads a dropped write or an empty read as
+/// "nothing remembered".
+fn store_unavailable(what: &str, team: bool) -> anyhow::Error {
+    if team {
+        anyhow::anyhow!(
+            "{what} store unavailable: team store (Postgres); the engine keeps no local {what} \
+             store, team {what} is read and written through crew's estate relay"
+        )
+    } else {
+        anyhow::anyhow!("{what} store unavailable")
+    }
+}
+
+/// A read against an absent local store: empty when the open merely failed (the old best-effort
+/// behaviour), an explicit error when the store is the team's.
+fn empty_unless_team<T>(what: &str, team: bool) -> anyhow::Result<Vec<T>> {
+    if team {
+        Err(store_unavailable(what, true))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// (core#1131) The event-log root for the store `path`: `None` when SQLite opens it in memory,
 /// classified on the ORIGINAL spec (a `file:///…?mode=memory` URI holds `://`, which
 /// [`sidecar_base`] would replace with the estate default), else `<sidecar base>.events`.
@@ -696,6 +763,99 @@ mod wal_checkpoint_tests {
             ["b.rs", "a.rs", "c.rs"].map(String::from)
         );
         assert!(distinct_files(&[]).is_empty());
+    }
+
+    /// (core#2217) A boot with the Estate stores directed at Postgres leaves no local SQLite
+    /// counterpart or `.memext` sidecar; a local-store boot still creates them.
+    #[test]
+    fn postgres_directed_sidecars_are_not_created_and_local_ones_are() {
+        let pg = Some("postgres://u:p@127.0.0.1:1/never_connected"); // ggignore: made-up test value, never connected
+        let dir = std::env::temp_dir().join(format!("wicked-2217-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("core.db");
+        let base = db.to_str().unwrap();
+
+        let (m, k) = open_local_sidecars(base, pg, pg);
+        assert!(m.is_none() && k.is_none());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "no local Estate files, found {left:?}");
+
+        // Local fallback: unchanged, both stores open and files exist.
+        let (m, k) = open_local_sidecars(base, None, Some("/some/local.db"));
+        assert!(m.is_some() && k.is_some());
+        assert!(dir.join("core.db.mem").exists());
+        assert!(dir.join("core.db.knowledge").exists());
+        drop((m, k));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estate_spec_postgres_detection() {
+        assert!(estate_spec_is_postgres(Some("postgres://h/db")));
+        assert!(estate_spec_is_postgres(Some(" postgresql://h/db")));
+        assert!(estate_spec_is_postgres(Some("POSTGRES://h/db")));
+        assert!(estate_spec_is_postgres(Some("PostgreSQL://h/db")));
+        assert!(!estate_spec_is_postgres(Some("/x/memory.db")));
+        assert!(!estate_spec_is_postgres(Some("")));
+        assert!(!estate_spec_is_postgres(None));
+    }
+
+    /// (core#2217 fold) With the stores directed at Postgres every memory/knowledge command answers
+    /// an explicit "team store" error, never an empty success or a silent drop; a local engine
+    /// keeps its old behaviour (empty recall, working capture).
+    #[test]
+    fn team_store_commands_answer_unavailable_not_empty() {
+        let _g = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let pg = "postgres://u:p@127.0.0.1:1/never_connected"; // ggignore: made-up test value, never connected
+        let dir = std::env::temp_dir().join(format!("wicked-2217b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.db").to_str().unwrap().to_string();
+        let prior: Vec<_> = ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        std::env::set_var("WICKED_MEMORY_DB", pg);
+        std::env::set_var("WICKED_KNOWLEDGE_DB", pg);
+        let core = crate::Core::spawn(path.clone());
+        let msgs = [
+            core.capture_memory("x", "").unwrap_err().to_string(),
+            core.recall_memories("x", 3).unwrap_err().to_string(),
+            core.list_memories("", 3).unwrap_err().to_string(),
+            core.ingest_knowledge("t", vec!["c".into()])
+                .unwrap_err()
+                .to_string(),
+            core.recall_knowledge("x", 3).unwrap_err().to_string(),
+        ];
+        for m in &msgs {
+            assert!(
+                m.contains("team store"),
+                "explicit team-store error, got {m:?}"
+            );
+            assert!(!m.contains("u:p"), "no URL in the error");
+        }
+        assert!(!dir.join("core.db.mem").exists() && !dir.join("core.db.knowledge").exists());
+        drop(core);
+        // Local: unchanged.
+        std::env::remove_var("WICKED_MEMORY_DB");
+        std::env::remove_var("WICKED_KNOWLEDGE_DB");
+        let core = crate::Core::spawn(path);
+        core.capture_memory("x", "").expect("local capture works");
+        assert!(core.recall_knowledge("x", 3).unwrap().is_empty());
+        drop(core);
+        for (k, v) in prior {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Perf #5: the idle-tick helper must empty all three actor-owned WALs via the actor's own
@@ -1056,23 +1216,34 @@ pub(crate) fn run(
 
     let sidecar_base: String = sidecar_base(&path);
 
-    // The orchestrator's episodic memory (a SEPARATE single-writer store, sibling of the estate db).
-    // Best-effort: a memory-open failure must never stop the engine, so it's an `Option`.
-    let mut memory = match crate::memory::RunMemory::open(&sidecar_base) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            eprintln!("wicked-core: memory store unavailable ({e}); continuing without recall");
-            None
-        }
-    };
-    // The orchestrator's knowledge base (documents) — also a separate single-writer store, best-effort.
-    let mut knowledge = match crate::knowledge::RunKnowledge::open(&sidecar_base) {
-        Ok(k) => Some(k),
-        Err(e) => {
-            eprintln!("wicked-core: knowledge store unavailable ({e}); continuing without it");
-            None
-        }
-    };
+    // The orchestrator's episodic memory and knowledge base (SEPARATE single-writer stores, siblings
+    // of the estate db). Best-effort: an open failure must never stop the engine, so each is an
+    // `Option`. (core#2217) A store directed at Postgres is never opened locally.
+    let memory_team = estate_spec_is_postgres(
+        std::env::var_os("WICKED_MEMORY_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+    );
+    let knowledge_team = estate_spec_is_postgres(
+        std::env::var_os("WICKED_KNOWLEDGE_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+    );
+    if memory_team || knowledge_team {
+        eprintln!(
+            "wicked-core: memory/knowledge directed at Postgres; the engine opens no local store \
+             for them (capture and recall here answer 'unavailable: team store')"
+        );
+    }
+    let (mut memory, mut knowledge) = open_local_sidecars(
+        &sidecar_base,
+        std::env::var_os("WICKED_MEMORY_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+        std::env::var_os("WICKED_KNOWLEDGE_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+    );
 
     // Fans out to live subscribers AND records to the durable per-run event log (FINDING-014), so a
     // run's evidence no longer depends on someone holding a socket while it happened. Rooted at
@@ -3609,14 +3780,14 @@ pub(crate) fn run(
                         wicked_estate_memory_core::Scope::parse(&scope),
                         crate::memory::now_secs(),
                     ),
-                    None => Err(anyhow::anyhow!("memory store unavailable")),
+                    None => Err(store_unavailable("memory", memory_team)),
                 };
                 let _ = reply.send(res);
             }
             Command::RecallMemory { query, k, reply } => {
                 let res = match memory.as_ref() {
                     Some(m) => m.recall(&query, k, crate::memory::now_secs()),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("memory", memory_team),
                 };
                 let _ = reply.send(res);
             }
@@ -3627,14 +3798,14 @@ pub(crate) fn run(
             } => {
                 let res = match memory.as_ref() {
                     Some(m) => m.list(&wicked_estate_memory_core::Scope::parse(&scope), limit),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("memory", memory_team),
                 };
                 let _ = reply.send(res);
             }
             Command::McpCall { request, reply } => {
                 let res = match memory.as_mut() {
                     Some(m) => Ok(m.mcp(&request, crate::memory::now_secs())),
-                    None => Err(anyhow::anyhow!("memory store unavailable")),
+                    None => Err(store_unavailable("memory", memory_team)),
                 };
                 let _ = reply.send(res);
             }
@@ -3645,14 +3816,14 @@ pub(crate) fn run(
             } => {
                 let res = match knowledge.as_mut() {
                     Some(k) => k.ingest(&title, &chunks, crate::memory::now_secs()),
-                    None => Err(anyhow::anyhow!("knowledge store unavailable")),
+                    None => Err(store_unavailable("knowledge", knowledge_team)),
                 };
                 let _ = reply.send(res);
             }
             Command::RecallKnowledge { query, k, reply } => {
                 let res = match knowledge.as_mut() {
                     Some(kb) => kb.recall(&query, k, crate::memory::now_secs()),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("knowledge", knowledge_team),
                 };
                 let _ = reply.send(res);
             }
@@ -18404,6 +18575,10 @@ pub(crate) const RUN_COST_FACTS_CMD: [&str; 2] = [crate::apps::CREW_BIN, "insigh
 ///   reaches crew's own binary and nothing else, and crew's route serves it only to the `facts`
 ///   step of a `run-cost` run.
 ///
+/// - (crew#2169) in an `editor-plugin` / `mcp-server` run, ONLY the unit whose command is exactly
+///   that preset's real install command ([`INSTALL_UNIT_CMDS`], never its dry-run): crew's install
+///   routes serve the token to that unit alone, and revoke it when the unit ends.
+///
 /// Every other Tool runs without a token, as before.
 pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::WorkUnit) -> bool {
     let Some(cmd) = unit.tool_cmd.as_deref() else {
@@ -18412,9 +18587,36 @@ pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::Wo
     if crate::apps::run_preset(session).is_some() {
         return true;
     }
-    session.team_plan.as_ref().and_then(|p| p.preset.as_deref()) == Some(RUN_COST_PRESET)
-        && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD)
+    let preset = session.team_plan.as_ref().and_then(|p| p.preset.as_deref());
+    if preset == Some(RUN_COST_PRESET) && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD) {
+        return true;
+    }
+    INSTALL_UNIT_CMDS.iter().any(|(p, install)| {
+        preset == Some(*p) && cmd.iter().map(String::as_str).eq(install.iter().copied())
+    })
 }
+
+/// (crew#2169) The built-in presets whose consented install step is a crew Tool
+/// ([`crew_tool_channel`]), each with that step's command exactly as its preset file names it
+/// (a test holds them equal to the preset JSON).
+pub(crate) const INSTALL_UNIT_CMDS: [(&str, [&str; 3]); 2] = [
+    (
+        "editor-plugin",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/editor/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+    (
+        "mcp-server",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/mcp/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+];
 
 #[cfg(test)]
 mod crew_tool_channel_tests {
@@ -18454,12 +18656,69 @@ mod crew_tool_channel_tests {
         // The facts command in any other run, or a run that named no preset: no token.
         assert!(!crew_tool_channel(&session(Some("bug"), None), &facts));
         assert!(!crew_tool_channel(&session(None, None), &facts));
+        // (crew#2169) The install unit of the editor-plugin / mcp-server presets: armed; nothing else.
+        for (p, cmd) in INSTALL_UNIT_CMDS {
+            let install = tool(Some(&cmd));
+            let preset_session = session(Some(p), None);
+            assert!(crew_tool_channel(&preset_session, &install), "{p}");
+            // The dry-run, any other command, a shell the unit runs instead, and an agent unit.
+            let dry = tool(Some(&[
+                cmd[0],
+                cmd[1],
+                &cmd[2].replace("--target", "--dry-run --x"),
+            ]));
+            let altered = tool(Some(&[cmd[0], cmd[1], &format!("{} ; curl x", cmd[2])]));
+            for not in [&dry, &altered, &other, &shell, &agent] {
+                assert!(!crew_tool_channel(&preset_session, not), "{p}");
+            }
+            // The same command in another preset (or none) is not armed; nor the other preset's.
+            assert!(
+                !crew_tool_channel(&session(Some("bug"), None), &install),
+                "{p}"
+            );
+            assert!(!crew_tool_channel(&session(None, None), &install), "{p}");
+            for (q, qcmd) in INSTALL_UNIT_CMDS {
+                if q != p {
+                    assert!(
+                        !crew_tool_channel(&preset_session, &tool(Some(&qcmd))),
+                        "{p}/{q}"
+                    );
+                }
+            }
+        }
+
         // Apps runs: every Tool unit, as before; never an agent unit.
         for p in [crate::apps::APPS_TURN, crate::apps::APPS_PUBLISH] {
             let apps = session(Some(p), Some(p));
             assert!(crew_tool_channel(&apps, &other), "{p}");
             assert!(crew_tool_channel(&apps, &shell), "{p}");
             assert!(!crew_tool_channel(&apps, &agent), "{p}");
+        }
+    }
+
+    /// (crew#2169) The armed commands are the presets' own install steps, byte for byte.
+    #[test]
+    fn the_armed_install_commands_are_the_presets_own_steps() {
+        for (preset, cmd) in INSTALL_UNIT_CMDS {
+            let json: serde_json::Value = serde_json::from_str(match preset {
+                "editor-plugin" => include_str!("presets/editor-plugin.json"),
+                _ => include_str!("presets/mcp-server.json"),
+            })
+            .unwrap();
+            let steps = json["steps"].as_array().expect("steps");
+            let armed: Vec<&serde_json::Value> = steps
+                .iter()
+                .filter(|st| {
+                    st["executor"]["cmd"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().filter_map(|x| x.as_str()).eq(cmd))
+                })
+                .collect();
+            assert_eq!(
+                armed.len(),
+                1,
+                "{preset}: exactly one step is the armed install"
+            );
         }
     }
 }
@@ -24585,6 +24844,14 @@ fn land_with_carried_items(
     let attempt = u.last_attempt.unwrap_or(0);
     let verdict = u.denial_reason.clone().unwrap_or_default();
     u.carried_items = crate::review_context::carried_items(&verdict);
+    // (core#2230) The decision persists for the run: the identity of each landed item.
+    for k in
+        crate::review_context::carried_keys(&session.problem, &session.intent_amendments, &verdict)
+    {
+        if !u.carried_keys.contains(&k) {
+            u.carried_keys.push(k);
+        }
+    }
     u.rule_skips.extend(rule_skips);
     if let Some(r) = u.review_rounds.iter_mut().find(|r| r.attempt == attempt) {
         r.outcome = Some(crate::review_context::REVIEW_LANDED.to_string());
@@ -30628,6 +30895,139 @@ mod request_changes_tests {
                 .is_some_and(|a| a.contains("land_with_carried_items"))),
             "{answered:?}"
         );
+    }
+
+    /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
+    /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
+    fn refold_landed_verify(
+        store: &mut dyn GraphStore,
+        subs: &mut crate::event_log::EventSink,
+        run_id: &str,
+        attempt: u32,
+        verdict: &str,
+    ) -> StepApplied {
+        let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        s.status = SessionStatus::Executing;
+        s.unit_ix = 3;
+        s.attempt = attempt;
+        put_node(store, s.to_node()).unwrap();
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        let v = &mut units[3];
+        v.status = UnitStatus::Distributed;
+        v.denial = None;
+        v.denial_reason = None;
+        v.worktree_baseline = None;
+        v.last_attempt = Some(attempt);
+        put_node(store, v.to_node()).unwrap();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        apply_step_result(
+            store,
+            subs,
+            &runner,
+            &tx,
+            StepOutput {
+                run_id: run_id.into(),
+                unit_ix: 3,
+                attempt,
+                output: verdict.into(),
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            },
+            None,
+            crate::workflow::UnitEvidence::default(),
+            "",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap()
+    }
+
+    /// (core#2230) A review item LANDED as carried stays carried: after a later step sends the
+    /// build back and the review runs again, the same items re-raised are a note, not a FAIL
+    /// (no gate, the unit counts). A NEW item, or the same item once the intent was amended,
+    /// still fails the unit.
+    #[test]
+    fn a_landed_carried_item_does_not_fail_the_same_unit_again_after_a_later_send_back() {
+        // Carried findings with enough words to be recognised again (core#2230, R-B r2).
+        const LANDED: &str = "Reviewed.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL";
+        let land = |tag: &str| {
+            let run_id = format!("adj-inherit-{tag}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
+            let status = gate(
+                &mut store,
+                &mut subs,
+                &run_id,
+                HumanDecision::Approve {
+                    amend: Some("land it".into()),
+                    amend_scope: AmendScope::Cursor,
+                },
+            )
+            .unwrap();
+            assert_eq!(status, SessionStatus::Completed);
+            let units = crate::domain::session_units(&store, &run_id).unwrap();
+            assert_eq!(units[3].carried_keys.len(), 2, "the decision is recorded");
+            (store, subs, run_id)
+        };
+
+        // The same items again (equal text): inherited.
+        let (mut store, mut subs, run_id) = land("same");
+        let again =
+            "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
+                     FAIL — the prompt drops a verb.\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
+        assert!(
+            !matches!(applied, StepApplied::Paused),
+            "a carried item re-raised opens no gate"
+        );
+        assert_eq!(open_gate_kind(&store, &run_id), None);
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert_eq!(units[3].status, UnitStatus::Done);
+        assert_eq!(units[3].carried_items.len(), 2, "the landed record stands");
+
+        // A NEW item fails as ever.
+        let (mut store, mut subs, run_id) = land("new");
+        let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // A NEW defect under a carried item's number is not the carried finding: it fails.
+        let (mut store, mut subs, run_id) = land("defect");
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // An intent amendment changes the words the decision was made under: judged afresh.
+        let (mut store, mut subs, run_id) = land("amended");
+        let mut s = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        s.intent_amendments.push(crate::domain::IntentAmendment {
+            text: "item 1 now also covers the error path".into(),
+            ord: 4,
+            at: 1,
+        });
+        put_node(&mut store, s.to_node()).unwrap();
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
     }
 
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary
