@@ -936,8 +936,7 @@ pub fn registry_roster_json() -> serde_json::Value {
 }
 
 /// The roster with each admitted CLI's local models (`local_models`: `local-<backend>/<model>`
-/// qualified ids. opencode takes one as `-m`; pi as `--provider local-<backend> --model <model>`;
-/// codex as `-c model_provider="local-<backend>"` plus `-m <model>`) and
+/// qualified ids. opencode takes one as `-m`; pi as `--provider local-<backend> --model <model>`) and
 /// `local_proof` (`proven` when the CLI's local route was proven live, else `unproven`): only on
 /// a CLI some declared backend serves.
 fn roster_json_with_local(

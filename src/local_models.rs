@@ -1130,22 +1130,19 @@ wires = ["chat", "responses"]
         assert!(e.contains("inline") && e.contains("key_env"), "{e}");
     }
 
-    /// The admission table: a CLI the engine has not admitted (claude) and one whose wire the
-    /// backend lacks (codex without `responses`) are named, never silently dropped, and mint no
+    /// The admission table: a CLI the engine has not admitted (codex, claude) and one whose wire the
+    /// backend lacks (opencode or pi without `chat`) are named, never silently dropped, and mint no
     /// key; the rest are served.
     #[test]
     fn a_cli_is_served_only_when_admitted_and_its_wire_is_there() {
         let m = parse(MULTI).unwrap();
         let (served, notes) = served_seats(&m.backends[0]);
-        assert_eq!(served, ["opencode", "pi", "codex"]);
-        assert_eq!(notes, ["cli_not_admitted:claude"]);
+        assert_eq!(served, ["opencode", "pi"]);
+        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
         let chat_only = parse(&MULTI.replace("wires = [\"chat\", \"responses\"]", "")).unwrap();
         let (served, notes) = served_seats(&chat_only.backends[0]);
         assert_eq!(served, ["opencode", "pi"]);
-        assert_eq!(
-            notes,
-            ["wire_missing:codex:responses", "cli_not_admitted:claude"]
-        );
+        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
         // A Responses-only backend serves neither opencode nor pi (both speak chat completions),
         // and a Messages-only one serves no admitted CLI at all.
         let responses_only = parse(&MULTI.replace(
@@ -1154,12 +1151,13 @@ wires = ["chat", "responses"]
         ))
         .unwrap();
         let (served, notes) = served_seats(&responses_only.backends[0]);
-        assert_eq!(served, ["codex"]);
+        assert!(served.is_empty());
         assert_eq!(
             notes,
             [
                 "wire_missing:opencode:chat",
                 "wire_missing:pi:chat",
+                "cli_not_admitted:codex",
                 "cli_not_admitted:claude"
             ]
         );
@@ -1175,7 +1173,7 @@ wires = ["chat", "responses"]
         );
         assert!(model_ids_for(&m, "claude").is_empty());
         let (routes, _, _) = routes(&m, Some("192.168.5.2"), |_| None);
-        assert_eq!(routes[0].seats, ["opencode", "pi", "codex"]);
+        assert_eq!(routes[0].seats, ["opencode", "pi"]);
         assert_eq!(routes[0].wires, ["chat", "responses"]);
     }
 
@@ -1189,7 +1187,10 @@ wires = ["chat", "responses"]
         let m = parse(&text).unwrap();
         let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
         let st = statuses(&m, &served, true, |_| None);
-        assert_eq!(st[0].state, "routed; cli_not_admitted:claude");
+        assert_eq!(
+            st[0].state,
+            "routed; cli_not_admitted:codex, cli_not_admitted:claude"
+        );
         assert_eq!(
             (st[1].name.as_str(), st[1].state.as_str()),
             ("vllm", "key_missing")

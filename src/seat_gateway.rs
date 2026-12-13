@@ -142,9 +142,9 @@ pub(crate) struct LocalStatus {
 }
 
 /// (core#2204) The CLIs the engine has admitted to local routes. A CLI joins only with its own
-/// live proof against a local route (pi and codex: core#2204 follow-up, claude and copilot not
+/// live proof against a local route (pi: core#2204 follow-up; codex, claude and copilot not
 /// yet): a backend that enables another CLI shows `cli_not_admitted:<cli>` and mints it no key.
-pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi", "codex"];
+pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi"];
 
 /// The admitted CLIs whose local route has been proven live (a scripted model through the
 /// gateway under the CLI's own governance), for the roster's `local_proof`.
@@ -1210,19 +1210,10 @@ pub(crate) const CODEX_NON_MODEL_OFF: [&str; 5] = [
     "chatgpt_base_url=\"http://127.0.0.1:9/backend-api\"",
 ];
 
-/// (core#2204) The env variable a codex seat's local provider reads its unit key from (codex's
-/// `env_http_headers`), so the key is in no argument and no file. Its value is the unit's
-/// REGISTERED key (for a ChatGPT-signed-in seat the full JWT the route authenticates by).
-pub(crate) const LOCAL_UNIT_KEY_ENV: &str = "WICKED_LOCAL_UNIT_KEY";
-
 /// (core#2204) The arguments that point a seat at its local routes (`routes`: only those enabled
 /// for `cli`, as [`crate::container_floor`] filters them), and nothing for a CLI with no adapter
 /// that rides arguments. They are per execution, so nothing persists in a reused seat home when a
 /// declaration changes (a default removed, a backend dropped).
-/// - codex: one `-c model_providers.local-<name>={...}` per route on the Responses wire (codex
-///   0.162+ refuses `wire_api = "chat"`; shape proved on 0.162.1 and 0.176.0), no OpenAI sign-in
-///   needed, the key read from [`LOCAL_UNIT_KEY_ENV`]; and `-c model_provider` / `-c model` only
-///   when the declared default for codex is served.
 /// - pi: `--provider local-<name> --model <model>` when its declared default is served (its
 ///   providers are in the seat's `models.json`).
 pub(crate) fn local_seat_args(
@@ -1238,46 +1229,15 @@ pub(crate) fn local_seat_args(
             .map(|r| (r, model))
     });
     let mut args = Vec::new();
-    match cli {
-        "codex" => {
-            for r in routes
-                .iter()
-                .filter(|r| r.wires.iter().any(|w| w == "responses"))
-            {
-                args.extend([
-                    "-c".to_string(),
-                    format!(
-                        "model_providers.{id}={{name=\"{} (local)\",base_url=\"{}/v1\",\
-                         wire_api=\"responses\",requires_openai_auth=false,\
-                         env_http_headers={{\"{UNIT_HEADER}\"=\"{LOCAL_UNIT_KEY_ENV}\"}}}}",
-                        r.name,
-                        r.gateway_url(),
-                        id = r.provider_id()
-                    ),
-                ]);
-            }
-            if let Some((r, model)) =
-                chosen.filter(|(r, _)| r.wires.iter().any(|w| w == "responses"))
-            {
-                args.extend([
-                    "-c".to_string(),
-                    format!("model_provider=\"{}\"", r.provider_id()),
-                    "-c".to_string(),
-                    format!("model=\"{model}\""),
-                ]);
-            }
+    if cli == "pi" {
+        if let Some((r, model)) = chosen {
+            args.extend([
+                "--provider".to_string(),
+                r.provider_id(),
+                "--model".to_string(),
+                model.to_string(),
+            ]);
         }
-        "pi" => {
-            if let Some((r, model)) = chosen {
-                args.extend([
-                    "--provider".to_string(),
-                    r.provider_id(),
-                    "--model".to_string(),
-                    model.to_string(),
-                ]);
-            }
-        }
-        _ => {}
     }
     args
 }
@@ -4009,7 +3969,7 @@ mod tests {
                 .map(|k| k["metadata"]["seat"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(seats(4100), ["opencode", "pi", "codex"]);
+        assert_eq!(seats(4100), ["opencode", "pi"]);
         assert_eq!(seats(4101), ["opencode"]);
         // An older persisted route (no `seats`/`wires` recorded) still means opencode, chat.
         let old: LocalRoute = serde_json::from_value(json!({
