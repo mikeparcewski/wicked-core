@@ -1,7 +1,7 @@
 # Changelog fragments
 
 Every PR adds **one new file** here (one per distinct change; more than one is fine), `changelog.d/<slug>.md`, and does **not** edit `CHANGELOG.md`. Two PRs
-then never conflict on the changelog. The release step folds the fragments into a `CHANGELOG.md` section.
+then do not conflict on the changelog. (Two PRs that pick the same slug do conflict on that one new file; rename one fragment and the conflict is gone.) The release step folds the fragments into a `CHANGELOG.md` section.
 
 ```
 category: fixed

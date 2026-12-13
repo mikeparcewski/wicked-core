@@ -114,7 +114,7 @@ export function assemble(changelog, version, date, frags, refresh = false) {
     // pull the newer sections into its window and corrupt the release history.
     const newest = lines.findIndex((l, k) => k > Math.max(u, -1) && isVer(l) && !/^## \[Unreleased\]/i.test(l));
     if (hv !== newest) {
-      const err = new Error(`--refresh only refreshes the newest section below [Unreleased]; ${version} is not it (${newest >= 0 ? lines[newest].replace(/\r$/, '') : 'none'} is)`);
+      const err = new Error(`--refresh only refreshes the newest section below [Unreleased]; ${version} is not it (${newest >= 0 ? lines[newest].replace(/\r$/, '') : 'none'} is). Recovery: re-cut the release PR from current main (git switch -c <new-branch> origin/main, then node scripts/changelog-fragments.mjs assemble <version>), or move the late fragment's bullet into the newer section by hand and delete the file.`);
       err.code = 2;
       throw err;
     }
