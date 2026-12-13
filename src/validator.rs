@@ -2714,8 +2714,8 @@ fn judge_refusal_text(output: &str) -> &str {
 /// (core#2210, core#2212) The refusal text reported for a judge seat whose own tooling was denied
 /// by copilot's headless approval gate: the launcher's frame, so the bench classifies it as
 /// `approval_unavailable` however far back in a long transcript the denials sit.
-pub(crate) const JUDGE_TOOLING_DENIED: &str = "(judge seat could not run its tooling: no \
-     interactive user response was available, no one to approve)";
+pub(crate) const JUDGE_TOOLING_DENIED: &str =
+    "(wicked-core: the judge seat could not act: its tooling was denied by its approval gate; core#2210)";
 
 /// Whether a judge answer names a verdict word (`PASS` / `REJECT`) on any line: a seat that did
 /// has ANSWERED, and its words are parsed fail-closed by `parse_agent_verdict`.

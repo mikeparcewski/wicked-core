@@ -24,7 +24,8 @@ Two release tracks share this file, newest entry first regardless of track:
   with three or more of those framed denials (a creator that could not write, an evaluator or judge
   that could not run its tooling) is now a seat failure, even when the seat then wrote a verdict: the
   seat is benched for the run (`approval_unavailable`) and the unit fails over to another seat, with no
-  failed review round, retry or human gate for a seat limitation.
+  failed review round, retry or human gate for a seat limitation while another eligible seat exists (with
+  none left, the run escalates as for any exhausted roster).
 
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.

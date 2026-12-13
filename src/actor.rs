@@ -7942,8 +7942,8 @@ fn apply_step_result(
         else if let Some(n) = copilot_denials(unit, &output) {
             output.status = crate::workflow::StepStatus::Failed;
             output.output.push_str(&format!(
-                "\n(wicked-core: the seat could not act — {n} tool calls denied: no interactive \
-                 user response was available, no one to approve; core#2210)"
+                "\n(wicked-core: the seat could not act: {n} tool calls denied by its approval gate; \
+                 core#2210)"
             ));
         }
     }
@@ -14402,14 +14402,26 @@ pub(crate) fn approval_refusals(
 
 /// (core#2210) The fold's copilot approval-gate tripwire: an Ok agent step whose transcript holds
 /// copilot's framed headless denials ([`SeatFailureReason::in_tool_copilot_denials`]) — how many.
-/// Unlike [`approval_refusals`] it holds for an evaluator's FAIL too: the denial is why it failed.
+/// Unlike [`approval_refusals`] it holds for an evaluator's FAIL too (the denial is why it failed)
+/// and for a seat that then exited non-zero (so the bench still reads the engine's marker, not a
+/// tail the explanation pushed the denials out of). Only on a copilot seat; a timeout or a
+/// cancellation keeps its own path.
 pub(crate) fn copilot_denials(
     unit: &crate::domain::WorkUnit,
     output: &crate::workflow::StepOutput,
 ) -> Option<usize> {
-    (unit.tool_cmd.is_none() && matches!(output.status, crate::workflow::StepStatus::Ok))
-        .then(|| wicked_council::types::SeatFailureReason::in_tool_copilot_denials(&output.output))
-        .flatten()
+    let copilot = unit
+        .assigned_cli
+        .as_deref()
+        .is_some_and(|c| wicked_apps_core::spawn::seat_cli_key(c) == "copilot");
+    (copilot
+        && unit.tool_cmd.is_none()
+        && matches!(
+            output.status,
+            crate::workflow::StepStatus::Ok | crate::workflow::StepStatus::Failed
+        ))
+    .then(|| wicked_council::types::SeatFailureReason::in_tool_copilot_denials(&output.output))
+    .flatten()
 }
 
 /// (core#1390) The tree reads the fold of a step needs, taken on the WORKER thread right after the
@@ -41620,6 +41632,11 @@ mod seat_failover_tests {
                     .any(|b| b.cli == "copilot" && b.source == "worker"),
                 "{:?}",
                 session.benched_seats
+            );
+            assert_ne!(
+                session.status,
+                SessionStatus::AwaitingHuman,
+                "a seat limitation opens no human gate while claude remains"
             );
             let units = crate::domain::session_units(&store, &run_id).unwrap();
             assert_ne!(
