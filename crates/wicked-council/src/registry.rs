@@ -8,7 +8,7 @@
 //! The registry record is the de-drift source of truth — flags are encoded here, never
 //! re-derived per call. The built-in roster uses the CLIs that actually exist in this
 //! environment (**claude, agy, codex, copilot, opencode, pi**) so a real probe can detect
-//! them. agy is an official seat (core#1103): `agy --help` (v1.2.8) documents `--print` /
+//! them. agy is an official WORK seat (core#1103; council duty waits for a read-only lever): `agy --help` (v1.2.8) documents `--print` /
 //! `-p` as "Run a single prompt non-interactively and print the response", which is exactly
 //! the invocation its record below encodes. Liveness ≠ readiness: `agy --version` answering
 //! proves nothing about completing a ballot, so a signed-out agy is benched by the roster
@@ -216,14 +216,13 @@ pub fn builtin() -> Vec<AgenticCli> {
             trust_flags: vec![],
             alt_binaries: vec![],
             confidence: Confidence::Verified,
-            // An official seat (core#1103). It was benched from 2026-09 on the note that no ballot
-            // completing inside the dispatch budget was on record; the container carrier, the Gemini
-            // API-key sign-in and the gateway route (core#1049, core#1051) have since landed, and the
-            // timed round-trip is now a test (`an_admitted_agy_ballot_round_trips_inside_the_budget`,
-            // dispatch) plus the operator's live proof (WICKED_CONTAINER_LIVE). A signed-out agy is
-            // benched by the roster like any other seat, so admitting it adds no seat that cannot
-            // answer. Governance names no model: the class stays the OS-sandbox floor.
-            enabled_for_council: true,
+            // An official WORK seat (core#1103), not yet a council or judge seat. agy has no
+            // read-only lever (`apply_no_code_posture` returns none for it) and the container floor
+            // grants `--dangerously-skip-permissions` on every turn kind, so answer-only turns
+            // (ballot, judge, validator, triage, tool-less) stay off until it has one: council and
+            // judge duty follows in a later change. Its work duty is routed only on a
+            // launcher reading that says agy is signed in (`distribute::agy_unproven`).
+            enabled_for_council: false,
             seat_eligible_for_work: true,
             // Resolved by NAME off PATH — and two different programs now ship this bin name:
             // wicked-crew's own bridge (`packages/agent-acp-bridges`, bin `agy-acp`) and a
@@ -818,10 +817,9 @@ headless_invocation = "plain {PROMPT}"
         assert!(keys.contains(&"claude"), "claude must be a built-in seat");
         assert!(keys.contains(&"agy"), "agy must be a built-in seat");
         assert!(keys.contains(&"pi"), "pi must be a built-in seat");
-        // agy is an official seat (core#1103): council- and work-eligible; a signed-out one is
-        // benched by the roster like any other seat.
+        // agy is an official WORK seat (core#1103), not a council/judge seat: no read-only lever.
         let agy = clis.iter().find(|c| c.key == "agy").unwrap();
-        assert!(agy.enabled_for_council && agy.seat_eligible_for_work);
+        assert!(!agy.enabled_for_council && agy.seat_eligible_for_work);
         // Built-ins ship Verified confidence.
         assert!(clis.iter().all(|c| c.confidence == Confidence::Verified));
     }
@@ -830,8 +828,10 @@ headless_invocation = "plain {PROMPT}"
     /// omits it inherits the built-in's value (the `enabled_for_council` rule).
     #[test]
     fn the_work_flag_defaults_true_and_an_override_that_omits_it_inherits() {
+        // agy alone is work-only (core#1103): admitted as a creator, not for answer-only turns.
         assert!(builtin()
             .iter()
+            .filter(|c| c.key != "agy")
             .all(|c| c.seat_eligible_for_work == c.enabled_for_council));
         let dir = std::env::temp_dir().join(format!(
             "wc-work-flag-{}-{:?}",
@@ -1209,9 +1209,9 @@ enabled_for_council = false
     }
 
     #[test]
-    fn metadata_override_of_agy_keeps_it_admitted_and_an_explicit_false_benches_it() {
+    fn metadata_override_of_agy_inherits_work_only_and_an_explicit_false_benches_it() {
         // An override that tweaks agy metadata but OMITS the flags inherits the built-in's
-        // admitted state; an EXPLICIT `false` benches it (the operator's lever).
+        // work-only state; an EXPLICIT `false` benches it (the operator's lever).
         let dir = std::env::temp_dir().join(format!("wc-registry-agy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clis.toml");
@@ -1229,7 +1229,7 @@ headless_invocation = "agy -p \"{PROMPT}\""
         let merged = load(Some(&path)).expect("load must succeed");
         let agy = merged.iter().find(|c| c.key == "agy").unwrap();
         assert_eq!(agy.display_name, "Antigravity (renamed)");
-        assert!(agy.enabled_for_council && agy.seat_eligible_for_work);
+        assert!(!agy.enabled_for_council && agy.seat_eligible_for_work);
 
         std::fs::write(
             &path,

@@ -2163,14 +2163,15 @@ mod failure_diagnostics_tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
-    /// core#1103: the admitted agy seat completes a ballot through the real dispatcher and the REAL
-    /// registry record, inside the dispatch budget. A fake `agy` on `PATH` records its argv and
+    /// core#1103: the agy seat's registry record runs headless through the real dispatcher (the
+    /// dispatcher can run a ballot on it; it is just not council-enabled, see the registry), inside
+    /// the dispatch budget. A fake `agy` on `PATH` records its argv and
     /// answers like the seat. The argv is the registry's `agy -p <prompt>` (the shape `agy -p`
     /// documents), the ballot is a vote, and it ends far inside the 30 s budget. Flipping the seat
     /// back to council-disabled, or a headless template agy refuses, fails this.
     #[test]
     #[cfg(unix)]
-    fn an_admitted_agy_ballot_round_trips_inside_the_budget() {
+    fn an_agy_seat_runs_headless_with_p_first() {
         let _env = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
         let scratch = f030_scratch("agy");
         let bin = scratch.join("bin");
@@ -2191,8 +2192,8 @@ mod failure_diagnostics_tests {
         let _path = path_with(&bin);
         let agy = registry_seat("agy");
         assert!(
-            agy.enabled_for_council && agy.seat_eligible_for_work,
-            "agy is an official seat"
+            !agy.enabled_for_council && agy.seat_eligible_for_work,
+            "agy is a work seat, not a council seat (no read-only lever)"
         );
         let started = std::time::Instant::now();
         let outcome = quick_dispatcher().dispatch_prompt(&agy, &task(), "ballot");

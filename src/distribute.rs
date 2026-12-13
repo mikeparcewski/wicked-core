@@ -330,8 +330,7 @@ pub(crate) fn eligible_seats<'a>(
 /// or judge target. Every other seat keeps "no reading = usable". agy has no read-only lever and a
 /// soft-denied turn exits 0, so an unproven agy is never the seat that rotates in.
 pub(crate) fn agy_unproven(c: &AgenticCli) -> bool {
-    wicked_apps_core::spawn::seat_id::credential(&c.key) == "agy"
-        && !c.health.as_ref().is_some_and(|h| h.usable)
+    c.key.split('#').next() == Some("agy") && !c.health.as_ref().is_some_and(|h| h.usable)
 }
 
 /// (F-EDIT-5 / F-LEARN-3, core#769) Why a codex seat is benched for a worktree-bound run.
