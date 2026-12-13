@@ -91,7 +91,9 @@ class ChangelogFragments(unittest.TestCase):
         self.write("src/a.rs", "v")
         self.commit("bump")
         env = {"BASE": "HEAD^1", "PR_HEAD_REF": "release/1.1.0"}
-        self.assertIn("unassembled fragment", self.run_cl("check-pr", env=env)[1])
+        out = self.run_cl("check-pr", env=env)[1]
+        self.assertIn("unassembled fragment", out)
+        self.assertIn("changelog-fragments.mjs flush", out)  # core has no npm script to run
         self.write("changelog.d/own.md", "category: none\nhousekeeping\n")
         self.assertEqual(self.run_cl("check-pr", env=env)[0], 1)
         (self.d / "changelog.d/own.md").unlink()

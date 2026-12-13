@@ -192,7 +192,7 @@ function checkPr() {
   const vehicle = (!fork && RELEASE_BRANCH.test(ref)) || (deleted > 0 && paths.includes(FILE));
   if (vehicle && frags.length) {
     console.error(`changelog: this release PR leaves ${frags.length} unassembled fragment(s) (${frags.map((x) => x.f).join(', ')}). ` +
-      'After merging main run "npm run changelog:assemble -- <version> --refresh" (folds them into the existing section).');
+      'After merging main run "node scripts/changelog-fragments.mjs flush" (puts them in [Unreleased]), then update the release entry.');
     process.exit(1);
   }
   const mine = frags.filter((x) => added.includes(`${DIR}/${x.f}`));
