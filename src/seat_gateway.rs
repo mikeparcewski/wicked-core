@@ -95,6 +95,12 @@ pub(crate) struct GatewayConfig {
     /// subscription default, else the first local model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_default: Option<String>,
+    /// The other admitted CLIs' defaults, `cli` -> `<backend>/<model>`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) local_cli_defaults: std::collections::BTreeMap<String, String>,
+    /// What the last provision did with each declared backend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) local_status: Vec<LocalStatus>,
 }
 
 /// (core#2204) One operator-declared local model backend as a gateway route: the listener seats
@@ -109,10 +115,40 @@ pub(crate) struct LocalRoute {
     /// The broker holds a key for it, sent upstream as the bearer.
     pub(crate) keyed: bool,
     pub(crate) models: Vec<String>,
+    /// The CLIs this route admits the unit keys of (declared, admitted by the engine and with the
+    /// wire they need). An older config has none recorded: opencode, as before.
+    #[serde(default = "default_local_seats")]
+    pub(crate) seats: Vec<String>,
+    /// The wires the backend speaks (`chat` | `responses` | `messages`).
+    #[serde(default = "default_local_wires")]
+    pub(crate) wires: Vec<String>,
 }
 
-/// (core#2204) The seats whose unit keys a local route admits.
-pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode"];
+fn default_local_seats() -> Vec<String> {
+    vec!["opencode".to_string()]
+}
+
+fn default_local_wires() -> Vec<String> {
+    vec!["chat".to_string()]
+}
+
+/// (core#2204) What the gateway did with one declared backend at its last provision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalStatus {
+    pub(crate) name: String,
+    /// `routed` (with `; cli_not_admitted:<cli>` / `wire_missing:<cli>:<wire>` notes),
+    /// `host_unresolved`, `key_missing` or `not_served`. Fixed words and names only.
+    pub(crate) state: String,
+}
+
+/// (core#2204) The CLIs the engine has admitted to local routes. A CLI joins only with its own
+/// live proof against a local route (pi and codex: core#2204 follow-up, claude and copilot not
+/// yet): a backend that enables another CLI shows `cli_not_admitted:<cli>` and mints it no key.
+pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi", "codex"];
+
+/// The admitted CLIs whose local route has been proven live (a scripted model through the
+/// gateway under the CLI's own governance), for the roster's `local_proof`.
+pub(crate) const LOCAL_PROVEN_SEATS: &[&str] = &["opencode"];
 
 /// (core#2204) The only calls a local route admits, `(method, exact path)`: the OpenAI API's
 /// inference and model-list calls. Anything else (a server's own admin API, such as Ollama's
@@ -142,7 +178,9 @@ impl LocalRoute {
         // record of a request names the backend that served it, whatever its upstream was then.
         let keys: Vec<Value> = units
             .iter()
-            .filter(|u| LOCAL_ROUTE_SEATS.contains(&u.seat.as_str()))
+            .filter(|u| {
+                LOCAL_ROUTE_SEATS.contains(&u.seat.as_str()) && self.seats.contains(&u.seat)
+            })
             .map(|u| {
                 let mut key = key_of(u);
                 key["metadata"]["local"] = Value::String(self.name.clone());
@@ -512,6 +550,8 @@ impl Default for GatewayConfig {
             legacy_chatgpt_account: None,
             local_routes: Vec::new(),
             local_default: None,
+            local_cli_defaults: Default::default(),
+            local_status: Vec::new(),
         }
     }
 }
@@ -1681,17 +1721,39 @@ pub(crate) fn reconcile_routes(config: &mut GatewayConfig) {
 /// insert or reorder in the file never moves a running unit's backend to another server); a new
 /// one takes the lowest free listener, one a just-removed backend held only when no other is
 /// free.
+#[cfg(test)]
 pub(crate) fn provision_config(
     dir: &Path,
     egress_hosts: Vec<String>,
     local_routes: Vec<LocalRoute>,
     local_default: Option<String>,
 ) -> Result<GatewayConfig, String> {
+    provision_config_with(
+        dir,
+        egress_hosts,
+        local_routes,
+        local_default,
+        Default::default(),
+        Vec::new(),
+    )
+}
+
+/// [`provision_config`] with the other CLIs' local defaults and the status of each backend.
+pub(crate) fn provision_config_with(
+    dir: &Path,
+    egress_hosts: Vec<String>,
+    local_routes: Vec<LocalRoute>,
+    local_default: Option<String>,
+    local_cli_defaults: std::collections::BTreeMap<String, String>,
+    local_status: Vec<LocalStatus>,
+) -> Result<GatewayConfig, String> {
     let mut config = load_config(dir)?;
     reconcile_routes(&mut config);
     config.egress_hosts = egress_hosts;
     config.local_routes = stable_ports(&config.local_routes, local_routes);
     config.local_default = local_default;
+    config.local_cli_defaults = local_cli_defaults;
+    config.local_status = local_status;
     let mut settings = config.clone();
     settings.units.clear();
     atomic_json(&dir.join("config/gateway.json"), &settings)?;
@@ -2501,6 +2563,8 @@ mod tests {
             legacy_chatgpt_account: None,
             local_routes: Vec::new(),
             local_default: None,
+            local_cli_defaults: Default::default(),
+            local_status: Vec::new(),
         }
     }
 
@@ -3829,6 +3893,8 @@ mod tests {
             upstream: upstream.into(),
             keyed,
             models: vec!["qwen3-coder:30b".into()],
+            seats: vec!["opencode".into()],
+            wires: vec!["chat".into()],
         }
     }
 
@@ -3846,6 +3912,45 @@ mod tests {
     /// backend overridden to the backend's address over plain http, admitting only opencode
     /// units' keys (from `x-wicked-unit`), with nothing the seat sent as a credential going
     /// upstream; a keyed backend gets the broker's key file, never a value.
+    #[test]
+    fn a_local_route_admits_only_the_units_of_the_clis_it_serves() {
+        let mut config = plain_config();
+        for seat in ["opencode", "pi", "codex", "claude", "copilot"] {
+            config.units.push(UnitKey::new("run-a", seat, seat));
+        }
+        let route = |name: &str, port: u16, seats: &[&str]| LocalRoute {
+            seats: seats.iter().map(|s| s.to_string()).collect(),
+            ..local_route(name, port, "192.168.5.2:11434", false)
+        };
+        // `claude` is declared on the route but is not an admitted CLI: it gets no key. `pi` is
+        // admitted but not enabled on the second route: that route never admits it.
+        config.local_routes = vec![
+            route("ollama", 4100, &["opencode", "pi", "codex", "claude"]),
+            route("other", 4101, &["opencode"]),
+        ];
+        let rendered = render(&config);
+        let seats = |port: u16| -> Vec<String> {
+            local_bind(&rendered, port)["listeners"][0]["routes"][0]["policies"]["apiKey"]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["metadata"]["seat"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(seats(4100), ["opencode", "pi", "codex"]);
+        assert_eq!(seats(4101), ["opencode"]);
+        // An older persisted route (no `seats`/`wires` recorded) still means opencode, chat.
+        let old: LocalRoute = serde_json::from_value(json!({
+            "name": "ollama", "port": 4100, "upstream": "1.2.3.4:11434",
+            "keyed": false, "models": ["m"]
+        }))
+        .unwrap();
+        assert_eq!(
+            (old.seats, old.wires),
+            (vec!["opencode".to_string()], vec!["chat".to_string()])
+        );
+    }
+
     #[test]
     fn a_declared_local_backend_renders_as_a_gateway_route() {
         let mut config = plain_config();

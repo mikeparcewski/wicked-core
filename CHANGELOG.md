@@ -14,6 +14,24 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Local models reach pi and codex too, with a status for every backend (Refs core#2204).** A backend
+  may list the CLIs it serves, `seats = ["opencode", "pi", "codex"]` (default `["opencode"]`, so every
+  earlier file means what it did), and the wires it speaks, `wires = ["chat", "responses"]` (default
+  `["chat"]`), and a `[defaults]` table gives a default model per CLI (`pi = "ollama/qwen3-coder:30b"`;
+  `opencode` there is the top-level `default`). pi gets the backend as a `models.json` provider at its
+  gateway listener (`openai-completions`, the unit's key in a header) and its default in `settings.json`.
+  codex gets a `[model_providers.local-<name>]` in its `config.toml` on the Responses wire (codex refuses
+  `wire_api = "chat"`; a backend without `responses` is not a codex provider), no OpenAI sign-in needed,
+  and `model_provider`/`model` only when `[defaults] codex` names one. A listener admits only the unit keys
+  of the CLIs it serves, and only CLIs the engine has admitted (`opencode`, `pi`, `codex`): claude and
+  copilot declared on a backend are named in its status and get no key. Each gateway provision records
+  what it did with every backend (`routed`, with `cli_not_admitted:<cli>` / `wire_missing:<cli>:<wire>`
+  notes, `host_unresolved`, `key_missing`, `not_served`: fixed words and names, never a value), kept in
+  the gateway config. The launcher's roster names each served CLI's models in `local_models` and adds
+  `local_proof` (`proven` or `unproven`; only opencode is `proven` until pi and codex pass the
+  fresh-daemon live proof). A seat enabled for a local backend takes its pi `settings.json` (when a default
+  is set) and codex `config.toml` from the engine, replacing the preferences it was seeded with.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

@@ -2899,7 +2899,20 @@ fn local_routes_for(
         return (Vec::new(), None);
     }
     crate::seat_gateway::load_config(dir)
-        .map(|c| (c.local_routes, c.local_default))
+        .map(|c| {
+            let default = if cli == "opencode" {
+                c.local_default.clone()
+            } else {
+                c.local_cli_defaults.get(cli).cloned()
+            };
+            // Only the routes enabled for this CLI (a backend lists the CLIs it serves).
+            let routes: Vec<_> = c
+                .local_routes
+                .into_iter()
+                .filter(|r| r.seats.iter().any(|s| s == cli))
+                .collect();
+            (routes, default)
+        })
         .unwrap_or_default()
 }
 

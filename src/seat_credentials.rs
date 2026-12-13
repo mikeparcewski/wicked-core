@@ -251,6 +251,17 @@ pub(crate) fn seat_files_with_local(
     gateway_url: &str,
     local: LocalProviders<'_>,
 ) -> Vec<(PathBuf, String)> {
+    // Only the routes enabled for this CLI (a backend lists the CLIs it serves).
+    let enabled: Vec<crate::seat_gateway::LocalRoute> = local
+        .routes
+        .iter()
+        .filter(|r| r.seats.iter().any(|s| s == cli))
+        .cloned()
+        .collect();
+    let local = LocalProviders {
+        routes: &enabled,
+        default: local.default,
+    };
     let mut files = sign_in
         .kind
         .map(|kind| placeholder_files(cli, kind, unit_key, gateway_url))
@@ -263,6 +274,9 @@ pub(crate) fn seat_files_with_local(
         };
         let files = opencode_local_providers(files, local.routes, unit_key);
         return opencode_pin_to_routes(files, local);
+    }
+    if cli == "codex" {
+        return codex_local_config(files, local, unit_key);
     }
     if cli != "pi" {
         return files;
@@ -304,8 +318,16 @@ pub(crate) fn seat_files_with_local(
             "headers": {crate::seat_gateway::UNIT_HEADER: unit_key}
         });
     }
+    let local_served = pi_local_providers(&mut models, local, unit_key);
     if !sign_in.subscriptions.is_empty() || models != json!({}) {
         files.push((PathBuf::from("models.json"), models.to_string()));
+    }
+    if let Some((provider, model)) = local_served {
+        // The seat's own default model (pi's settings: the headless run takes no other).
+        files.push((
+            PathBuf::from("settings.json"),
+            json!({"defaultProvider": provider, "defaultModel": model}).to_string(),
+        ));
     }
     // Always written: pi's run home persists across units, and a placeholder of a provider the
     // broker no longer holds must not survive into this one.
@@ -496,6 +518,93 @@ fn opencode_pin_to_routes(
     config["autoupdate"] = json!(false);
     config["share"] = json!("disabled");
     files[i].1 = config.to_string();
+    files
+}
+
+/// (core#2204) The `<backend>/<model>` default of `local` as (provider id, model) among the
+/// routes, when the declared default names a served one.
+fn local_default_of<'a>(
+    local: &LocalProviders<'a>,
+) -> Option<(String, &'a crate::seat_gateway::LocalRoute, String)> {
+    let (name, model) = local.default?.split_once('/')?;
+    let route = local
+        .routes
+        .iter()
+        .find(|r| r.name == name && r.models.iter().any(|m| m == model))?;
+    Some((route.provider_id(), route, model.to_string()))
+}
+
+/// (core#2204) One pi provider per local route in the seat's `models.json`: pi's own
+/// `openai-completions` API at the route's gateway listener, the unit's key in its header and a
+/// placeholder bearer (the surface pi documents for an OpenAI-compatible endpoint; the shape
+/// proved on pi 1.1.0). Built only from the validated route. Returns the default model
+/// (provider id, model) when the declared default is served, else `None`.
+fn pi_local_providers(
+    models: &mut Value,
+    local: LocalProviders<'_>,
+    unit_key: &str,
+) -> Option<(String, String)> {
+    for route in local.routes {
+        models["providers"][route.provider_id()] = json!({
+            "baseUrl": format!("{}/v1", route.gateway_url()),
+            "api": "openai-completions",
+            "apiKey": "PLACEHOLDER-not-a-key",
+            "headers": {crate::seat_gateway::UNIT_HEADER: unit_key},
+            "models": route.models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()
+        });
+    }
+    local_default_of(&local).map(|(id, _, model)| (id, model))
+}
+
+/// (core#2204) codex's `config.toml` in its engine-minted `CODEX_HOME`: one
+/// `[model_providers.local-<name>]` per route that speaks the Responses wire (codex 0.162+
+/// refuses `wire_api = "chat"`), the unit's key in a static header and no OpenAI login required.
+/// `model_provider` and `model` are set only when the declared default for codex is served, so a
+/// codex seat enabled for local models still runs its subscription unless the default says
+/// otherwise (a unit picks a local one with `-c model_provider=...`). The file replaces the
+/// seat's seeded preferences: a seat enabled for local models takes its config from the engine.
+fn codex_local_config(
+    mut files: Vec<(PathBuf, String)>,
+    local: LocalProviders<'_>,
+    unit_key: &str,
+) -> Vec<(PathBuf, String)> {
+    let mut providers = toml::Table::new();
+    for route in local
+        .routes
+        .iter()
+        .filter(|r| r.wires.iter().any(|w| w == "responses"))
+    {
+        let mut headers = toml::Table::new();
+        headers.insert(
+            crate::seat_gateway::UNIT_HEADER.into(),
+            toml::Value::String(unit_key.into()),
+        );
+        let mut p = toml::Table::new();
+        p.insert("name".into(), format!("{} (local)", route.name).into());
+        p.insert(
+            "base_url".into(),
+            format!("{}/v1", route.gateway_url()).into(),
+        );
+        p.insert("wire_api".into(), "responses".into());
+        p.insert("requires_openai_auth".into(), false.into());
+        p.insert("http_headers".into(), toml::Value::Table(headers));
+        providers.insert(route.provider_id(), toml::Value::Table(p));
+    }
+    if providers.is_empty() {
+        return files;
+    }
+    let mut doc = toml::Table::new();
+    if let Some((id, route, model)) = local_default_of(&local) {
+        if providers.contains_key(&id) && route.wires.iter().any(|w| w == "responses") {
+            doc.insert("model_provider".into(), id.into());
+            doc.insert("model".into(), model.into());
+        }
+    }
+    doc.insert("model_providers".into(), toml::Value::Table(providers));
+    files.push((
+        PathBuf::from("config.toml"),
+        toml::to_string(&doc).unwrap_or_default(),
+    ));
     files
 }
 
@@ -1048,6 +1157,8 @@ mod tests {
             upstream: "192.168.5.2:11434".into(),
             keyed: false,
             models: vec!["qwen3-coder:30b".into(), "llama3.3".into()],
+            seats: vec!["opencode".into()],
+            wires: vec!["chat".into()],
         }
     }
 
@@ -1058,6 +1169,130 @@ mod tests {
             "opencode.json stays first"
         );
         serde_json::from_str(&files[0].1).unwrap()
+    }
+
+    fn route_for(seats: &[&str], wires: &[&str]) -> crate::seat_gateway::LocalRoute {
+        crate::seat_gateway::LocalRoute {
+            seats: seats.iter().map(|s| s.to_string()).collect(),
+            wires: wires.iter().map(|s| s.to_string()).collect(),
+            ..ollama_route()
+        }
+    }
+
+    fn signed_out() -> SeatSignIn {
+        SeatSignIn {
+            kind: None,
+            subscriptions: Vec::new(),
+        }
+    }
+
+    fn body_of<'a>(files: &'a [(PathBuf, String)], name: &str) -> Option<&'a str> {
+        files
+            .iter()
+            .find(|(p, _)| p == Path::new(name))
+            .map(|(_, b)| b.as_str())
+    }
+
+    /// core#2204 follow-up, adapter golden (pi): a signed-out pi seat on a local backend gets the
+    /// provider pi documents for an OpenAI-compatible endpoint (the shape that answered on pi
+    /// 1.1.0: lanes golden `pi.models.json`), at the gateway listener and never the backend, the
+    /// unit's key in its header and a placeholder bearer; its default model rides `settings.json`.
+    #[test]
+    fn pi_gets_each_local_backend_as_a_provider_behind_the_gateway() {
+        let routes = [route_for(&["pi"], &["chat"])];
+        let local = LocalProviders {
+            routes: &routes,
+            default: Some("ollama/qwen3-coder:30b"),
+        };
+        let files = seat_files_with_local("pi", &signed_out(), KEY, "", local);
+        let models: Value = serde_json::from_str(body_of(&files, "models.json").unwrap()).unwrap();
+        assert_eq!(
+            models,
+            json!({"providers": {"local-ollama": {
+                "baseUrl": "http://agw:4100/v1",
+                "api": "openai-completions",
+                "apiKey": "PLACEHOLDER-not-a-key",
+                "headers": {crate::seat_gateway::UNIT_HEADER: KEY},
+                "models": [{"id": "qwen3-coder:30b"}, {"id": "llama3.3"}]
+            }}})
+        );
+        let settings: Value =
+            serde_json::from_str(body_of(&files, "settings.json").unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"defaultProvider": "local-ollama", "defaultModel": "qwen3-coder:30b"})
+        );
+        // Nothing of the backend's own address, and no real credential anywhere.
+        let all: String = files.iter().map(|(_, b)| b.as_str()).collect();
+        assert!(
+            !all.contains("192.168.5.2") && !all.contains("11434"),
+            "{all}"
+        );
+        // No declared default: no settings file (the seat keeps whatever its home had).
+        let no_default = LocalProviders {
+            routes: &routes,
+            default: None,
+        };
+        let files = seat_files_with_local("pi", &signed_out(), KEY, "", no_default);
+        assert!(body_of(&files, "settings.json").is_none());
+        // No local route: pi's files are exactly what they were (auth.json only, signed out).
+        let none = seat_files_with_local("pi", &signed_out(), KEY, "", LocalProviders::NONE);
+        assert_eq!(
+            none.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            vec![PathBuf::from("auth.json")]
+        );
+    }
+
+    /// core#2204 follow-up, adapter golden (codex): a `config.toml` provider on the Responses wire
+    /// (the shape that answered on codex 0.162.1 and 0.176.0), no OpenAI login required, the unit's
+    /// key in a static header; `model_provider` and `model` only when the default names it.
+    #[test]
+    fn codex_gets_each_responses_backend_as_a_provider_behind_the_gateway() {
+        let routes = [route_for(&["codex"], &["chat", "responses"])];
+        let with_default = LocalProviders {
+            routes: &routes,
+            default: Some("ollama/qwen3-coder:30b"),
+        };
+        let files = seat_files_with_local("codex", &signed_out(), KEY, "", with_default);
+        let config: toml::Table = body_of(&files, "config.toml").unwrap().parse().unwrap();
+        assert_eq!(config["model_provider"].as_str(), Some("local-ollama"));
+        assert_eq!(config["model"].as_str(), Some("qwen3-coder:30b"));
+        let p = &config["model_providers"]["local-ollama"];
+        assert_eq!(p["base_url"].as_str(), Some("http://agw:4100/v1"));
+        assert_eq!(p["wire_api"].as_str(), Some("responses"));
+        assert_eq!(p["requires_openai_auth"].as_bool(), Some(false));
+        assert_eq!(
+            p["http_headers"][crate::seat_gateway::UNIT_HEADER].as_str(),
+            Some(KEY)
+        );
+        // Only the declared sections: nothing the operator's file could add.
+        let keys: Vec<&str> = config.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["model", "model_provider", "model_providers"]);
+        let all: String = files.iter().map(|(_, b)| b.as_str()).collect();
+        assert!(
+            !all.contains("192.168.5.2") && !all.contains("11434"),
+            "{all}"
+        );
+        // Without a default the subscription stays codex's default: providers only.
+        let no_default = LocalProviders {
+            routes: &routes,
+            default: None,
+        };
+        let files = seat_files_with_local("codex", &signed_out(), KEY, "", no_default);
+        let config: toml::Table = body_of(&files, "config.toml").unwrap().parse().unwrap();
+        assert_eq!(config.keys().collect::<Vec<_>>(), ["model_providers"]);
+        // A backend without the Responses wire is no codex provider at all (codex refuses
+        // `wire_api = "chat"`): no file, and a default naming it is ignored.
+        let chat_only = [route_for(&["codex"], &["chat"])];
+        let local = LocalProviders {
+            routes: &chat_only,
+            default: Some("ollama/qwen3-coder:30b"),
+        };
+        let files = seat_files_with_local("codex", &signed_out(), KEY, "", local);
+        assert!(body_of(&files, "config.toml").is_none());
+        // The wire-less CLIs (claude here) ignore local routes entirely.
+        let files = seat_files_with_local("claude", &signed_out(), KEY, "", with_default);
+        assert!(files.is_empty());
     }
 
     /// T3 (core#2204): a declared local backend is an enabled opencode provider at its gateway

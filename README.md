@@ -214,7 +214,13 @@ name = "ollama"                          # opencode picks it as -m local-ollama/
 base_url = "http://127.0.0.1:11434/v1"   # the URL that works on the daemon's host
 models = ["qwen3-coder:30b"]
 # key_env = "VLLM_API_KEY"               # optional: the NAME of the env variable holding the key
+# seats = ["opencode", "pi", "codex"]    # optional: the CLIs it serves (default: opencode)
+# wires = ["chat", "responses"]          # optional: what it speaks (default: chat); codex needs responses
 ```
+
+`[defaults]` (before the first `[[backend]]`) sets a default model per CLI: `pi = "ollama/qwen3-coder:30b"`.
+pi and codex see a backend as a provider named `local-<name>`; claude and copilot are not admitted yet,
+and a backend that lists them reports `cli_not_admitted:<cli>` in its status.
 
 Write `base_url` as it works on the host (`127.0.0.1` or `localhost`), never as a container
 alias. The gateway reaches the host at the address it resolves for it (`host.lima.internal` on

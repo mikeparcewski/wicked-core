@@ -3534,6 +3534,8 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
                 upstream: upstream.clone(),
                 keyed: true,
                 models: models.clone(),
+                seats: vec!["opencode".into()],
+                wires: vec!["chat".into()],
             },
             crate::seat_gateway::LocalRoute {
                 name: "open".into(),
@@ -3541,6 +3543,8 @@ fn k8s_live_a_local_backend_is_reached_through_the_gateway_only() {
                 upstream: open_upstream.clone(),
                 keyed: false,
                 models,
+                seats: vec!["opencode".into()],
+                wires: vec!["chat".into()],
             },
         ],
         ..Default::default()
