@@ -149,6 +149,7 @@ mod tests {
             operator_rulings: Vec::new(),
             requested_rejudge: None,
             carried_items: Vec::new(),
+            carried_keys: Vec::new(),
             floor_auto_retries: 0,
             instructions: None,
             amendments: Vec::new(),
