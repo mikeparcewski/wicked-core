@@ -231,6 +231,32 @@ pub(crate) enum Declared {
     Risk { score: u8, reasons: Vec<String> },
 }
 
+/// (core#2211) What the reason says of the ignored prose lines: at most 3 lines and 200
+/// characters in all, control characters and backticks removed (it is planner text on its way to
+/// the plan_approval card).
+fn ignored_note(ignored: &[String]) -> String {
+    if ignored.is_empty() {
+        return String::new();
+    }
+    let mut shown = String::new();
+    for l in ignored.iter().take(3) {
+        let clean: String = l
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .filter(|c| *c != '`')
+            .collect();
+        if !shown.is_empty() {
+            shown.push_str(" | ");
+        }
+        shown.push_str(clean.trim());
+    }
+    let shown: String = shown.chars().take(200).collect();
+    format!(
+        " (ignored {} prose line(s) that only start with the word: {shown})",
+        ignored.len()
+    )
+}
+
 /// Parse the PA's answer: every line of the run's kind (`SCOPE` on a repo run, `RISK` on a
 /// repo-less one) must parse; several are merged so the answer can only get riskier (the union of
 /// the touch sets, the highest rating). `Err` names why there is no usable answer.
@@ -267,8 +293,11 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
         // (core#2211) A line that merely starts with the word (`SCOPE edits: a.rs`) is prose, not
         // an answer: its remainder is not a JSON object. It is ignored and reported, never the
         // reason for a high score. A `{`-led line that fails to parse is still a malformed answer.
-        if !json.trim_start().starts_with('{') {
-            ignored.push(line.chars().take(120).collect());
+        // Valid JSON that is not an object (`SCOPE ["a"]`, `RISK 90`, `null`) is a malformed
+        // answer, as before: it fails closed and is never skipped as prose.
+        let rest = json.trim();
+        if !rest.starts_with('{') && serde_json::from_str::<serde_json::Value>(rest).is_err() {
+            ignored.push(line.to_string());
             continue;
         }
         seen += 1;
@@ -323,15 +352,7 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
         }
     }
     if seen == 0 {
-        let note = if ignored.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " (ignored {} prose line(s) that only start with the word: `{}`)",
-                ignored.len(),
-                ignored.join("` | `")
-            )
-        };
+        let note = ignored_note(&ignored);
         return Err(format!(
             "no valid {prefix} line in the scope step's answer{note}"
         ));
@@ -703,6 +724,31 @@ mod tests {
         assert_eq!(s.assessment.score, 100);
         assert_eq!(s.assessment.reasons[0], PA_DECLARED_NO_SCOPE);
         assert!(touch.is_none());
+        // (R-B r1) valid JSON that is not an object is malformed, never prose: beside a valid
+        // line it still fails closed, as before the prose rule.
+        for bad in ["[\"secret/x.rs\"]", "\"x\"", "null", "12", "true"] {
+            assert!(
+                parse_answer(&format!("SCOPE {bad}\n{json1}"), false, false).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in ["90", "\"high\"", "null", "[1]"] {
+            let risk = "RISK {\"score\":5,\"reasons\":[\"x\"]}";
+            assert!(
+                parse_answer(&format!("RISK {bad}\n{risk}"), true, false).is_err(),
+                "{bad}"
+            );
+            // while a RISK prose line is ignored
+            assert!(parse_answer(&format!("RISK assessment: low\n{risk}"), true, false).is_ok());
+        }
+        // the echoed reason is bounded and clean
+        let long: String = (0..10)
+            .map(|i| format!("SCOPE `edits` {i} {}\u{7}\n", "y".repeat(300)))
+            .collect();
+        let e = parse_answer(&long, false, false).unwrap_err();
+        assert!(e.contains("ignored 10 prose line(s)"), "{e}");
+        assert!(!e.contains('`') && !e.contains('\u{7}'), "{e}");
+        assert!(e.chars().count() < 340, "{}", e.chars().count());
         // a malformed JSON attempt is still malformed, even beside a valid line
         assert!(parse_answer(&format!("{json1}\nSCOPE {{oops}}"), false, false).is_err());
     }
