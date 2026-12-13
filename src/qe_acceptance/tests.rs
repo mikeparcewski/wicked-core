@@ -374,7 +374,9 @@ fn the_prompt_directive_says_run_or_do_not_run() {
     q.status = a::QE_REQUIRED.into();
     let line = directive(&q, "wicked-garden:qe");
     assert!(
-        line.contains("\"wicked-garden:qe\" accept") && line.contains("WICKED_RUN_ID"),
+        line.contains("use the wicked-garden:qe skill (a skill, not a shell command)")
+            && line.contains("accept")
+            && line.contains("WICKED_RUN_ID"),
         "{line}"
     );
     // (wicked-crew#951) …and names the ledger root it is handed, outside the worktree.
