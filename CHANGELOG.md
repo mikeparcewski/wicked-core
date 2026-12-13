@@ -15,6 +15,18 @@ Two release tracks share this file, newest entry first regardless of track:
 ## [Unreleased]
 
 - **The install step of an editor-plugin or MCP-server job gets its unit capability (crew#2169).** The crew-tool channel (`WICKED_MCP_TOKEN` with `WICKED_CREW_URL`) now also arms the one Tool unit that runs a preset's real install command (the consented install, never its dry-run) in an `editor-plugin` or `mcp-server` run. Every other Tool unit stays unarmed. Without it the install step reached the daemon with no credential and was refused with HTTP 401 under required auth.
+- **A Copilot creator can edit in a container-floor run, and a seat whose tooling is denied is replaced
+  (core#2210, core#2212).** The engine recognised a seat binary only when it resolved on the daemon
+  host's `PATH`. Under the container floor the binary lives in the seat image, so on a host with no
+  `copilot` the creator launched without `--allow-all-tools` (copilot's own approval gate answered every
+  edit and shell write with "no interactive user response was available") and a Copilot judge got no
+  `--deny-tool write` lever. A bare `copilot`, `codex` or `pi` the host cannot resolve is now read by
+  its name when the unit runs in a seat container; the host floor is unchanged. A copilot transcript
+  with three or more of those framed denials (a creator that could not write, an evaluator or judge
+  that could not run its tooling) is now a seat failure, even when the seat then wrote a verdict: the
+  seat is benched for the run (`approval_unavailable`) and the unit fails over to another seat, with no
+  failed review round, retry or human gate for a seat limitation while another eligible seat exists (with
+  none left, the run escalates as for any exhausted roster).
 
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.

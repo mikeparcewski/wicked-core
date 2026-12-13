@@ -7935,6 +7935,17 @@ fn apply_step_result(
                  approval request failed; core#769)"
             ));
         }
+        // (core#2210, core#2212) copilot's own headless gate: its writes (and an evaluator's
+        // shell) refused for want of an allow policy. Not a verdict, even a FAIL one: the seat
+        // could not do the unit, so a review it "failed" for that cause is not a failed review
+        // round — the seat is benched and the unit fails over to another seat from the roster.
+        else if let Some(n) = copilot_denials(unit, &output) {
+            output.status = crate::workflow::StepStatus::Failed;
+            output.output.push_str(&format!(
+                "\n(wicked-core: the seat could not act: {n} tool calls denied by its approval gate; \
+                 core#2210)"
+            ));
+        }
     }
     if unit.status == crate::domain::UnitStatus::Done {
         return Ok(StepApplied::Stale);
@@ -14389,6 +14400,36 @@ pub(crate) fn approval_refusals(
         .flatten()
 }
 
+/// (core#2210) The fold's copilot approval-gate tripwire: an Ok agent step whose transcript holds
+/// copilot's framed headless denials ([`SeatFailureReason::in_tool_copilot_denials`]) — how many.
+/// Unlike [`approval_refusals`] it holds for a seat that then exited non-zero (so the bench still reads the engine's marker, not a
+/// tail the explanation pushed the denials out of). Only on a copilot seat; a timeout or a
+/// cancellation keeps its own path.
+pub(crate) fn copilot_denials(
+    unit: &crate::domain::WorkUnit,
+    output: &crate::workflow::StepOutput,
+) -> Option<usize> {
+    // (core#1496) An evaluator's own verdict word, PASS or FAIL, stays authoritative: a review
+    // that quotes denial blocks is judged as the verdict it states.
+    let gave_verdict = unit.role == crate::workflow::PhaseRole::Evaluator
+        && crate::validator::parse_evaluator_verdict(&output.output)
+            .token
+            .is_some();
+    let copilot = !gave_verdict
+        && unit
+            .assigned_cli
+            .as_deref()
+            .is_some_and(|c| wicked_apps_core::spawn::seat_cli_key(c) == "copilot");
+    (copilot
+        && unit.tool_cmd.is_none()
+        && matches!(
+            output.status,
+            crate::workflow::StepStatus::Ok | crate::workflow::StepStatus::Failed
+        ))
+    .then(|| wicked_council::types::SeatFailureReason::in_tool_copilot_denials(&output.output))
+    .flatten()
+}
+
 /// (core#1390) The tree reads the fold of a step needs, taken on the WORKER thread right after the
 /// step (nothing else changes the run's tree between then and the fold), for every worker path —
 /// in-process and bus-mediated alike: whether the worktree is clean, and, for an attempt the fold
@@ -14404,7 +14445,8 @@ pub(crate) fn post_step_reads(
     let clean = worktree_is_clean(Some(&wd.to_string_lossy()));
     let failed = output.status != crate::workflow::StepStatus::Ok
         || unknown_command_noop(&input.unit, output)
-        || approval_refusals(&input.unit, output).is_some();
+        || approval_refusals(&input.unit, output).is_some()
+        || copilot_denials(&input.unit, output).is_some();
     let tree = failed
         .then(|| {
             input
@@ -41606,6 +41648,231 @@ mod seat_failover_tests {
             e,
             CoreEvent::SeatBenched { cli, .. } if cli == "codex"
         )));
+    }
+
+    /// (core#2210, core#2212) A copilot seat that "completes" a unit with every edit and shell
+    /// write denied by its own headless approval gate (the transcript shape run 20171756
+    /// printed) did no work, and an evaluator that says FAIL because its tooling was denied did
+    /// not review: the Ok fold takes the failure path, the seat is BENCHED for the run
+    /// (`approval_unavailable`) and the unit fails over to the next seat. No gate, no retry.
+    #[test]
+    fn copilots_headless_denials_bench_the_seat_and_fail_over_for_creator_and_evaluator() {
+        for role in [PhaseRole::Creator, PhaseRole::Evaluator] {
+            let run_id = format!("copilot-denials-{role:?}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_session(
+                &mut store,
+                &run_id,
+                &["copilot", "claude"],
+                SessionStatus::Executing,
+                0,
+            );
+            seed_unit(
+                &mut store,
+                &run_id,
+                1,
+                "build",
+                "copilot",
+                role,
+                &[],
+                UnitStatus::Distributed,
+            );
+            let denied = "\u{2717} Edit domain-store.mjs  \u{2502} lib/domain-store.mjs  \u{2514} Permission denied because no interactive user response was available. Retry in an interactive    session so the user can approve it, or try an alternative that does not require this permission.  Approval check    \u{2514} \u{2717} Denied, no one to approve";
+            // (core#1496) An evaluator that states no verdict is the seat failing; one that
+            // states FAIL keeps its FAIL (see the next test).
+            let transcript = format!("{}I could not do the work.", denied.repeat(4));
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            let mut subs = crate::event_log::EventSink::default();
+            let (esub, erx) = channel();
+            subs.push(esub);
+            apply_step_result(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                StepOutput {
+                    run_id: run_id.clone(),
+                    unit_ix: 0,
+                    attempt: 0,
+                    output: transcript,
+                    status: StepStatus::Ok,
+                    usage: None,
+                    files: Vec::new(),
+                    tools: Vec::new(),
+                    governed: true,
+                },
+                None,
+                crate::workflow::UnitEvidence::default(),
+                "",
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            )
+            .unwrap();
+            let session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                session
+                    .benched_seats
+                    .iter()
+                    .any(|b| b.cli == "copilot" && b.source == "worker"),
+                "{:?}",
+                session.benched_seats
+            );
+            assert_ne!(
+                session.status,
+                SessionStatus::AwaitingHuman,
+                "a seat limitation opens no human gate while claude remains"
+            );
+            let units = crate::domain::session_units(&store, &run_id).unwrap();
+            assert_ne!(
+                units[0].status,
+                UnitStatus::Done,
+                "never Done on the denying seat"
+            );
+            assert!(
+                units[0].worker_failed_clis.iter().any(|c| c == "copilot"),
+                "{:?}",
+                units[0].worker_failed_clis
+            );
+            let evs: Vec<CoreEvent> = std::iter::from_fn(|| erx.try_recv().ok()).collect();
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                CoreEvent::SeatBenched { cli, .. } if cli == "copilot"
+            )));
+        }
+    }
+
+    /// Fold one copilot step transcript for a unit of `role` on a run whose roster is `roster`.
+    fn fold_copilot_transcript(
+        tag: &str,
+        roster: &[&str],
+        role: PhaseRole,
+        transcript: String,
+    ) -> (crate::domain::AgentSession, Vec<crate::domain::WorkUnit>) {
+        let run_id = format!("copilot-fold-{tag}-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_session(&mut store, &run_id, roster, SessionStatus::Executing, 0);
+        seed_unit(
+            &mut store,
+            &run_id,
+            1,
+            "build",
+            "copilot",
+            role,
+            &[],
+            UnitStatus::Distributed,
+        );
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        apply_step_result(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            StepOutput {
+                run_id: run_id.clone(),
+                unit_ix: 0,
+                attempt: 0,
+                output: transcript,
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: true,
+            },
+            None,
+            crate::workflow::UnitEvidence::default(),
+            "",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap();
+        (
+            crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap(),
+            crate::domain::session_units(&store, &run_id).unwrap(),
+        )
+    }
+
+    const COPILOT_DENIED_BLOCK: &str = "\u{2717} Edit a.mjs  \u{2502} a.mjs  \u{2514} Permission denied because no interactive user response was available. Retry in an interactive    session so the user can approve it.  Approval check    \u{2514} \u{2717} Denied, no one to approve";
+
+    /// R-B r1 (core#1496): an evaluator that STATES a verdict keeps it, whatever it quotes. A FAIL
+    /// (or PASS) carrying three framed blocks is a verdict, never a bench; the same text with no
+    /// verdict word is the seat failing (the test above).
+    #[test]
+    fn an_evaluator_verdict_quoting_copilot_denials_stays_its_verdict() {
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_session(
+            &mut store,
+            "r-ev",
+            &["copilot"],
+            SessionStatus::Executing,
+            0,
+        );
+        seed_unit(
+            &mut store,
+            "r-ev",
+            1,
+            "build",
+            "copilot",
+            PhaseRole::Evaluator,
+            &[],
+            UnitStatus::Distributed,
+        );
+        let unit = crate::domain::session_units(&store, "r-ev")
+            .unwrap()
+            .remove(0);
+        let out = |text: String| StepOutput {
+            run_id: "r".into(),
+            unit_ix: 0,
+            attempt: 0,
+            output: text,
+            status: StepStatus::Ok,
+            usage: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+            governed: true,
+        };
+        let quoted = COPILOT_DENIED_BLOCK.repeat(3);
+        for verdict in ["VERDICT: FAIL", "VERDICT: PASS"] {
+            let o = out(format!("{quoted}\nthe fixture quotes it\n{verdict}"));
+            assert_eq!(copilot_denials(&unit, &o), None, "{verdict}");
+        }
+        let none = out(format!("{quoted}\nI could not run the checks."));
+        assert_eq!(copilot_denials(&unit, &none), Some(3));
+        // Never on another seat's transcript.
+        let other = crate::domain::WorkUnit {
+            assigned_cli: Some("claude".into()),
+            ..unit.clone()
+        };
+        assert_eq!(copilot_denials(&other, &none), None);
+    }
+
+    /// R-B r1 (W6): every seat denied. The only seat is benched and the run ends in a
+    /// human-visible state (a gate or a failure), never a silent loop on the same seat.
+    #[test]
+    fn when_the_only_seat_is_denied_the_run_ends_visibly_not_in_a_loop() {
+        let t = format!("{}I could not do the work.", COPILOT_DENIED_BLOCK.repeat(4));
+        let (session, units) =
+            fold_copilot_transcript("alone", &["copilot"], PhaseRole::Creator, t);
+        assert!(session.benched_seats.iter().any(|b| b.cli == "copilot"));
+        assert_ne!(units[0].status, UnitStatus::Done);
+        assert!(
+            matches!(
+                session.status,
+                SessionStatus::AwaitingHuman | SessionStatus::Failed
+            ),
+            "no seat left: {:?}",
+            session.status
+        );
     }
 
     /// PRODUCT-WORKS J6 (run 9bd0f728): a build attempt that fails as a WORKER and leaves the tree
