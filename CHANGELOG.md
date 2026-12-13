@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- `wicked-core cluster status --json` now reports `daemonNamespace` (`present` or `missing`): a fresh state home boots against a shared controller with no namespace of its own until `cluster install`, and the first seat sign-in then failed with kubectl's `namespaces ... not found`. A lookup the engine's own account cannot make leaves the field out; it never reads as missing. Crew's cluster row uses it to say what to run (Refs the RC1 known-limits list, item 3).
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

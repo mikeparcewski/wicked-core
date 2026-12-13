@@ -136,6 +136,24 @@ pub(crate) fn status_doc(
     })
 }
 
+/// What `status` says about this daemon's own namespace (`cluster install` makes it; a fresh state home boots against a
+/// shared controller without it, and the first seat sign-in then fails with `namespaces "wicked-sys-w…" not found`).
+/// A gateway Deployment found means the namespace is there; otherwise the namespace lookup decides. A lookup that
+/// failed (the engine's own account may not read namespaces) says nothing, never "missing".
+pub(crate) fn namespace_word(
+    deployment_found: bool,
+    lookup: Option<Result<Option<Value>, String>>,
+) -> Option<&'static str> {
+    if deployment_found {
+        return Some("present");
+    }
+    match lookup? {
+        Ok(Some(_)) => Some("present"),
+        Ok(None) => Some("missing"),
+        Err(_) => None,
+    }
+}
+
 fn status(home: &Path) -> (Value, i32) {
     let kube = match super::kube_for(home) {
         Ok(k) => k,
@@ -178,6 +196,10 @@ fn status(home: &Path) -> (Value, i32) {
             &runs,
             &pods,
         );
+        let lookup = dep.is_none().then(|| kube.get_json(None, "namespace", &ns));
+        if let Some(word) = namespace_word(dep.is_some(), lookup) {
+            doc["daemonNamespace"] = json!(word);
+        }
         match node {
             Ok(node) => {
                 doc["imageStore"] = json!(node.store.label());
@@ -386,6 +408,17 @@ mod tests {
                 .unwrap()
                 .controller
         );
+    }
+
+    #[test]
+    fn namespace_word_reads_present_missing_or_nothing() {
+        let ns = || Some(Ok(Some(json!({"metadata": {"name": "wicked-sys-wabc"}}))));
+        assert_eq!(namespace_word(true, None), Some("present"));
+        assert_eq!(namespace_word(false, ns()), Some("present"));
+        assert_eq!(namespace_word(false, Some(Ok(None))), Some("missing"));
+        // A failed lookup (forbidden, unreachable) is never "missing": the field is left out.
+        assert_eq!(namespace_word(false, Some(Err("forbidden".into()))), None);
+        assert_eq!(namespace_word(false, None), None);
     }
 
     #[test]
