@@ -948,11 +948,19 @@ pub enum DaemonClaim {
 
 static DAEMON_CLAIM: std::sync::Mutex<Option<TeamGraphLock>> = std::sync::Mutex::new(None);
 
-/// Claim the team store for this process for its life (see [`try_claim_team_daemon`]); idempotent.
+/// Claim the team store for this process for its life (see [`try_claim_team_daemon`]); idempotent while the claim holds, and
+/// re-asked (never answered from the cache) when the server no longer grants it. The key names the team DATABASE, not a
+/// schema: two team stores (schemas) in one database share one claim, and a transaction-pooled connection (pgbouncer in
+/// transaction mode) cannot hold a session lock, so it is unsupported.
 pub fn claim_team_daemon() -> DaemonClaim {
     let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.is_some() {
-        return DaemonClaim::Claimed;
+    // Never trust the cached claim: ask the server on the claim's own session at the point of use. A session the server ended
+    // (a restart, a terminated backend) released the lock silently, so the slot is dropped and the claim is asked for again;
+    // another daemon may hold it by now, and then this one is told so.
+    match slot.as_mut().map(TeamGraphLock::is_live) {
+        Some(true) => return DaemonClaim::Claimed,
+        Some(false) => *slot = None,
+        None => {}
     }
     match TeamStore::from_env() {
         Ok(None) => return DaemonClaim::NotTeam,
@@ -1826,6 +1834,55 @@ mod tests {
         assert!(second.is_none(), "a second daemon was granted the claim");
         assert!(live);
         assert!(third.is_some(), "the claim is free once its holder is gone");
+    }
+
+    /// R-B: the claim is re-checked on the claim's own session each time it is asked for, and re-taken after a loss.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_lost_claim_is_noticed_and_taken_again_not_answered_from_the_cache() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let first = claim_team_daemon();
+        let live1 = team_daemon_live();
+        // The session is lost: the slot now holds a guard whose connection is gone, as after a server restart.
+        {
+            let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+            let real = slot.take();
+            drop(real);
+            *slot = Some(TeamGraphLock {
+                conn: None,
+                key: String::new(),
+            });
+        }
+        let lost = team_daemon_live();
+        let again = claim_team_daemon();
+        let live2 = team_daemon_live();
+        {
+            let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert_eq!(first, DaemonClaim::Claimed);
+        assert_eq!(live1, Some(true));
+        assert_eq!(lost, Some(false));
+        assert_eq!(
+            again,
+            DaemonClaim::Claimed,
+            "the lost claim was not re-taken"
+        );
+        assert_eq!(
+            live2,
+            Some(true),
+            "the claim was answered from the cache but is not held"
+        );
     }
 
     #[test]
