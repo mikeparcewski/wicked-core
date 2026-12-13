@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **A local model backend's key reaches no child process the engine starts (Refs core#2227).** Crew resolves a keyed backend's key from the OS keychain into the daemon's environment as `WICKED_LOCAL_KEY_<NAME>_<digest>`, where the in-process engine reads it (`key_env`, core#2204). `HardenedCommand::hardened()` now removes every variable with that prefix from what a child would inherit, unconditionally, like the other engine-internal removals; the engine itself keeps reading it. Test: a set variable is absent from a hardened child, and an unrelated `WICKED_LOCAL_KEY...`-lookalike name survives.
+
 - **A prose line that starts with the word SCOPE no longer forces a plan-approval gate (core#2211).** The PA's scope answer is read strictly: a line counts only when what follows `SCOPE` is a JSON object. A prose line such as `SCOPE edits: ...` is ignored and named in the reason if no valid line follows; a line that is `{`-led or valid JSON of another kind (`SCOPE ["a"]`, `RISK 90`) is still malformed, and no valid line at all still fails closed at 100; the reason quotes at most 3 ignored lines, 200 characters, without backticks or control characters. The scope step's instructions now tell the planner that no other line may start with the word.
 - **A Copilot creator can edit in a container-floor run, and a seat whose tooling is denied is replaced
   (core#2210, core#2212).** The engine recognised a seat binary only when it resolved on the daemon
