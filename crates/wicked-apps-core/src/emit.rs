@@ -323,9 +323,13 @@ fn lock_queue(queue: &Path) -> QueueGuard {
                     .and_then(|n| n.to_str())
                     .unwrap_or(QUEUE_FILE)
             );
+            // read + write, not append-only: on Windows `LockFileEx` needs write access, and without it the lock would
+            // silently never be taken.
             std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
                 .open(d.join(name))
                 .ok()
         })
@@ -2224,7 +2228,9 @@ mod tests {
         let lock_path = dir.join(format!("{QUEUE_FILE}.lock"));
         let other = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(&lock_path)
             .unwrap();
         other.lock().unwrap();
