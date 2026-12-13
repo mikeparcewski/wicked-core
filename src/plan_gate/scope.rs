@@ -108,7 +108,8 @@ pub(crate) fn scope_step(plan: &PlanSteps, unbound: bool) -> PlanStep {
              graph through the wicked-garden search skill (blast radius, lineage). End with \
              exactly one line:\n\
              SCOPE {{\"touch\":[\"repo/relative/path\", ...]}}\n\
-             The engine scores the run's risk from that list against the code graph. A missing \
+             The word SCOPE must start no other line of your answer (explain in lines that begin \
+             with another word). The engine scores the run's risk from that list against the code graph. A missing \
              or malformed SCOPE line scores 100 (high risk).{empty}",
             steps.join(" -> ")
         )
@@ -230,6 +231,32 @@ pub(crate) enum Declared {
     Risk { score: u8, reasons: Vec<String> },
 }
 
+/// (core#2211) What the reason says of the ignored prose lines: at most 3 lines and 200
+/// characters in all, control characters and backticks removed (it is planner text on its way to
+/// the plan_approval card).
+fn ignored_note(ignored: &[String]) -> String {
+    if ignored.is_empty() {
+        return String::new();
+    }
+    let mut shown = String::new();
+    for l in ignored.iter().take(3) {
+        let clean: String = l
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .filter(|c| *c != '`')
+            .collect();
+        if !shown.is_empty() {
+            shown.push_str(" | ");
+        }
+        shown.push_str(clean.trim());
+    }
+    let shown: String = shown.chars().take(200).collect();
+    format!(
+        " (ignored {} prose line(s) that only start with the word: {shown})",
+        ignored.len()
+    )
+}
+
 /// Parse the PA's answer: every line of the run's kind (`SCOPE` on a repo run, `RISK` on a
 /// repo-less one) must parse; several are merged so the answer can only get riskier (the union of
 /// the touch sets, the highest rating). `Err` names why there is no usable answer.
@@ -254,12 +281,23 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
     let mut touch: Vec<String> = Vec::new();
     let mut risk: Option<(u8, Vec<String>)> = None;
     let mut seen = 0usize;
+    let mut ignored: Vec<String> = Vec::new();
     for line in lines.lines().map(str::trim) {
         let Some(json) = line.strip_prefix(prefix) else {
             continue;
         };
         // `SCOPE {…}` / `SCOPE{…}`, never a longer word (`SCOPED …`).
         if !(json.starts_with(char::is_whitespace) || json.starts_with('{')) {
+            continue;
+        }
+        // (core#2211) A line that merely starts with the word (`SCOPE edits: a.rs`) is prose, not
+        // an answer: its remainder is not a JSON object. It is ignored and reported, never the
+        // reason for a high score. A `{`-led line that fails to parse is still a malformed answer.
+        // Valid JSON that is not an object (`SCOPE ["a"]`, `RISK 90`, `null`) is a malformed
+        // answer, as before: it fails closed and is never skipped as prose.
+        let rest = json.trim();
+        if !rest.starts_with('{') && serde_json::from_str::<serde_json::Value>(rest).is_err() {
+            ignored.push(line.to_string());
             continue;
         }
         seen += 1;
@@ -314,7 +352,16 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
         }
     }
     if seen == 0 {
-        return Err(format!("no {prefix} line in the scope step's answer"));
+        let note = ignored_note(&ignored);
+        return Err(format!(
+            "no valid {prefix} line in the scope step's answer{note}"
+        ));
+    }
+    if !ignored.is_empty() {
+        tracing::info!(
+            ignored = ignored.len(),
+            "scope answer: ignored prose line(s) starting with {prefix}"
+        );
     }
     Ok(match risk {
         Some((score, reasons)) => Declared::Risk { score, reasons },
@@ -628,6 +675,82 @@ mod tests {
         ] {
             assert!(parse_answer(bad, true, false).is_err(), "{bad:?}");
         }
+    }
+
+    /// (core#2211) A prose line that merely starts with the word never decides the score.
+    #[test]
+    fn a_prose_scope_line_is_ignored_and_reported() {
+        let prose = "SCOPE edits: `lib/a.mjs` (id check), `test/b.mjs`.";
+        let json1 = "SCOPE {\"touch\":[\"lib/a.mjs\",\"test/b.mjs\"]}";
+        let json2 = "SCOPE {\"touch\":[\"lib/c.mjs\"]}";
+        let want = |v: &[&str]| Ok(Declared::Touch(v.iter().map(|s| s.to_string()).collect()));
+        // prose first, JSON after (the e6-pg r2 shape, through the line filter)
+        let out = format!("{prose}\n\n{json1}\nRIGOR {{\"atLeast\":null}}\n");
+        assert_eq!(
+            parse_answer(&scope_lines_of(&out), false, false),
+            want(&["lib/a.mjs", "test/b.mjs"])
+        );
+        // JSON first, prose after
+        assert_eq!(
+            parse_answer(&format!("{json1}\n{prose}"), false, false),
+            want(&["lib/a.mjs", "test/b.mjs"])
+        );
+        // JSON only
+        assert_eq!(
+            parse_answer(json1, false, false),
+            want(&["lib/a.mjs", "test/b.mjs"])
+        );
+        // two JSON lines: merged (the documented union, only ever riskier), prose still ignored
+        assert_eq!(
+            parse_answer(&format!("{prose}\n{json1}\n{json2}"), false, false),
+            want(&["lib/a.mjs", "test/b.mjs", "lib/c.mjs"])
+        );
+        // none, or prose only: no answer (high risk), and the reason names what was ignored
+        assert!(parse_answer("", false, false).is_err());
+        let e = parse_answer(prose, false, false).unwrap_err();
+        assert!(e.contains("ignored 1 prose line"), "{e}");
+        assert!(e.contains("SCOPE edits"), "{e}");
+        let hold = ScopeHold {
+            plan: plan(json!({"steps": [{"catalog": "produce"}]})),
+            unbound: false,
+            answer: Some(ScopeAnswer {
+                ord: 1,
+                attempt: 0,
+                by: "a".into(),
+                lines: prose.into(),
+            }),
+        };
+        let (s, touch) = scope_score(&hold, None, None, true);
+        assert_eq!(s.assessment.score, 100);
+        assert_eq!(s.assessment.reasons[0], PA_DECLARED_NO_SCOPE);
+        assert!(touch.is_none());
+        // (R-B r1) valid JSON that is not an object is malformed, never prose: beside a valid
+        // line it still fails closed, as before the prose rule.
+        for bad in ["[\"secret/x.rs\"]", "\"x\"", "null", "12", "true"] {
+            assert!(
+                parse_answer(&format!("SCOPE {bad}\n{json1}"), false, false).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in ["90", "\"high\"", "null", "[1]"] {
+            let risk = "RISK {\"score\":5,\"reasons\":[\"x\"]}";
+            assert!(
+                parse_answer(&format!("RISK {bad}\n{risk}"), true, false).is_err(),
+                "{bad}"
+            );
+            // while a RISK prose line is ignored
+            assert!(parse_answer(&format!("RISK assessment: low\n{risk}"), true, false).is_ok());
+        }
+        // the echoed reason is bounded and clean
+        let long: String = (0..10)
+            .map(|i| format!("SCOPE `edits` {i} {}\u{7}\n", "y".repeat(300)))
+            .collect();
+        let e = parse_answer(&long, false, false).unwrap_err();
+        assert!(e.contains("ignored 10 prose line(s)"), "{e}");
+        assert!(!e.contains('`') && !e.contains('\u{7}'), "{e}");
+        assert!(e.chars().count() < 340, "{}", e.chars().count());
+        // a malformed JSON attempt is still malformed, even beside a valid line
+        assert!(parse_answer(&format!("{json1}\nSCOPE {{oops}}"), false, false).is_err());
     }
 
     /// A missing or malformed answer fails closed at 100 with the reason; a repo-less rating
