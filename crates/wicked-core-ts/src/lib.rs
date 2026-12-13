@@ -1127,6 +1127,7 @@ impl Core {
         // A daemon restarting with events its last run left in the team queue delivers them now,
         // not at the next governance event (a no-op without a Postgres store and a named outbox).
         wicked_apps_core::emit::resume_queue();
+        wicked_apps_core::team_ingest_queue::resume();
         Core {
             inner: wicked_core::Core::spawn(path.clone()),
             db_path: path,
@@ -1519,6 +1520,14 @@ impl Core {
             json["target_missing"] = serde_json::Value::Bool(target_missing);
             serde_json::to_string(&json).map_err(err)
         })
+    }
+
+    /// Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
+    /// `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
+    /// variable only when this answers true.
+    #[napi]
+    pub fn live_qe_ingest_supported() -> bool {
+        true
     }
 
     /// Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first

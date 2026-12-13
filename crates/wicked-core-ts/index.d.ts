@@ -447,6 +447,12 @@ export declare class Core {
    */
   static ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>
   /**
+   * Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
+   * `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
+   * variable only when this answers true.
+   */
+  static liveQeIngestSupported(): boolean
+  /**
    * Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
    * convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
    * a JSON string (`{ type, ...fields }`); parse it in JS. Events arrive in emission order. Call
