@@ -137,7 +137,48 @@ pub(crate) fn redo_offer(unit: &WorkUnit) -> Result<usize, String> {
             "the QE check was already redone {done} times on this tree (the most is {QE_REDO_MAX})"
         ));
     }
+    // (core#2228) The same missing-command cause twice running is not transient: a redo meets it
+    // again (a QE command the seat cannot run failed every round, ~26 minutes of seat time each).
+    // Say the cause once and leave the person the real fixes.
+    if let Some(last) = unit
+        .qe_redos
+        .iter()
+        .rev()
+        .find(|x| redo_on(x, r.tree.as_deref()))
+    {
+        let now = redo_reason(&r.reason);
+        if last.reason == now && never_transient(&now) {
+            return Err(format!(
+                "the QE check failed for the same reason twice running ({now}), so another redo \
+                 would meet it again: fix that, or skip QE with a reason"
+            ));
+        }
+    }
     Ok(QE_REDO_MAX - done - 1)
+}
+
+/// (core#2228) A reason a fresh session cannot clear: a command the seat does not have.
+fn never_transient(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    [
+        "exit 127",
+        "exited 127",
+        "command not found",
+        "not installed",
+        "not an executable",
+    ]
+    .iter()
+    .any(|m| r.contains(m))
+}
+
+/// What a redo record keeps of a reviewer record's reason ([`redo_record`]).
+fn redo_reason(reason: &str) -> String {
+    bounded_line(
+        reason
+            .split_once(INCONCLUSIVE_WHAT_LEAD)
+            .map_or(reason, |(_, what)| what),
+        REDO_REASON_MAX,
+    )
 }
 
 fn bounded_line(t: &str, max: usize) -> String {
@@ -166,12 +207,7 @@ pub(crate) fn redo_record(unit: &WorkUnit, by: &str, at: i64) -> Option<crate::d
         seats,
         // What the reviewer said it could not run, when the record names it; else the whole reason
         // (a binding failure, no reviewer seat).
-        reason: bounded_line(
-            r.reason
-                .split_once(INCONCLUSIVE_WHAT_LEAD)
-                .map_or(r.reason.as_str(), |(_, what)| what),
-            REDO_REASON_MAX,
-        ),
+        reason: redo_reason(&r.reason),
         by: by.to_string(),
         at,
         cases: r.cases.clone(),
@@ -270,11 +306,11 @@ pub(crate) fn resume_dir(unit: &WorkUnit) -> Option<&str> {
 pub(crate) fn evidence_directive(skill: &str, dir: Result<&str, &str>) -> String {
     match dir {
         Ok(dir) => format!(
-            " QE ACCEPTANCE IS REQUIRED: run \"{skill}\" accept --phase evidence --resume {dir} \
+            " QE ACCEPTANCE IS REQUIRED: use the {skill} skill (a skill, not a shell command): accept --phase evidence --resume {dir} \
              (writer and executor only; no QE verdict) on a scenario from this run's acceptance \
              list. The engine made that QE run: write scenario.md, the plan and all evidence in \
-             that dir, never in a dir of your own or the worktree. The engine then runs the \
-             isolated reviewer; delivery needs its PASS."
+             that dir, never in a dir of your own. The engine then reviews it; delivery needs \
+             its PASS."
         ),
         Err(why) => format!(
             " QE ACCEPTANCE IS REQUIRED, but the engine could not create this attempt's QE run \

@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **QE evidence is told to seats as a skill, not a shell command (core#2228).** The QE step's directive named `wicked-garden-qe` as something to "run"; a reviewer or executor seat took that literally, got exit 127 and failed the QE-evidence item, round after round. It now says to use the skill, and a QE redo is not offered again when the same missing-command cause (exit 127, command not found, not installed) already recurred on the tree: the gate names the cause once and leaves fixing it or skipping QE with a reason.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

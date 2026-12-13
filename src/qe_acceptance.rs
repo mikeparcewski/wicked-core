@@ -563,7 +563,7 @@ pub(crate) fn with_history(signals: &mut ChangeSignals, root: &Path, git_dir: &P
 pub(crate) fn directive(qe: &QeAcceptance, skill: &str) -> String {
     match qe.status.as_str() {
         a::QE_REQUIRED => format!(
-            " QE ACCEPTANCE IS REQUIRED: run \"{skill}\" accept (writer, executor, isolated \
+            " QE ACCEPTANCE IS REQUIRED: use the {skill} skill (a skill, not a shell command) with: accept (writer, executor, isolated \
              reviewer) on a scenario written from this run's acceptance list, so its verdict \
              lands in the QE ledger stamped with WICKED_RUN_ID; that ledger is \
              ${LEDGER_DIR_ENV}, outside the worktree (never write .wicked-qe into the tree); \
