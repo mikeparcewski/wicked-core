@@ -160,6 +160,18 @@ pub(crate) const DEFERRED: &str = "DEFERRED";
 /// an item number wins (a reviewer restating an item). Decoration (`-`, `*`, `#`, `>`, backticks)
 /// is tolerated; a line whose status is none of the four is not an item line.
 pub(crate) fn parse_review_items(text: &str) -> Vec<ReviewItem> {
+    parse_items(text, true)
+}
+
+/// (core#2230) Whether one item number is answered twice in `text` (the dedup above would hide it).
+fn has_duplicate_items(text: &str) -> bool {
+    let all = parse_items(text, false);
+    all.iter()
+        .enumerate()
+        .any(|(i, a)| all[..i].iter().any(|b| b.n == a.n))
+}
+
+fn parse_items(text: &str, last_wins: bool) -> Vec<ReviewItem> {
     let mut out: Vec<ReviewItem> = Vec::new();
     for line in text.lines() {
         let bare = line
@@ -202,7 +214,9 @@ pub(crate) fn parse_review_items(text: &str) -> Vec<ReviewItem> {
             end = end.strip_suffix('`').unwrap_or(end);
         }
         let line = end.trim_end_matches('*').trim().to_string();
-        out.retain(|i| i.n != n);
+        if last_wins {
+            out.retain(|i| i.n != n);
+        }
         out.push(ReviewItem { n, status, line });
     }
     out.sort_by_key(|i| i.n);
@@ -277,6 +291,80 @@ pub(crate) fn carried_items(verdict: &str) -> Vec<String> {
         return fails;
     }
     vec![tail(verdict, ROUND_FINDINGS_CAP)]
+}
+
+/// (core#2230) The identity of review item `n` under the words it is judged against: the item
+/// number, the intent's checklist criterion at that number and every approved intent amendment. A
+/// carried decision is the operator's on THAT criterion: when the criterion or an amendment
+/// changes, the key changes and the item is judged afresh.
+pub(crate) fn carried_key(intent: &str, amendments: &[IntentAmendment], n: u32) -> String {
+    let criterion = done_when_items(intent)
+        .get((n as usize).wrapping_sub(1))
+        .cloned()
+        .unwrap_or_default();
+    let amended: Vec<&str> = amendments.iter().map(|a| a.text.trim()).collect();
+    format!("{n}|{}|{}", criterion.trim(), amended.join("\u{1f}"))
+}
+
+/// The identities of the FAIL items of a landed verdict (see [`carried_key`]).
+pub(crate) fn carried_keys(
+    intent: &str,
+    amendments: &[IntentAmendment],
+    verdict: &str,
+) -> Vec<String> {
+    parse_review_items(verdict)
+        .into_iter()
+        .filter(|i| i.status == "FAIL")
+        .map(|i| carried_key(intent, amendments, i.n))
+        .collect()
+}
+
+/// (core#2230) A finding line, normalized for comparison: case-folded, whitespace collapsed,
+/// trailing punctuation stripped.
+fn normalized(line: &str) -> String {
+    line.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| c.is_ascii_punctuation() || c == '—' || c == '…')
+        .trim_end()
+        .to_string()
+}
+
+/// (core#2230) Whether a re-raised FAIL line IS the carried line again: equal after
+/// [`normalized`]. Anything reworded or extended is not (fails closed: the gate opens as before).
+fn same_finding(carried: &str, raised: &str) -> bool {
+    normalized(carried) == normalized(raised)
+}
+
+/// (core#2230) Whether a NOT-PASS `verdict` only re-raises items this unit's operator already
+/// landed as carried: it has at least one FAIL item line, and every FAIL item (a) has its identity
+/// in `carried` ([`carried_key`]: same number under the same criterion and amendments) and (b) is
+/// the carried line of that number again, word for word ([`same_finding`]). A verdict with no item
+/// lines never inherits, nor does a new item or a new defect under a carried item's number.
+pub(crate) fn inherited_carried(
+    carried: &[String],
+    carried_lines: &[String],
+    intent: &str,
+    amendments: &[IntentAmendment],
+    verdict: &str,
+) -> bool {
+    // One number answered twice is ambiguous: refused, never resolved by picking one.
+    if carried.is_empty() || has_duplicate_items(verdict) {
+        return false;
+    }
+    let lines: Vec<ReviewItem> = parse_review_items(&carried_lines.join("\n"));
+    let fails: Vec<ReviewItem> = parse_review_items(verdict)
+        .into_iter()
+        .filter(|i| i.status == "FAIL")
+        .collect();
+    !fails.is_empty()
+        && fails.iter().all(|i| {
+            carried.contains(&carried_key(intent, amendments, i.n))
+                && lines
+                    .iter()
+                    .any(|c| c.n == i.n && same_finding(&c.line, &i.line))
+        })
 }
 
 /// The items the run's reviews DEFERRED to delivery, as `(evaluator ord, item line)`, in unit
@@ -613,6 +701,32 @@ pub(crate) fn evaluator_brief(
             ord,
             format!("[prior verdicts — unit {ord}]"),
             p.trim_end().to_string(),
+        ));
+    }
+
+    // (core#2230) Items the operator landed as carried on an earlier round of this review.
+    let still_carried: Vec<&String> = unit
+        .carried_items
+        .iter()
+        .filter(|line| {
+            parse_review_items(line).first().is_some_and(|i| {
+                unit.carried_keys
+                    .contains(&carried_key(intent, amendments, i.n))
+            })
+        })
+        .collect();
+    if !still_carried.is_empty() {
+        let mut k = String::from(
+            "The operator LANDED these items as carried: they are decided. Answer each one RULED \
+             (never FAIL) unless the tree now breaks it in a new way:\n",
+        );
+        for line in still_carried {
+            k.push_str(&format!("- {line}\n"));
+        }
+        out.push((
+            ord,
+            format!("[carried items — unit {ord}]"),
+            k.trim_end().to_string(),
         ));
     }
 
@@ -1262,5 +1376,90 @@ mod tests {
             one.contains("1 check the review deferred") && one.contains("check it there"),
             "{one}"
         );
+    }
+
+    /// (core#2230) The brief tells the reviewer which items are already carried.
+    #[test]
+    fn the_brief_lists_the_items_the_operator_landed_as_carried() {
+        let mut review = WorkUnit::pending("r:3", "r", 3, "review");
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        review.carried_items = vec!["ITEM 1: FAIL — a gap".to_string()];
+        review.carried_keys = carried_keys("Done when:\n- one\n", &[], "ITEM 1: FAIL — a gap");
+        let b = evaluator_brief(
+            "Done when:\n- one\n",
+            &[],
+            &[review.clone()],
+            &review,
+            None,
+            None,
+        );
+        let (_, _, text) = b
+            .iter()
+            .find(|(_, l, _)| l.starts_with("[carried items"))
+            .expect("a carried block");
+        assert!(
+            text.contains("ITEM 1: FAIL — a gap") && text.contains("RULED"),
+            "{text}"
+        );
+    }
+
+    /// (core#2230) Identity: the item number under the same criterion and amendments, and the
+    /// carried line's own text again (case, spacing and trailing punctuation aside). A reworded
+    /// or extended line, a new item, a new defect under the carried number, a changed criterion,
+    /// a verdict with no item lines or a duplicate ITEM n never inherits.
+    #[test]
+    fn a_carried_item_is_inherited_only_under_the_same_words() {
+        let intent = "Done when:\n- one\n- two\n";
+        let landed = "ITEM 1: FAIL — a line shared with a nested anchor is omitted\nITEM 2: PASS — ok\nVERDICT: FAIL";
+        let keys = carried_keys(intent, &[], landed);
+        assert_eq!(keys.len(), 1);
+        let lines = carried_items(landed);
+        let inh = |intent: &str, v: &str| inherited_carried(&keys, &lines, intent, &[], v);
+        let same = "ITEM 1:  fail — A line shared with a nested anchor is omitted.\nITEM 2: PASS\nVERDICT: FAIL";
+        assert!(inh(intent, same), "equal text inherits");
+        for reworded in [
+            "ITEM 1: FAIL — the nested anchor still omits a shared line",
+            "ITEM 1: FAIL — a line shared with a nested anchor is omitted and the save drops data",
+            "ITEM 1: FAIL — a line shared with a nested anchor is omitted when saving",
+        ] {
+            let v = format!("{reworded}\nVERDICT: FAIL");
+            assert!(!inh(intent, &v), "{reworded}");
+        }
+        assert!(
+            !inh(
+                intent,
+                "ITEM 2: FAIL — a line shared with a nested anchor is omitted\nVERDICT: FAIL"
+            ),
+            "same text, another number"
+        );
+        assert!(!inh(
+            intent,
+            "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"
+        ));
+        assert!(
+            !inh("Done when:\n- one changed\n- two\n", same),
+            "a changed criterion"
+        );
+        assert!(!inh(intent, "no items\nVERDICT: FAIL"));
+        assert!(!inherited_carried(&[], &lines, intent, &[], same));
+        let dup = format!("{same}\nITEM 1: FAIL — saving corrupts the file");
+        assert!(!inh(intent, &dup), "{dup}");
+    }
+
+    /// (core#2230) Shared filler is not the same finding; only the same text is.
+    #[test]
+    fn only_the_same_text_is_the_same_finding() {
+        assert!(!same_finding(
+            "ITEM 1: FAIL — still no regression test",
+            "ITEM 1: FAIL — still corrupts saved data on reload"
+        ));
+        assert!(!same_finding(
+            "ITEM 1: FAIL — still no regression test",
+            "ITEM 1: FAIL — still no regression test for the new handler"
+        ));
+        assert!(same_finding(
+            "ITEM 2: FAIL — the prompt drops a verb",
+            "item 2: FAIL —  The prompt drops a  verb."
+        ));
     }
 }

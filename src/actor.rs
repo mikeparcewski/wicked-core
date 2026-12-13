@@ -24839,6 +24839,14 @@ fn land_with_carried_items(
     let attempt = u.last_attempt.unwrap_or(0);
     let verdict = u.denial_reason.clone().unwrap_or_default();
     u.carried_items = crate::review_context::carried_items(&verdict);
+    // (core#2230) The decision persists for the run: the identity of each landed item.
+    for k in
+        crate::review_context::carried_keys(&session.problem, &session.intent_amendments, &verdict)
+    {
+        if !u.carried_keys.contains(&k) {
+            u.carried_keys.push(k);
+        }
+    }
     u.rule_skips.extend(rule_skips);
     if let Some(r) = u.review_rounds.iter_mut().find(|r| r.attempt == attempt) {
         r.outcome = Some(crate::review_context::REVIEW_LANDED.to_string());
@@ -30882,6 +30890,139 @@ mod request_changes_tests {
                 .is_some_and(|a| a.contains("land_with_carried_items"))),
             "{answered:?}"
         );
+    }
+
+    /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
+    /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
+    fn refold_landed_verify(
+        store: &mut dyn GraphStore,
+        subs: &mut crate::event_log::EventSink,
+        run_id: &str,
+        attempt: u32,
+        verdict: &str,
+    ) -> StepApplied {
+        let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        s.status = SessionStatus::Executing;
+        s.unit_ix = 3;
+        s.attempt = attempt;
+        put_node(store, s.to_node()).unwrap();
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        let v = &mut units[3];
+        v.status = UnitStatus::Distributed;
+        v.denial = None;
+        v.denial_reason = None;
+        v.worktree_baseline = None;
+        v.last_attempt = Some(attempt);
+        put_node(store, v.to_node()).unwrap();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        apply_step_result(
+            store,
+            subs,
+            &runner,
+            &tx,
+            StepOutput {
+                run_id: run_id.into(),
+                unit_ix: 3,
+                attempt,
+                output: verdict.into(),
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            },
+            None,
+            crate::workflow::UnitEvidence::default(),
+            "",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap()
+    }
+
+    /// (core#2230) A review item LANDED as carried stays carried: after a later step sends the
+    /// build back and the review runs again, the same items re-raised are a note, not a FAIL
+    /// (no gate, the unit counts). A NEW item, or the same item once the intent was amended,
+    /// still fails the unit.
+    #[test]
+    fn a_landed_carried_item_does_not_fail_the_same_unit_again_after_a_later_send_back() {
+        // Carried findings with enough words to be recognised again (core#2230, R-B r2).
+        const LANDED: &str = "Reviewed.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL";
+        let land = |tag: &str| {
+            let run_id = format!("adj-inherit-{tag}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
+            let status = gate(
+                &mut store,
+                &mut subs,
+                &run_id,
+                HumanDecision::Approve {
+                    amend: Some("land it".into()),
+                    amend_scope: AmendScope::Cursor,
+                },
+            )
+            .unwrap();
+            assert_eq!(status, SessionStatus::Completed);
+            let units = crate::domain::session_units(&store, &run_id).unwrap();
+            assert_eq!(units[3].carried_keys.len(), 2, "the decision is recorded");
+            (store, subs, run_id)
+        };
+
+        // The same items again (equal text): inherited.
+        let (mut store, mut subs, run_id) = land("same");
+        let again =
+            "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
+                     FAIL — the prompt drops a verb.\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
+        assert!(
+            !matches!(applied, StepApplied::Paused),
+            "a carried item re-raised opens no gate"
+        );
+        assert_eq!(open_gate_kind(&store, &run_id), None);
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert_eq!(units[3].status, UnitStatus::Done);
+        assert_eq!(units[3].carried_items.len(), 2, "the landed record stands");
+
+        // A NEW item fails as ever.
+        let (mut store, mut subs, run_id) = land("new");
+        let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // A NEW defect under a carried item's number is not the carried finding: it fails.
+        let (mut store, mut subs, run_id) = land("defect");
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // An intent amendment changes the words the decision was made under: judged afresh.
+        let (mut store, mut subs, run_id) = land("amended");
+        let mut s = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        s.intent_amendments.push(crate::domain::IntentAmendment {
+            text: "item 1 now also covers the error path".into(),
+            ord: 4,
+            at: 1,
+        });
+        put_node(&mut store, s.to_node()).unwrap();
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
     }
 
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary

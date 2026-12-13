@@ -97,6 +97,18 @@ impl EmitEvent {
         }
     }
 
+    /// This event with every payload string passed through [`redact_userinfo`]: what a TEAM store, its queue and its outbox
+    /// get (crew#2155, W12 review), so a credential-bearing URL in a payload never reaches a file or the shared store. The
+    /// default local (SQLite) path stores the payload exactly as emitted and never calls this.
+    pub fn redacted(&self) -> EmitEvent {
+        EmitEvent {
+            event_type: self.event_type.clone(),
+            domain: self.domain.clone(),
+            subdomain: self.subdomain.clone(),
+            payload: redact_json(&self.payload),
+        }
+    }
+
     /// The outbox record: the envelope plus the reason it was spooled, stamped with WHEN (`ts`,
     /// epoch milliseconds — the CoreEvent convention) and BY WHOM (`pid`, and `origin` when the
     /// launcher set [`ORIGIN_ENV`]). Serialized as one NDJSON line. Before the stamps (crew#495 /
@@ -112,14 +124,12 @@ impl EmitEvent {
     /// envelope in the same millisecond (two hosts of one shared store, or one process repeating itself)
     /// stay two events, and a record replayed twice stays one.
     pub fn spool_record_with(&self, reason: &str, event_id: &str, ts_ms: u64) -> serde_json::Value {
-        // Redacted BEFORE the record is written anywhere (queue, outbox, a later store write): a credential-bearing URL in the
-        // payload or the reason never reaches a file or the shared store (crew#2155, W12 review).
         let mut record = serde_json::json!({
             "type": self.event_type,
             "domain": self.domain,
             "subdomain": self.subdomain,
-            "payload": redact_json(&self.payload),
-            "deadletter_reason": redact_userinfo(reason),
+            "payload": self.payload,
+            "deadletter_reason": reason,
             "ts": ts_ms,
             "pid": std::process::id(),
             "event_id": event_id,
@@ -190,7 +200,7 @@ fn node_with_id(event: &EmitEvent, id: String, ts_nanos: u64, seq: u64) -> Node 
         "subdomain".to_string(),
         serde_json::Value::String(event.subdomain.clone()),
     );
-    m.insert("payload".to_string(), redact_json(&event.payload));
+    m.insert("payload".to_string(), event.payload.clone());
     m.insert("ts_nanos".to_string(), serde_json::json!(ts_nanos));
     m.insert("seq".to_string(), serde_json::json!(seq));
     node
@@ -351,6 +361,9 @@ fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
 }
 
 fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u64) -> bool {
+    // Everything below (queue record, outbox spool, direct write) is the team path: redact once, up front, before any write.
+    let redacted = event.redacted();
+    let event = &redacted;
     if !cfg!(feature = "postgres") {
         // Fail loudly and closed, as the SQLite-only seam did: nothing could ever deliver this event.
         spool_with_id(
@@ -421,6 +434,8 @@ fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u
 }
 
 fn spool_with_id(event: &EmitEvent, reason: &str, event_id: &str, ts_ms: u64) {
+    let reason = redact_userinfo(reason);
+    let reason = reason.as_str();
     eprintln!(
         "{DEADLETTER_MARKER} event `{}` not stored ({reason}); spooling to outbox",
         event.event_type
@@ -2209,8 +2224,8 @@ mod tests {
             "governance.evaluation",
             serde_json::json!({"note": format!("connect postgres://wk:{PW}@db.internal:5432/d?schema=x failed"), "nested": [{"u": format!("postgresql://a:{PW}@h/d")}]}),
         );
-        let mut rec = ev.spool_record_with(
-            &format!("open failed: postgres://wk:{PW}@h/d"),
+        let mut rec = ev.redacted().spool_record_with(
+            &redact_userinfo(&format!("open failed: postgres://wk:{PW}@h/d")),
             "88888888888888888888888888888888",
             1_700_000_000_008,
         );
@@ -2251,10 +2266,76 @@ mod tests {
             );
         }
         // The direct (synchronous) path redacts the payload too.
-        let direct = super::node_with_id(&ev, "x".to_string(), 1, 0);
+        let direct = super::node_with_id(&ev.redacted(), "x".to_string(), 1, 0);
         assert!(!serde_json::to_string(&direct.metadata)
             .unwrap()
             .contains(PW));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W12 delta review: the DEFAULT local (SQLite) path stores a payload exactly as emitted (a URL with userinfo, an email in a
+    /// query, an ssh URL), and its spool record is unchanged; only the team path redacts.
+    #[test]
+    fn the_local_sqlite_path_stores_the_payload_byte_identical() {
+        let payload = serde_json::json!({
+            "a": "https://host/p?email=a@b.com",
+            "b": "ssh://git@github.com/x/y.git",
+        });
+        // (The estate store itself scrubs a credential-bearing URL on write, before and after this change; the cases below are
+        // the ones that must come back untouched.)
+        let with_creds = serde_json::json!({"c": ["postgres://u:pw@h/d"]});
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            payload.clone(),
+        );
+        let mut store = SqliteStore::in_memory().unwrap();
+        assert!(emit_event_to(&mut store, &ev));
+        let nodes = store
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            nodes[0].metadata["payload"], payload,
+            "the local store mangled the payload"
+        );
+        assert_eq!(
+            ev.spool_record_with("r", "e", 1)["payload"],
+            payload,
+            "the local spool record mangled the payload"
+        );
+        assert_eq!(
+            EmitEvent::new(EV_POLICY_EVALUATED, "d", "s", with_creds.clone())
+                .spool_record_with("r", "e", 1)["payload"],
+            with_creds,
+            "the local spool record is not the team path"
+        );
+        // The team path redacts (the same event).
+        assert_ne!(ev.redacted().payload, payload);
+        assert!(!ev.redacted().payload.to_string().contains(":pw@"));
+        // And a replay of an old local spool line into a store keeps its payload as written.
+        let dir = scratch("localid");
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(
+            &outbox,
+            format!(
+                "{}\n",
+                ev.spool_record_with("r", "99999999999999999999999999999999", 1_700_000_000_009)
+            ),
+        )
+        .unwrap();
+        let mut rep = SqliteStore::in_memory().unwrap();
+        replay_outbox(&outbox, &mut rep).unwrap();
+        let n = rep
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n[0].metadata["payload"], payload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
