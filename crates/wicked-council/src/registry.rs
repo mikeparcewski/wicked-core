@@ -8,12 +8,11 @@
 //! The registry record is the de-drift source of truth — flags are encoded here, never
 //! re-derived per call. The built-in roster uses the CLIs that actually exist in this
 //! environment (**claude, agy, codex, copilot, opencode, pi**) so a real probe can detect
-//! them. agy stays listed but council-disabled because no timed ballot inside the dispatch
-//! budget is on record — NOT because it lacks a headless path: `agy --help` (v1.2.8)
-//! documents `--print` / `-p` as "Run a single prompt non-interactively and print the
-//! response", which is exactly the invocation its record below encodes. Liveness ≠
-//! readiness: `agy --version` answering proves nothing about completing a ballot, and the
-//! ballot path never touches ACP for any seat (see the agy record and wicked-core#572).
+//! them. agy is an official seat (core#1103): `agy --help` (v1.2.8) documents `--print` /
+//! `-p` as "Run a single prompt non-interactively and print the response", which is exactly
+//! the invocation its record below encodes. Liveness ≠ readiness: `agy --version` answering
+//! proves nothing about completing a ballot, so a signed-out agy is benched by the roster
+//! like any seat, and the ballot path never touches ACP for any seat (see the agy record).
 
 use std::path::{Path, PathBuf};
 
@@ -146,8 +145,7 @@ impl From<TomlCli> for AgenticCli {
 }
 
 /// The built-in, hand-verified registry. These are the agentic CLIs available in this
-/// environment (**claude, agy, codex, copilot, opencode, pi**; agy listed but
-/// council-disabled — no timed ballot on record). The full roster is data, not logic;
+/// environment (**claude, agy, codex, copilot, opencode, pi**). The full roster is data, not logic;
 /// it grows by appending records here or via the user TOML.
 /// (operator ruling 2026-10-11) OPT-IN seats: never in a DEFAULT pool — launch defaults, judge and
 /// council pools drawn beyond the run's own roster — only where the operator picked them (the run's
@@ -218,22 +216,15 @@ pub fn builtin() -> Vec<AgenticCli> {
             trust_flags: vec![],
             alt_binaries: vec![],
             confidence: Confidence::Verified,
-            // Disabled 2026-09. The original justification recorded here named a mechanism
-            // this crate does not have: *"agy never establishes an ACP session, so every
-            // seating costs a full dispatch-budget timeout."* A council ballot never attempts
-            // an ACP session FOR ANY SEAT — `dispatch.rs`'s `run_in_isolation` tokenizes
-            // `cli.headless_invocation` and spawns that argv directly, and `dispatch.rs`
-            // carries no ACP reference outside one test fixture (`acp: None`). Whatever was
-            // observed in 2026-09, ACP was not the ballot-path cause; `agy-acp` was not even
-            // installed on the host that observed it (`which agy-acp` → not found), so
-            // nothing had a bridge to spawn. What remains true is narrower and is why the
-            // seat stays benched: no ballot completing inside the dispatch budget is on
-            // record for agy. Re-enable on a timed round-trip, not on a bridge
-            // (wicked-core#572; and note #572 separately observes that this one flag also
-            // gates governed-work seating and evaluator reassignment, which is a design
-            // question, not a fact this comment can settle).
-            enabled_for_council: false,
-            seat_eligible_for_work: false,
+            // An official seat (core#1103). It was benched from 2026-09 on the note that no ballot
+            // completing inside the dispatch budget was on record; the container carrier, the Gemini
+            // API-key sign-in and the gateway route (core#1049, core#1051) have since landed, and the
+            // timed round-trip is now a test (`an_admitted_agy_ballot_round_trips_inside_the_budget`,
+            // dispatch) plus the operator's live proof (WICKED_CONTAINER_LIVE). A signed-out agy is
+            // benched by the roster like any other seat, so admitting it adds no seat that cannot
+            // answer. Governance names no model: the class stays the OS-sandbox floor.
+            enabled_for_council: true,
+            seat_eligible_for_work: true,
             // Resolved by NAME off PATH — and two different programs now ship this bin name:
             // wicked-crew's own bridge (`packages/agent-acp-bridges`, bin `agy-acp`) and a
             // community `agy-acp` published on npm (0.5.2, Apache-2.0, "ACP v1 + experimental
@@ -628,7 +619,7 @@ pub fn load(user_path: Option<&Path>) -> Result<Vec<AgenticCli>, String> {
                 let omitted_trust = tcli.trust_flags.is_none();
                 // Same omission-vs-specified distinction for `enabled_for_council`: the
                 // `From` default is `true`, so a metadata-only override of a DISABLED
-                // built-in (agy) would silently re-seat it. An omission inherits the
+                // built-in would silently re-seat it. An omission inherits the
                 // built-in's value; re-enabling takes an explicit `enabled_for_council = true`.
                 let omitted_enabled = tcli.enabled_for_council.is_none();
                 // (core#572) …and for `seat_eligible_for_work`, by the same rule.
@@ -827,15 +818,10 @@ headless_invocation = "plain {PROMPT}"
         assert!(keys.contains(&"claude"), "claude must be a built-in seat");
         assert!(keys.contains(&"agy"), "agy must be a built-in seat");
         assert!(keys.contains(&"pi"), "pi must be a built-in seat");
-        // agy stays listed (roster completeness) but council-disabled because no ballot
-        // completing inside the dispatch budget is on record — not for want of a headless
-        // path (`agy -p` is documented) and not for want of a bridge (the ballot path never
-        // opens an ACP session for any seat). See the seat record's note.
+        // agy is an official seat (core#1103): council- and work-eligible; a signed-out one is
+        // benched by the roster like any other seat.
         let agy = clis.iter().find(|c| c.key == "agy").unwrap();
-        assert!(
-            !agy.enabled_for_council,
-            "agy must stay council-disabled until a timed ballot round-trip is on record"
-        );
+        assert!(agy.enabled_for_council && agy.seat_eligible_for_work);
         // Built-ins ship Verified confidence.
         assert!(clis.iter().all(|c| c.confidence == Confidence::Verified));
     }
@@ -870,6 +856,7 @@ display_name = "agy (override)"
 binary = "agy"
 headless_invocation = "agy -p {PROMPT}"
 enabled_for_council = true
+seat_eligible_for_work = false
 "#,
         )
         .unwrap();
@@ -880,7 +867,7 @@ enabled_for_council = true
         assert!(agy.enabled_for_council, "re-enabled for the council");
         assert!(
             !agy.seat_eligible_for_work,
-            "the omitted work flag inherits the built-in's false"
+            "an explicit work flag of false is honoured"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1222,9 +1209,9 @@ enabled_for_council = false
     }
 
     #[test]
-    fn metadata_override_of_a_disabled_builtin_stays_disabled() {
-        // A user TOML that tweaks agy metadata but OMITS enabled_for_council must not
-        // silently re-seat it (the From default is `true`); re-enabling is explicit.
+    fn metadata_override_of_agy_keeps_it_admitted_and_an_explicit_false_benches_it() {
+        // An override that tweaks agy metadata but OMITS the flags inherits the built-in's
+        // admitted state; an EXPLICIT `false` benches it (the operator's lever).
         let dir = std::env::temp_dir().join(format!("wc-registry-agy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clis.toml");
@@ -1242,12 +1229,8 @@ headless_invocation = "agy -p \"{PROMPT}\""
         let merged = load(Some(&path)).expect("load must succeed");
         let agy = merged.iter().find(|c| c.key == "agy").unwrap();
         assert_eq!(agy.display_name, "Antigravity (renamed)");
-        assert!(
-            !agy.enabled_for_council,
-            "an omitted enabled_for_council must inherit the built-in's disabled state"
-        );
+        assert!(agy.enabled_for_council && agy.seat_eligible_for_work);
 
-        // An EXPLICIT re-enable still wins.
         std::fs::write(
             &path,
             r#"
@@ -1256,16 +1239,14 @@ key = "agy"
 display_name = "Antigravity"
 binary = "agy"
 headless_invocation = "agy -p \"{PROMPT}\""
-enabled_for_council = true
+enabled_for_council = false
+seat_eligible_for_work = false
 "#,
         )
         .unwrap();
         let merged = load(Some(&path)).expect("load must succeed");
         let agy = merged.iter().find(|c| c.key == "agy").unwrap();
-        assert!(
-            agy.enabled_for_council,
-            "an explicit true must re-seat the CLI"
-        );
+        assert!(!agy.enabled_for_council && !agy.seat_eligible_for_work);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

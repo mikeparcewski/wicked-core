@@ -34301,7 +34301,7 @@ mod request_changes_tests {
         }];
         put_node(&mut store, session.to_node()).unwrap();
         // The fallback judges (claude, agy) are no way out here: claude built the work, and agy is
-        // not in the pinned registry.
+        // taken out of the pinned registry for this test.
         let builtin: Vec<crate::AgenticCli> = wicked_council::registry::builtin()
             .into_iter()
             .filter(|c| c.key != "agy")

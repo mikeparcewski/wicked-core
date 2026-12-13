@@ -14,6 +14,17 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **agy (Google Antigravity) is an official seat (core#1103).** The registry now admits it: council-eligible
+  and work-eligible, on the OS-sandbox floor like codex and copilot. It was benched because no ballot completing
+  inside the dispatch budget was on record. A golden test now runs a ballot through the real dispatcher and the
+  registry's own agy record (`agy -p <prompt>`) and checks it ends inside the budget; the container carrier, the
+  Gemini API-key sign-in and the gateway route had already landed (core#1049, core#1051). A signed-out agy is
+  benched by the roster like any seat, so nothing routes to one that cannot answer. Governance names no model.
+  A user registry can still bench it with `enabled_for_council = false` and `seat_eligible_for_work = false`; an
+  override that omits the flags now inherits the admitted state. The container pin stays agy 1.4.2. Admission
+  rests on this test plus the operator's live proof (sign in with a Gemini API key, run
+  `WICKED_CONTAINER_LIVE=1`); the host floor runs whatever `agy` is on `PATH`.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

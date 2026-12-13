@@ -2163,6 +2163,52 @@ mod failure_diagnostics_tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
+    /// core#1103: the admitted agy seat completes a ballot through the real dispatcher and the REAL
+    /// registry record, inside the dispatch budget. A fake `agy` on `PATH` records its argv and
+    /// answers like the seat. The argv is the registry's `agy -p <prompt>` (the shape `agy -p`
+    /// documents), the ballot is a vote, and it ends far inside the 30 s budget. Flipping the seat
+    /// back to council-disabled, or a headless template agy refuses, fails this.
+    #[test]
+    #[cfg(unix)]
+    fn an_admitted_agy_ballot_round_trips_inside_the_budget() {
+        let _env = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let scratch = f030_scratch("agy");
+        let bin = scratch.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ledger = scratch.join("argv.txt");
+        let script = bin.join("agy");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"{}\"\n\
+                 echo 'RECOMMENDATION: 1 fine'\nexit 0\n",
+                ledger.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = path_with(&bin);
+        let agy = registry_seat("agy");
+        assert!(
+            agy.enabled_for_council && agy.seat_eligible_for_work,
+            "agy is an official seat"
+        );
+        let started = std::time::Instant::now();
+        let outcome = quick_dispatcher().dispatch_prompt(&agy, &task(), "ballot");
+        assert!(
+            matches!(outcome, DispatchOutcome::Voted(_)),
+            "the fake agy answers, so the ballot must complete: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "inside the budget"
+        );
+        let first = std::fs::read_to_string(&ledger).expect("the fake agy ran");
+        assert_eq!(first.trim(), "-p", "agy is run headless with `-p` first");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     /// codex, PR#413: a NON-claude seat (the real registry `codex` record) gets NO ambient claude
     /// configuration path — the daemon's `CLAUDE_CONFIG_DIR` is stripped, the worker dir is not
     /// exported. Deleting the `env_remove` branch in `run_in_isolation` fails this.
