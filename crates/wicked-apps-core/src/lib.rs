@@ -1319,6 +1319,9 @@ pub mod emit;
 /// (crew#2155) Ingest a directory of local records (the QE ledger, vault evidence, learnings) into a team store.
 pub mod team_ingest;
 
+/// (crew#2155, wicked-estate#764) Structural classification of a failed team-store write: outage, bounded timeout or refusal.
+pub mod store_failure;
+
 /// (crew#2155) Queue a settled QE ledger for the team store; a worker thread lands it off the calling thread.
 pub mod team_ingest_queue;
 

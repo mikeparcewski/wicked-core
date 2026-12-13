@@ -672,10 +672,20 @@ pub fn drain_with_probe(
         {
             let _g = lock_queue(queue);
             for failure in &report.failed {
-                let attempted = failure.reason.starts_with("store write failed") && alive;
+                let was_write = failure.reason.starts_with("store write failed");
                 let transient = failure.reason.starts_with("store ");
                 let mut record = serde_json::from_str::<serde_json::Value>(&failure.line)
                     .unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
+                // Structural (wicked-estate#764): the attempt follows the error KIND carried in the reason, not its text. An outage
+                // (read-only interval, connection loss, serialization, deadlock) spends nothing; a statement timeout spends one
+                // attempt per TIMEOUTS_PER_ATTEMPT; a refusal by a store that still answers its probe spends one.
+                use crate::store_failure::{classify, count_timeout, FailureClass};
+                let attempted = was_write
+                    && match classify(&failure.reason) {
+                        FailureClass::Outage => false,
+                        FailureClass::Timeout => count_timeout(&mut record),
+                        FailureClass::Refused => alive,
+                    };
                 let target = if transient {
                     store_trouble = true;
                     let attempts = record.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0)
