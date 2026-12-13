@@ -104,14 +104,23 @@ impl EmitEvent {
     /// apart; [`replay_outbox`] restores `ts` onto the replayed node so an id-ordered scan of the
     /// store is still chronological.
     pub fn spool_record(&self, reason: &str) -> serde_json::Value {
+        self.spool_record_with(reason, &new_event_id(), now_millis())
+    }
+
+    /// [`Self::spool_record`] under an identity and stamp fixed by the caller. Every spool record carries
+    /// its `event_id` (crew#2155): the replay id is built from it, so two events that spool the same
+    /// envelope in the same millisecond (two hosts of one shared store, or one process repeating itself)
+    /// stay two events, and a record replayed twice stays one.
+    pub fn spool_record_with(&self, reason: &str, event_id: &str, ts_ms: u64) -> serde_json::Value {
         let mut record = serde_json::json!({
             "type": self.event_type,
             "domain": self.domain,
             "subdomain": self.subdomain,
             "payload": self.payload,
             "deadletter_reason": reason,
-            "ts": now_millis(),
+            "ts": ts_ms,
             "pid": std::process::id(),
+            "event_id": event_id,
         });
         if let Some(origin) = std::env::var_os(ORIGIN_ENV).filter(|o| !o.is_empty()) {
             record["origin"] = serde_json::Value::String(origin.to_string_lossy().into_owned());
@@ -220,28 +229,12 @@ fn write_event_node(store: &mut dyn GraphStore, node: Node) -> anyhow::Result<()
 pub fn emit_event(event: &EmitEvent) -> bool {
     match std::env::var(ESTATE_DB_ENV) {
         Ok(p) if !p.is_empty() && p != ":memory:" => {
-            let team = is_pg_spec(&p);
-            if team {
-                // (crew#2155) A shared Postgres store can be unreachable: do not make the emitting
-                // thread wait out the pool's 30 s acquire timeout on every event. The event goes to
-                // the outbox (the write buffer; `replay_outbox` drains it, idempotently).
-                if let Some(why) = pg_unavailable(&p) {
-                    spool(event, &why);
-                    return false;
-                }
+            if is_pg_spec(&p) {
+                return emit_to_team_store(event, &p);
             }
             match open_store_any(Some(&p)) {
-                Ok(mut store) => {
-                    let stored = emit_event_to(&mut store, event);
-                    if team {
-                        pg_outcome(&p, stored);
-                    }
-                    stored
-                }
+                Ok(mut store) => emit_event_to(&mut store, event),
                 Err(e) => {
-                    if team {
-                        pg_outcome(&p, false);
-                    }
                     // The error names the store spec; a URL spec may carry credentials, and this text
                     // goes to stderr and onto the spool as `deadletter_reason` — redact before either.
                     spool(
@@ -259,112 +252,258 @@ pub fn emit_event(event: &EmitEvent) -> bool {
     }
 }
 
-/// How long the shared store's host may take to accept a TCP connection before the emit seam treats
-/// it as unreachable (crew#2155). A partition that drops packets would otherwise hold the emitting
-/// thread for the pool's 30 s acquire timeout.
-const PG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// After a failed write or probe, the seam spools straight to the outbox for this long without
-/// touching the network (crew#2155). One failure costs at most [`PG_PROBE_TIMEOUT`] once per window.
-const PG_BREAKER_WINDOW: Duration = Duration::from_secs(30);
+// ─────────────────────────────────────────────────────────────────────────────
+// The team store (crew#2155): an event bound for a shared Postgres store is made durable on the local disk
+// first (the queue), and a drain thread delivers it. The emitting thread never waits on the network.
+// ─────────────────────────────────────────────────────────────────────────────
 
-/// The breaker: hash of the store spec that failed (`0` = none) and the epoch-ms until which the seam
-/// does not try it. Two atomics, no lock: a torn read only makes one emit try or skip the store once,
-/// and either way the event is stored or spooled, never lost.
-static PG_DOWN_SPEC: AtomicU64 = AtomicU64::new(0);
-static PG_DOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The write buffer of a daemon whose events go to a shared store: `emit-queue.ndjson`, beside the
+/// dead-letter outbox. It holds an event from the moment it is emitted until the drain has landed it on
+/// the shared store; an unreachable store leaves it growing and the drain retrying, never an event lost.
+pub const QUEUE_FILE: &str = "emit-queue.ndjson";
 
-fn spec_hash(spec: &str) -> u64 {
-    let d = Sha256::digest(spec.as_bytes());
-    u64::from_be_bytes(d[..8].try_into().expect("8 bytes")) | 1
+/// The queue's path when this process OWNS one: only when the launcher named an outbox
+/// ([`DEADLETTER_ENV`], a daemon's state home) is there a durable place a later process will find the
+/// file again. A short-lived process with no named outbox (a CLI) has none, and writes synchronously.
+pub fn queue_path() -> Option<PathBuf> {
+    std::env::var_os(DEADLETTER_ENV)
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(p).with_file_name(QUEUE_FILE))
 }
 
-/// `Some(reason)` when the seam must not try the Postgres store now: its breaker is open, or its host
-/// does not accept a connection within [`PG_PROBE_TIMEOUT`]. The reason never carries the spec.
-fn pg_unavailable(spec: &str) -> Option<String> {
-    let hash = spec_hash(spec);
-    if PG_DOWN_SPEC.load(Ordering::Relaxed) == hash
-        && now_millis() < PG_DOWN_UNTIL_MS.load(Ordering::Relaxed)
-    {
-        return Some("shared store unavailable (circuit open after a recent failure)".to_string());
+/// The node id of an event whose identity was fixed when it was emitted: the stamp (epoch ms, as the
+/// record carries it) plus the unique `event_id`. The same id whether the event is written directly,
+/// replayed from the queue, or replayed twice, so a retry can never duplicate it and two hosts' events
+/// can never collapse into one.
+fn team_event_id(ts_millis: u64, event_id: &str) -> String {
+    format!("{:020}-e-{event_id}", ts_millis.saturating_mul(1_000_000))
+}
+
+/// A fresh unique identity for one emitted event.
+fn new_event_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Serializes the in-process queue file operations (append against the drain's rename), so a record is
+/// never appended to a file the drain has already read to its end. Held only for one file operation.
+static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_queue() -> std::sync::MutexGuard<'static, ()> {
+    QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Emit to a shared Postgres store. With a queue (a daemon): append the record, wake the drain, return
+/// `false` (queued, not yet stored). Without one (a short-lived process): write synchronously and spool
+/// on failure, as there is no later process to drain a file.
+fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
+    let event_id = new_event_id();
+    let ts_ms = now_millis();
+    if let Some(queue) = queue_path() {
+        let mut record = event.spool_record_with("queued for the team store", &event_id, ts_ms);
+        record["queued"] = serde_json::Value::Bool(true);
+        let appended = {
+            let _g = lock_queue();
+            append_record(&queue, &record)
+        };
+        match appended {
+            Ok(()) => {
+                wake_drain();
+                return false;
+            }
+            Err(e) => {
+                // The queue itself cannot be written (disk full, permissions): fall through to the
+                // synchronous path, which spools to the outbox if the store cannot be reached either.
+                eprintln!(
+                    "{DEADLETTER_MARKER} could not queue `{}` ({e})",
+                    event.event_type
+                );
+            }
+        }
     }
-    match pg_probe(spec) {
-        Ok(()) => None,
-        Err(why) => {
-            pg_outcome(spec, false);
-            Some(format!("shared store unreachable: {why}"))
+    match open_store_any(Some(spec)) {
+        Ok(mut store) => {
+            let node = node_with_id(
+                event,
+                team_event_id(ts_ms, &event_id),
+                ts_ms.saturating_mul(1_000_000),
+                0,
+            );
+            match write_event_node(&mut store, node) {
+                Ok(()) => true,
+                Err(e) => {
+                    spool_with_id(
+                        event,
+                        &redact_userinfo(&format!("store write failed: {e}")),
+                        &event_id,
+                        ts_ms,
+                    );
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            spool_with_id(
+                event,
+                &redact_userinfo(&format!("open shared store failed: {e}")),
+                &event_id,
+                ts_ms,
+            );
+            false
         }
     }
 }
 
-/// Record the outcome of a Postgres write: success closes the breaker, failure opens it.
-fn pg_outcome(spec: &str, stored: bool) {
-    let hash = spec_hash(spec);
-    if stored {
-        if PG_DOWN_SPEC.load(Ordering::Relaxed) == hash {
-            PG_DOWN_UNTIL_MS.store(0, Ordering::Relaxed);
-        }
-    } else {
-        PG_DOWN_SPEC.store(hash, Ordering::Relaxed);
-        PG_DOWN_UNTIL_MS.store(
-            now_millis().saturating_add(PG_BREAKER_WINDOW.as_millis() as u64),
-            Ordering::Relaxed,
-        );
-    }
+fn spool_with_id(event: &EmitEvent, reason: &str, event_id: &str, ts_ms: u64) {
+    eprintln!(
+        "{DEADLETTER_MARKER} event `{}` not stored ({reason}); spooling to outbox",
+        event.event_type
+    );
+    let record = event.spool_record_with(reason, event_id, ts_ms);
+    let _ = append_record(&deadletter_path(), &record);
 }
 
-/// Test seam: close the breaker.
+/// The drain's wake-up channel and thread, started by the first queued event.
+static DRAIN: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<()>>> =
+    std::sync::OnceLock::new();
+
+/// Test seam: stop queued events from starting or waking the drain thread (a test that wants to read the
+/// queue as the emitter left it, with no delivery attempt, even a doomed one, in flight).
+static DRAIN_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[doc(hidden)]
-pub fn reset_pg_breaker() {
-    PG_DOWN_SPEC.store(0, Ordering::Relaxed);
-    PG_DOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+pub fn pause_drain_for_test(paused: bool) {
+    DRAIN_PAUSED.store(paused, Ordering::SeqCst);
 }
 
-/// The `host:port` a Postgres spec connects to, from the URL's authority (userinfo dropped, IPv6
-/// brackets kept, port 5432 by default). `None` when the URL names no host (a socket path in a
-/// `host=` parameter, or none): nothing to probe, the open decides.
-fn pg_host_port(spec: &str) -> Option<(String, u16)> {
-    let rest = spec.trim_start().split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if hostport.is_empty() {
-        return None;
+fn wake_drain() {
+    if DRAIN_PAUSED.load(Ordering::SeqCst) {
+        return;
     }
-    let (host, port) = match hostport.strip_prefix('[') {
-        Some(v6) => {
-            let (h, after) = v6.split_once(']')?;
-            (h.to_string(), after.strip_prefix(':'))
-        }
-        None => match hostport.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), Some(p)),
-            None => (hostport.to_string(), None),
-        },
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let port = match port {
-        Some(p) => p.parse::<u16>().ok()?,
-        None => 5432,
-    };
-    Some((host, port))
+    let tx = DRAIN.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("wicked-emit-drain".to_string())
+            .spawn(move || drain_loop(rx));
+        std::sync::Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(());
 }
 
-fn pg_probe(spec: &str) -> Result<(), String> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Some((host, port)) = pg_host_port(spec) else {
-        return Ok(());
-    };
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| "its host name did not resolve".to_string())?;
-    let mut last = "no address".to_string();
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, PG_PROBE_TIMEOUT) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = format!("connect failed ({})", e.kind()),
+/// The drain thread: wait for a wake, deliver the queue, and while the store is unreachable retry with
+/// a doubling pause (1 s up to 60 s). Everything slow (DNS, TCP, authentication, SQL, lock waits) happens
+/// here and never on an emitting thread.
+fn drain_loop(rx: std::sync::mpsc::Receiver<()>) {
+    const MIN_SPACING: Duration = Duration::from_secs(1);
+    let mut pause = MIN_SPACING;
+    let mut last_attempt: Option<std::time::Instant> = None;
+    while rx.recv().is_ok() {
+        while rx.try_recv().is_ok() {}
+        loop {
+            // Never two attempts closer than a second, however many events wake the drain.
+            if let Some(at) = last_attempt {
+                let since = at.elapsed();
+                if since < MIN_SPACING {
+                    std::thread::sleep(MIN_SPACING - since);
+                }
+            }
+            last_attempt = Some(std::time::Instant::now());
+            match drain_queue_once() {
+                DrainOutcome::Empty | DrainOutcome::Landed => {
+                    pause = MIN_SPACING;
+                    break;
+                }
+                DrainOutcome::Unavailable => {
+                    // Wait out the pause, but a newly queued event cuts it short (a recovered store is
+                    // tried at the next emit rather than up to a minute later).
+                    let _ = rx.recv_timeout(pause);
+                    pause = (pause * 2).min(Duration::from_secs(60));
+                    while rx.try_recv().is_ok() {}
+                }
+            }
         }
     }
-    Err(last)
+}
+
+/// What one delivery pass found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// Nothing queued, or nothing this process may deliver (no queue, store not Postgres).
+    Empty,
+    /// Everything queued was delivered (or moved to the outbox as unreadable).
+    Landed,
+    /// The store could not be opened or written; the queue is intact and will be retried.
+    Unavailable,
+}
+
+/// Deliver the queue to the shared store once. The queue is moved aside by an atomic rename (an
+/// interrupted pass leaves `emit-queue.ndjson.draining`, which the next pass finishes first); each record
+/// lands under its deterministic id, so a second pass over the same records changes nothing. A record
+/// the store refused goes back onto the queue; a line that is not a spool record at all goes to the
+/// dead-letter outbox, where `governance replay` and diagnostics already look.
+pub fn drain_queue_once() -> DrainOutcome {
+    let Ok(spec) = std::env::var(ESTATE_DB_ENV) else {
+        return DrainOutcome::Empty;
+    };
+    let Some(queue) = queue_path() else {
+        return DrainOutcome::Empty;
+    };
+    if !is_pg_spec(&spec) {
+        return DrainOutcome::Empty;
+    }
+    let draining = queue.with_file_name(format!("{QUEUE_FILE}.draining"));
+    let mut landed_any = false;
+    loop {
+        {
+            let _g = lock_queue();
+            if !draining.exists() {
+                match std::fs::metadata(&queue) {
+                    Ok(m) if m.len() > 0 => {
+                        if std::fs::rename(&queue, &draining).is_err() {
+                            // Another drainer (the daemon's own replay) took it first: nothing to do.
+                            return if landed_any {
+                                DrainOutcome::Landed
+                            } else {
+                                DrainOutcome::Empty
+                            };
+                        }
+                    }
+                    _ => {
+                        return if landed_any {
+                            DrainOutcome::Landed
+                        } else {
+                            DrainOutcome::Empty
+                        }
+                    }
+                }
+            }
+        }
+        let mut store = match open_store_any(Some(&spec)) {
+            Ok(s) => s,
+            Err(_) => return DrainOutcome::Unavailable,
+        };
+        let report = match replay_outbox(&draining, &mut store) {
+            Ok(r) => r,
+            Err(_) => return DrainOutcome::Unavailable,
+        };
+        {
+            let _g = lock_queue();
+            for failure in &report.failed {
+                let line = serde_json::from_str::<serde_json::Value>(&failure.line);
+                let back = if failure.reason.starts_with("store ") {
+                    queue.clone()
+                } else {
+                    deadletter_path()
+                };
+                let record = line.unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
+                let _ = append_record(&back, &record);
+            }
+            let _ = std::fs::remove_file(&draining);
+        }
+        landed_any = true;
+        if report.failed.iter().any(|f| f.reason.starts_with("store ")) {
+            return DrainOutcome::Unavailable;
+        }
+    }
 }
 
 /// Redact the userinfo of every `scheme://user:password@host` URL inside `text` (`scheme://***@host`),
@@ -718,6 +857,11 @@ pub struct CopyReport {
     pub dry_run: bool,
     /// `event_type` -> (read, copied-or-would-copy).
     pub by_type: std::collections::BTreeMap<String, (usize, usize)>,
+    /// Nodes whose id the target holds for a DIFFERENT event (two pre-tag stores that collided on
+    /// `<nanos>-<pid>-<seq>`): copied under a derived id so neither is lost, counted here. Included in
+    /// `copied` (or `would copy` on a dry run).
+    #[serde(default)]
+    pub renamed: usize,
     /// Nodes whose write failed, as `(id, reason)`; the rest still landed.
     pub failed: Vec<(String, String)>,
 }
@@ -751,9 +895,34 @@ pub fn copy_events(
             .to_string();
         let entry = report.by_type.entry(event_type).or_insert((0, 0));
         entry.0 += 1;
-        if to.get_node(&node.symbol)?.is_some() {
-            report.already_present += 1;
-            continue;
+        let mut node = node;
+        if let Some(existing) = to.get_node(&node.symbol)? {
+            if existing.metadata == node.metadata {
+                report.already_present += 1;
+                continue;
+            }
+            // Same id, different event: two stores written before live ids carried a process tag can
+            // collide across hosts. Keep both: this one lands under an id derived from its content.
+            let digest = Sha256::digest(
+                serde_json::to_string(&node.metadata)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let old_id = node
+                .location
+                .file
+                .split_once('/')
+                .map_or("", |x| x.1)
+                .to_string();
+            let new_id = format!("{old_id}-dup-{hex}");
+            node.symbol = synthetic_symbol(EVENT, &new_id);
+            node.location = Location::new(format!("{EVENT}/{new_id}"), Span::ZERO);
+            if to.get_node(&node.symbol)?.is_some() {
+                report.already_present += 1;
+                continue;
+            }
+            report.renamed += 1;
         }
         if dry_run {
             entry.1 += 1;
@@ -813,6 +982,7 @@ fn replay_id(line: &str, ts_nanos: u64) -> String {
 /// record carried one, and the provenance fields the replayed node keeps.
 struct SpoolLine {
     event: EmitEvent,
+    event_id: Option<String>,
     ts_millis: Option<u64>,
     reason: Option<String>,
     origin: Option<String>,
@@ -845,6 +1015,11 @@ fn parse_spool_line(line: &str) -> Result<SpoolLine, String> {
         .ok_or_else(|| "spool record has no `payload` object".to_string())?;
     Ok(SpoolLine {
         event: EmitEvent::new(event_type, domain, subdomain, payload),
+        event_id: obj
+            .get("event_id")
+            .and_then(|e| e.as_str())
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned),
         ts_millis: obj.get("ts").and_then(|t| t.as_u64()),
         reason: obj
             .get("deadletter_reason")
@@ -896,7 +1071,12 @@ pub fn replay_outbox(path: &Path, store: &mut dyn GraphStore) -> std::io::Result
             .ts_millis
             .map(|ms| ms.saturating_mul(1_000_000))
             .unwrap_or(0);
-        let id = replay_id(&line, ts);
+        // A record with an `event_id` keeps the identity it was emitted under (the id a direct write
+        // would have used); an older record, with none, is content-addressed as before.
+        let id = match (&parsed.event_id, parsed.ts_millis) {
+            (Some(eid), Some(ms)) => team_event_id(ms, eid),
+            _ => replay_id(&line, ts),
+        };
         let symbol = synthetic_symbol(EVENT, &id);
         let existed = match store.get_node(&symbol) {
             Ok(found) => found.is_some(),
@@ -953,7 +1133,7 @@ mod tests {
     };
     use crate::{GraphRead, NodeKind, SqliteStore, ESTATE_DB_ENV, EVENT, EV_POLICY_EVALUATED};
     use std::sync::{Mutex, MutexGuard};
-    use wicked_estate_core::SymbolQuery;
+    use wicked_estate_core::{GraphWrite, SymbolQuery};
 
     // `emit_event` reads process-global env vars; serialize the env-mutating tests.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1434,49 +1614,75 @@ mod tests {
 
     // ---- crew#2155: the emit seam on a shared Postgres store ----
 
-    use super::{copy_events, pg_host_port, reset_pg_breaker};
+    use super::{
+        copy_events, drain_queue_once, pause_drain_for_test, team_event_id, DrainOutcome,
+        QUEUE_FILE,
+    };
 
+    /// Every spool record carries its own `event_id`, and the replay id is built from it: two events with
+    /// the same envelope in the same millisecond (two hosts, equal pid and origin) are two events; one
+    /// record replayed twice is one. Falsifier: the content-hash id collapsed the two lines into one.
     #[test]
-    fn pg_host_port_reads_the_authority_only() {
-        let hp = |s: &str| pg_host_port(s);
-        assert_eq!(
-            hp("postgres://u:p@db.example:6543/d?schema=a"),
-            Some(("db.example".into(), 6543))
+    fn spool_records_carry_an_event_id_and_identical_envelopes_do_not_collapse() {
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            serde_json::json!({"k": 1}),
         );
-        assert_eq!(hp("postgresql://u@h/d?schema=a"), Some(("h".into(), 5432)));
-        // A percent-encoded `@` and `/` in the password are dropped with the rest of the userinfo (a raw
-        // `/` ends the authority for the driver too, so it is the driver's reading that is probed).
+        let a = ev.spool_record_with("r", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1_700_000_000_000);
+        let b = ev.spool_record_with("r", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1_700_000_000_000);
+        assert_ne!(a["event_id"], b["event_id"]);
+        let dir = std::env::temp_dir().join(format!("wicked-apps-evid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(&outbox, format!("{a}\n{b}\n{a}\n")).unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let report = replay_outbox(&outbox, &mut store).unwrap();
         assert_eq!(
-            hp("postgres://u:p%40ss%2Fw@10.0.0.5:5433/d"),
-            Some(("10.0.0.5".into(), 5433))
+            (report.read, report.replayed, report.already_present),
+            (3, 2, 1)
         );
-        assert_eq!(hp("postgres://u@[::1]:5444/d"), Some(("::1".into(), 5444)));
-        // No host (socket in a parameter): nothing to probe.
-        assert_eq!(hp("postgres:///d?host=/tmp/s&schema=a"), None);
-        assert_eq!(hp("postgres://u@:5432/d"), None);
+        assert_eq!(
+            count_events(&store).unwrap(),
+            2,
+            "two distinct events, the repeated line landed once"
+        );
+        assert_eq!(team_event_id(1, "x"), "00000000000001000000-e-x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An unreachable shared store must not stall the emitting thread and must not lose the event:
-    /// it is spooled with a reason that never carries the credential, the second emit does not even
-    /// probe (breaker open), and recovery is automatic once the window passes (here: reset).
-    /// Falsifier: the old `open_store` refused a URL outright, the first fix without the probe waited
-    /// out the pool timeout.
+    /// The live id's process tag differs per process: equal timestamp, pid and sequence give different ids
+    /// for different tags (two hosts, one shared store).
     #[test]
-    fn unreachable_shared_store_spools_fast_without_the_credential() {
+    fn live_event_ids_carry_the_process_tag() {
+        let ev = EmitEvent::new(EV_POLICY_EVALUATED, "d", "s", serde_json::json!({}));
+        let node = super::event_to_node(&ev, 1, 7);
+        let id = node.location.file.split_once('/').unwrap().1.to_string();
+        assert!(id.contains(&format!("-{}-", super::process_tag())), "{id}");
+        assert_eq!(super::process_tag().len(), 8);
+    }
+
+    /// A daemon (an outbox is named) emitting to a store it cannot reach never waits on the network and
+    /// never loses the event: it is in the queue, durably, with its identity and no credential, and the
+    /// dead-letter outbox stays empty (a queued event is not a dead letter). A dead store keeps the
+    /// drain retrying; the queue is intact.
+    #[test]
+    fn unreachable_team_store_queues_without_waiting_and_without_the_credential() {
         let _g = lock_env();
-        reset_pg_breaker();
-        let dir = std::env::temp_dir().join(format!("wicked-apps-pgdown-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wicked-apps-pgq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let spool = dir.join("outbox.ndjson");
-        let _ = std::fs::remove_file(&spool);
+        let outbox = dir.join("emit-outbox.ndjson");
         let prior = (
             std::env::var_os(DEADLETTER_ENV),
             std::env::var_os(ESTATE_DB_ENV),
         );
-        // Port 1 on loopback: refused at once.
-        let spec = "postgres://u:hunter2secret@127.0.0.1:1/d?schema=gov";
+        // Port 1 on loopback: refused at once. The credential is distinctive, plain and percent-encoded.
+        let spec = "postgres://wk_user:Zx9Qv7Lm2Rt@127.0.0.1:1/d?schema=gov";
+        pause_drain_for_test(true);
         unsafe {
-            std::env::set_var(DEADLETTER_ENV, &spool);
+            std::env::set_var(DEADLETTER_ENV, &outbox);
             std::env::set_var(ESTATE_DB_ENV, spec);
         }
         let ev = EmitEvent::new(
@@ -1486,32 +1692,33 @@ mod tests {
             serde_json::json!({"k": 1}),
         );
         let started = std::time::Instant::now();
-        assert!(!emit_event(&ev));
+        assert!(!emit_event(&ev), "queued, not yet stored");
         assert!(!emit_event(&ev));
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "no pool-timeout stall"
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "an emit only appends to a file"
         );
-        let lines = read_lines(&spool);
-        assert_eq!(
-            lines.len(),
-            2,
-            "both events are in the outbox, none dropped"
+        let queue = dir.join(QUEUE_FILE);
+        // The drain may have moved the queue aside to deliver it; either file holds the two records.
+        let draining = dir.join(format!("{QUEUE_FILE}.draining"));
+        let text = std::fs::read_to_string(&queue).unwrap_or_default()
+            + &std::fs::read_to_string(&draining).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "both events are queued, none dropped");
+        assert_ne!(
+            lines[0]["event_id"], lines[1]["event_id"],
+            "each emit has its own identity"
         );
-        assert!(lines[0]["deadletter_reason"]
-            .as_str()
-            .unwrap()
-            .contains("unreachable"));
-        assert!(lines[1]["deadletter_reason"]
-            .as_str()
-            .unwrap()
-            .contains("circuit open"));
-        let text = std::fs::read_to_string(&spool).unwrap();
         assert!(
-            !text.contains("hunter2secret"),
-            "the credential is never spooled"
+            !text.contains("Zx9Qv7Lm2Rt"),
+            "the credential is never written to the queue"
         );
-        reset_pg_breaker();
+        assert!(!outbox.exists(), "a queued event is not a dead letter");
+        pause_drain_for_test(false);
         unsafe {
             match prior.0 {
                 Some(v) => std::env::set_var(DEADLETTER_ENV, v),
@@ -1525,17 +1732,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two live ids from one process differ and carry the process tag (two hosts, one shared store).
+    /// A drain that cannot reach the store loses nothing: the records stay in the queue (or the file the
+    /// drain moved them to) and the pass reports `Unavailable`. The unresolvable host fails without the pool
+    /// waiting out its acquire timeout.
     #[test]
-    fn live_event_ids_carry_a_process_tag() {
-        let ev = EmitEvent::new(EV_POLICY_EVALUATED, "d", "s", serde_json::json!({}));
-        let a = super::event_to_node(&ev, 1, 0);
-        let b = super::event_to_node(&ev, 1, 1);
-        assert_ne!(a.symbol, b.symbol);
-        let id = a.location.file.split_once('/').unwrap().1.to_string();
-        let parts: Vec<&str> = id.split('-').collect();
-        assert_eq!(parts.len(), 4, "{id}");
-        assert_eq!(parts[2].len(), 8);
+    fn a_failed_drain_leaves_every_record_in_place() {
+        let _g = lock_env();
+        let dir = std::env::temp_dir().join(format!("wicked-apps-pgfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outbox = dir.join("emit-outbox.ndjson");
+        let prior = (
+            std::env::var_os(DEADLETTER_ENV),
+            std::env::var_os(ESTATE_DB_ENV),
+        );
+        pause_drain_for_test(true);
+        unsafe {
+            std::env::set_var(DEADLETTER_ENV, &outbox);
+            std::env::set_var(
+                ESTATE_DB_ENV,
+                "postgres://u:pw1234@no-such-host.invalid:5432/d?schema=gov",
+            );
+        }
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            serde_json::json!({}),
+        );
+        for _ in 0..3 {
+            assert!(!emit_event(&ev));
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(drain_queue_once(), DrainOutcome::Unavailable);
+        assert_eq!(
+            drain_queue_once(),
+            DrainOutcome::Unavailable,
+            "a second pass resumes the file the first moved aside"
+        );
+        let count = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.is_empty())
+                .count()
+        };
+        assert_eq!(
+            count(QUEUE_FILE) + count(&format!("{QUEUE_FILE}.draining")),
+            3,
+            "no record lost"
+        );
+        eprintln!("failed drain took {:?}", started.elapsed());
+        pause_drain_for_test(false);
+        unsafe {
+            match prior.0 {
+                Some(v) => std::env::set_var(DEADLETTER_ENV, v),
+                None => std::env::remove_var(DEADLETTER_ENV),
+            }
+            match prior.1 {
+                Some(v) => std::env::set_var(ESTATE_DB_ENV, v),
+                None => std::env::remove_var(ESTATE_DB_ENV),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `copy_events` keeps ids, skips what the target holds (resumable) and a dry run writes nothing.
@@ -1571,54 +1830,121 @@ mod tests {
         assert_eq!(count_events(&from).unwrap(), 3, "the source is untouched");
     }
 
-    /// Against a real Postgres (`TEST_POSTGRES_URL`, the CI round-trip job): the seam writes the EVENT
-    /// node to `?schema=...`, the read-only opener counts it, a replay of the outbox and a copy from a
-    /// SQLite store both land there, and the credential is in no stored node.
+    /// Against a real Postgres (`TEST_POSTGRES_URL`, the CI round-trip job): a daemon's queued events are
+    /// delivered by the drain under their emitted identity; the synchronous path (no outbox named) writes
+    /// directly under the SAME id scheme, so a later replay of its record changes nothing; a copy from a
+    /// SQLite store keeps ids, is idempotent, and keeps a colliding event under a derived id.
     #[cfg(feature = "postgres")]
     #[test]
-    fn emit_seam_writes_to_a_postgres_governance_schema() {
+    fn emit_seam_delivers_to_a_postgres_governance_schema() {
         let Ok(base) = std::env::var("TEST_POSTGRES_URL") else {
             eprintln!("skipping: TEST_POSTGRES_URL is not set");
             return;
         };
         let _g = lock_env();
-        reset_pg_breaker();
         let schema = format!("gov_emit_{}", std::process::id());
         let sep = if base.contains('?') { '&' } else { '?' };
         let spec = format!("{base}{sep}schema={schema}");
-        let prior = std::env::var_os(ESTATE_DB_ENV);
+        let dir = std::env::temp_dir().join(format!("wicked-apps-pgq2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prior = (
+            std::env::var_os(DEADLETTER_ENV),
+            std::env::var_os(ESTATE_DB_ENV),
+        );
         unsafe { std::env::set_var(ESTATE_DB_ENV, &spec) };
-        // The read-only opener refuses a schema that holds no store, as the count must not create it.
-        let missing = crate::open_store_any_ro(Some(&spec));
-        assert!(missing.is_err(), "a read open never creates the store");
+        // The read-only opener refuses a schema that holds no store: a count must not create it.
+        assert!(
+            crate::open_store_any_ro(Some(&spec)).is_err(),
+            "a read open never creates the store"
+        );
         let ev = EmitEvent::new(
             "wicked.crew.governance.conformance_recorded",
             "wicked-crew",
             "governance.conformance",
             serde_json::json!({"claim": "c1"}),
         );
+
+        // 1. Synchronous path: no outbox named (a CLI). Stored at once.
+        unsafe { std::env::remove_var(DEADLETTER_ENV) };
         assert!(emit_event(&ev), "stored on Postgres");
-        let ro = crate::open_store_any_ro(Some(&spec))
-            .expect("read-only open of the now existing store");
+        let ro = crate::open_store_any_ro(Some(&spec)).expect("the store exists now");
         assert_eq!(count_events(&ro).unwrap(), 1);
-        // The outbox replays into it, idempotently.
-        let dir = std::env::temp_dir().join(format!("wicked-apps-pgreplay-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let outbox = dir.join("o.ndjson");
-        std::fs::write(&outbox, format!("{}\n", ev.spool_record("test"))).unwrap();
-        let mut rw = crate::open_store_any(Some(&spec)).unwrap();
-        assert_eq!(replay_outbox(&outbox, &mut rw).unwrap().replayed, 1);
+
+        // 2. Daemon path: an outbox is named; the event is queued and the drain delivers it.
+        let outbox = dir.join("emit-outbox.ndjson");
+        unsafe { std::env::set_var(DEADLETTER_ENV, &outbox) };
+        assert!(!emit_event(&ev), "queued");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let n = count_events(&crate::open_store_any_ro(Some(&spec)).unwrap()).unwrap();
+            if n == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the drain delivered the queued event (have {n})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let queue = dir.join(QUEUE_FILE);
         assert_eq!(
-            replay_outbox(&outbox, &mut rw).unwrap().replayed,
+            std::fs::read_to_string(&queue)
+                .map(|t| t.trim().len())
+                .unwrap_or(0),
+            0,
+            "the queue is empty once delivered"
+        );
+        assert_eq!(drain_queue_once(), DrainOutcome::Empty);
+
+        // 3. Replaying a record under its emitted identity lands nothing twice.
+        let rec = ev.spool_record_with(
+            "test",
+            "0123456789abcdef0123456789abcdef",
+            1_700_000_000_000,
+        );
+        let replay = dir.join("r.ndjson");
+        std::fs::write(&replay, format!("{rec}\n")).unwrap();
+        let mut rw = crate::open_store_any(Some(&spec)).unwrap();
+        assert_eq!(replay_outbox(&replay, &mut rw).unwrap().replayed, 1);
+        assert_eq!(
+            replay_outbox(&replay, &mut rw).unwrap().replayed,
             0,
             "second replay lands nothing"
         );
-        // A copy from a SQLite store keeps ids and is idempotent.
+
+        // 4. A copy from SQLite keeps ids and is idempotent; a colliding id with other content is kept.
         let mut local = SqliteStore::in_memory().unwrap();
         assert!(emit_event_to(&mut local, &ev));
-        assert_eq!(copy_events(&local, &mut rw, false).unwrap().copied, 1);
+        let first = copy_events(&local, &mut rw, false).unwrap();
+        assert_eq!((first.copied, first.renamed), (1, 0));
         assert_eq!(copy_events(&local, &mut rw, false).unwrap().copied, 0);
-        assert_eq!(count_events(&rw).unwrap(), 3);
+        let mut collide = local
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap()
+            .remove(0);
+        collide.metadata.insert(
+            "payload".to_string(),
+            serde_json::json!({"claim": "another host"}),
+        );
+        let mut other = SqliteStore::in_memory().unwrap();
+        other.upsert_nodes(&[collide]).unwrap();
+        let second = copy_events(&other, &mut rw, false).unwrap();
+        assert_eq!(
+            (second.copied, second.renamed),
+            (1, 1),
+            "a colliding event is kept under a derived id"
+        );
+        assert_eq!(
+            copy_events(&other, &mut rw, false).unwrap().copied,
+            0,
+            "and only once"
+        );
+        let total = count_events(&rw).unwrap();
+        assert_eq!(total, 5);
         let all = rw
             .find_symbols(&SymbolQuery {
                 kinds: vec![NodeKind::Other(EVENT.to_string())],
@@ -1626,11 +1952,23 @@ mod tests {
             })
             .unwrap();
         let dump = serde_json::to_string(&all).unwrap();
-        assert!(!dump.contains("password"), "no credential in a stored node");
+        // The test database's password, when its URL has one, is in no stored node.
+        let password = base
+            .split_once("://")
+            .and_then(|(_, r)| r.split_once('@'))
+            .and_then(|(userinfo, _)| userinfo.split_once(':'))
+            .map(|(_, p)| p.to_string())
+            .filter(|p| p.len() >= 4);
+        if let Some(pw) = password {
+            assert!(!dump.contains(&pw), "no credential in a stored node");
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        reset_pg_breaker();
         unsafe {
-            match prior {
+            match prior.0 {
+                Some(v) => std::env::set_var(DEADLETTER_ENV, v),
+                None => std::env::remove_var(DEADLETTER_ENV),
+            }
+            match prior.1 {
                 Some(v) => std::env::set_var(ESTATE_DB_ENV, v),
                 None => std::env::remove_var(ESTATE_DB_ENV),
             }

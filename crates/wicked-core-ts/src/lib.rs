@@ -1422,8 +1422,10 @@ impl Core {
     /// Copy every governance EVENT node of the local store at `fromDb` (SQLite) onto the team store
     /// at `toDb` (a `postgres://...?schema=` spec), keeping each node's id (crew#2155). Idempotent and
     /// resumable (a node the target holds is skipped), never changes the source; `dryRun` writes
-    /// nothing. Resolves to the JSON report `{ read, already_present, copied, dry_run, by_type,
-    /// failed }`. Behind `wicked-crew governance migrate --to-team`.
+    /// nothing. Resolves to the JSON report `{ read, already_present, copied, renamed, dry_run,
+    /// by_type, failed, target_missing }` (`renamed`: events whose id the target held for a
+    /// different event, kept under a derived id; `target_missing`: a dry run found no complete
+    /// store at `toDb`). Behind `wicked-crew governance migrate --to-team`.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn copy_governance_events(
         from_db: String,
@@ -1432,11 +1434,15 @@ impl Core {
     ) -> AsyncTask<CoreTask> {
         task(move || {
             let from = wicked_apps_core::open_store_any_ro(Some(from_db.as_str())).map_err(err)?;
-            // A dry run never creates the target: a schema that holds no store yet is counted as empty.
+            // A dry run never creates the target. A schema that holds no complete store is counted as
+            // empty and SAID so (`target_missing`): it can also be a store missing a table, which a real
+            // run's writable open repairs, so the operator reads the flag rather than trusting the counts.
+            let mut target_missing = false;
             let mut to = if dry_run {
                 match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
                     Ok(s) => s,
                     Err(e) if e.to_string().contains("holds no complete estate store") => {
+                        target_missing = true;
                         wicked_apps_core::AnyStore::sqlite(
                             wicked_apps_core::open_store(Some(":memory:")).map_err(err)?,
                         )
@@ -1448,7 +1454,9 @@ impl Core {
             };
             let report =
                 wicked_apps_core::emit::copy_events(&from, &mut to, dry_run).map_err(err)?;
-            serde_json::to_string(&report).map_err(err)
+            let mut json = serde_json::to_value(&report).map_err(err)?;
+            json["target_missing"] = serde_json::Value::Bool(target_missing);
+            serde_json::to_string(&json).map_err(err)
         })
     }
 

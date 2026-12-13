@@ -431,8 +431,9 @@ export declare class Core {
    * Copy every governance EVENT node of the local store at `fromDb` (SQLite) onto the team store
    * at `toDb` (a `postgres://...?schema=` spec), keeping each node's id (crew#2155). Idempotent and
    * resumable (a node the target holds is skipped), never changes the source; `dryRun` writes
-   * nothing. Resolves to the JSON report `{ read, already_present, copied, dry_run, by_type,
-   * failed }`. Behind `wicked-crew governance migrate --to-team`.
+   * nothing. Resolves to the JSON report `{ read, already_present, copied, renamed, dry_run,
+   * by_type, failed, target_missing }` (`renamed`: events whose id the target held for a different
+   * event, kept under a derived id; `target_missing`: a dry run found no complete store at `toDb`). Behind `wicked-crew governance migrate --to-team`.
    */
   static copyGovernanceEvents(fromDb: string, toDb: string, dryRun: boolean): Promise<string>
   /**
