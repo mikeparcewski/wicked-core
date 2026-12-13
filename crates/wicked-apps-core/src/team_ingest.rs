@@ -22,7 +22,9 @@
 //! of a file that carries one differs from the file; the `sha256` and `bytes` always describe the file.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
@@ -102,6 +104,18 @@ pub fn record_id(label: &str, scope: &str, rel: &str, sha16: &str) -> String {
     format!("{label}/{scope}/{rel}@{sha16}")
 }
 
+/// What a tree walk yields.
+enum Event {
+    /// A regular file, already OPENED (the handle is what is read: nothing re-resolves its path afterwards).
+    File(String, std::fs::File),
+    /// Something that could not be walked or opened, with the reason.
+    Failed(String, String),
+    /// A link or other non-regular entry, skipped.
+    Skipped,
+    /// A cap cut the walk.
+    Truncated,
+}
+
 /// Walk `root` read-only and land every regular file on `to`. `dry_run` reads both sides and writes nothing.
 pub fn ingest_tree(
     root: &Path,
@@ -112,103 +126,24 @@ pub fn ingest_tree(
     if !plain_segment(&opts.label) || !plain_segment(&opts.scope) {
         anyhow::bail!("the label and the scope must each be one plain path segment ([A-Za-z0-9._-], not starting with a dot)");
     }
-    let meta = std::fs::symlink_metadata(root)
-        .map_err(|e| anyhow::anyhow!("cannot read the ingest root: {}", e.kind()))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        anyhow::bail!("the ingest root is not a plain directory");
-    }
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|e| anyhow::anyhow!("cannot resolve the ingest root: {}", e.kind()))?;
     let mut report = IngestReport {
         dry_run,
         ..Default::default()
     };
-    let mut visited = 0usize;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        // A directory swapped for a link since it was queued would list somewhere else: it must still resolve
-        // inside the root.
-        match std::fs::canonicalize(&dir) {
-            Ok(c) if c.starts_with(&canonical_root) => {}
-            _ => {
-                report.failed.push((
-                    rel_of(root, &dir),
-                    "directory is not inside the ingest root".to_string(),
-                ));
-                continue;
-            }
-        }
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) => {
-                report.failed.push((
-                    rel_of(root, &dir),
-                    format!("directory not readable: {}", e.kind()),
-                ));
-                continue;
-            }
-        };
-        let mut entries = Vec::new();
-        for item in rd {
-            if entries.len() >= MAX_DIR_ENTRIES {
-                report.truncated = true;
-                break;
-            }
-            match item {
-                Ok(e) => entries.push(e),
-                Err(e) => report.failed.push((
-                    rel_of(root, &dir),
-                    format!("directory entry not readable: {}", e.kind()),
-                )),
-            }
-        }
-        entries.sort_by_key(|e| e.file_name());
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            visited += 1;
-            if visited > MAX_ENTRIES {
-                report.truncated = true;
-                break;
-            }
-            let path = entry.path();
-            let rel = rel_of(root, &path);
-            if path.file_name().and_then(|n| n.to_str()).is_none() {
-                report
-                    .failed
-                    .push((rel, "name is not valid UTF-8: not ingested".to_string()));
-                continue;
-            }
-            let m = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) => {
-                    report
-                        .failed
-                        .push((rel, format!("not readable: {}", e.kind())));
-                    continue;
-                }
-            };
-            let ft = m.file_type();
-            if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
-                report.skipped_links += 1;
-                continue;
-            }
-            if ft.is_dir() {
-                if depth < MAX_DEPTH {
-                    subdirs.push((path, depth + 1));
-                } else {
-                    report.truncated = true;
-                }
-                continue;
-            }
+    walk(root, &mut |ev| match ev {
+        Event::Skipped => report.skipped_links += 1,
+        Event::Truncated => report.truncated = true,
+        Event::Failed(rel, why) => report.failed.push((rel, why)),
+        Event::File(rel, file) => {
             if report.files >= MAX_FILES {
                 report.truncated = true;
-                continue;
+                return;
             }
             report.files += 1;
             let source = rel.split('/').next().unwrap_or("").to_string();
             let counts = report.by_source.entry(source).or_insert((0, 0));
             counts.0 += 1;
-            match ingest_file(&path, &rel, m.len(), opts, to, dry_run) {
+            match ingest_file(file, &rel, opts, to, dry_run) {
                 Ok(Outcome::Present) => report.already_present += 1,
                 Ok(Outcome::Landed) => {
                     counts.1 += 1;
@@ -217,11 +152,7 @@ pub fn ingest_tree(
                 Err(reason) => report.failed.push((rel, reason)),
             }
         }
-        stack.extend(subdirs.into_iter().rev());
-        if visited > MAX_ENTRIES {
-            break;
-        }
-    }
+    })?;
     Ok(report)
 }
 
@@ -230,6 +161,235 @@ enum Outcome {
     Landed,
 }
 
+/// The walk, Unix: every directory and file is reached by `openat` from the handle of its PARENT, with `O_NOFOLLOW`
+/// (and `O_DIRECTORY` for a directory), starting from the handle of the root. No path is ever resolved a second time, so a
+/// directory swapped for a link, or a parent swapped under the walk, cannot redirect it: it was already open, or the open
+/// is refused.
+#[cfg(unix)]
+fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let croot = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("the ingest root has a NUL in its name"))?;
+    // SAFETY: a valid NUL-terminated path; the fd is owned immediately.
+    let fd = unsafe {
+        libc::open(
+            croot.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        anyhow::bail!("the ingest root is not a plain directory");
+    }
+    // SAFETY: `fd` is a fresh descriptor nobody else owns.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    fn names(dir: &OwnedFd) -> Result<(Vec<CString>, bool), std::io::ErrorKind> {
+        // SAFETY: dup'd descriptor handed to fdopendir, which then owns it (closedir closes it).
+        let dup = unsafe { libc::dup(dir.as_raw_fd()) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error().kind());
+        }
+        let d = unsafe { libc::fdopendir(dup) };
+        if d.is_null() {
+            let k = std::io::Error::last_os_error().kind();
+            unsafe { libc::close(dup) };
+            return Err(k);
+        }
+        let mut out = Vec::new();
+        let mut cut = false;
+        loop {
+            let e = unsafe { libc::readdir(d) };
+            if e.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+            if out.len() >= MAX_DIR_ENTRIES {
+                cut = true;
+                break;
+            }
+            out.push(name.to_owned());
+        }
+        unsafe { libc::closedir(d) };
+        out.sort();
+        Ok((out, cut))
+    }
+
+    fn rec(dir: &OwnedFd, rel: &str, depth: usize, visited: &mut usize, on: &mut dyn FnMut(Event)) {
+        let (list, cut) = match names(dir) {
+            Ok(v) => v,
+            Err(k) => {
+                on(Event::Failed(
+                    rel.to_string(),
+                    format!("directory not readable: {k}"),
+                ));
+                return;
+            }
+        };
+        if cut {
+            on(Event::Truncated);
+        }
+        for name in list {
+            *visited += 1;
+            if *visited > MAX_ENTRIES {
+                on(Event::Truncated);
+                return;
+            }
+            let Ok(n) = name.to_str() else {
+                on(Event::Failed(
+                    format!("{rel}{}", name.to_string_lossy()),
+                    "name is not valid UTF-8: not ingested".to_string(),
+                ));
+                continue;
+            };
+            let child = format!("{rel}{n}");
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: valid fd and C string; `st` is a zeroed out-parameter.
+            let r = unsafe {
+                libc::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if r != 0 {
+                on(Event::Failed(child, "not readable".to_string()));
+                continue;
+            }
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    if depth >= MAX_DEPTH {
+                        on(Event::Truncated);
+                        continue;
+                    }
+                    let fd = unsafe {
+                        libc::openat(
+                            dir.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        on(Event::Failed(
+                            child,
+                            "directory not openable (changed during the walk)".to_string(),
+                        ));
+                        continue;
+                    }
+                    let sub = unsafe { OwnedFd::from_raw_fd(fd) };
+                    rec(&sub, &format!("{child}/"), depth + 1, visited, on);
+                }
+                libc::S_IFREG => {
+                    let fd = unsafe {
+                        libc::openat(
+                            dir.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        on(Event::Failed(
+                            child,
+                            "not readable (changed during the walk)".to_string(),
+                        ));
+                        continue;
+                    }
+                    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+                    match file.metadata() {
+                        Ok(m) if m.is_file() => on(Event::File(child, file)),
+                        _ => on(Event::Failed(child, "not a regular file".to_string())),
+                    }
+                }
+                _ => on(Event::Skipped),
+            }
+        }
+    }
+
+    let mut visited = 0usize;
+    rec(&root_fd, "", 0, &mut visited, on);
+    Ok(())
+}
+
+/// The walk, other platforms: path based (no `openat`), each file opened without following a final-component link.
+#[cfg(not(unix))]
+fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(root)
+        .map_err(|e| anyhow::anyhow!("cannot read the ingest root: {}", e.kind()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        anyhow::bail!("the ingest root is not a plain directory");
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| anyhow::anyhow!("cannot resolve the ingest root: {}", e.kind()))?;
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        match std::fs::canonicalize(&dir) {
+            Ok(c) if c.starts_with(&canonical_root) => {}
+            _ => {
+                on(Event::Failed(
+                    rel_of(root, &dir),
+                    "directory is not inside the ingest root".to_string(),
+                ));
+                continue;
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            on(Event::Failed(
+                rel_of(root, &dir),
+                "directory not readable".to_string(),
+            ));
+            continue;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES).collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                on(Event::Truncated);
+                return Ok(());
+            }
+            let path = entry.path();
+            let rel = rel_of(root, &path);
+            if path.file_name().and_then(|n| n.to_str()).is_none() {
+                on(Event::Failed(
+                    rel,
+                    "name is not valid UTF-8: not ingested".to_string(),
+                ));
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(&path) else {
+                on(Event::Failed(rel, "not readable".to_string()));
+                continue;
+            };
+            let ft = m.file_type();
+            if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
+                on(Event::Skipped);
+            } else if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    subdirs.push((path, depth + 1));
+                } else {
+                    on(Event::Truncated);
+                }
+            } else {
+                match std::fs::File::open(&path) {
+                    Ok(f) => on(Event::File(rel, f)),
+                    Err(e) => on(Event::Failed(rel, format!("not readable: {}", e.kind()))),
+                }
+            }
+        }
+        stack.extend(subdirs.into_iter().rev());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn rel_of(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -239,56 +399,35 @@ fn rel_of(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// Open `path` as a regular file and nothing else: a final-component link is refused by the open itself and a FIFO
-/// cannot block it (Unix); the opened handle, not an earlier `lstat`, decides that it is a regular file.
-fn open_regular(path: &Path) -> Result<std::fs::File, String> {
-    let mut oo = std::fs::OpenOptions::new();
-    oo.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        oo.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let f = oo
-        .open(path)
-        .map_err(|e| format!("not readable: {}", e.kind()))?;
-    match f.metadata() {
-        Ok(m) if m.is_file() => Ok(f),
-        Ok(_) => Err("not a regular file".to_string()),
-        Err(e) => Err(format!("not readable: {}", e.kind())),
-    }
-}
-
 fn ingest_file(
-    path: &Path,
+    file: std::fs::File,
     rel: &str,
-    listed_len: u64,
     opts: &IngestOptions,
     to: &mut dyn GraphStore,
     dry_run: bool,
 ) -> Result<Outcome, String> {
-    // A file the listing already showed as over the cap is refused without opening it.
+    let listed_len = file
+        .metadata()
+        .map_err(|e| format!("not readable: {}", e.kind()))?
+        .len();
+    // A file the handle already shows as over the cap is refused without reading it.
     if listed_len > opts.hash_max {
         return Err(format!("larger than {} bytes: not ingested", opts.hash_max));
     }
     // ONE pass over ONE opened file: the hash, the size and the bounded inline content all come from the same
     // bytes, so the node can never describe one version under another's identity, and a file that grows is read
     // no further than the cap.
-    let f = open_regular(path)?;
     let (digest, total, head) = {
         use std::io::Read;
-        let mut limited = f.take(opts.hash_max.saturating_add(1));
+        let mut limited = file.take(opts.hash_max.saturating_add(1));
         let mut h = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
         let mut head: Vec<u8> = Vec::new();
         loop {
-            let n = match limited.read(&mut buf) {
-                Ok(n) => n,
-                // A non-blocking descriptor with nothing to read yet: a regular file never does this; a
-                // file replaced by something that does is not ours to wait for.
-                Err(e) => return Err(format!("read failed: {}", e.kind())),
-            };
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| format!("read failed: {}", e.kind()))?;
             if n == 0 {
                 break;
             }
@@ -305,23 +444,29 @@ fn ingest_file(
     let sha_full: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let id = record_id(&opts.label, &opts.scope, rel, &hex16(&digest));
     let symbol = synthetic_symbol(TEAM_RECORD, &id);
-    if to
-        .get_node(&symbol)
-        .map_err(|e| {
-            format!(
-                "store read failed: {}",
-                crate::emit::redact_userinfo(&e.to_string())
-            )
-        })?
-        .is_some()
-    {
-        return Ok(Outcome::Present);
+    if let Some(held) = to.get_node(&symbol).map_err(|e| {
+        format!(
+            "store read failed: {}",
+            crate::emit::redact_userinfo(&e.to_string())
+        )
+    })? {
+        // The id carries only 16 hex of the hash: confirm the stored full hash, so a truncated-hash collision is reported,
+        // never silently counted as already present.
+        return match held.metadata.get("sha256").and_then(|v| v.as_str()) {
+            Some(stored) if stored == sha_full => Ok(Outcome::Present),
+            _ => Err(
+                "a different record already holds this id (hash mismatch): not ingested"
+                    .to_string(),
+            ),
+        };
     }
     if dry_run {
         return Ok(Outcome::Landed);
     }
     let (content_kind, content) = if total <= opts.inline_max {
         match std::str::from_utf8(&head) {
+            // A NUL is not text: it would be rejected by the database's text types, so it is binary (hash and size only).
+            Ok(text) if text.contains('\0') => ("binary", serde_json::Value::Null),
             Ok(text) if rel.ends_with(".json") => {
                 match serde_json::from_str::<serde_json::Value>(text) {
                     Ok(v) => ("json", v),
@@ -349,8 +494,7 @@ fn ingest_file(
     m.insert("bytes".to_string(), serde_json::json!(total));
     m.insert("content_kind".to_string(), content_kind.into());
     m.insert("content".to_string(), content);
-    // Same id means same label, scope, path and bytes, so two hosts racing here write the same node: an upsert
-    // over an identical record is not an overwrite of anything different.
+    // Same id means same label, scope, path and bytes, so two hosts racing here write the same node.
     to.upsert_nodes(std::slice::from_ref(&node)).map_err(|e| {
         format!(
             "store write failed: {}",
@@ -374,6 +518,8 @@ pub fn count_records(store: &dyn GraphRead) -> anyhow::Result<usize> {
 mod tests {
     use super::*;
     use crate::SqliteStore;
+    use std::path::PathBuf;
+    use wicked_estate_core::GraphWrite;
 
     fn tree(tag: &str) -> PathBuf {
         let dir =
@@ -537,8 +683,6 @@ mod tests {
             !dump.contains("not for the team"),
             "a link's target is never read"
         );
-        // The opener itself refuses a link even if one is swapped in after the listing.
-        assert!(open_regular(&root.join("link.txt")).is_err());
         assert!(ingest_tree(&root.join("config.json"), &opts, &mut store, false).is_err());
         let link_root = tree("c-linkroot");
         std::os::unix::fs::symlink(&root, link_root.join("r")).unwrap();
@@ -644,6 +788,82 @@ mod tests {
                 r.failed
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R-B (W20): the walk holds directory handles, not paths. A sibling directory swapped for a link to somewhere else
+    /// while the walk is running is never entered (nothing under it, and nothing it points at, is ingested).
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_mid_walk_is_never_entered() {
+        let root = tree("swap");
+        let outside = tree("swap-outside");
+        std::fs::write(outside.join("secret.txt"), b"not for the team").unwrap();
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("f.txt"), format!("{d} file")).unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut swapped = false;
+        walk(&root, &mut |ev| {
+            if let Event::File(rel, _) = ev {
+                if !swapped {
+                    swapped = true;
+                    std::fs::rename(root.join("b"), root.join("b-moved")).unwrap();
+                    std::os::unix::fs::symlink(&outside, root.join("b")).unwrap();
+                }
+                seen.push(rel);
+            }
+        })
+        .unwrap();
+        assert!(seen.contains(&"a/f.txt".to_string()));
+        assert!(
+            seen.iter()
+                .all(|r| !r.starts_with("b/") && !r.contains("secret")),
+            "{seen:?}"
+        );
+        for d in [&root, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// R-B: a stored record that shares the 16-hex id but not the full hash is reported, never counted as present; a file with a
+    /// NUL is binary (hash and size only), not text.
+    #[test]
+    fn an_id_collision_is_reported_and_a_nul_file_is_binary() {
+        let root = tree("coll");
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        std::fs::write(root.join("n.txt"), b"a\0b").unwrap();
+        let opts = IngestOptions::new("qe-ledger", "c1");
+        let mut store = SqliteStore::in_memory().unwrap();
+        let first = ingest_tree(&root, &opts, &mut store, false).unwrap();
+        assert_eq!((first.ingested, first.failed.len()), (2, 0));
+        let nul_id = record_id("qe-ledger", "c1", "n.txt", &first_hash(&root, "n.txt"));
+        let nul = store
+            .get_node(&synthetic_symbol(TEAM_RECORD, &nul_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(nul.metadata["content_kind"], "binary");
+        // Forge a different record under a.txt's id.
+        let a_id = record_id("qe-ledger", "c1", "a.txt", &first_hash(&root, "a.txt"));
+        let mut forged = store
+            .get_node(&synthetic_symbol(TEAM_RECORD, &a_id))
+            .unwrap()
+            .unwrap();
+        forged
+            .metadata
+            .insert("sha256".to_string(), "0".repeat(64).into());
+        store.upsert_nodes(&[forged]).unwrap();
+        let again = ingest_tree(&root, &opts, &mut store, false).unwrap();
+        assert_eq!(again.already_present, 1, "n.txt is genuinely present");
+        assert!(
+            again
+                .failed
+                .iter()
+                .any(|(rel, why)| rel == "a.txt" && why.contains("hash mismatch")),
+            "{:?}",
+            again.failed
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1657,6 +1657,13 @@ pub struct WorkUnit {
     /// the run record and the PR body. Skipped on the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_items: Vec<String>,
+    /// (core#2230) The identity of each item the operator landed as carried
+    /// ([`crate::review_context::carried_key`]: the item number with the checklist criterion and
+    /// intent amendments it was judged under). A later round of this review that re-raises the
+    /// same item under the same words inherits the decision: it is not a FAIL again. Skipped on
+    /// the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_keys: Vec<String>,
     /// (core#686) The phase's AUTHORED instructions — for the deliver phase, the gate card the
     /// workflow wrote — carried as a field instead of only as the tail of [`Self::description`]
     /// after ` ||| `. The description still carries them (it is the worker's prompt).
@@ -2137,6 +2144,7 @@ impl WorkUnit {
             operator_rulings: Vec::new(),
             requested_rejudge: None,
             carried_items: Vec::new(),
+            carried_keys: Vec::new(),
             floor_auto_retries: 0,
             instructions: None,
             amendments: Vec::new(),

@@ -321,7 +321,16 @@ pub(crate) fn eligible_seats<'a>(
         .filter(|c| c.seat_eligible_for_work)
         .filter(|c| !benched.iter().any(|b| b.cli == c.key))
         .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
+        .filter(|c| !agy_unproven(c))
         .collect()
+}
+
+/// (core#1103) An agy seat is routable only on a launcher health reading that says it is usable
+/// (signed in): with no reading (unproven) or an unusable one it is never seated, never a failover
+/// or judge target. Every other seat keeps "no reading = usable". agy has no read-only lever and a
+/// soft-denied turn exits 0, so an unproven agy is never the seat that rotates in.
+pub(crate) fn agy_unproven(c: &AgenticCli) -> bool {
+    c.key.split('#').next() == Some("agy") && !c.health.as_ref().is_some_and(|h| h.usable)
 }
 
 /// (F-EDIT-5 / F-LEARN-3, core#769) Why a codex seat is benched for a worktree-bound run.
@@ -1521,6 +1530,25 @@ mod tests {
             .map(|c| c.key.as_str())
             .collect();
         assert_eq!(keys, ["a", "c"]);
+    }
+
+    /// core#1103: an agy seat is routable only on a launcher reading that says it is usable. No
+    /// reading (unproven) and a signed-out one are never eligible (so never seated, never a failover
+    /// or judge target); every other seat keeps "no reading = usable".
+    #[test]
+    fn an_agy_seat_is_eligible_only_on_a_usable_health_reading() {
+        let unproven = seat("agy");
+        let mut signed_out = seat("agy#2");
+        signed_out.health = Some(wicked_council::types::SeatHealth::unusable("signed out"));
+        let mut proven = seat("agy#3");
+        proven.health = Some(wicked_council::types::SeatHealth::usable());
+        let plain = seat("codex");
+        let pool = [unproven, signed_out, proven, plain];
+        let keys: Vec<&str> = eligible_seats(&pool, &[])
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(keys, ["agy#3", "codex"]);
     }
 
     fn seat(key: &str) -> AgenticCli {

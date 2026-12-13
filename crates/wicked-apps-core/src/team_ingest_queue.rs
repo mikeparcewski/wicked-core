@@ -59,6 +59,8 @@ pub fn schedule(ledger_root: &Path, scope: &str) -> bool {
     };
     if ok {
         wake();
+    } else {
+        eprintln!("EMIT-DEADLETTER: could not queue the QE ledger {} for the team store; `wicked-crew qe migrate --to-team` lands it later", ledger_root.display());
     }
     ok
 }
@@ -91,10 +93,15 @@ fn wake() {
     }
 }
 
-/// Start the worker for entries an earlier run left (a daemon restart).
+/// Whether the queue or a moved-aside file an interrupted pass left holds anything to do.
+pub fn has_work(queue: &Path) -> bool {
+    queue.exists() || next_draining(queue).is_some()
+}
+
+/// Start the worker for entries an earlier run left (a daemon restart), including a moved-aside file a crash left.
 pub fn resume() {
     if let (Ok(spec), Some(q)) = (std::env::var(QE_TEAM_DB_ENV), ingest_queue_path()) {
-        if is_pg_spec(&spec) && q.exists() {
+        if is_pg_spec(&spec) && has_work(&q) {
             wake();
         }
     }
@@ -143,6 +150,23 @@ pub fn drain_with(
     queue: &Path,
     dead: &Path,
     open: &mut dyn FnMut() -> anyhow::Result<AnyStore>,
+) -> DrainOutcome {
+    drain_with_probe(queue, dead, open, &|store| {
+        use wicked_estate_core::GraphRead;
+        store
+            .get_node(&crate::synthetic_symbol(crate::EVENT, "drain-probe"))
+            .is_ok()
+    })
+}
+
+/// [`drain_with`] with the liveness probe injected. A failure counts as an attempt against its entry only while the store
+/// still answers the probe (the database said no to THIS entry); while it does not answer (a dropped connection, a pooler up
+/// with the database down) it is an outage and leaves the counter alone, so a flapping link never dead-letters a healthy entry.
+pub fn drain_with_probe(
+    queue: &Path,
+    dead: &Path,
+    open: &mut dyn FnMut() -> anyhow::Result<AnyStore>,
+    probe: &dyn Fn(&mut AnyStore) -> bool,
 ) -> DrainOutcome {
     let _pass = lock(&PASS_LOCK);
     let mut landed = false;
@@ -215,6 +239,11 @@ pub fn drain_with(
                 ));
                 continue;
             };
+            // Only a QE ledger root: the engine queues `<evidence root>/.wicked-qe`; anything else in the queue is not ours.
+            if root.file_name().and_then(|n| n.to_str()) != Some(".wicked-qe") {
+                back.push((dead.to_path_buf(), serde_json::json!({"raw": line, "reason": "entry root is not a .wicked-qe directory"})));
+                continue;
+            }
             let label = rec["label"].as_str().unwrap_or(QE_LABEL).to_owned();
             let outcome = match std::fs::symlink_metadata(&root) {
                 // A ledger that is gone is nothing to ingest, not a retry forever.
@@ -228,7 +257,7 @@ pub fn drain_with(
             };
             if let Err(why) = outcome {
                 trouble = true;
-                let attempts = rec["attempts"].as_u64().unwrap_or(0) + 1;
+                let attempts = rec["attempts"].as_u64().unwrap_or(0) + u64::from(probe(&mut store));
                 rec["attempts"] = serde_json::json!(attempts);
                 if attempts >= MAX_ATTEMPTS {
                     rec["reason"] = serde_json::json!(why);
@@ -315,7 +344,7 @@ mod tests {
     #[test]
     fn a_settled_ledger_is_ingested_once_and_the_queue_is_left_empty() {
         let dir = scratch("a");
-        let root = dir.join("ledger");
+        let root = dir.join(".wicked-qe");
         ledger(&root);
         let q = dir.join(INGEST_QUEUE_FILE);
         let dead = dir.join(INGEST_DEAD_FILE);
@@ -343,7 +372,7 @@ mod tests {
     #[test]
     fn an_unreachable_store_keeps_every_entry_and_a_poison_one_goes_to_dead() {
         let dir = scratch("b");
-        let root = dir.join("ledger");
+        let root = dir.join(".wicked-qe");
         ledger(&root);
         let q = dir.join(INGEST_QUEUE_FILE);
         let dead = dir.join(INGEST_DEAD_FILE);
@@ -382,6 +411,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R-B (W16): a restart after a crash finds only a moved-aside file; it counts as work, so `resume` wakes the worker.
+    #[test]
+    fn a_leftover_moved_aside_file_counts_as_work_after_a_restart() {
+        let dir = scratch("resume");
+        let q = dir.join(INGEST_QUEUE_FILE);
+        assert!(!has_work(&q));
+        std::fs::write(
+            dir.join(format!("{INGEST_QUEUE_FILE}.draining.crashed")),
+            "x\n",
+        )
+        .unwrap();
+        assert!(has_work(&q), "a leftover file the crash left is not seen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B: a disconnect (the store fails the write AND the probe) never spends a poison attempt, however many passes; the entry
+    /// lands once the store answers.
+    #[test]
+    fn an_outage_never_spends_an_attempt_and_the_entry_lands_after() {
+        let dir = scratch("outage");
+        let root = dir.join(".wicked-qe");
+        ledger(&root);
+        let q = dir.join(INGEST_QUEUE_FILE);
+        let dead = dir.join(INGEST_DEAD_FILE);
+        std::fs::write(&q, format!("{}\n", entry(&root, "run1"))).unwrap();
+        let db = dir.join("ro.db");
+        drop(crate::open_store(Some(db.to_str().unwrap())).unwrap());
+        let mut ro = || crate::open_store_ro(Some(db.to_str().unwrap())).map(AnyStore::sqlite);
+        for _ in 0..(MAX_ATTEMPTS * 2) {
+            assert_eq!(
+                drain_with_probe(&q, &dead, &mut ro, &|_| false),
+                DrainOutcome::Unavailable
+            );
+        }
+        assert!(!dead.exists(), "an outage dead-lettered a healthy entry");
+        let ok = dir.join("ok.db");
+        assert_eq!(
+            drain_with(&q, &dead, &mut sqlite(ok.clone())),
+            DrainOutcome::Landed
+        );
+        assert_eq!(
+            count_records(&crate::open_store(Some(ok.to_str().unwrap())).unwrap()).unwrap(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B: an entry whose root is not a `.wicked-qe` directory is not ours: dead-lettered, never walked.
+    #[test]
+    fn an_entry_that_is_not_a_qe_ledger_root_is_never_walked() {
+        let dir = scratch("notqe");
+        let other = dir.join("secrets");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("k.txt"), "not a ledger").unwrap();
+        let q = dir.join(INGEST_QUEUE_FILE);
+        let dead = dir.join(INGEST_DEAD_FILE);
+        std::fs::write(&q, format!("{}\n", entry(&other, "run1"))).unwrap();
+        let db = dir.join("t.db");
+        assert_eq!(
+            drain_with(&q, &dead, &mut sqlite(db.clone())),
+            DrainOutcome::Landed
+        );
+        assert_eq!(
+            count_records(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            0
+        );
+        assert!(std::fs::read_to_string(&dead)
+            .unwrap()
+            .contains("not a .wicked-qe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_vanished_ledger_and_a_malformed_line_do_not_wedge_the_queue() {
         let dir = scratch("c");
@@ -389,7 +490,10 @@ mod tests {
         let dead = dir.join(INGEST_DEAD_FILE);
         std::fs::write(
             &q,
-            format!("{}\nnot json\n", entry(&dir.join("gone"), "run1")),
+            format!(
+                "{}\nnot json\n",
+                entry(&dir.join("gone").join(".wicked-qe"), "run1")
+            ),
         )
         .unwrap();
         let db = dir.join("t.db");
@@ -406,7 +510,7 @@ mod tests {
         let _g = env();
         PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
         let dir = scratch("d");
-        let root = dir.join("ledger");
+        let root = dir.join(".wicked-qe");
         ledger(&root);
         let prior = (
             std::env::var_os(crate::emit::DEADLETTER_ENV),

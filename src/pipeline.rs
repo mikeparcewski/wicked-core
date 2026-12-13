@@ -1801,11 +1801,31 @@ pub(crate) fn apply_and_finish_unit(
         && unit.tool_cmd.is_none()
         && !crate::execute_wrapped::is_engine_internal(unit))
     .then(|| crate::validator::parse_evaluator_verdict(output));
-    let evaluator_verdict_denial = evaluator_verdict.as_ref().filter(|v| !v.pass).map(|v| {
-        let mut d = crate::domain::UnitDenial::new("evaluator_verdict", v.denial_reason());
-        d.findings_trimmed = v.findings_trimmed;
-        d
-    });
+    // (core#2230) A review the operator landed over carried items does not fail its unit again for
+    // those same items: a re-raise is a note (they stay on the unit as carried), the decision
+    // standing for the unit's run. Any other FAIL item, or a changed criterion, judges as ever.
+    let inherits = evaluator_verdict
+        .as_ref()
+        .filter(|v| !v.pass && v.token.as_deref() == Some("FAIL"))
+        .zip(crate::domain::get_session(store, session_id).ok().flatten())
+        .is_some_and(|(v, s)| {
+            crate::review_context::inherited_carried(
+                &unit.carried_keys,
+                &unit.carried_items,
+                &s.problem,
+                &s.intent_amendments,
+                &v.findings,
+            )
+        });
+    // The carried items stay as the operator landed them: a re-raise is a note, never a rewrite.
+    let evaluator_verdict_denial = evaluator_verdict
+        .as_ref()
+        .filter(|v| !v.pass && !inherits)
+        .map(|v| {
+            let mut d = crate::domain::UnitDenial::new("evaluator_verdict", v.denial_reason());
+            d.findings_trimmed = v.findings_trimmed;
+            d
+        });
     // (core#1674) SEAT REFUSALS — a step that writes code whose own seat layer (its CLI sandbox, a
     // read-only mount, file permissions) refused writes inside its work tree it never made
     // afterwards did not do its work as built. No engine hook saw those refusals (they are not in
