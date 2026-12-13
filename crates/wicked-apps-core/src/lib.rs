@@ -1316,6 +1316,9 @@ impl FromNode for SamplePolicy {
 
 pub mod emit;
 
+/// (crew#2155) Append-only audit, decision and broker records on the team store (one transaction, caller-assigned ids).
+pub mod team_records;
+
 /// `AnyStore` — the runtime-selected estate backend as one concrete type (see [`open_store_any`]).
 pub mod store_any;
 pub use store_any::AnyStore;

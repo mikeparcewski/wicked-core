@@ -64,6 +64,8 @@ use std::process::Command;
 pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     // The operational store, and the variable that caused FINDING-067.
     "WICKED_ESTATE_DB",
+    // The team audit store the daemon's shipper appends to (crew#2155): carries the database credential.
+    "WICKED_AUDIT_TEAM_DB",
     // The gate hook's store. Only the hook subprocess may resolve this; a worker's own tools seeing
     // it is the same leak wearing a different name.
     "WICKED_GATE_DB",
