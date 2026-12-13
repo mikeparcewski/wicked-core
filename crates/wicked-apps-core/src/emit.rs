@@ -404,16 +404,16 @@ static DRAIN: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync:
 
 /// Test seam: stop queued events from starting or waking the drain thread (a test that wants to read the
 /// queue as the emitter left it, with no delivery attempt, even a doomed one, in flight).
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 static DRAIN_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 fn pause_drain_for_test(paused: bool) {
     DRAIN_PAUSED.store(paused, Ordering::SeqCst);
 }
 
 fn wake_drain() {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "postgres"))]
     if DRAIN_PAUSED.load(Ordering::SeqCst) {
         return;
     }
@@ -1837,9 +1837,10 @@ mod tests {
 
     // ---- crew#2155: the emit seam on a shared Postgres store ----
 
+    #[cfg(feature = "postgres")]
+    use super::pause_drain_for_test;
     use super::{
-        copy_events, drain_with, emit_to_team_store_as, pause_drain_for_test, team_event_id,
-        DrainOutcome, MAX_STORE_ATTEMPTS, QUEUE_FILE,
+        copy_events, drain_with, team_event_id, DrainOutcome, MAX_STORE_ATTEMPTS, QUEUE_FILE,
     };
     use crate::AnyStore;
     use std::path::{Path, PathBuf};
@@ -1930,6 +1931,7 @@ mod tests {
     /// A daemon (an outbox is named) emitting to a store it cannot reach appends to a file and returns:
     /// the event is in the queue with its identity and no credential, and the dead-letter outbox stays
     /// empty (a queued event is not a dead letter).
+    #[cfg(feature = "postgres")]
     #[test]
     fn team_emit_queues_the_event_without_the_credential() {
         let _g = lock_env();
@@ -1975,6 +1977,7 @@ mod tests {
 
     /// A short-lived process (no outbox named) writes synchronously; when the store cannot be opened the
     /// event is spooled, with a reason that carries no credential.
+    #[cfg(feature = "postgres")]
     #[test]
     fn synchronous_team_emit_spools_without_the_credential() {
         let _g = lock_env();
@@ -2272,6 +2275,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn emit_seam_delivers_to_a_postgres_governance_schema() {
+        use super::emit_to_team_store_as;
         let Ok(base) = std::env::var("TEST_POSTGRES_URL") else {
             eprintln!("skipping: TEST_POSTGRES_URL is not set");
             return;
