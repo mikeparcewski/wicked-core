@@ -45653,7 +45653,7 @@ mod deny_policy_tests {
 mod terminal_worktree_reap_tests {
     use super::*;
     use crate::domain::{put_node, AgentSession, HumanConfirm, SessionStatus};
-    use crate::repo::RepoSpec;
+    use crate::repo::{rm_repo, RepoSpec};
     use crate::scope::EntityMode;
     use crate::workflow::{StepInput, StepOutput, StepRunner, StepStatus};
     use std::path::Path;
@@ -45778,6 +45778,20 @@ mod terminal_worktree_reap_tests {
         };
         put_node(store, session.to_node()).unwrap();
         (root, wt)
+    }
+
+    #[test]
+    fn actor_fixture_cleanup_removes_the_checkout_and_its_sibling_worktrees() {
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let (root, wt) = seeded(&mut store, "fixture-cleanup", "r-fixture-cleanup");
+        let beside = wt.parent().unwrap().parent().unwrap();
+        assert_eq!(beside.parent(), root.parent());
+        assert!(wt.is_dir());
+
+        rm_repo(&root);
+
+        assert!(!root.exists(), "the fixture checkout is gone");
+        assert!(!beside.exists(), "the sibling worktree directory is gone");
     }
 
     /// core#1780 (coord review N3 on core#1760): the dispatch re-entry claim, driven through a
@@ -45916,7 +45930,7 @@ mod terminal_worktree_reap_tests {
         );
         drop(core);
         for root in roots {
-            let _ = std::fs::remove_dir_all(root);
+            rm_repo(&root);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -46055,7 +46069,7 @@ mod terminal_worktree_reap_tests {
             "a resolved cleanup says nothing again"
         );
         assert!(wt.join("unlanded.txt").is_file(), "the dirty tree is kept");
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// core#1434: the actor stopped before the reap ended (its channel is gone, so the outcome was
@@ -46142,7 +46156,7 @@ mod terminal_worktree_reap_tests {
                 "{run_id}'s record is resolved"
             );
         }
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// core#1434 (review of #1735): the outcome of an earlier cancel of a run id (cancel, relaunch,
@@ -46269,7 +46283,7 @@ mod terminal_worktree_reap_tests {
         let _ = wait_cleanup_done(&rx, "r-kill");
         let reaped_after = signalled_at.elapsed();
         let _ = std::fs::remove_file(&ready);
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
         assert!(
             took < std::time::Duration::from_millis(500),
             "the cancel took {took:?}: the actor waited out the group's grace"
@@ -46305,7 +46319,7 @@ mod terminal_worktree_reap_tests {
             !wt.exists(),
             "the reap queued before the next taker of the tree, so it ran first"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// Wave 6 (F-7R2-013): a COMPLETED run's clean worktree is RETAINED by default — the files
@@ -46337,7 +46351,7 @@ mod terminal_worktree_reap_tests {
             wt.exists() && crate::repo::is_live_worktree(&wt),
             "a completed run's worktree is retained until archived or the window elapses"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
 
         // `0` days: the reap-at-completion rule.
         std::env::set_var(COMPLETED_WORKTREE_KEEP_DAYS_ENV, "0");
@@ -46358,7 +46372,7 @@ mod terminal_worktree_reap_tests {
             branch_exists(&root, "wicked/r-done"),
             "the branch is the run's record and must outlive the checkout"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
         match saved {
             Some(v) => std::env::set_var(COMPLETED_WORKTREE_KEEP_DAYS_ENV, v),
             None => std::env::remove_var(COMPLETED_WORKTREE_KEEP_DAYS_ENV),
@@ -46386,7 +46400,7 @@ mod terminal_worktree_reap_tests {
             branch_exists(&root, "wicked/r-fail"),
             "failure keeps the branch as the record of what was attempted"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// core#290 — THE REAP/RESUME COLLISION. The test above pins that `fail_run` reaps a failed
@@ -46478,7 +46492,7 @@ mod terminal_worktree_reap_tests {
             "the re-provisioned worktree must be checked out from wicked/r-reresume, carrying the \
              work the failed run landed — an empty directory is not a recovery"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// Put a failed run on the store with the cursor unit a crew#277 resume re-dispatches, WITHOUT
@@ -46613,7 +46627,7 @@ mod terminal_worktree_reap_tests {
             "re-adding the worktree from wicked/r-shell must restore the work the failed run \
              landed; the shell the resume was handed did not carry it"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// core#2093 R-A: a run's failure gave up its base pin; a resume brings it back to live, so it
@@ -46660,7 +46674,7 @@ mod terminal_worktree_reap_tests {
         );
         crate::code_graph::release_graph_lease("r-repin");
         drop(pin);
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -46721,7 +46735,7 @@ mod terminal_worktree_reap_tests {
             "a run that never dispatched must not be marked in-flight — it would refuse the next \
              resume with RunBusy"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// FINDING-003, the RESUME half. `resume_run_inner`'s crash-during-planning guard fails a run
@@ -46763,7 +46777,7 @@ mod terminal_worktree_reap_tests {
             branch_exists(&root, "wicked/r-resume"),
             "the branch outlives the reap here too"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        rm_repo(&root);
     }
 
     /// The tuple contract the boot call site leans on: `partition_sessions_for_reap` returns
@@ -46933,7 +46947,7 @@ mod terminal_worktree_reap_tests {
             "the completing run itself is retained"
         );
         for root in [&root_old, &root_fresh, &root_now] {
-            let _ = std::fs::remove_dir_all(root);
+            rm_repo(root);
         }
         match saved {
             Some(v) => std::env::set_var(COMPLETED_WORKTREE_KEEP_DAYS_ENV, v),
