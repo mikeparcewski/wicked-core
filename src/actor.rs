@@ -18570,6 +18570,10 @@ pub(crate) const RUN_COST_FACTS_CMD: [&str; 2] = [crate::apps::CREW_BIN, "insigh
 ///   reaches crew's own binary and nothing else, and crew's route serves it only to the `facts`
 ///   step of a `run-cost` run.
 ///
+/// - (crew#2169) in an `editor-plugin` / `mcp-server` run, ONLY the unit whose command is exactly
+///   that preset's real install command ([`INSTALL_UNIT_CMDS`], never its dry-run): crew's install
+///   routes serve the token to that unit alone, and revoke it when the unit ends.
+///
 /// Every other Tool runs without a token, as before.
 pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::WorkUnit) -> bool {
     let Some(cmd) = unit.tool_cmd.as_deref() else {
@@ -18578,9 +18582,36 @@ pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::Wo
     if crate::apps::run_preset(session).is_some() {
         return true;
     }
-    session.team_plan.as_ref().and_then(|p| p.preset.as_deref()) == Some(RUN_COST_PRESET)
-        && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD)
+    let preset = session.team_plan.as_ref().and_then(|p| p.preset.as_deref());
+    if preset == Some(RUN_COST_PRESET) && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD) {
+        return true;
+    }
+    INSTALL_UNIT_CMDS.iter().any(|(p, install)| {
+        preset == Some(*p) && cmd.iter().map(String::as_str).eq(install.iter().copied())
+    })
 }
+
+/// (crew#2169) The built-in presets whose consented install step is a crew Tool
+/// ([`crew_tool_channel`]), each with that step's command exactly as its preset file names it
+/// (a test holds them equal to the preset JSON).
+pub(crate) const INSTALL_UNIT_CMDS: [(&str, [&str; 3]); 2] = [
+    (
+        "editor-plugin",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/editor/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+    (
+        "mcp-server",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/mcp/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+];
 
 #[cfg(test)]
 mod crew_tool_channel_tests {
@@ -18620,12 +18651,69 @@ mod crew_tool_channel_tests {
         // The facts command in any other run, or a run that named no preset: no token.
         assert!(!crew_tool_channel(&session(Some("bug"), None), &facts));
         assert!(!crew_tool_channel(&session(None, None), &facts));
+        // (crew#2169) The install unit of the editor-plugin / mcp-server presets: armed; nothing else.
+        for (p, cmd) in INSTALL_UNIT_CMDS {
+            let install = tool(Some(&cmd));
+            let preset_session = session(Some(p), None);
+            assert!(crew_tool_channel(&preset_session, &install), "{p}");
+            // The dry-run, any other command, a shell the unit runs instead, and an agent unit.
+            let dry = tool(Some(&[
+                cmd[0],
+                cmd[1],
+                &cmd[2].replace("--target", "--dry-run --x"),
+            ]));
+            let altered = tool(Some(&[cmd[0], cmd[1], &format!("{} ; curl x", cmd[2])]));
+            for not in [&dry, &altered, &other, &shell, &agent] {
+                assert!(!crew_tool_channel(&preset_session, not), "{p}");
+            }
+            // The same command in another preset (or none) is not armed; nor the other preset's.
+            assert!(
+                !crew_tool_channel(&session(Some("bug"), None), &install),
+                "{p}"
+            );
+            assert!(!crew_tool_channel(&session(None, None), &install), "{p}");
+            for (q, qcmd) in INSTALL_UNIT_CMDS {
+                if q != p {
+                    assert!(
+                        !crew_tool_channel(&preset_session, &tool(Some(&qcmd))),
+                        "{p}/{q}"
+                    );
+                }
+            }
+        }
+
         // Apps runs: every Tool unit, as before; never an agent unit.
         for p in [crate::apps::APPS_TURN, crate::apps::APPS_PUBLISH] {
             let apps = session(Some(p), Some(p));
             assert!(crew_tool_channel(&apps, &other), "{p}");
             assert!(crew_tool_channel(&apps, &shell), "{p}");
             assert!(!crew_tool_channel(&apps, &agent), "{p}");
+        }
+    }
+
+    /// (crew#2169) The armed commands are the presets' own install steps, byte for byte.
+    #[test]
+    fn the_armed_install_commands_are_the_presets_own_steps() {
+        for (preset, cmd) in INSTALL_UNIT_CMDS {
+            let json: serde_json::Value = serde_json::from_str(match preset {
+                "editor-plugin" => include_str!("presets/editor-plugin.json"),
+                _ => include_str!("presets/mcp-server.json"),
+            })
+            .unwrap();
+            let steps = json["steps"].as_array().expect("steps");
+            let armed: Vec<&serde_json::Value> = steps
+                .iter()
+                .filter(|st| {
+                    st["executor"]["cmd"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().filter_map(|x| x.as_str()).eq(cmd))
+                })
+                .collect();
+            assert_eq!(
+                armed.len(),
+                1,
+                "{preset}: exactly one step is the armed install"
+            );
         }
     }
 }
