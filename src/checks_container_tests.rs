@@ -2737,7 +2737,7 @@ fn a_seat_trees_fills_read_as_one_provisioning_1970() {
         },
         0,
     );
-    let Provisioned::Failed(why) = &p else {
+    let Provisioned::PartialFailure { why, .. } = &p else {
         panic!("the root's install failed: {p:?}");
     };
     assert!(
@@ -2778,6 +2778,41 @@ fn a_seat_trees_fills_read_as_one_provisioning_1970() {
         seat_nm_volume(tag, "notes", lock, inputs, &[]),
         nm_volume(tag, "notes", lock, inputs, &[])
     );
+}
+
+#[test]
+fn seat_context_names_mounted_packages_when_a_subfolder_install_fails() {
+    let (provisioned, claims) = seat_provisioned(
+        SeatTree {
+            packages: vec![
+                (
+                    String::new(),
+                    SeatNm::Claim {
+                        claim: "wfloor-nm-root".into(),
+                        hit: false,
+                        native: None,
+                        resolved: false,
+                    },
+                ),
+                ("tools".into(), SeatNm::Failed("broken lockfile".into())),
+            ],
+            left_out: Vec::new(),
+        },
+        0,
+    );
+
+    assert_eq!(claims, vec![(String::new(), "wfloor-nm-root".into())]);
+    let context = provisioned
+        .seat_context()
+        .expect("mounted package guidance");
+    assert!(context.contains("the root package's node_modules"));
+    assert!(context.contains("The install failed for tools/"));
+    assert!(!context.contains("broken lockfile"));
+    assert!(context.contains("Do not run `npm ci` or `npm install` in those packages"));
+    assert!(provisioned
+        .note()
+        .unwrap()
+        .contains("tools/ install failed"));
 }
 
 /// core#1970 round 1: the cheap read before the snapshot, and a subfolder package's own ignore.
