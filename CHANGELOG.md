@@ -15,6 +15,19 @@ Two release tracks share this file, newest entry first regardless of track:
 ## [Unreleased]
 
 - **Governance events can land on the team's Postgres store (Refs crew#2155).** The emit seam wrote only to SQLite, so in a team profile every conformance claim, phase transition and rule event sat on one machine's disk. A `postgres://...?schema=` value of `WICKED_ESTATE_DB` now works through the engine's own `AnyStore` opener. In a daemon (one that names an outbox with `WICKED_APPS_EMIT_DEADLETTER`) an event bound for Postgres is first appended to a local queue (`emit-queue.ndjson`, beside the outbox) and a drain thread delivers it, so no emitting thread ever waits on DNS, TCP, authentication, SQL or a lock. An unreachable store leaves the queue growing and the drain retrying (1 s doubling to 60 s, not shortened by new events), never an event lost: a pass owns the file it moved aside, finishes leftovers of an interrupted pass first, stops at the first store error, and deletes its file only after every refused record is back in the queue; a record the store refuses 8 times, a line that is not a spool record and a line that is not UTF-8 go to the dead-letter outbox. The drain thread restarts if it dies, wakes by itself every minute, and `Core.spawn` starts it for what a previous run left. A short-lived process with no outbox writes synchronously and spools on failure. Every spool record now carries a unique `event_id`, and the node id is built from it on every path (direct write, queue, replay), so a retry never duplicates and two hosts' identical events never collapse; a queued event is stored without replay markers. `Core.eventStoreCount` and `Core.replayEmitOutbox` take a Postgres spec, and the new `Core.copyGovernanceEvents(fromDb, toDb, dryRun)` copies a local store's events to the team store keeping ids (safe to repeat, never changes the source; an event whose id the target holds for a different event is kept under a derived id). Live event ids now also carry a per-process tag, so a SQLite store's new ids are longer; SQLite behaviour is otherwise unchanged.
+- **A Copilot creator can edit in a container-floor run, and a seat whose tooling is denied is replaced
+  (core#2210, core#2212).** The engine recognised a seat binary only when it resolved on the daemon
+  host's `PATH`. Under the container floor the binary lives in the seat image, so on a host with no
+  `copilot` the creator launched without `--allow-all-tools` (copilot's own approval gate answered every
+  edit and shell write with "no interactive user response was available") and a Copilot judge got no
+  `--deny-tool write` lever. A bare `copilot`, `codex` or `pi` the host cannot resolve is now read by
+  its name when the unit runs in a seat container; the host floor is unchanged. A copilot transcript
+  with three or more of those framed denials (a creator that could not write, an evaluator or judge
+  that could not run its tooling) is now a seat failure, even when the seat then wrote a verdict: the
+  seat is benched for the run (`approval_unavailable`) and the unit fails over to another seat, with no
+  failed review round, retry or human gate for a seat limitation while another eligible seat exists (with
+  none left, the run escalates as for any exhausted roster).
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
