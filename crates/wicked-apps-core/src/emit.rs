@@ -112,12 +112,14 @@ impl EmitEvent {
     /// envelope in the same millisecond (two hosts of one shared store, or one process repeating itself)
     /// stay two events, and a record replayed twice stays one.
     pub fn spool_record_with(&self, reason: &str, event_id: &str, ts_ms: u64) -> serde_json::Value {
+        // Redacted BEFORE the record is written anywhere (queue, outbox, a later store write): a credential-bearing URL in the
+        // payload or the reason never reaches a file or the shared store (crew#2155, W12 review).
         let mut record = serde_json::json!({
             "type": self.event_type,
             "domain": self.domain,
             "subdomain": self.subdomain,
-            "payload": self.payload,
-            "deadletter_reason": reason,
+            "payload": redact_json(&self.payload),
+            "deadletter_reason": redact_userinfo(reason),
             "ts": ts_ms,
             "pid": std::process::id(),
             "event_id": event_id,
@@ -188,7 +190,7 @@ fn node_with_id(event: &EmitEvent, id: String, ts_nanos: u64, seq: u64) -> Node 
         "subdomain".to_string(),
         serde_json::Value::String(event.subdomain.clone()),
     );
-    m.insert("payload".to_string(), event.payload.clone());
+    m.insert("payload".to_string(), redact_json(&event.payload));
     m.insert("ts_nanos".to_string(), serde_json::json!(ts_nanos));
     m.insert("seq".to_string(), serde_json::json!(seq));
     node
@@ -711,6 +713,21 @@ fn next_draining(queue: &Path) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// [`redact_userinfo`] over every string of a JSON value (keys untouched), so a payload that carries a credential-bearing URL
+/// is stored without it.
+pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(t) => serde_json::Value::String(redact_userinfo(t)),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(redact_json).collect())
+        }
+        serde_json::Value::Object(o) => {
+            serde_json::Value::Object(o.iter().map(|(k, x)| (k.clone(), redact_json(x))).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// Redact the userinfo of every `scheme://user:password@host` URL inside `text` (`scheme://***@host`),
@@ -2177,6 +2194,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// W12 review: a credential-bearing URL that rides in an event's payload or reason is redacted BEFORE the queue write and
+    /// is in no field of the stored node (name, doc, signature, location, every metadata value), with the credential
+    /// distinctive (a bare-substring check on a common word proved nothing).
+    #[test]
+    fn a_credential_in_a_payload_never_reaches_the_queue_or_a_stored_node() {
+        const PW: &str = "Zx9Qv7Lm2RtKq";
+        let dir = scratch("cred");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            serde_json::json!({"note": format!("connect postgres://wk:{PW}@db.internal:5432/d?schema=x failed"), "nested": [{"u": format!("postgresql://a:{PW}@h/d")}]}),
+        );
+        let mut rec = ev.spool_record_with(
+            &format!("open failed: postgres://wk:{PW}@h/d"),
+            "88888888888888888888888888888888",
+            1_700_000_000_008,
+        );
+        rec["queued"] = serde_json::Value::Bool(true);
+        assert!(
+            !rec.to_string().contains(PW),
+            "the record written to the queue carries the credential: {rec}"
+        );
+        std::fs::write(&queue, format!("{rec}\n")).unwrap();
+        let db = dir.join("t.db");
+        assert_eq!(
+            drain_with(&queue, &outbox, &mut || crate::open_store(Some(
+                db.to_str().unwrap()
+            ))
+            .map(AnyStore::sqlite)),
+            DrainOutcome::Landed
+        );
+        let store = crate::open_store(Some(db.to_str().unwrap())).unwrap();
+        let nodes = store
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        for (field, text) in [
+            ("name", n.name.clone()),
+            ("doc", n.doc.clone().unwrap_or_default()),
+            ("signature", n.signature.clone().unwrap_or_default()),
+            ("location", n.location.file.clone()),
+            ("symbol", format!("{:?}", n.symbol)),
+            ("metadata", serde_json::to_string(&n.metadata).unwrap()),
+        ] {
+            assert!(
+                !text.contains(PW),
+                "the credential is in the stored node's {field}: {text}"
+            );
+        }
+        // The direct (synchronous) path redacts the payload too.
+        let direct = super::node_with_id(&ev, "x".to_string(), 1, 0);
+        assert!(!serde_json::to_string(&direct.metadata)
+            .unwrap()
+            .contains(PW));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// R-B (W12): a connection-level outage must never dead-letter healthy records. The store refuses the write AND does
     /// not answer the probe, ten passes in a row: no attempt is counted, nothing reaches the outbox, and when the store
     /// answers again the record lands.
@@ -2550,15 +2631,28 @@ mod tests {
             })
             .unwrap();
         let dump = serde_json::to_string(&all).unwrap();
-        // The test database's password, when its URL has one, is in no stored node.
+        // No credential in any stored node, whatever the test database's password is: no URL userinfo, no `:<password>@`, no
+        // password parameter. (The bare password is not searched for: a short or common one, CI's is `wicked`, is a substring of
+        // ordinary fields such as the `wicked-crew` domain.)
         let password = base
             .split_once("://")
             .and_then(|(_, r)| r.split_once('@'))
             .and_then(|(userinfo, _)| userinfo.split_once(':'))
             .map(|(_, p)| p.to_string())
-            .filter(|p| p.len() >= 4);
+            .filter(|p| !p.is_empty());
+        assert!(
+            !dump.contains("postgres://") && !dump.contains("postgresql://"),
+            "a connection URL in a stored node"
+        );
+        assert!(
+            !dump.to_ascii_lowercase().contains("password"),
+            "a password parameter in a stored node"
+        );
         if let Some(pw) = password {
-            assert!(!dump.contains(&pw), "no credential in a stored node");
+            assert!(
+                !dump.contains(&format!(":{pw}@")),
+                "userinfo with the password in a stored node"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
         unsafe {
