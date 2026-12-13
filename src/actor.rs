@@ -615,8 +615,7 @@ pub(crate) fn sidecar_base(path: &str) -> String {
 
 /// (core#2217) Is an Estate store spec a Postgres URL (a team store)?
 pub(crate) fn estate_spec_is_postgres(spec: Option<&str>) -> bool {
-    spec.map(str::trim)
-        .is_some_and(|s| s.starts_with("postgres://") || s.starts_with("postgresql://"))
+    spec.is_some_and(wicked_apps_core::is_pg_spec)
 }
 
 /// (core#2217) Open the actor's local memory and knowledge sidecars (`<base>.mem`,
@@ -774,6 +773,8 @@ mod wal_checkpoint_tests {
     fn estate_spec_postgres_detection() {
         assert!(estate_spec_is_postgres(Some("postgres://h/db")));
         assert!(estate_spec_is_postgres(Some(" postgresql://h/db")));
+        assert!(estate_spec_is_postgres(Some("POSTGRES://h/db")));
+        assert!(estate_spec_is_postgres(Some("PostgreSQL://h/db")));
         assert!(!estate_spec_is_postgres(Some("/x/memory.db")));
         assert!(!estate_spec_is_postgres(Some("")));
         assert!(!estate_spec_is_postgres(None));
@@ -1142,8 +1143,12 @@ pub(crate) fn run(
     // `Option`. (core#2217) A store directed at Postgres is never opened locally.
     let (mut memory, mut knowledge) = open_local_sidecars(
         &sidecar_base,
-        std::env::var("WICKED_MEMORY_DB").ok().as_deref(),
-        std::env::var("WICKED_KNOWLEDGE_DB").ok().as_deref(),
+        std::env::var_os("WICKED_MEMORY_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+        std::env::var_os("WICKED_KNOWLEDGE_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
     );
 
     // Fans out to live subscribers AND records to the durable per-run event log (FINDING-014), so a
