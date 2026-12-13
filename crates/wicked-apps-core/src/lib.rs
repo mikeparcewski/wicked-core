@@ -407,7 +407,14 @@ pub fn open_store_any(spec: Option<&str>) -> anyhow::Result<AnyStore> {
         }
     };
 
-    if resolved.starts_with("postgres://") || resolved.starts_with("postgresql://") {
+    // The same test the emit seam queues on ([`is_pg_spec`]: any letter case, leading space allowed), so a spec the seam
+    // accepted as Postgres is never opened here as a SQLite path (crew#2155, R-B).
+    let resolved = if is_pg_spec(&resolved) {
+        resolved.trim().to_string()
+    } else {
+        resolved
+    };
+    if is_pg_spec(&resolved) {
         #[cfg(feature = "postgres")]
         {
             // Estate takes the connection URL and the store's schema apart: a spec without exactly
@@ -430,6 +437,41 @@ pub fn open_store_any(spec: Option<&str>) -> anyhow::Result<AnyStore> {
     }
 
     Ok(AnyStore::sqlite(open_store(Some(&resolved))?))
+}
+
+/// (crew#2155) [`open_store_any`] for READING: a SQLite path opens as [`open_store_ro`] does (the
+/// store must already exist, nothing is created or migrated); a `postgres://` spec opens estate's
+/// read-only Postgres store (no DDL, no schema creation: a schema that holds no store is refused).
+/// Used by the governance event count, which must never create the store it counts. Fail-closed:
+/// a Postgres spec in a binary built without the `postgres` feature is an error, never SQLite.
+pub fn open_store_any_ro(spec: Option<&str>) -> anyhow::Result<AnyStore> {
+    let resolved: String = match spec {
+        Some(p) => p.to_string(),
+        None => {
+            std::env::var(ESTATE_DB_ENV).unwrap_or_else(|_| ".wicked-estate/graph.db".to_string())
+        }
+    };
+    if is_pg_spec(&resolved) {
+        #[cfg(feature = "postgres")]
+        {
+            let (url, schema) = wicked_estate_store::split_pg_spec(resolved.trim_start())
+                .map_err(|e| shown_open_error("open estate Postgres store at", &resolved, &e))?;
+            let store = PostgresStore::open_readonly(&url, &schema).map_err(|e| {
+                shown_open_error("open estate Postgres store read-only at", &resolved, &e)
+            })?;
+            return Ok(AnyStore::postgres(store));
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            return Err(anyhow::anyhow!(
+                "estate spec {:?} requests the Postgres backend, but this binary was built \
+                 without the `postgres` feature. Refusing to silently fall back to SQLite \
+                 (deny-dominates).",
+                wicked_estate_store::display_spec(&resolved)
+            ));
+        }
+    }
+    Ok(AnyStore::sqlite(open_store_ro(Some(&resolved))?))
 }
 
 /// (core#2173) The variable whose value in [`TEAM_STORE_URL_SHAPE`] puts this daemon in team mode.
