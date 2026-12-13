@@ -39,6 +39,24 @@ pub(crate) const FIRST_PORT: u16 = 4100;
 pub(crate) const MAX_BACKENDS: usize = 16;
 /// The opencode provider id of backend `name` is `local-<name>`.
 pub(crate) const PROVIDER_PREFIX: &str = "local-";
+/// The CLIs a backend may be enabled for (`seats = [...]`): the engine's seat keys that have an
+/// adapter for local backends. A CLI the engine has not admitted yet
+/// ([`crate::seat_gateway::LOCAL_ROUTE_SEATS`]) is declared but unserved: its status says so.
+pub(crate) const KNOWN_SEATS: &[&str] = &["opencode", "pi", "codex", "claude", "copilot"];
+/// The wires a backend may declare it speaks (`wires = [...]`): OpenAI chat completions, the
+/// OpenAI Responses API, the Anthropic Messages API. Default: chat only.
+pub(crate) const KNOWN_WIRES: &[&str] = &["chat", "responses", "messages"];
+/// The wire a CLI needs of a backend (codex 0.162+ speaks `responses` only, and refuses
+/// `wire_api = "chat"`; claude speaks Messages; opencode and pi speak chat completions).
+pub(crate) fn wire_needed(cli: &str) -> Option<&'static str> {
+    match cli {
+        "codex" => Some("responses"),
+        "claude" => Some("messages"),
+        // opencode and pi speak OpenAI chat completions to a local backend.
+        "opencode" | "pi" => Some("chat"),
+        _ => None,
+    }
+}
 /// The only API path a backend's base URL may name (every OpenAI-compatible server serves it).
 const API_PATH: &str = "/v1";
 
@@ -94,6 +112,10 @@ pub(crate) struct Backend {
     pub(crate) models: Vec<String>,
     /// The NAME of the daemon env variable holding its key; `None` = no key.
     pub(crate) key_env: Option<String>,
+    /// The CLIs it is enabled for (default: opencode, what core#2207 files meant).
+    pub(crate) seats: Vec<String>,
+    /// The wires it speaks (default: chat).
+    pub(crate) wires: Vec<String>,
 }
 
 impl Backend {
@@ -112,8 +134,10 @@ pub(crate) fn key_file(name: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct LocalModels {
     pub(crate) backends: Vec<Backend>,
-    /// `(backend name, model)`, both declared.
+    /// `(backend name, model)`, both declared: opencode's default (the top-level `default`).
     pub(crate) default: Option<(String, String)>,
+    /// The other CLIs' defaults (`[defaults]`: `pi = "<backend>/<model>"`), `(cli, backend, model)`.
+    pub(crate) cli_defaults: Vec<(String, String, String)>,
 }
 
 /// Field names that can only hold a credential: any of them, at any level, refuses the file.
@@ -192,6 +216,11 @@ pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
         if is_inline_key_field(field) {
             return Err(inline(None, field));
         }
+        if let toml::Value::Table(t) = value {
+            if let Some(f) = t.keys().find(|f| is_inline_key_field(f)) {
+                return Err(inline(None, f));
+            }
+        }
         if let toml::Value::Array(items) = value {
             for (i, item) in items.iter().enumerate() {
                 if let toml::Value::Table(t) = item {
@@ -204,6 +233,7 @@ pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
     }
     let mut out = LocalModels::default();
     let mut default = None;
+    let mut cli_defaults: Vec<(String, String)> = Vec::new();
     for (field, value) in &table {
         match (field.as_str(), value) {
             ("backend", toml::Value::Array(items)) => {
@@ -219,9 +249,27 @@ pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
             }
             ("default", toml::Value::String(s)) => default = Some(s.clone()),
             ("default", _) => return Err(refused("`default` must be a string")),
+            ("defaults", toml::Value::Table(t)) => {
+                for (cli, v) in t {
+                    match v {
+                        toml::Value::String(s) if KNOWN_SEATS.contains(&cli.as_str()) => {
+                            cli_defaults.push((cli.clone(), s.clone()))
+                        }
+                        _ => {
+                            return Err(refused(format!(
+                                "`defaults` takes one \"<backend name>/<model>\" string per CLI \
+                                 (one of {})",
+                                KNOWN_SEATS.join(", ")
+                            )))
+                        }
+                    }
+                }
+            }
+            ("defaults", _) => return Err(refused("`defaults` must be a table")),
             _ => {
                 return Err(refused(
-                    "it has an unknown top-level setting (allowed: [[backend]] and default)",
+                    "it has an unknown top-level setting (allowed: [[backend]], default and \
+                     [defaults])",
                 ))
             }
         }
@@ -253,17 +301,36 @@ pub(crate) fn parse(text: &str) -> Result<LocalModels, String> {
             )));
         }
     }
-    if let Some(d) = default {
-        let found = d.split_once('/').and_then(|(name, model)| {
+    let find = |d: &str| {
+        d.split_once('/').and_then(|(name, model)| {
             out.backends
                 .iter()
                 .find(|b| b.name == name && b.models.iter().any(|m| m == model))
                 .map(|_| (name.to_string(), model.to_string()))
-        });
-        out.default = Some(found.ok_or_else(|| {
-            refused("`default` must be \"<backend name>/<model>\" naming a declared model")
-        })?);
+        })
+    };
+    let bad_default =
+        || refused("a default must be \"<backend name>/<model>\" naming a declared model");
+    let default = default
+        .map(|d| find(&d).ok_or_else(bad_default))
+        .transpose()?;
+    let mut resolved = Vec::new();
+    for (cli, d) in cli_defaults {
+        let (name, model) = find(&d).ok_or_else(bad_default)?;
+        if cli == "opencode" && default.is_some() {
+            return Err(refused(
+                "opencode's default is set twice (`default` and `[defaults] opencode`)",
+            ));
+        }
+        resolved.push((cli, name, model));
     }
+    out.default = default;
+    // `[defaults] opencode` is the same setting as the top-level `default`.
+    if let Some(i) = resolved.iter().position(|(c, _, _)| c == "opencode") {
+        let (_, name, model) = resolved.remove(i);
+        out.default = Some((name, model));
+    }
+    out.cli_defaults = resolved;
     Ok(out)
 }
 
@@ -282,10 +349,11 @@ fn backend(i: usize, t: &toml::Table) -> Result<Backend, String> {
     for field in t.keys() {
         if !matches!(
             field.as_str(),
-            "name" | "base_url" | "models" | "key_env" | "target_port"
+            "name" | "base_url" | "models" | "key_env" | "target_port" | "seats" | "wires"
         ) {
             return Err(at(
-                "it has an unknown setting (allowed: name, base_url, models, key_env, target_port)"
+                "it has an unknown setting (allowed: name, base_url, models, key_env, \
+                 target_port, seats, wires)"
                     .into(),
             ));
         }
@@ -351,12 +419,51 @@ fn backend(i: usize, t: &toml::Table) -> Result<Backend, String> {
                 .into()))
         }
     };
+    let seats = word_list(t, "seats", KNOWN_SEATS, &["opencode"]).map_err(at)?;
+    let wires = word_list(t, "wires", KNOWN_WIRES, &["chat"]).map_err(at)?;
     Ok(Backend {
         name: name.to_string(),
         target,
         models,
         key_env,
+        seats,
+        wires,
     })
+}
+
+/// A list of words from `allowed` (no repeats), or `default` when the field is absent. An
+/// unknown word is refused without repeating it.
+fn word_list(
+    t: &toml::Table,
+    field: &str,
+    allowed: &[&str],
+    default: &[&str],
+) -> Result<Vec<String>, String> {
+    let bad = || {
+        format!(
+            "`{field}` must be a non-empty list of: {}",
+            allowed.join(", ")
+        )
+    };
+    let Some(v) = t.get(field) else {
+        return Ok(default.iter().map(|s| s.to_string()).collect());
+    };
+    let toml::Value::Array(items) = v else {
+        return Err(bad());
+    };
+    if items.is_empty() {
+        return Err(bad());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            toml::Value::String(s) if allowed.contains(&s.as_str()) && !out.contains(s) => {
+                out.push(s.clone())
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
 }
 
 fn valid_name(s: &str) -> bool {
@@ -373,6 +480,36 @@ fn valid_model(s: &str) -> bool {
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:-/@+".contains(c))
+        && !key_shaped(s)
+}
+
+/// A model id that has the shape of a credential: it would reach a seat file and the roster, so a
+/// key pasted where a model name belongs is refused (the file is refused whole, the value never
+/// repeated). Known key prefixes with a body, or a long run of mixed-case letters and digits (real
+/// model ids are lowercase).
+fn key_shaped(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "wk-",
+    ];
+    if PREFIXES.iter().any(|p| s.starts_with(p)) && s.len() >= 16 {
+        return true;
+    }
+    s.len() >= 32
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars().any(|c| c.is_ascii_lowercase())
+        && s.chars().any(|c| c.is_ascii_digit())
+        && !s.contains([':', '.', '/', '@'])
 }
 
 fn valid_env_name(s: &str) -> bool {
@@ -489,9 +626,84 @@ pub(crate) fn routes(
             upstream,
             keyed: b.key_env.is_some(),
             models: b.models.clone(),
+            seats: served_seats(b).0,
+            wires: b.wires.clone(),
         });
     }
     (routes, keys, warnings)
+}
+
+/// The CLIs a backend serves now, and a note for each declared CLI it does not: the engine has
+/// not admitted it ([`crate::seat_gateway::LOCAL_ROUTE_SEATS`]), or the backend lacks the wire it
+/// needs ([`wire_needed`]). Never silent: the notes reach the status.
+pub(crate) fn served_seats(b: &Backend) -> (Vec<String>, Vec<String>) {
+    let (mut served, mut notes) = (Vec::new(), Vec::new());
+    for cli in &b.seats {
+        if !crate::seat_gateway::LOCAL_ROUTE_SEATS.contains(&cli.as_str()) {
+            notes.push(format!("cli_not_admitted:{cli}"));
+        } else if let Some(w) = wire_needed(cli).filter(|w| !b.wires.iter().any(|x| x == w)) {
+            notes.push(format!("wire_missing:{cli}:{w}"));
+        } else {
+            served.push(cli.clone());
+        }
+    }
+    (served, notes)
+}
+
+/// What the gateway did with each declared backend at its last provision, for the roster and
+/// Settings (names and fixed words only, never a value from the file or a key).
+pub(crate) fn statuses(
+    models: &LocalModels,
+    served: &[crate::seat_gateway::LocalRoute],
+    host_resolved: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<crate::seat_gateway::LocalStatus> {
+    models
+        .backends
+        .iter()
+        .map(|b| {
+            let state = if served.iter().any(|r| r.name == b.name) {
+                let (seats, notes) = served_seats(b);
+                // A route no admitted CLI can use (every declared CLI is unadmitted or lacks its
+                // wire) is not "routed": it serves nobody.
+                match (seats.is_empty(), notes.is_empty()) {
+                    (true, _) => format!("not_served; {}", notes.join(", ")),
+                    (false, true) => "routed".to_string(),
+                    (false, false) => format!("routed; {}", notes.join(", ")),
+                }
+            } else if matches!(b.target, Target::Host { .. }) && !host_resolved {
+                "host_unresolved".to_string()
+            } else if b
+                .key_env
+                .as_deref()
+                .is_some_and(|v| env(v).filter(|x| !x.trim().is_empty()).is_none())
+            {
+                "key_missing".to_string()
+            } else {
+                "not_served".to_string()
+            };
+            crate::seat_gateway::LocalStatus {
+                name: b.name.clone(),
+                state,
+            }
+        })
+        .collect()
+}
+
+/// The roster's view of the local models of one CLI: `<provider id>/<model>` as the CLI takes
+/// them (opencode `-m local-x/m`, pi `--provider local-x --model m`, codex `-m m` with provider
+/// `local-x`), for each backend that is enabled for it and served.
+pub(crate) fn model_ids_for(models: &LocalModels, cli: &str) -> Vec<String> {
+    models
+        .backends
+        .iter()
+        .filter(|b| served_seats(b).0.iter().any(|s| s == cli))
+        .flat_map(|b| {
+            b.models
+                .iter()
+                .map(move |m| format!("{PROVIDER_PREFIX}{}/{m}", b.name))
+        })
+        .collect()
 }
 
 /// The in-cluster services the declared backends name, `(namespace, pod port)`: the gateway's
@@ -527,19 +739,6 @@ pub(crate) fn host_ports(models: &LocalModels) -> Vec<u16> {
     out
 }
 
-/// The roster's view of opencode's local models: `local-<backend>/<model>`, as `-m` takes them.
-pub(crate) fn opencode_model_ids(models: &LocalModels) -> Vec<String> {
-    models
-        .backends
-        .iter()
-        .flat_map(|b| {
-            b.models
-                .iter()
-                .map(move |m| format!("{PROVIDER_PREFIX}{}/{m}", b.name))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,11 +760,13 @@ models = ["qwen3-coder:30b", "llama3.3"]
                 target: Target::Host { port: 11434 },
                 models: vec!["qwen3-coder:30b".into(), "llama3.3".into()],
                 key_env: None,
+                seats: vec!["opencode".into()],
+                wires: vec!["chat".into()],
             }]
         );
         assert_eq!(m.default, None);
         assert_eq!(
-            opencode_model_ids(&m),
+            model_ids_for(&m, "opencode"),
             vec!["local-ollama/qwen3-coder:30b", "local-ollama/llama3.3"]
         );
     }
@@ -883,5 +1084,203 @@ models = ["qwen3"]
         std::env::set_var(LOCAL_MODELS_ENV, "/nonexistent/wicked-local-models.toml");
         assert!(from_env().unwrap_err().contains("could not be read"));
         std::env::remove_var(LOCAL_MODELS_ENV);
+    }
+
+    const MULTI: &str = r#"
+[defaults]
+pi = "ollama/qwen3-coder:30b"
+codex = "ollama/llama3.3"
+
+[[backend]]
+name = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+models = ["qwen3-coder:30b", "llama3.3"]
+seats = ["opencode", "pi", "codex", "claude"]
+wires = ["chat", "responses"]
+"#;
+
+    /// core#2204 follow-up: `seats`, `wires` and `[defaults]` parse; a file written for #2207
+    /// (none of them) still means opencode on the chat wire.
+    #[test]
+    fn seats_wires_and_per_cli_defaults() {
+        let m = parse(MULTI).unwrap();
+        assert_eq!(m.backends[0].seats, ["opencode", "pi", "codex", "claude"]);
+        assert_eq!(m.backends[0].wires, ["chat", "responses"]);
+        assert_eq!(
+            m.cli_defaults,
+            vec![
+                (
+                    "codex".to_string(),
+                    "ollama".to_string(),
+                    "llama3.3".to_string()
+                ),
+                (
+                    "pi".to_string(),
+                    "ollama".to_string(),
+                    "qwen3-coder:30b".to_string()
+                ),
+            ]
+        );
+        let old = parse(OLLAMA).unwrap();
+        assert_eq!(old.backends[0].seats, ["opencode"]);
+        assert_eq!(old.backends[0].wires, ["chat"]);
+        assert!(old.cli_defaults.is_empty());
+        // `[defaults] opencode` is the top-level `default`; naming both is refused.
+        let m = parse(&MULTI.replace("pi = ", "opencode = ")).unwrap();
+        assert_eq!(m.default, Some(("ollama".into(), "qwen3-coder:30b".into())));
+        let e = parse(&format!(
+            "default = \"ollama/llama3.3\"\n{}",
+            MULTI.replace("pi = ", "opencode = ")
+        ))
+        .unwrap_err();
+        assert!(e.contains("set twice"), "{e}");
+    }
+
+    #[test]
+    fn bad_seats_wires_and_defaults_are_refused_without_repeating_them() {
+        for (bad, why) in [
+            ("seats = [\"vim\"]", "`seats`"),
+            ("seats = []", "`seats`"),
+            ("seats = \"pi\"", "`seats`"),
+            ("seats = [\"pi\", \"pi\"]", "`seats`"),
+            ("wires = [\"grpc\"]", "`wires`"),
+        ] {
+            let text = OLLAMA.to_string() + bad + "\n";
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+            assert!(!e.contains("vim") && !e.contains("grpc"), "{e}");
+        }
+        for bad in [
+            "[defaults]\nvim = \"ollama/llama3.3\"\n",
+            "[defaults]\npi = \"nope/llama3.3\"\n",
+            "[defaults]\npi = 3\n",
+        ] {
+            assert!(parse(&format!("{bad}{OLLAMA}")).is_err(), "{bad}");
+        }
+        // An inline key inside the new tables still refuses the file.
+        let e = parse(&format!("{OLLAMA}\n[defaults]\napikey = \"x\"\n")).unwrap_err();
+        assert!(e.contains("inline") && e.contains("key_env"), "{e}");
+    }
+
+    /// The admission table: a CLI the engine has not admitted (codex, claude) and one whose wire the
+    /// backend lacks (opencode or pi without `chat`) are named, never silently dropped, and mint no
+    /// key; the rest are served.
+    #[test]
+    fn a_cli_is_served_only_when_admitted_and_its_wire_is_there() {
+        let m = parse(MULTI).unwrap();
+        let (served, notes) = served_seats(&m.backends[0]);
+        assert_eq!(served, ["opencode", "pi"]);
+        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
+        let chat_only = parse(&MULTI.replace("wires = [\"chat\", \"responses\"]", "")).unwrap();
+        let (served, notes) = served_seats(&chat_only.backends[0]);
+        assert_eq!(served, ["opencode", "pi"]);
+        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
+        // A Responses-only backend serves neither opencode nor pi (both speak chat completions),
+        // and a Messages-only one serves no admitted CLI at all.
+        let responses_only = parse(&MULTI.replace(
+            "wires = [\"chat\", \"responses\"]",
+            "wires = [\"responses\"]",
+        ))
+        .unwrap();
+        let (served, notes) = served_seats(&responses_only.backends[0]);
+        assert!(served.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "wire_missing:opencode:chat",
+                "wire_missing:pi:chat",
+                "cli_not_admitted:codex",
+                "cli_not_admitted:claude"
+            ]
+        );
+        let messages_only = parse(&MULTI.replace(
+            "wires = [\"chat\", \"responses\"]",
+            "wires = [\"messages\"]",
+        ))
+        .unwrap();
+        assert!(served_seats(&messages_only.backends[0]).0.is_empty());
+        assert_eq!(
+            model_ids_for(&m, "pi"),
+            ["local-ollama/qwen3-coder:30b", "local-ollama/llama3.3"]
+        );
+        assert!(model_ids_for(&m, "claude").is_empty());
+        let (routes, _, _) = routes(&m, Some("192.168.5.2"), |_| None);
+        assert_eq!(routes[0].seats, ["opencode", "pi"]);
+        assert_eq!(routes[0].wires, ["chat", "responses"]);
+    }
+
+    /// The status of each backend: what the gateway did, in fixed words and names only.
+    #[test]
+    fn status_names_what_happened_to_each_backend() {
+        let text = format!(
+            "{MULTI}\n[[backend]]\nname = \"vllm\"\nbase_url = \"http://127.0.0.1:8000/v1\"\n\
+             models = [\"q\"]\nkey_env = \"VLLM_API_KEY\"\n"
+        );
+        let m = parse(&text).unwrap();
+        let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
+        let st = statuses(&m, &served, true, |_| None);
+        assert_eq!(
+            st[0].state,
+            "routed; cli_not_admitted:codex, cli_not_admitted:claude"
+        );
+        assert_eq!(
+            (st[1].name.as_str(), st[1].state.as_str()),
+            ("vllm", "key_missing")
+        );
+        let (served, _, _) = routes(&m, None, |_| None);
+        let st = statuses(&m, &served, false, |_| None);
+        assert!(st.iter().all(|s| s.state == "host_unresolved"), "{st:?}");
+        let (served, _, _) = routes(&parse(OLLAMA).unwrap(), Some("10.0.0.9"), |_| None);
+        let st = statuses(&parse(OLLAMA).unwrap(), &served, true, |_| None);
+        assert_eq!(st[0].state, "routed");
+    }
+
+    /// A backend no admitted CLI can use serves nobody: it is `not_served`, never `routed`.
+    #[test]
+    fn a_backend_that_serves_no_cli_is_not_routed() {
+        let text = format!("{OLLAMA}seats = [\"codex\", \"claude\"]\n");
+        let m = parse(&text).unwrap();
+        let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
+        let st = statuses(&m, &served, true, |_| None);
+        assert_eq!(
+            st[0].state,
+            "not_served; cli_not_admitted:codex, cli_not_admitted:claude"
+        );
+        // opencode on a Responses-only backend: no seat can use it either.
+        let text = format!("{OLLAMA}wires = [\"responses\"]\n");
+        let m = parse(&text).unwrap();
+        let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
+        assert_eq!(
+            statuses(&m, &served, true, |_| None)[0].state,
+            "not_served; wire_missing:opencode:chat"
+        );
+    }
+
+    /// A credential pasted where a model id belongs is refused whole (it would reach a seat file
+    /// and the roster), without repeating it; real model ids are unaffected.
+    #[test]
+    fn a_key_shaped_model_id_is_refused() {
+        for bad in [
+            "sk-proj-abcdefghijklmnopqrstuvwx", // ggignore: made-up test value
+            "ghp_abcdefghijklmnopqrstuvwxyz0123", // ggignore: made-up test value
+            "wk-0123456789abcdef0123456789abcdef", // ggignore: made-up test value
+            "AbCdEfGh0123456789AbCdEfGh0123456789", // ggignore: made-up test value
+        ] {
+            let text = OLLAMA.replace("\"llama3.3\"", &format!("\"{bad}\""));
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains("model id"), "{bad}: {e}");
+            assert!(!e.contains(bad), "{e}");
+        }
+        for ok in [
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "llama3.3",
+            "gemma4:26b",
+            "hf.co/org/model-Q4_K_M",
+        ] {
+            assert!(
+                parse(&OLLAMA.replace("\"llama3.3\"", &format!("\"{ok}\""))).is_ok(),
+                "{ok}"
+            );
+        }
     }
 }
