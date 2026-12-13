@@ -16487,8 +16487,8 @@ mod judge_fallback_tests {
         ]
     }
 
-    /// The fallback pool as production reads it: claude's record, and agy's built-in record —
-    /// neither council- nor work-enabled.
+    /// The fallback pool for these tests: claude's record, and an agy record the test benches
+    /// explicitly (neither council- nor work-enabled), whatever the built-in now says.
     fn fallback_pool() -> Vec<crate::AgenticCli> {
         let mut agy = seat("agy", "agy -p {PROMPT}");
         agy.enabled_for_council = false;
