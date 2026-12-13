@@ -113,6 +113,13 @@ class ChangelogFragments(unittest.TestCase):
             self.write("changelog.d/bad.md", "category: nope\nx\n")
             self.assertEqual(self.run_cl("validate", script=link / "c.mjs")[0], 1)
 
+    def test_release_branch_needs_a_full_version(self):
+        self.write("src/a.rs", "h")
+        self.commit("code")
+        for ref in ("release/1.2.3x", "release/1.2.3-fix", "version/2fa"):
+            self.assertEqual(self.run_cl("check-pr", env={"BASE": "HEAD^1", "PR_HEAD_REF": ref})[0], 1, ref)
+        self.assertEqual(self.run_cl("check-pr", env={"BASE": "HEAD^1", "PR_HEAD_REF": "release/1.2.3-rc.2"})[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,8 @@ jobs:
     name: changelog fragment
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
       PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -47,6 +49,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           fetch-depth: 2
+          persist-credentials: false
       - name: Fragment present and valid
         run: node scripts/changelog-fragments.mjs check-pr
 
