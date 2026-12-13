@@ -26,6 +26,7 @@ Two release tracks share this file, newest entry first regardless of track:
   backend (`routed`, with notes, `host_unresolved`, `key_missing`, `not_served`: fixed words and names, never a value),
   kept in the gateway config. The launcher's roster names each served CLI's models in `local_models` and adds
   `local_cli_proof` (`proven` or `unproven`, about the CLI's local adapter and never a backend's reachability, which its status reports; only opencode is `proven` until pi passes the fresh-daemon live proof).
+- **A prose line that starts with the word SCOPE no longer forces a plan-approval gate (core#2211).** The PA's scope answer is read strictly: a line counts only when what follows `SCOPE` is a JSON object. A prose line such as `SCOPE edits: ...` is ignored and named in the reason if no valid line follows; a line that is `{`-led or valid JSON of another kind (`SCOPE ["a"]`, `RISK 90`) is still malformed, and no valid line at all still fails closed at 100; the reason quotes at most 3 ignored lines, 200 characters, without backticks or control characters. The scope step's instructions now tell the planner that no other line may start with the word.
 - **A Copilot creator can edit in a container-floor run, and a seat whose tooling is denied is replaced
   (core#2210, core#2212).** The engine recognised a seat binary only when it resolved on the daemon
   host's `PATH`. Under the container floor the binary lives in the seat image, so on a host with no
