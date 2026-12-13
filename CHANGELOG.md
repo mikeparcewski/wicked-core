@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **The install step of an editor-plugin or MCP-server job gets its unit capability (crew#2169).** The crew-tool channel (`WICKED_MCP_TOKEN` with `WICKED_CREW_URL`) now also arms the one Tool unit that runs a preset's real install command (the consented install, never its dry-run) in an `editor-plugin` or `mcp-server` run. Every other Tool unit stays unarmed. Without it the install step reached the daemon with no credential and was refused with HTTP 401 under required auth.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
