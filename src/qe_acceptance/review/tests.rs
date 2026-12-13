@@ -523,6 +523,12 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
         "no marker is asked for: {line}"
     );
     assert!(line.contains("never in a dir of your own"), "{line}");
+    // (core#2228) The QE name is a SKILL: a seat told to "run" it in a shell got exit 127.
+    assert!(
+        line.contains("use the wicked-garden-qe skill (a skill, not a shell command)"),
+        "{line}"
+    );
+    assert!(!line.contains("run \"wicked-garden-qe\""), "{line}");
     assert!(
         line.len() < 520,
         "the directive rides the PTY line budget: {}",
@@ -3350,4 +3356,50 @@ fn a_later_review_without_cases_hands_on_no_old_record_2109() {
         cases: None,
     });
     assert!(prior_record(&u).is_none());
+}
+
+/// (core#2228) A reviewer record whose cause is a command the seat does not have (exit 127) gets
+/// ONE redo; the same cause again is not offered a redo: the gate says the cause once and the
+/// person is left the real fixes (a transient miss still gets both redos, above).
+#[test]
+fn the_same_missing_command_cause_twice_is_not_offered_another_redo() {
+    let l = Ledger::new("redo-127");
+    let mut r = record(OUTCOME_INCONCLUSIVE, Some("FAIL"), "claude");
+    r.reason = "the reviewer recorded INCONCLUSIVE — it could not run its checks: `wicked-garden-qe accept` exited 127, command not found".into();
+    let mut u = parked(r.clone(), &l.root);
+    assert_eq!(redo_offer(&u), Ok(1), "the first redo is offered");
+    redo(&mut u);
+    u.qe_review = Some(r);
+    let why = redo_offer(&u).unwrap_err();
+    assert!(why.contains("same reason twice running"), "{why}");
+    assert!(why.contains("skip QE with a reason"), "{why}");
+    assert!(why.contains("request changes"), "{why}");
+}
+
+/// (core#2228) The cause is compared whole and without the engine's recording note: the same
+/// missing command, recorded once by the reviewer and once by the engine, is the same cause.
+#[test]
+fn the_same_cause_is_the_same_whichever_party_recorded_it() {
+    let l = Ledger::new("redo-127-note");
+    let cause =
+        "it could not run its checks: `wicked-garden-qe accept` exited 127, command not found";
+    let mut first = record(OUTCOME_INCONCLUSIVE, Some("FAIL"), "claude");
+    first.reason = format!("the reviewer recorded INCONCLUSIVE — {cause}");
+    let mut second = first.clone();
+    second.reason = format!(
+        "{} (the engine recorded the reviewer's reply: its own record was missing or outranked)",
+        first.reason
+    );
+    let mut u = parked(first, &l.root);
+    redo(&mut u);
+    u.qe_review = Some(second);
+    assert!(
+        redo_offer(&u).is_err(),
+        "the same cause, by either recorder"
+    );
+    // A different missing command is a different cause: its first redo stands.
+    let mut other = record(OUTCOME_INCONCLUSIVE, Some("FAIL"), "claude");
+    other.reason = "the reviewer recorded INCONCLUSIVE — it could not run its checks: `jq` exited 127, command not found".into();
+    u.qe_review = Some(other);
+    assert_eq!(redo_offer(&u), Ok(0));
 }
