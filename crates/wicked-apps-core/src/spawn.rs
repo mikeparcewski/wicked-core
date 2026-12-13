@@ -1866,6 +1866,16 @@ impl HardenedCommand for Command {
         for key in ENGINE_INTERNAL_ENV {
             self.env_remove(key);
         }
+        // core#2227: the keys of the local model backends, which crew resolves into the daemon's
+        // environment for the in-process engine to read (`key_env`), reach no child.
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|k| k.starts_with(LOCAL_KEY_ENV_PREFIX))
+            {
+                self.env_remove(&key);
+            }
+        }
         // core#2174: a Postgres memory/knowledge/xedge pin without its password. The pin is the
         // command's own value when its site set one (a site that removed it keeps it removed),
         // else the daemon's at spawn.
@@ -1890,6 +1900,11 @@ impl HardenedCommand for Command {
         self
     }
 }
+
+/// (core#2227) The prefix of the daemon env variables that hold a local model backend's resolved
+/// key (`WICKED_LOCAL_KEY_<NAME>_<digest>`, named by the TOML's `key_env`): read by the engine in
+/// this process, inherited by no child.
+pub const LOCAL_KEY_ENV_PREFIX: &str = "WICKED_LOCAL_KEY_";
 
 /// (wicked-crew#1843) The daemon's raw Azure DevOps credential: a personal access token, or the
 /// service principal crew mints a header from. No git the engine starts needs it (git reads none
@@ -1956,6 +1971,22 @@ pub const fn enforced_by_test() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardened_strips_the_local_backend_key_variables_and_nothing_else() {
+        // A made-up value, set in this process only for the length of the check.
+        let name = format!("{LOCAL_KEY_ENV_PREFIX}OLLAMA_0A1B2C3D");
+        std::env::set_var(&name, "made-up-test-value"); // ggignore: a made-up test value
+        std::env::set_var("WICKED_LOCAL_KEYBOARD_UNRELATED", "kept");
+        let out = Command::new("sh")
+            .args(["-c", "printf '%s|%s' \"${WICKED_LOCAL_KEY_OLLAMA_0A1B2C3D-unset}\" \"$WICKED_LOCAL_KEYBOARD_UNRELATED\""])
+            .hardened()
+            .output()
+            .unwrap();
+        std::env::remove_var(&name);
+        std::env::remove_var("WICKED_LOCAL_KEYBOARD_UNRELATED");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|kept");
+    }
 
     #[test]
     fn hardened_removes_every_engine_internal_variable() {
