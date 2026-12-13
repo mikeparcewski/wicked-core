@@ -1463,6 +1463,51 @@ impl Core {
         })
     }
 
+    /// Ingest a directory of local records onto the team store at `toDb` (a `postgres://...?schema=` spec),
+    /// read-only on the source (crew#2155): the QE acceptance ledger of a run (`<evidence root>/.wicked-qe`),
+    /// vault evidence, learnings. Every regular file becomes one append-only `team_record` node under the id
+    /// `<label>/<scope>/<relative path>@<sha256 16 hex>`, so it is safe to repeat and never overwrites; a link is
+    /// never followed. `dryRun` writes nothing and does not create a missing target. Resolves to the JSON report
+    /// `{ files, already_present, ingested, dry_run, skipped_links, by_source, failed, truncated,
+    /// target_missing }`. Behind `wicked-crew qe migrate --to-team`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn ingest_team_records(
+        root: String,
+        label: String,
+        scope: String,
+        to_db: String,
+        dry_run: bool,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            let mut target_missing = false;
+            let mut to = if dry_run {
+                match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
+                    Ok(s) => s,
+                    Err(e) if e.to_string().contains("holds no complete estate store") => {
+                        target_missing = true;
+                        wicked_apps_core::AnyStore::sqlite(
+                            wicked_apps_core::open_store(Some(":memory:")).map_err(err)?,
+                        )
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            } else {
+                wicked_apps_core::open_store_any(Some(to_db.as_str())).map_err(err)?
+            };
+            let opts = wicked_apps_core::team_ingest::IngestOptions::new(label, scope);
+            let report = wicked_apps_core::team_ingest::ingest_tree(
+                std::path::Path::new(&root),
+                &opts,
+                &mut to,
+                dry_run,
+            )
+            .map_err(err)?;
+            let mut json = serde_json::to_value(&report).map_err(err)?;
+            json["target_missing"] = serde_json::Value::Bool(target_missing);
+            serde_json::to_string(&json).map_err(err)
+        })
+    }
+
     /// Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
     /// convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
     /// a JSON string (`{ type, ...fields }`); parse it in JS. Events arrive in emission order. Call

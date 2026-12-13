@@ -1309,6 +1309,9 @@ impl FromNode for SamplePolicy {
 
 pub mod emit;
 
+/// (crew#2155) Ingest a directory of local records (the QE ledger, vault evidence, learnings) into a team store.
+pub mod team_ingest;
+
 /// `AnyStore` — the runtime-selected estate backend as one concrete type (see [`open_store_any`]).
 pub mod store_any;
 pub use store_any::AnyStore;
