@@ -159,9 +159,15 @@ fn the_agy_adapter_reads_the_answer_and_this_turns_usage() {
     assert_eq!(text, "VERDICT: PASS one\n");
     // A denied tool (no grant): the tool is named, there is no answer text.
     let (text, usage, tools, _) = drive(TOOL_DENIED);
-    assert!(text.is_empty(), "{text}");
     assert_eq!(tools, vec!["run_command".to_string()]);
     assert!(usage.is_some());
+    // ... and it is named, not passed off as an answer (a SUCCESS that did no work).
+    assert!(text.contains("soft-denied command"), "{text}");
+    assert_eq!(
+        headless_turn_completed(SeatCli::Agy, &TOOL_DENIED.lines().collect::<Vec<_>>()),
+        Some(false),
+        "a soft-denied agy turn is not a done turn"
+    );
     // A model error: the status and error are the text, and an all-zero usage is no usage.
     let (text, usage, ..) = drive(ERROR);
     assert!(

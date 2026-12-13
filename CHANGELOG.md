@@ -17,14 +17,24 @@ Two release tracks share this file, newest entry first regardless of track:
 - **agy (Google Antigravity) is an official seat (core#1103).** The registry now admits it: council-eligible
   and work-eligible, on the OS-sandbox floor like codex and copilot. It was benched because no ballot completing
   inside the dispatch budget was on record. A golden test now runs a ballot through the real dispatcher and the
-  registry's own agy record (`agy -p <prompt>`) and checks it ends inside the budget; the container carrier, the
-  Gemini API-key sign-in and the gateway route had already landed (core#1049, core#1051). A signed-out agy is
-  benched by the roster like any seat, so nothing routes to one that cannot answer. Governance names no model.
-  A user registry can still bench it with `enabled_for_council = false` and `seat_eligible_for_work = false`; an
-  override that omits the flags now inherits the admitted state. The container pin stays agy 1.4.2. Admission
-  rests on this test plus the operator's live proof (sign in with a Gemini API key, run
-  `WICKED_CONTAINER_LIVE=1`); the host floor runs whatever `agy` is on `PATH`.
-
+  registry's own agy record (`agy -p <prompt>`) and checks it ends inside the budget, and a real signed-out
+  capture from agy 1.5.30 is a stream golden. The container carrier, the Gemini API-key sign-in and the gateway
+  route had already landed (core#1049, core#1051). Governance names no model.
+  - **Routing.** An agy seat is routable only when the launcher reports it usable (signed in): with no reading
+    (unproven) or a signed-out one it is never seated and never a failover, judge or reassignment target
+    (`distribute::eligible_seats`). Every other seat keeps "no reading means usable".
+  - **A soft-denied turn is not done.** Headless agy soft-denies an action it was not granted and exits 0 with a
+    `SUCCESS` result; a result that lists `denied_actions` now settles as not done and names the denial.
+  - **What agy has no lever for.** agy has no read-only mode. The container floor grants it
+    `--dangerously-skip-permissions` on every turn kind (builder, evaluator, QE reviewer, judge), so a read-only
+    turn relies on the floor: Landlock, the gateway as the only egress, and a judge's throwaway view whose writes
+    are never written back. The host floor has no grant and no confinement: governed agy refuses there, and the
+    council dispatcher runs plain `agy -p`.
+  - **Still to prove (operator).** A signed-in run: sign in with a Gemini API key, then one governed unit and one
+    judge turn on agy. `WICKED_CONTAINER_LIVE=1` runs the image and carrier test against a fake API, not a
+    signed-in run. A user registry can bench agy with `enabled_for_council = false` and
+    `seat_eligible_for_work = false`; an override that omits the flags inherits the admitted state. The container
+    pin stays agy 1.4.2.
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
