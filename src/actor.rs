@@ -12327,6 +12327,9 @@ fn eligible_roster_keys(session: &crate::domain::AgentSession) -> Vec<String> {
         .clis
         .iter()
         .filter(|k| !session.benched_seats.iter().any(|b| &b.cli == *k))
+        // (core#1103) The session carries no health reading, so an agy seat is unproven here: it
+        // works where the launcher seated it, and is never what a failover or reassignment moves to.
+        .filter(|k| k.split('#').next() != Some("agy"))
         .cloned()
         .collect()
 }
@@ -12351,6 +12354,8 @@ fn eligible_registry_roster(run_roster: &[String], benched: &[String]) -> Vec<cr
     pool.into_iter()
         .filter(|c| !benched.contains(&c.key))
         .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
+        // (core#1103) A signed-out or unproven agy is never the triage judge.
+        .filter(|c| !crate::distribute::agy_unproven(c))
         .collect()
 }
 
@@ -34743,7 +34748,7 @@ mod request_changes_tests {
         }];
         put_node(&mut store, session.to_node()).unwrap();
         // The fallback judges (claude, agy) are no way out here: claude built the work, and agy is
-        // not in the pinned registry.
+        // taken out of the pinned registry for this test.
         let builtin: Vec<crate::AgenticCli> = wicked_council::registry::builtin()
             .into_iter()
             .filter(|c| c.key != "agy")
@@ -42237,7 +42242,7 @@ mod seat_failover_tests {
             seed_session(
                 &mut store,
                 &run_id,
-                &["claude", "codex", "agy"],
+                &["claude", "codex", "pi"],
                 SessionStatus::Executing,
                 0,
             );
@@ -42292,20 +42297,20 @@ mod seat_failover_tests {
             assert!(matches!(applied, StepApplied::Continuing), "{tag}");
             assert_eq!(
                 units[0].assigned_cli.as_deref(),
-                Some("agy"),
+                Some("pi"),
                 "{tag}: failed over"
             );
             assert!(
                 units[0]
                     .author_probe
                     .as_ref()
-                    .is_none_or(|p| p.seat == "agy"),
+                    .is_none_or(|p| p.seat == "pi"),
                 "{tag}: codex's probe is consumed"
             );
-            // The failover's own dispatch makes agy an author; codex is one only if it changed the tree.
+            // The failover's own dispatch makes pi an author; codex is one only if it changed the tree.
             let authors = &units[0].authored_by;
             assert!(
-                authors.contains(&"claude".to_string()) && authors.contains(&"agy".to_string()),
+                authors.contains(&"claude".to_string()) && authors.contains(&"pi".to_string()),
                 "{tag}: {authors:?}"
             );
             assert_eq!(
@@ -50526,6 +50531,17 @@ mod turn_timeout_vs_cancel_tests {
         }
     }
 
+    /// core#1103: the triage judge pool drops an agy record with no usable reading (and an
+    /// agy that is not in the registry is never added).
+    #[test]
+    fn an_unproven_agy_is_never_the_triage_judge() {
+        let pool = eligible_registry_roster(&[], &[]);
+        assert!(pool.iter().all(|c| c.key != "agy"), "{pool:?}");
+        // Even when the run names it, an agy record with no health reading stays out.
+        let named = eligible_registry_roster(&["agy".to_string(), "claude".to_string()], &[]);
+        assert!(named.iter().all(|c| c.key != "agy"), "{named:?}");
+    }
+
     /// F-7R2-006 (wave 6): the failover roster is the configured roster minus the bench.
     #[test]
     fn eligible_roster_keys_drop_benched_seats() {
@@ -50569,6 +50585,13 @@ mod turn_timeout_vs_cancel_tests {
             delivered_trees: Vec::new(),
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        // core#1103: an agy seat is never a failover or reassignment target (the session holds no
+        // health reading, so it is unproven there); other seats are untouched.
+        session
+            .clis
+            .extend(["agy".to_string(), "agy#2".to_string()]);
+        assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        session.clis.truncate(3);
         assert!(crate::domain::bench_seat(
             &mut session.benched_seats,
             crate::domain::BenchedSeat {
