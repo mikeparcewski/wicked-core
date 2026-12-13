@@ -656,6 +656,30 @@ fn open_local_sidecars(
     (memory, knowledge)
 }
 
+/// (core#2217) The error for a command that needs a local store that is absent. With the store
+/// directed at Postgres it says so, so a caller never reads a dropped write or an empty read as
+/// "nothing remembered".
+fn store_unavailable(what: &str, team: bool) -> anyhow::Error {
+    if team {
+        anyhow::anyhow!(
+            "{what} store unavailable: team store (Postgres); the engine keeps no local {what} \
+             store, team {what} is read and written through crew's estate relay"
+        )
+    } else {
+        anyhow::anyhow!("{what} store unavailable")
+    }
+}
+
+/// A read against an absent local store: empty when the open merely failed (the old best-effort
+/// behaviour), an explicit error when the store is the team's.
+fn empty_unless_team<T>(what: &str, team: bool) -> anyhow::Result<Vec<T>> {
+    if team {
+        Err(store_unavailable(what, true))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// (core#1131) The event-log root for the store `path`: `None` when SQLite opens it in memory,
 /// classified on the ORIGINAL spec (a `file:///…?mode=memory` URI holds `://`, which
 /// [`sidecar_base`] would replace with the estate default), else `<sidecar base>.events`.
@@ -778,6 +802,60 @@ mod wal_checkpoint_tests {
         assert!(!estate_spec_is_postgres(Some("/x/memory.db")));
         assert!(!estate_spec_is_postgres(Some("")));
         assert!(!estate_spec_is_postgres(None));
+    }
+
+    /// (core#2217 fold) With the stores directed at Postgres every memory/knowledge command answers
+    /// an explicit "team store" error, never an empty success or a silent drop; a local engine
+    /// keeps its old behaviour (empty recall, working capture).
+    #[test]
+    fn team_store_commands_answer_unavailable_not_empty() {
+        let _g = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let pg = "postgres://u:p@127.0.0.1:1/never_connected"; // ggignore: made-up test value, never connected
+        let dir = std::env::temp_dir().join(format!("wicked-2217b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.db").to_str().unwrap().to_string();
+        let prior: Vec<_> = ["WICKED_MEMORY_DB", "WICKED_KNOWLEDGE_DB"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        std::env::set_var("WICKED_MEMORY_DB", pg);
+        std::env::set_var("WICKED_KNOWLEDGE_DB", pg);
+        let core = crate::Core::spawn(path.clone());
+        let msgs = [
+            core.capture_memory("x", "").unwrap_err().to_string(),
+            core.recall_memories("x", 3).unwrap_err().to_string(),
+            core.list_memories("", 3).unwrap_err().to_string(),
+            core.ingest_knowledge("t", vec!["c".into()])
+                .unwrap_err()
+                .to_string(),
+            core.recall_knowledge("x", 3).unwrap_err().to_string(),
+        ];
+        for m in &msgs {
+            assert!(
+                m.contains("team store"),
+                "explicit team-store error, got {m:?}"
+            );
+            assert!(!m.contains("u:p"), "no URL in the error");
+        }
+        assert!(!dir.join("core.db.mem").exists() && !dir.join("core.db.knowledge").exists());
+        drop(core);
+        // Local: unchanged.
+        std::env::remove_var("WICKED_MEMORY_DB");
+        std::env::remove_var("WICKED_KNOWLEDGE_DB");
+        let core = crate::Core::spawn(path);
+        core.capture_memory("x", "").expect("local capture works");
+        assert!(core.recall_knowledge("x", 3).unwrap().is_empty());
+        drop(core);
+        for (k, v) in prior {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Perf #5: the idle-tick helper must empty all three actor-owned WALs via the actor's own
@@ -1141,6 +1219,22 @@ pub(crate) fn run(
     // The orchestrator's episodic memory and knowledge base (SEPARATE single-writer stores, siblings
     // of the estate db). Best-effort: an open failure must never stop the engine, so each is an
     // `Option`. (core#2217) A store directed at Postgres is never opened locally.
+    let memory_team = estate_spec_is_postgres(
+        std::env::var_os("WICKED_MEMORY_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+    );
+    let knowledge_team = estate_spec_is_postgres(
+        std::env::var_os("WICKED_KNOWLEDGE_DB")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+    );
+    if memory_team || knowledge_team {
+        eprintln!(
+            "wicked-core: memory/knowledge directed at Postgres; the engine opens no local store \
+             for them (capture and recall here answer 'unavailable: team store')"
+        );
+    }
     let (mut memory, mut knowledge) = open_local_sidecars(
         &sidecar_base,
         std::env::var_os("WICKED_MEMORY_DB")
@@ -3686,14 +3780,14 @@ pub(crate) fn run(
                         wicked_estate_memory_core::Scope::parse(&scope),
                         crate::memory::now_secs(),
                     ),
-                    None => Err(anyhow::anyhow!("memory store unavailable")),
+                    None => Err(store_unavailable("memory", memory_team)),
                 };
                 let _ = reply.send(res);
             }
             Command::RecallMemory { query, k, reply } => {
                 let res = match memory.as_ref() {
                     Some(m) => m.recall(&query, k, crate::memory::now_secs()),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("memory", memory_team),
                 };
                 let _ = reply.send(res);
             }
@@ -3704,14 +3798,14 @@ pub(crate) fn run(
             } => {
                 let res = match memory.as_ref() {
                     Some(m) => m.list(&wicked_estate_memory_core::Scope::parse(&scope), limit),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("memory", memory_team),
                 };
                 let _ = reply.send(res);
             }
             Command::McpCall { request, reply } => {
                 let res = match memory.as_mut() {
                     Some(m) => Ok(m.mcp(&request, crate::memory::now_secs())),
-                    None => Err(anyhow::anyhow!("memory store unavailable")),
+                    None => Err(store_unavailable("memory", memory_team)),
                 };
                 let _ = reply.send(res);
             }
@@ -3722,14 +3816,14 @@ pub(crate) fn run(
             } => {
                 let res = match knowledge.as_mut() {
                     Some(k) => k.ingest(&title, &chunks, crate::memory::now_secs()),
-                    None => Err(anyhow::anyhow!("knowledge store unavailable")),
+                    None => Err(store_unavailable("knowledge", knowledge_team)),
                 };
                 let _ = reply.send(res);
             }
             Command::RecallKnowledge { query, k, reply } => {
                 let res = match knowledge.as_mut() {
                     Some(kb) => kb.recall(&query, k, crate::memory::now_secs()),
-                    None => Ok(Vec::new()),
+                    None => empty_unless_team("knowledge", knowledge_team),
                 };
                 let _ = reply.send(res);
             }
