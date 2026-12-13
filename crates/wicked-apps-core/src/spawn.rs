@@ -1974,9 +1974,9 @@ mod tests {
 
     /// Sets process env variables for a test and puts every one back when dropped, a panicking
     /// assertion included, so a failure cannot leak a made-up key into the tests that run after it.
-    struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
+    struct SetEnvForTest(Vec<(String, Option<std::ffi::OsString>)>);
 
-    impl EnvRestore {
+    impl SetEnvForTest {
         fn set(vars: &[(&str, &str)]) -> Self {
             let saved = vars
                 .iter()
@@ -1989,7 +1989,7 @@ mod tests {
         }
     }
 
-    impl Drop for EnvRestore {
+    impl Drop for SetEnvForTest {
         fn drop(&mut self) {
             for (k, v) in self.0.drain(..) {
                 match v {
@@ -2007,7 +2007,7 @@ mod tests {
     fn hardened_strips_the_local_backend_key_variables_and_nothing_else() {
         let _env = lock_env();
         let name = format!("{LOCAL_KEY_ENV_PREFIX}OLLAMA_0A1B2C3D");
-        let _restore = EnvRestore::set(&[
+        let _restore = SetEnvForTest::set(&[
             (&name, "made-up-test-value"), // ggignore: a made-up test value
             ("WICKED_LOCAL_KEYBOARD_UNRELATED", "kept"),
         ]);
