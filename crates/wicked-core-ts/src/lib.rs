@@ -1412,7 +1412,8 @@ impl Core {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn replay_emit_outbox(outbox_path: String, db_path: String) -> AsyncTask<CoreTask> {
         task(move || {
-            let mut store = wicked_apps_core::open_store_any(Some(db_path.as_str())).map_err(err)?;
+            let mut store =
+                wicked_apps_core::open_store_any(Some(db_path.as_str())).map_err(err)?;
             let report = wicked_apps_core::emit::replay_outbox(
                 std::path::Path::new(&outbox_path),
                 &mut store,

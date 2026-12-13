@@ -407,7 +407,14 @@ pub fn open_store_any(spec: Option<&str>) -> anyhow::Result<AnyStore> {
         }
     };
 
-    if resolved.starts_with("postgres://") || resolved.starts_with("postgresql://") {
+    // The same test the emit seam queues on ([`is_pg_spec`]: any letter case, leading space allowed), so a spec the seam
+    // accepted as Postgres is never opened here as a SQLite path (crew#2155, R-B).
+    let resolved = if is_pg_spec(&resolved) {
+        resolved.trim().to_string()
+    } else {
+        resolved
+    };
+    if is_pg_spec(&resolved) {
         #[cfg(feature = "postgres")]
         {
             // Estate takes the connection URL and the store's schema apart: a spec without exactly

@@ -2,6 +2,8 @@
 name = "wicked-apps-core"
 version = "0.2.0"
 edition = "2021"
+# `std::fs::File::lock` (the queue's cross-process lock) is stable since 1.89.
+rust-version = "1.89"
 license = "MIT"
 description = "Vendored into wicked-core (was crates.io 0.2.0, yanked). Domain wrapper over wicked-estate 0.13: shared node/edge/event constants, ToNode/FromNode, Decision/ConformanceClaim, synthetic_symbol, the emit seam, and a convenience open_store."
 publish = false
