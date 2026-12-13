@@ -1266,7 +1266,7 @@ const APPROVAL_UNAVAILABLE: &[&[&str]] = &[
     // (core#2210) The ENGINE's own marker, appended after it counted copilot's framed headless
     // denials ([`SeatFailureReason::in_tool_copilot_denials`]). The raw denial words are never a
     // refusal here: one denied operation is not a seat failure, and prose can quote them.
-    &["seat could not act", "core#2210"],
+    &["(wicked-core: the seat could not act", "core#2210)"],
 ];
 
 /// (core#2210) copilot's headless approval-gate denial, as its tool-result block prints it:
