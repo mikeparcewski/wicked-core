@@ -1210,6 +1210,78 @@ pub(crate) const CODEX_NON_MODEL_OFF: [&str; 5] = [
     "chatgpt_base_url=\"http://127.0.0.1:9/backend-api\"",
 ];
 
+/// (core#2204) The env variable a codex seat's local provider reads its unit key from (codex's
+/// `env_http_headers`), so the key is in no argument and no file. Its value is the unit's
+/// REGISTERED key (for a ChatGPT-signed-in seat the full JWT the route authenticates by).
+pub(crate) const LOCAL_UNIT_KEY_ENV: &str = "WICKED_LOCAL_UNIT_KEY";
+
+/// (core#2204) The arguments that point a seat at its local routes (`routes`: only those enabled
+/// for `cli`, as [`crate::container_floor`] filters them), and nothing for a CLI with no adapter
+/// that rides arguments. They are per execution, so nothing persists in a reused seat home when a
+/// declaration changes (a default removed, a backend dropped).
+/// - codex: one `-c model_providers.local-<name>={...}` per route on the Responses wire (codex
+///   0.162+ refuses `wire_api = "chat"`; shape proved on 0.162.1 and 0.176.0), no OpenAI sign-in
+///   needed, the key read from [`LOCAL_UNIT_KEY_ENV`]; and `-c model_provider` / `-c model` only
+///   when the declared default for codex is served.
+/// - pi: `--provider local-<name> --model <model>` when its declared default is served (its
+///   providers are in the seat's `models.json`).
+pub(crate) fn local_seat_args(
+    cli: &str,
+    routes: &[LocalRoute],
+    default: Option<&str>,
+) -> Vec<String> {
+    let chosen = default.and_then(|d| {
+        let (name, model) = d.split_once('/')?;
+        routes
+            .iter()
+            .find(|r| r.name == name && r.models.iter().any(|m| m == model))
+            .map(|r| (r, model))
+    });
+    let mut args = Vec::new();
+    match cli {
+        "codex" => {
+            for r in routes
+                .iter()
+                .filter(|r| r.wires.iter().any(|w| w == "responses"))
+            {
+                args.extend([
+                    "-c".to_string(),
+                    format!(
+                        "model_providers.{id}={{name=\"{} (local)\",base_url=\"{}/v1\",\
+                         wire_api=\"responses\",requires_openai_auth=false,\
+                         env_http_headers={{\"{UNIT_HEADER}\"=\"{LOCAL_UNIT_KEY_ENV}\"}}}}",
+                        r.name,
+                        r.gateway_url(),
+                        id = r.provider_id()
+                    ),
+                ]);
+            }
+            if let Some((r, model)) =
+                chosen.filter(|(r, _)| r.wires.iter().any(|w| w == "responses"))
+            {
+                args.extend([
+                    "-c".to_string(),
+                    format!("model_provider=\"{}\"", r.provider_id()),
+                    "-c".to_string(),
+                    format!("model=\"{model}\""),
+                ]);
+            }
+        }
+        "pi" => {
+            if let Some((r, model)) = chosen {
+                args.extend([
+                    "--provider".to_string(),
+                    r.provider_id(),
+                    "--model".to_string(),
+                    model.to_string(),
+                ]);
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
 /// The arguments that point a seat signed in with `kind` at its route.
 fn seat_route_args(cli: &str, kind: Option<CredentialKind>) -> Vec<String> {
     match (cli, kind) {

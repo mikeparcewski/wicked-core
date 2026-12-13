@@ -219,7 +219,7 @@ models = ["qwen3-coder:30b"]
 ```
 
 `[defaults]` (before the first `[[backend]]`) sets a default model per CLI: `pi = "ollama/qwen3-coder:30b"`.
-pi and codex see a backend as a provider named `local-<name>`; claude and copilot are not admitted yet,
+pi and codex see a backend as a provider named `local-<name>` (opencode and pi need the `chat` wire, codex needs `responses`); claude and copilot are not admitted yet,
 and a backend that lists them reports `cli_not_admitted:<cli>` in its status.
 
 Write `base_url` as it works on the host (`127.0.0.1` or `localhost`), never as a container
@@ -234,7 +234,7 @@ only the inference and discovery calls (`POST /v1/chat/completions`, `/v1/comple
 `/v1/responses`, `/v1/embeddings` and `GET /v1/models`); a server's own admin API, such as
 Ollama's `/api/delete` or `/api/pull`, is refused at the gateway. Each backend gets a gateway
 listener (4100-4115) that it keeps while it stays declared, the daemon re-reads the file on every
-gateway provision, and opencode seats get every backend as an enabled provider. With no sign-in, an opencode seat runs on these backends alone. A
+gateway provision, and each admitted seat (opencode, pi, codex) gets the backends that list it in `seats` (and, for codex, speak `responses`) as providers: opencode `-m local-<name>/<model>`, pi `--provider local-<name> --model <model>`, codex `-c model_provider="local-<name>"` with `-m <model>`; pi's and codex's defaults are per-execution arguments, so nothing outlives the declaration in a reused seat home. With no sign-in, an opencode seat runs on these backends alone. A
 unit's gateway evidence names the backend and model it ran on (`local:<name>`), and the roster
 lists them as opencode's `local_models`.
 

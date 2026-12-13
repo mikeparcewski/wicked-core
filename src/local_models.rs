@@ -46,12 +46,14 @@ pub(crate) const KNOWN_SEATS: &[&str] = &["opencode", "pi", "codex", "claude", "
 /// The wires a backend may declare it speaks (`wires = [...]`): OpenAI chat completions, the
 /// OpenAI Responses API, the Anthropic Messages API. Default: chat only.
 pub(crate) const KNOWN_WIRES: &[&str] = &["chat", "responses", "messages"];
-/// The wire a CLI needs of a backend, when it needs a specific one (codex 0.162+ speaks
-/// `responses` only; `wire_api = "chat"` is refused by the CLI).
+/// The wire a CLI needs of a backend (codex 0.162+ speaks `responses` only, and refuses
+/// `wire_api = "chat"`; claude speaks Messages; opencode and pi speak chat completions).
 pub(crate) fn wire_needed(cli: &str) -> Option<&'static str> {
     match cli {
         "codex" => Some("responses"),
         "claude" => Some("messages"),
+        // opencode and pi speak OpenAI chat completions to a local backend.
+        "opencode" | "pi" => Some("chat"),
         _ => None,
     }
 }
@@ -1144,6 +1146,29 @@ wires = ["chat", "responses"]
             notes,
             ["wire_missing:codex:responses", "cli_not_admitted:claude"]
         );
+        // A Responses-only backend serves neither opencode nor pi (both speak chat completions),
+        // and a Messages-only one serves no admitted CLI at all.
+        let responses_only = parse(&MULTI.replace(
+            "wires = [\"chat\", \"responses\"]",
+            "wires = [\"responses\"]",
+        ))
+        .unwrap();
+        let (served, notes) = served_seats(&responses_only.backends[0]);
+        assert_eq!(served, ["codex"]);
+        assert_eq!(
+            notes,
+            [
+                "wire_missing:opencode:chat",
+                "wire_missing:pi:chat",
+                "cli_not_admitted:claude"
+            ]
+        );
+        let messages_only = parse(&MULTI.replace(
+            "wires = [\"chat\", \"responses\"]",
+            "wires = [\"messages\"]",
+        ))
+        .unwrap();
+        assert!(served_seats(&messages_only.backends[0]).0.is_empty());
         assert_eq!(
             model_ids_for(&m, "pi"),
             ["local-ollama/qwen3-coder:30b", "local-ollama/llama3.3"]

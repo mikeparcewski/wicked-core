@@ -2294,9 +2294,50 @@ pub(crate) fn with_seat_args(mut argv: Vec<String>, seat_args: Vec<String>) -> V
     if argv.is_empty() {
         return argv;
     }
+    let seat_args = without_overridden(&argv, seat_args);
     let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     argv.splice(at..at, seat_args);
     argv
+}
+
+/// (core#2204) A model the unit's own argv already chose wins over the seat's default: the
+/// engine's `--provider/--model` (pi) and `-c model_provider=...` (codex, the ChatGPT route's
+/// override included) are left out when `argv` carries its own. Everything else stays.
+fn without_overridden(argv: &[String], seat_args: Vec<String>) -> Vec<String> {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let own = &argv[..end];
+    let pi_chose = own.iter().any(|a| {
+        a == "--provider"
+            || a == "--model"
+            || a.starts_with("--provider=")
+            || a.starts_with("--model=")
+    });
+    let codex_chose = own.windows(2).any(|w| {
+        (w[0] == "-c" || w[0] == "--config") && w[1].trim_start().starts_with("model_provider=")
+    });
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < seat_args.len() {
+        let a = seat_args[i].as_str();
+        let pair = seat_args.get(i + 1).map(String::as_str).unwrap_or("");
+        let drop = match a {
+            "--provider" | "--model" => pi_chose,
+            "-c" => {
+                codex_chose
+                    && (pair.starts_with("model_provider=")
+                        || pair.starts_with("model=")
+                        || pair.starts_with("model_providers.wicked-gateway"))
+            }
+            _ => false,
+        };
+        if drop {
+            i += 2;
+        } else {
+            out.push(seat_args[i].clone());
+            i += 1;
+        }
+    }
+    out
 }
 
 /// One seat's gateway identity: its unit key, its env, and its placeholder credential files.
@@ -2992,7 +3033,19 @@ fn placeholder_handoff_with(
     } else {
         key.bearer = key.key.clone();
     }
-    let env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    let mut env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    if cli == "codex"
+        && local
+            .routes
+            .iter()
+            .any(|r| r.wires.iter().any(|w| w == "responses"))
+    {
+        // The local provider's header reads the REGISTERED key from here (never an argument).
+        env.push((
+            crate::seat_gateway::LOCAL_UNIT_KEY_ENV.to_string(),
+            key.bearer.clone(),
+        ));
+    }
     (key, env, files)
 }
 
@@ -3512,7 +3565,18 @@ pub(crate) fn arm_noting(
                 }
                 crate::k8s::clock::mark("sign_in");
                 let unit = gateway_unit(run_id, ord);
-                let seat_args = crate::seat_gateway::seat_args_for(cli, kind.kind);
+                // A codex seat whose declared default is a local model runs on it, not on the
+                // ChatGPT route's provider override (which would win over the default).
+                let mut seat_args = if cli == "codex" && local_default.is_some() {
+                    crate::seat_gateway::seat_args_for(cli, None)
+                } else {
+                    crate::seat_gateway::seat_args_for(cli, kind.kind)
+                };
+                seat_args.extend(crate::seat_gateway::local_seat_args(
+                    cli,
+                    &local_routes,
+                    local_default.as_deref(),
+                ));
                 let copilot_account = (cli == "copilot"
                     && kind
                         .subscriptions
@@ -8413,6 +8477,69 @@ esac
     /// core#989: a sign-in's route arguments go LAST (before a `--`), where codex's innermost
     /// subcommand reads them (a root-level `-c` is dropped once `exec` has its own); an empty
     /// argv stays empty.
+    #[test]
+    fn a_model_the_unit_chose_wins_over_the_seats_default() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pi = s(&["--provider", "local-ollama", "--model", "m", "--flag"]);
+        // pi: the unit's own `--model` leaves the seat's default out (the rest stays).
+        assert_eq!(
+            with_seat_args(s(&["pi", "-p", "--model", "x", "hello"]), pi.clone()),
+            s(&["pi", "-p", "--model", "x", "hello", "--flag"])
+        );
+        assert_eq!(
+            with_seat_args(s(&["pi", "-p", "hello"]), pi.clone()),
+            s(&[
+                "pi",
+                "-p",
+                "hello",
+                "--provider",
+                "local-ollama",
+                "--model",
+                "m",
+                "--flag"
+            ])
+        );
+        // codex: a provider the unit picked beats the ChatGPT override and the declared default.
+        let codex = s(&[
+            "-c",
+            "model_provider=\"wicked-gateway-ab\"",
+            "-c",
+            "model_providers.wicked-gateway-ab={x=1}",
+            "-c",
+            "analytics.enabled=false",
+        ]);
+        assert_eq!(
+            with_seat_args(
+                s(&[
+                    "codex",
+                    "exec",
+                    "-c",
+                    "model_provider=\"local-ollama\"",
+                    "go"
+                ]),
+                codex.clone()
+            ),
+            s(&[
+                "codex",
+                "exec",
+                "-c",
+                "model_provider=\"local-ollama\"",
+                "go",
+                "-c",
+                "analytics.enabled=false"
+            ])
+        );
+        // Nothing chosen by the unit: all of it stays. A choice after `--` is a message, not one.
+        assert_eq!(
+            with_seat_args(s(&["codex", "exec", "go"]), codex.clone()).len(),
+            3 + codex.len()
+        );
+        assert_eq!(
+            with_seat_args(s(&["pi", "--", "--model", "x"]), pi.clone())[1..5],
+            pi[..4]
+        );
+    }
+
     #[test]
     fn seat_args_go_last_before_a_separator() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
