@@ -3373,4 +3373,33 @@ fn the_same_missing_command_cause_twice_is_not_offered_another_redo() {
     let why = redo_offer(&u).unwrap_err();
     assert!(why.contains("same reason twice running"), "{why}");
     assert!(why.contains("skip QE with a reason"), "{why}");
+    assert!(why.contains("request changes"), "{why}");
+}
+
+/// (core#2228) The cause is compared whole and without the engine's recording note: the same
+/// missing command, recorded once by the reviewer and once by the engine, is the same cause.
+#[test]
+fn the_same_cause_is_the_same_whichever_party_recorded_it() {
+    let l = Ledger::new("redo-127-note");
+    let cause =
+        "it could not run its checks: `wicked-garden-qe accept` exited 127, command not found";
+    let mut first = record(OUTCOME_INCONCLUSIVE, Some("FAIL"), "claude");
+    first.reason = format!("the reviewer recorded INCONCLUSIVE — {cause}");
+    let mut second = first.clone();
+    second.reason = format!(
+        "{} (the engine recorded the reviewer's reply: its own record was missing or outranked)",
+        first.reason
+    );
+    let mut u = parked(first, &l.root);
+    redo(&mut u);
+    u.qe_review = Some(second);
+    assert!(
+        redo_offer(&u).is_err(),
+        "the same cause, by either recorder"
+    );
+    // A different missing command is a different cause: its first redo stands.
+    let mut other = record(OUTCOME_INCONCLUSIVE, Some("FAIL"), "claude");
+    other.reason = "the reviewer recorded INCONCLUSIVE — it could not run its checks: `jq` exited 127, command not found".into();
+    u.qe_review = Some(other);
+    assert_eq!(redo_offer(&u), Ok(0));
 }

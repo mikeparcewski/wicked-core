@@ -146,11 +146,13 @@ pub(crate) fn redo_offer(unit: &WorkUnit) -> Result<usize, String> {
         .rev()
         .find(|x| redo_on(x, r.tree.as_deref()))
     {
-        let now = redo_reason(&r.reason);
-        if last.reason == now && never_transient(&now) {
+        let cause = cause_of(&r.reason);
+        if never_transient(&cause) && last.reason == bounded_line(&cause, REDO_REASON_MAX) {
             return Err(format!(
-                "the QE check failed for the same reason twice running ({now}), so another redo \
-                 would meet it again: fix that, or skip QE with a reason"
+                "the QE check failed for the same reason twice running ({}), so another redo \
+                 would meet it again: fix that, request changes (a new tree starts the redo count \
+                 over), or skip QE with a reason",
+                bounded_line(&cause, REDO_REASON_MAX)
             ));
         }
     }
@@ -171,14 +173,22 @@ fn never_transient(reason: &str) -> bool {
     .any(|m| r.contains(m))
 }
 
-/// What a redo record keeps of a reviewer record's reason ([`redo_record`]).
+/// The cause a reviewer record names, whole: what it said it could not run, without the engine's
+/// own recording note (which differs by who recorded the reply).
+fn cause_of(reason: &str) -> String {
+    let what = reason
+        .split_once(INCONCLUSIVE_WHAT_LEAD)
+        .map_or(reason, |(_, what)| what);
+    let what = what
+        .split(" (the engine recorded the reviewer's reply")
+        .next()
+        .unwrap_or(what);
+    what.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a redo record keeps of a reviewer record's reason ([`redo_record`]): the cause, bounded.
 fn redo_reason(reason: &str) -> String {
-    bounded_line(
-        reason
-            .split_once(INCONCLUSIVE_WHAT_LEAD)
-            .map_or(reason, |(_, what)| what),
-        REDO_REASON_MAX,
-    )
+    bounded_line(&cause_of(reason), REDO_REASON_MAX)
 }
 
 fn bounded_line(t: &str, max: usize) -> String {
