@@ -30671,8 +30671,8 @@ mod request_changes_tests {
 
         // The same items again, in new words: inherited.
         let (mut store, mut subs, run_id) = land("same");
-        let again = "Reviewed again.\nITEM 1: FAIL — a different symptom of the same gap\nITEM 2: \
-                     FAIL — still drops a verb\nVERDICT: FAIL";
+        let again = "Reviewed again.\nITEM 1: FAIL — still no regression test, sorry\nITEM 2: \
+                     FAIL — the prompt still drops a verb\nVERDICT: FAIL";
         let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
         assert!(
             !matches!(applied, StepApplied::Paused),
@@ -30681,18 +30681,23 @@ mod request_changes_tests {
         assert_eq!(open_gate_kind(&store, &run_id), None);
         let units = crate::domain::session_units(&store, &run_id).unwrap();
         assert_eq!(units[3].status, UnitStatus::Done);
-        assert_eq!(
-            units[3].carried_items,
-            vec![
-                "ITEM 1: FAIL — a different symptom of the same gap".to_string(),
-                "ITEM 2: FAIL — still drops a verb".to_string()
-            ]
-        );
+        assert_eq!(units[3].carried_items.len(), 2, "the landed record stands");
 
         // A NEW item fails as ever.
         let (mut store, mut subs, run_id) = land("new");
-        let new_item = "ITEM 1: FAIL — still\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
+        let new_item = "ITEM 1: FAIL — still no regression test\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
         let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // A NEW defect under a carried item's number is not the carried finding: it fails.
+        let (mut store, mut subs, run_id) = land("defect");
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
         assert!(matches!(applied, StepApplied::Paused));
 
         // An intent amendment changes the words the decision was made under: judged afresh.
@@ -30711,7 +30716,7 @@ mod request_changes_tests {
             &mut subs,
             &run_id,
             3,
-            "ITEM 1: FAIL — still\nITEM 2: FAIL — still\nVERDICT: FAIL",
+            "ITEM 1: FAIL — still no regression test\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
         );
         assert!(matches!(applied, StepApplied::Paused));
     }

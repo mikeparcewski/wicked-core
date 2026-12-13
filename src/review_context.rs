@@ -305,31 +305,53 @@ pub(crate) fn carried_keys(
         .collect()
 }
 
+/// The words of an item line that carry its meaning: lowercase alphanumeric runs of 4+ characters
+/// after the `ITEM n: FAIL` head.
+fn item_words(line: &str) -> std::collections::HashSet<String> {
+    let body = line.split_once(':').map_or(line, |(_, r)| r);
+    body.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && *w != "fail")
+        .map(str::to_string)
+        .collect()
+}
+
+/// (core#2230) Whether a re-raised FAIL line is the carried finding again, in other words: it
+/// shares at least a third of the smaller line's meaningful words. A defect the rework introduced
+/// under the same criterion shares few words with the finding the operator accepted.
+fn same_finding(carried: &str, raised: &str) -> bool {
+    let (a, b) = (item_words(carried), item_words(raised));
+    let min = a.len().min(b.len());
+    min > 0 && a.intersection(&b).count() * 3 >= min
+}
+
 /// (core#2230) Whether a NOT-PASS `verdict` only re-raises items this unit's operator already
-/// landed as carried: it has at least one ITEM line, every FAIL item's identity is in `carried`,
-/// and a verdict with no item lines (nothing to match) never inherits. Returns the re-raised item
-/// lines, so the unit can show them as still carried.
+/// landed as carried: it has at least one FAIL item line, and every FAIL item (a) has its identity
+/// in `carried` ([`carried_key`]: same number under the same criterion and amendments) and (b) is
+/// the same finding as the carried line of that number ([`same_finding`]). A verdict with no item
+/// lines never inherits, nor does a new item or a new defect under a carried item's number.
 pub(crate) fn inherited_carried(
     carried: &[String],
+    carried_lines: &[String],
     intent: &str,
     amendments: &[IntentAmendment],
     verdict: &str,
-) -> Option<Vec<String>> {
+) -> bool {
     if carried.is_empty() {
-        return None;
+        return false;
     }
+    let lines: Vec<ReviewItem> = parse_review_items(&carried_lines.join("\n"));
     let fails: Vec<ReviewItem> = parse_review_items(verdict)
         .into_iter()
         .filter(|i| i.status == "FAIL")
         .collect();
-    if fails.is_empty()
-        || !fails
-            .iter()
-            .all(|i| carried.contains(&carried_key(intent, amendments, i.n)))
-    {
-        return None;
-    }
-    Some(fails.into_iter().map(|i| i.line).collect())
+    !fails.is_empty()
+        && fails.iter().all(|i| {
+            carried.contains(&carried_key(intent, amendments, i.n))
+                && lines
+                    .iter()
+                    .any(|c| c.n == i.n && same_finding(&c.line, &i.line))
+        })
 }
 
 /// The items the run's reviews DEFERRED to delivery, as `(evaluator ord, item line)`, in unit
@@ -670,12 +692,22 @@ pub(crate) fn evaluator_brief(
     }
 
     // (core#2230) Items the operator landed as carried on an earlier round of this review.
-    if !unit.carried_items.is_empty() {
+    let still_carried: Vec<&String> = unit
+        .carried_items
+        .iter()
+        .filter(|line| {
+            parse_review_items(line).first().is_some_and(|i| {
+                unit.carried_keys
+                    .contains(&carried_key(intent, amendments, i.n))
+            })
+        })
+        .collect();
+    if !still_carried.is_empty() {
         let mut k = String::from(
             "The operator LANDED these items as carried: they are decided. Answer each one RULED \
              (never FAIL) unless the tree now breaks it in a new way:\n",
         );
-        for line in &unit.carried_items {
+        for line in still_carried {
             k.push_str(&format!("- {line}\n"));
         }
         out.push((
@@ -1339,6 +1371,7 @@ mod tests {
         let mut review = WorkUnit::pending("r:3", "r", 3, "review");
         review.role = crate::workflow::PhaseRole::Evaluator;
         review.carried_items = vec!["ITEM 1: FAIL — a gap".to_string()];
+        review.carried_keys = carried_keys("Done when:\n- one\n", &[], "ITEM 1: FAIL — a gap");
         let b = evaluator_brief(
             "Done when:\n- one\n",
             &[],
@@ -1357,26 +1390,26 @@ mod tests {
         );
     }
 
-    /// (core#2230) Identity: the item number under the same criterion and amendments; no item
-    /// lines or any other FAIL item never inherits.
+    /// (core#2230) Identity: the item number under the same criterion and amendments, and the
+    /// same finding in other words; no item lines, a new item, a new defect under the carried
+    /// number or a changed criterion never inherits.
     #[test]
     fn a_carried_item_is_inherited_only_under_the_same_words() {
         let intent = "Done when:\n- one\n- two\n";
-        let verdict = "ITEM 1: FAIL — x\nITEM 2: PASS — ok\nVERDICT: FAIL";
-        let keys = carried_keys(intent, &[], verdict);
+        let landed = "ITEM 1: FAIL — a line shared with a nested anchor is omitted\nITEM 2: PASS — ok\nVERDICT: FAIL";
+        let keys = carried_keys(intent, &[], landed);
         assert_eq!(keys.len(), 1);
-        let again = "ITEM 1: FAIL — reworded\nITEM 2: PASS\nVERDICT: FAIL";
-        assert_eq!(
-            inherited_carried(&keys, intent, &[], again),
-            Some(vec!["ITEM 1: FAIL — reworded".to_string()])
-        );
+        let lines = carried_items(landed);
+        let inh = |intent: &str, v: &str| inherited_carried(&keys, &lines, intent, &[], v);
+        let again = "ITEM 1: FAIL — the nested anchor still omits a shared line\nITEM 2: PASS\nVERDICT: FAIL";
+        assert!(inh(intent, again));
+        assert!(!inh(intent, "ITEM 2: FAIL — no\nVERDICT: FAIL"), "a new item");
         assert!(
-            inherited_carried(&keys, intent, &[], "ITEM 2: FAIL — no\nVERDICT: FAIL").is_none()
+            !inh(intent, "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"),
+            "a new defect under the carried number"
         );
-        assert!(
-            inherited_carried(&keys, "Done when:\n- one changed\n- two\n", &[], again).is_none()
-        );
-        assert!(inherited_carried(&keys, intent, &[], "no items\nVERDICT: FAIL").is_none());
-        assert!(inherited_carried(&[], intent, &[], again).is_none());
+        assert!(!inh("Done when:\n- one changed\n- two\n", again), "a changed criterion");
+        assert!(!inh(intent, "no items\nVERDICT: FAIL"));
+        assert!(!inherited_carried(&[], &lines, intent, &[], again));
     }
 }
