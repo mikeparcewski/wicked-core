@@ -447,6 +447,18 @@ export declare class Core {
    */
   static ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>
   /**
+   * (crew#2155, coord ruling O1: one daemon per team store) Claim the team store for this process for its life: a
+   * Postgres advisory lock keyed by the team database, taken without waiting. Resolves to `not-team` (no team
+   * store: nothing to guard), `claimed`, `held-elsewhere` (another daemon runs on this team store: this one must not
+   * start) or `unknown: <reason>` (the store could not be asked; the reason shows no password). Idempotent.
+   */
+  static claimTeamDaemon(): Promise<string>
+  /**
+   * Whether this process still holds its claim, asked of the server (a dropped session or a restarted server ends
+   * an advisory lock silently): the string `true`, `false`, or `null` (it never claimed).
+   */
+  static teamDaemonLive(): Promise<string>
+  /**
    * Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
    * `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
    * variable only when this answers true.

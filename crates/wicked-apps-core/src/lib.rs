@@ -909,6 +909,66 @@ pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> 
     )
 }
 
+/// (crew#2155, coord ruling O1) One daemon per team store for the first release: the lock a team daemon holds for its
+/// whole life, a Postgres advisory lock keyed by the team database (advisory locks are per database), taken without
+/// waiting. `Ok(None)` when another daemon on this team store holds it (this one must not run); `Err` when the store
+/// cannot be asked. Not a team store (no [`STORE_URL_ENV`]) is `Ok(Some(None))` through [`claim_team_daemon`].
+pub fn try_claim_team_daemon() -> anyhow::Result<Option<TeamGraphLock>> {
+    let team = TeamStore::from_env()
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
+    let spec = team.graph_spec("wicked/team-daemon")?;
+    hold_team_lock(
+        &spec,
+        |_| "wicked-core.team-daemon".to_string(),
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+        false,
+    )
+}
+
+/// What [`claim_team_daemon`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonClaim {
+    /// Not a team store: nothing to claim, nothing to guard.
+    NotTeam,
+    /// This process holds the claim (now, or from an earlier call).
+    Claimed,
+    /// Another daemon on this team store holds it.
+    HeldElsewhere,
+    /// The store could not be asked (value-free reason).
+    Unknown(String),
+}
+
+static DAEMON_CLAIM: std::sync::Mutex<Option<TeamGraphLock>> = std::sync::Mutex::new(None);
+
+/// Claim the team store for this process for its life (see [`try_claim_team_daemon`]); idempotent.
+pub fn claim_team_daemon() -> DaemonClaim {
+    let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_some() {
+        return DaemonClaim::Claimed;
+    }
+    match TeamStore::from_env() {
+        Ok(None) => return DaemonClaim::NotTeam,
+        Err(e) => return DaemonClaim::Unknown(e),
+        Ok(Some(_)) => {}
+    }
+    match try_claim_team_daemon() {
+        Ok(Some(lock)) => {
+            *slot = Some(lock);
+            DaemonClaim::Claimed
+        }
+        Ok(None) => DaemonClaim::HeldElsewhere,
+        Err(e) => DaemonClaim::Unknown(format!("{e:#}")),
+    }
+}
+
+/// Whether this process still holds its claim, asked of the server on the claim's own session (a dropped connection or a
+/// restarted server ends an advisory lock without telling anyone). `None` when it never claimed.
+pub fn team_daemon_live() -> Option<bool> {
+    let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|p| p.into_inner());
+    slot.as_mut().map(TeamGraphLock::is_live)
+}
+
 /// (core#2173, coord ruling on round 2) A run's lease on this daemon's team graph `spec` at `base`:
 /// a SHARED lock on (schema, base), held until the guard drops (the run's release, or the daemon's
 /// death). While any daemon holds one, no daemon moves the graph off `base`
@@ -1724,6 +1784,54 @@ mod tests {
             took < LOCK_ASK_TIMEOUT + std::time::Duration::from_secs(5),
             "the ask took {took:?}"
         );
+    }
+
+    /// (crew#2155, O1) Two daemons on one team store: the first claim holds, the second is told it is held, a claim
+    /// is released when its guard drops, and the live check answers for the claim's own session.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_second_daemon_on_one_team_store_is_refused() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(STORE_URL_ENV, &url);
+        let mut first = try_claim_team_daemon()
+            .unwrap()
+            .expect("the first daemon claims");
+        let second = try_claim_team_daemon().unwrap();
+        let live = first.is_live();
+        drop(first);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let third = loop {
+            let t = try_claim_team_daemon().unwrap();
+            if t.is_some() || std::time::Instant::now() >= deadline {
+                break t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(second.is_none(), "a second daemon was granted the claim");
+        assert!(live);
+        assert!(third.is_some(), "the claim is free once its holder is gone");
+    }
+
+    #[test]
+    fn claiming_without_a_team_store_is_not_team() {
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::remove_var(STORE_URL_ENV);
+        let got = claim_team_daemon();
+        if let Some(v) = prev {
+            std::env::set_var(STORE_URL_ENV, v);
+        }
+        assert_eq!(got, DaemonClaim::NotTeam);
+        assert_eq!(team_daemon_live(), None);
     }
 
     /// wicked-core#2173 (PR 5a, coord ruling 2, review r2): a team graph's lock holds every other
