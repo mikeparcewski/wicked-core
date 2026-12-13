@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **A prose line that starts with the word SCOPE no longer forces a plan-approval gate (core#2211).** The PA's scope answer is read strictly: a line counts only when what follows `SCOPE` is a JSON object. A prose line such as `SCOPE edits: ...` is ignored and named in the reason if no valid line follows; a malformed JSON line, or no valid line at all, still fails closed at 100. The scope step's instructions now tell the planner that no other line may start with the word.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)
