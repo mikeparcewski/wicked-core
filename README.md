@@ -214,12 +214,12 @@ name = "ollama"                          # opencode picks it as -m local-ollama/
 base_url = "http://127.0.0.1:11434/v1"   # the URL that works on the daemon's host
 models = ["qwen3-coder:30b"]
 # key_env = "VLLM_API_KEY"               # optional: the NAME of the env variable holding the key
-# seats = ["opencode", "pi"]             # optional: the CLIs it serves (default: opencode)
-# wires = ["chat"]                       # optional: what it speaks (default: chat)
+# seats = ["opencode", "pi", "codex", "claude"]  # optional: the CLIs it serves (default: opencode)
+# wires = ["chat", "responses", "messages"]       # optional: what it speaks (default: chat)
 ```
 
 `[defaults]` (before the first `[[backend]]`) sets a default model per CLI: `pi = "ollama/qwen3-coder:30b"`.
-opencode and pi see a backend as a provider named `local-<name>` (both need the `chat` wire); codex, claude and copilot are not admitted yet,
+opencode and pi see a backend as a provider named `local-<name>` (both need the `chat` wire); codex needs `responses` (`-c model_provider="local-<name>"`) and claude `messages` (a `[defaults] claude` makes it the seat's model); copilot is not admitted yet,
 and a backend that lists them reports `cli_not_admitted:<cli>` in its status.
 
 Write `base_url` as it works on the host (`127.0.0.1` or `localhost`), never as a container

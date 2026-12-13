@@ -1202,7 +1202,7 @@ mod tests {
         assert!(local_seat_args("pi", &routes, None).is_empty());
         // A default naming a model the route does not serve selects nothing.
         assert!(local_seat_args("pi", &routes, Some("ollama/other")).is_empty());
-        for cli in ["opencode", "codex", "claude", "copilot"] {
+        for cli in ["opencode", "claude", "copilot"] {
             assert!(local_seat_args(cli, &routes, Some("ollama/qwen3-coder:30b")).is_empty());
         }
         // codex and claude get no seat file from a local route either.
@@ -1219,6 +1219,46 @@ mod tests {
             );
             assert!(files.is_empty(), "{cli}");
         }
+    }
+
+    /// codex: per-execution arguments, a provider per backend that speaks the Responses wire (the
+    /// shape that answered on codex 0.162.1 and 0.176.0), the key read from the env, the default only
+    /// when declared. No backend address and no key in any argument.
+    #[test]
+    fn codex_local_models_ride_per_execution_arguments() {
+        use crate::seat_gateway::local_seat_args;
+        let routes = [route_for(&["codex"], &["chat", "responses"])];
+        let args = local_seat_args("codex", &routes, Some("ollama/qwen3-coder:30b"));
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "model_providers.local-ollama={name=\"ollama (local)\",\
+                 base_url=\"http://agw:4100/v1\",wire_api=\"responses\",\
+                 requires_openai_auth=false,\
+                 env_http_headers={\"x-wicked-unit\"=\"WICKED_LOCAL_UNIT_KEY\"}}",
+                "-c",
+                "model_provider=\"local-ollama\"",
+                "-c",
+                "model=\"qwen3-coder:30b\"",
+            ]
+        );
+        let table: toml::Table = format!("v = {}", args[1].split_once('=').unwrap().1)
+            .parse()
+            .unwrap();
+        assert_eq!(table["v"]["wire_api"].as_str(), Some("responses"));
+        assert_eq!(table["v"]["requires_openai_auth"].as_bool(), Some(false));
+        let joined = args.join(" ");
+        assert!(
+            !joined.contains("192.168.5.2") && !joined.contains("11434"),
+            "{joined}"
+        );
+        assert!(!joined.contains(KEY), "{joined}");
+        // No default: the provider is available, nothing selects it (the subscription stays).
+        assert_eq!(local_seat_args("codex", &routes, None).len(), 2);
+        // A backend without the Responses wire is no codex provider at all.
+        let chat_only = [route_for(&["codex"], &["chat"])];
+        assert!(local_seat_args("codex", &chat_only, Some("ollama/qwen3-coder:30b")).is_empty());
     }
 
     /// T3 (core#2204): a declared local backend is an enabled opencode provider at its gateway
