@@ -262,6 +262,15 @@ pub fn emit_event(event: &EmitEvent) -> bool {
 /// the shared store; an unreachable store leaves it growing and the drain retrying, never an event lost.
 pub const QUEUE_FILE: &str = "emit-queue.ndjson";
 
+/// A pass that is moving records takes the queue by renaming it to `<queue>.draining.<unique>`; a pass
+/// that is interrupted leaves that file, and the next pass finishes every such leftover first.
+const DRAINING_INFIX: &str = ".draining.";
+
+/// A record the store refuses this many times (an error that is not "the store is away": a payload the
+/// database rejects, say) is moved to the dead-letter outbox, where diagnostics and `governance replay` see
+/// it, instead of holding the drain in permanent retry.
+const MAX_STORE_ATTEMPTS: u64 = 8;
+
 /// The queue's path when this process OWNS one: only when the launcher named an outbox
 /// ([`DEADLETTER_ENV`], a daemon's state home) is there a durable place a later process will find the
 /// file again. A short-lived process with no named outbox (a CLI) has none, and writes synchronously.
@@ -284,9 +293,14 @@ fn new_event_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Serializes the in-process queue file operations (append against the drain's rename), so a record is
-/// never appended to a file the drain has already read to its end. Held only for one file operation.
+/// Serializes the in-process queue file operations (an append against the drain's rename), so a record
+/// is never appended to a file the drain has already read to its end. Held for one file operation, never
+/// across the network.
 static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One drain pass at a time per process (the public [`drain_queue_once`] can be called by more than the
+/// drain thread). Held for the whole pass, which is the point: a pass owns the files it moved aside.
+static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn lock_queue() -> std::sync::MutexGuard<'static, ()> {
     QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
@@ -296,35 +310,51 @@ fn lock_queue() -> std::sync::MutexGuard<'static, ()> {
 /// `false` (queued, not yet stored). Without one (a short-lived process): write synchronously and spool
 /// on failure, as there is no later process to drain a file.
 fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
-    let event_id = new_event_id();
-    let ts_ms = now_millis();
+    emit_to_team_store_as(event, spec, &new_event_id(), now_millis())
+}
+
+fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u64) -> bool {
+    if !cfg!(feature = "postgres") {
+        // Fail loudly and closed, as the SQLite-only seam did: nothing could ever deliver this event.
+        spool_with_id(
+            event,
+            "the Postgres store is not compiled in (build with the `postgres` feature)",
+            event_id,
+            ts_ms,
+        );
+        return false;
+    }
     if let Some(queue) = queue_path() {
-        let mut record = event.spool_record_with("queued for the team store", &event_id, ts_ms);
+        let mut record = event.spool_record_with("queued for the team store", event_id, ts_ms);
         record["queued"] = serde_json::Value::Bool(true);
         let appended = {
             let _g = lock_queue();
             append_record(&queue, &record)
         };
-        match appended {
+        return match appended {
             Ok(()) => {
                 wake_drain();
-                return false;
+                false
             }
             Err(e) => {
-                // The queue itself cannot be written (disk full, permissions): fall through to the
-                // synchronous path, which spools to the outbox if the store cannot be reached either.
-                eprintln!(
-                    "{DEADLETTER_MARKER} could not queue `{}` ({e})",
-                    event.event_type
+                // The queue cannot be written (disk full, permissions). Still no network on this
+                // thread: the outbox is the fallback, and if that fails too the marker says so.
+                spool_with_id(
+                    event,
+                    &format!("could not queue for the team store: {e}"),
+                    event_id,
+                    ts_ms,
                 );
+                false
             }
-        }
+        };
     }
+    // No queue: a short-lived process with nothing that could drain a file later. Write at once.
     match open_store_any(Some(spec)) {
         Ok(mut store) => {
             let node = node_with_id(
                 event,
-                team_event_id(ts_ms, &event_id),
+                team_event_id(ts_ms, event_id),
                 ts_ms.saturating_mul(1_000_000),
                 0,
             );
@@ -334,7 +364,7 @@ fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
                     spool_with_id(
                         event,
                         &redact_userinfo(&format!("store write failed: {e}")),
-                        &event_id,
+                        event_id,
                         ts_ms,
                     );
                     false
@@ -345,7 +375,7 @@ fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
             spool_with_id(
                 event,
                 &redact_userinfo(&format!("open shared store failed: {e}")),
-                &event_id,
+                event_id,
                 ts_ms,
             );
             false
@@ -359,47 +389,86 @@ fn spool_with_id(event: &EmitEvent, reason: &str, event_id: &str, ts_ms: u64) {
         event.event_type
     );
     let record = event.spool_record_with(reason, event_id, ts_ms);
-    let _ = append_record(&deadletter_path(), &record);
+    if let Err(e) = append_record(&deadletter_path(), &record) {
+        eprintln!(
+            "{DEADLETTER_MARKER} FAILED to spool `{}` to outbox: {e}",
+            event.event_type
+        );
+    }
 }
 
-/// The drain's wake-up channel and thread, started by the first queued event.
-static DRAIN: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<()>>> =
-    std::sync::OnceLock::new();
+/// The drain's wake-up channel. `None` until the first queued event (or [`resume_queue`]) starts the
+/// thread; re-created when the thread is gone (it panicked, or could not be spawned), so one failure never
+/// stops delivery for the life of the process.
+static DRAIN: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
 
 /// Test seam: stop queued events from starting or waking the drain thread (a test that wants to read the
 /// queue as the emitter left it, with no delivery attempt, even a doomed one, in flight).
+#[cfg(test)]
 static DRAIN_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[doc(hidden)]
-pub fn pause_drain_for_test(paused: bool) {
+#[cfg(test)]
+fn pause_drain_for_test(paused: bool) {
     DRAIN_PAUSED.store(paused, Ordering::SeqCst);
 }
 
 fn wake_drain() {
+    #[cfg(test)]
     if DRAIN_PAUSED.load(Ordering::SeqCst) {
         return;
     }
-    let tx = DRAIN.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let _ = std::thread::Builder::new()
-            .name("wicked-emit-drain".to_string())
-            .spawn(move || drain_loop(rx));
-        std::sync::Mutex::new(tx)
-    });
-    let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(());
+    let mut slot = DRAIN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = slot.as_ref() {
+        if tx.send(()).is_ok() {
+            return;
+        }
+    }
+    // No thread, or it is gone (its receiver dropped): start one.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    match std::thread::Builder::new()
+        .name("wicked-emit-drain".to_string())
+        .spawn(move || drain_loop(rx))
+    {
+        Ok(_) => {
+            let _ = tx.send(());
+            *slot = Some(tx);
+        }
+        Err(e) => {
+            *slot = None;
+            eprintln!("{DEADLETTER_MARKER} could not start the emit drain thread: {e}");
+        }
+    }
 }
 
-/// The drain thread: wait for a wake, deliver the queue, and while the store is unreachable retry with
-/// a doubling pause (1 s up to 60 s). Everything slow (DNS, TCP, authentication, SQL, lock waits) happens
-/// here and never on an emitting thread.
+/// Start the drain for whatever an earlier process left in the queue (a restart): a daemon that boots with
+/// a Postgres store and an outbox calls this once, so queued events are delivered without waiting for the
+/// next governance event.
+pub fn resume_queue() {
+    if let (Ok(spec), Some(_)) = (std::env::var(ESTATE_DB_ENV), queue_path()) {
+        if is_pg_spec(&spec) {
+            wake_drain();
+        }
+    }
+}
+
+/// How often an idle drain thread looks at the queue by itself (leftovers a crash left, events another
+/// process appended): a stat, nothing more, when there is nothing to do.
+const IDLE_TICK: Duration = Duration::from_secs(60);
+
+/// The drain thread: wait for a wake (or the idle tick), deliver the queue, and while the store is
+/// unreachable retry after a doubling pause (1 s up to 60 s) that new events do not shorten. Everything
+/// slow (DNS, TCP, authentication, SQL, lock waits) happens here and never on an emitting thread.
 fn drain_loop(rx: std::sync::mpsc::Receiver<()>) {
     const MIN_SPACING: Duration = Duration::from_secs(1);
     let mut pause = MIN_SPACING;
     let mut last_attempt: Option<std::time::Instant> = None;
-    while rx.recv().is_ok() {
+    loop {
+        match rx.recv_timeout(IDLE_TICK) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
         while rx.try_recv().is_ok() {}
         loop {
-            // Never two attempts closer than a second, however many events wake the drain.
             if let Some(at) = last_attempt {
                 let since = at.elapsed();
                 if since < MIN_SPACING {
@@ -407,15 +476,18 @@ fn drain_loop(rx: std::sync::mpsc::Receiver<()>) {
                 }
             }
             last_attempt = Some(std::time::Instant::now());
-            match drain_queue_once() {
+            // A panic in one pass (an unforeseen store error path) must not end delivery.
+            let outcome = std::panic::catch_unwind(drain_queue_once).unwrap_or_else(|_| {
+                eprintln!("{DEADLETTER_MARKER} the emit drain pass panicked; retrying");
+                DrainOutcome::Unavailable
+            });
+            match outcome {
                 DrainOutcome::Empty | DrainOutcome::Landed => {
                     pause = MIN_SPACING;
                     break;
                 }
                 DrainOutcome::Unavailable => {
-                    // Wait out the pause, but a newly queued event cuts it short (a recovered store is
-                    // tried at the next emit rather than up to a minute later).
-                    let _ = rx.recv_timeout(pause);
+                    std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_secs(60));
                     while rx.try_recv().is_ok() {}
                 }
@@ -429,17 +501,13 @@ fn drain_loop(rx: std::sync::mpsc::Receiver<()>) {
 pub enum DrainOutcome {
     /// Nothing queued, or nothing this process may deliver (no queue, store not Postgres).
     Empty,
-    /// Everything queued was delivered (or moved to the outbox as unreadable).
+    /// Everything queued was delivered (or moved to the outbox as unreadable or refused).
     Landed,
     /// The store could not be opened or written; the queue is intact and will be retried.
     Unavailable,
 }
 
-/// Deliver the queue to the shared store once. The queue is moved aside by an atomic rename (an
-/// interrupted pass leaves `emit-queue.ndjson.draining`, which the next pass finishes first); each record
-/// lands under its deterministic id, so a second pass over the same records changes nothing. A record
-/// the store refused goes back onto the queue; a line that is not a spool record at all goes to the
-/// dead-letter outbox, where `governance replay` and diagnostics already look.
+/// Deliver the queue to the shared store once (see [`drain_with`]).
 pub fn drain_queue_once() -> DrainOutcome {
     let Ok(spec) = std::env::var(ESTATE_DB_ENV) else {
         return DrainOutcome::Empty;
@@ -450,60 +518,140 @@ pub fn drain_queue_once() -> DrainOutcome {
     if !is_pg_spec(&spec) {
         return DrainOutcome::Empty;
     }
-    let draining = queue.with_file_name(format!("{QUEUE_FILE}.draining"));
+    drain_with(&queue, &deadletter_path(), &mut || {
+        open_store_any(Some(&spec))
+    })
+}
+
+/// One delivery pass over the queue at `queue`, with `outbox` as the dead-letter file and `open` as the
+/// way to reach the store. The pass owns the files it works on: it moves the queue aside by an atomic
+/// rename to a name of its own (`<queue>.draining.<unique>`), and first finishes every such file an
+/// interrupted pass left. Each record lands under its deterministic id, so a second pass over the same
+/// records changes nothing. A record the store refused goes back onto the queue with its attempt count
+/// raised (and to the outbox after [`MAX_STORE_ATTEMPTS`]); a line that is not a spool record, or not
+/// UTF-8, goes to the outbox. The moved-aside file is removed only after EVERY leftover record has been
+/// put back, so a failure to put one back keeps the file for the next pass instead of losing it. The pass
+/// stops at the first store error, so a stall costs one timeout, not one per queued record.
+pub fn drain_with(
+    queue: &Path,
+    outbox: &Path,
+    open: &mut dyn FnMut() -> anyhow::Result<crate::AnyStore>,
+) -> DrainOutcome {
+    let _pass = PASS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut landed_any = false;
     loop {
-        {
-            let _g = lock_queue();
-            if !draining.exists() {
-                match std::fs::metadata(&queue) {
-                    Ok(m) if m.len() > 0 => {
-                        if std::fs::rename(&queue, &draining).is_err() {
-                            // Another drainer (the daemon's own replay) took it first: nothing to do.
-                            return if landed_any {
-                                DrainOutcome::Landed
-                            } else {
-                                DrainOutcome::Empty
-                            };
-                        }
+        // Leftovers of an interrupted pass first, then the live queue.
+        let work = match next_draining(queue) {
+            Some(f) => f,
+            None => {
+                let aside = queue.with_file_name(format!(
+                    "{}{DRAINING_INFIX}{}",
+                    queue
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(QUEUE_FILE),
+                    new_event_id()
+                ));
+                let moved = {
+                    let _g = lock_queue();
+                    match std::fs::metadata(queue) {
+                        Ok(m) if m.len() > 0 => std::fs::rename(queue, &aside).is_ok(),
+                        _ => false,
                     }
-                    _ => {
-                        return if landed_any {
-                            DrainOutcome::Landed
-                        } else {
-                            DrainOutcome::Empty
-                        }
-                    }
+                };
+                if !moved {
+                    return if landed_any {
+                        DrainOutcome::Landed
+                    } else {
+                        DrainOutcome::Empty
+                    };
                 }
+                aside
             }
-        }
-        let mut store = match open_store_any(Some(&spec)) {
+        };
+        let mut store = match open() {
             Ok(s) => s,
-            Err(_) => return DrainOutcome::Unavailable,
+            Err(e) => {
+                eprintln!(
+                    "{DEADLETTER_MARKER} the team store is unreachable; {} stays queued ({})",
+                    work.display(),
+                    redact_userinfo(&e.to_string())
+                );
+                return DrainOutcome::Unavailable;
+            }
         };
-        let report = match replay_outbox(&draining, &mut store) {
+        let report = match replay_outbox_with(&work, &mut store, true) {
             Ok(r) => r,
-            Err(_) => return DrainOutcome::Unavailable,
+            Err(e) => {
+                eprintln!(
+                    "{DEADLETTER_MARKER} could not read {}: {}",
+                    work.display(),
+                    redact_userinfo(&e.to_string())
+                );
+                return DrainOutcome::Unavailable;
+            }
         };
+        // Put every leftover back FIRST; only if all of them are safe does the file go.
+        let mut all_safe = true;
+        let mut store_trouble = false;
         {
             let _g = lock_queue();
             for failure in &report.failed {
-                let line = serde_json::from_str::<serde_json::Value>(&failure.line);
-                let back = if failure.reason.starts_with("store ") {
-                    queue.clone()
+                let attempted = failure.reason.starts_with("store write failed")
+                    || failure.reason.starts_with("store read failed");
+                let transient = failure.reason.starts_with("store ");
+                let mut record = serde_json::from_str::<serde_json::Value>(&failure.line)
+                    .unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
+                let target = if transient {
+                    store_trouble = true;
+                    let attempts = record.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0)
+                        + u64::from(attempted);
+                    if attempted {
+                        record["attempts"] = serde_json::json!(attempts);
+                    }
+                    if attempts >= MAX_STORE_ATTEMPTS {
+                        record["deadletter_reason"] = serde_json::json!(format!(
+                            "the team store refused it {attempts} times: {}",
+                            redact_userinfo(&failure.reason)
+                        ));
+                        outbox
+                    } else {
+                        queue
+                    }
                 } else {
-                    deadletter_path()
+                    outbox
                 };
-                let record = line.unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
-                let _ = append_record(&back, &record);
+                if append_record(target, &record).is_err() {
+                    all_safe = false;
+                }
             }
-            let _ = std::fs::remove_file(&draining);
         }
+        if !all_safe {
+            // Some leftover could not be written back: keep the file, a later pass finishes it
+            // (ids are deterministic, so what already landed lands once).
+            return DrainOutcome::Unavailable;
+        }
+        let _ = std::fs::remove_file(&work);
         landed_any = true;
-        if report.failed.iter().any(|f| f.reason.starts_with("store ")) {
+        if store_trouble {
             return DrainOutcome::Unavailable;
         }
     }
+}
+
+/// The oldest moved-aside file an interrupted pass left beside `queue`, if any.
+fn next_draining(queue: &Path) -> Option<PathBuf> {
+    let dir = queue.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = queue.file_name()?.to_str()?;
+    let prefix = format!("{name}{DRAINING_INFIX}");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 /// Redact the userinfo of every `scheme://user:password@host` URL inside `text` (`scheme://***@host`),
@@ -896,8 +1044,11 @@ pub fn copy_events(
         let entry = report.by_type.entry(event_type).or_insert((0, 0));
         entry.0 += 1;
         let mut node = node;
-        if let Some(existing) = to.get_node(&node.symbol)? {
-            if existing.metadata == node.metadata {
+        let held = to.get_node(&node.symbol).map_err(|e| {
+            anyhow::anyhow!("{}", redact_userinfo(&format!("store read failed: {e}")))
+        })?;
+        if let Some(existing) = held {
+            if same_event(&existing.metadata, &node.metadata) {
                 report.already_present += 1;
                 continue;
             }
@@ -918,7 +1069,10 @@ pub fn copy_events(
             let new_id = format!("{old_id}-dup-{hex}");
             node.symbol = synthetic_symbol(EVENT, &new_id);
             node.location = Location::new(format!("{EVENT}/{new_id}"), Span::ZERO);
-            if to.get_node(&node.symbol)?.is_some() {
+            let dup_held = to.get_node(&node.symbol).map_err(|e| {
+                anyhow::anyhow!("{}", redact_userinfo(&format!("store read failed: {e}")))
+            })?;
+            if dup_held.is_some() {
                 report.already_present += 1;
                 continue;
             }
@@ -941,6 +1095,22 @@ pub fn copy_events(
         }
     }
     Ok(report)
+}
+
+/// Whether two EVENT nodes' metadata describe the same emitted event: the identity fields and the payload,
+/// compared as the stored JSON text. A store that normalizes the jsonb it keeps (key order is irrelevant to
+/// `serde_json`'s sorted maps) does not make an identical event look like a collision.
+fn same_event(a: &crate::Metadata, b: &crate::Metadata) -> bool {
+    [
+        "event_type",
+        "domain",
+        "subdomain",
+        "ts_nanos",
+        "seq",
+        "payload",
+    ]
+    .iter()
+    .all(|k| a.get(*k) == b.get(*k))
 }
 
 /// One entry of an outbox that did not land on replay — the ORIGINAL line verbatim (so the caller
@@ -983,6 +1153,9 @@ fn replay_id(line: &str, ts_nanos: u64) -> String {
 struct SpoolLine {
     event: EmitEvent,
     event_id: Option<String>,
+    /// The record was written by the team queue (an ordinary event on its way to the store), not spooled
+    /// as a dead letter.
+    queued: bool,
     ts_millis: Option<u64>,
     reason: Option<String>,
     origin: Option<String>,
@@ -1020,6 +1193,7 @@ fn parse_spool_line(line: &str) -> Result<SpoolLine, String> {
             .and_then(|e| e.as_str())
             .filter(|e| !e.is_empty())
             .map(str::to_owned),
+        queued: obj.get("queued").and_then(|q| q.as_bool()) == Some(true),
         ts_millis: obj.get("ts").and_then(|t| t.as_u64()),
         reason: obj
             .get("deadletter_reason")
@@ -1052,14 +1226,55 @@ fn parse_spool_line(line: &str) -> Result<SpoolLine, String> {
 /// once reached 227 MB); an I/O error mid-file surfaces as the `Err`. The caller is expected to have
 /// moved the live outbox aside first so a concurrent emitter's appends are not read half-written.
 pub fn replay_outbox(path: &Path, store: &mut dyn GraphStore) -> std::io::Result<ReplayReport> {
-    let reader = BufReader::new(std::fs::File::open(path)?);
+    replay_outbox_with(path, store, false)
+}
+
+/// [`replay_outbox`], optionally stopping at the first STORE error (`stop_on_store_error`, the queue drain's
+/// mode): the record that failed is reported with `store write failed` / `store read failed`, and every record
+/// after it is reported unattempted (`store not attempted`, its line verbatim), so a store that stalls costs
+/// one timeout rather than one per record. A line that is not valid UTF-8 is a failed line like a torn one
+/// (its bytes cannot be kept verbatim; the lossy text is), never an error that wedges the whole file.
+pub fn replay_outbox_with(
+    path: &Path,
+    store: &mut dyn GraphStore,
+    stop_on_store_error: bool,
+) -> std::io::Result<ReplayReport> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
     let mut report = ReplayReport::default();
-    for line in reader.lines() {
-        let line = line?;
+    let mut stopped = false;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let (line, utf8_ok) = match std::str::from_utf8(&buf) {
+            Ok(t) => (t.trim_end_matches(['\n', '\r']).to_string(), true),
+            Err(_) => (
+                String::from_utf8_lossy(&buf)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+                false,
+            ),
+        };
         if line.trim().is_empty() {
             continue;
         }
         report.read += 1;
+        if !utf8_ok {
+            report.failed.push(ReplayFailure {
+                line,
+                reason: "not valid UTF-8".to_string(),
+            });
+            continue;
+        }
+        if stopped {
+            report.failed.push(ReplayFailure {
+                line,
+                reason: "store not attempted: an earlier record failed".to_string(),
+            });
+            continue;
+        }
         let parsed = match parse_spool_line(&line) {
             Ok(p) => p,
             Err(reason) => {
@@ -1083,26 +1298,31 @@ pub fn replay_outbox(path: &Path, store: &mut dyn GraphStore) -> std::io::Result
             Err(e) => {
                 report.failed.push(ReplayFailure {
                     line,
-                    reason: format!("store read failed: {e}"),
+                    reason: redact_userinfo(&format!("store read failed: {e}")),
                 });
+                stopped = stop_on_store_error;
                 continue;
             }
         };
         let mut node = node_with_id(&parsed.event, id, ts, 0);
-        node.metadata
-            .insert("replayed".to_string(), serde_json::Value::Bool(true));
-        node.metadata.insert(
-            "replayed_at_ms".to_string(),
-            serde_json::json!(now_millis()),
-        );
-        // A LEGACY line (written before the open-failure reason was redacted) can carry a
-        // credentialed URL in its reason; it must not become durable store metadata. The line
-        // itself stays verbatim in `ReplayFailure` — the caller needs it byte-exact.
-        if let Some(reason) = parsed.reason {
+        // A record that was merely QUEUED (never a dead letter) is stored as the direct write would have
+        // stored it: no replay markers, so nothing that counts replays sees an ordinary event as one.
+        if !parsed.queued {
+            node.metadata
+                .insert("replayed".to_string(), serde_json::Value::Bool(true));
             node.metadata.insert(
-                "deadletter_reason".to_string(),
-                serde_json::Value::String(redact_userinfo(&reason)),
+                "replayed_at_ms".to_string(),
+                serde_json::json!(now_millis()),
             );
+            // A LEGACY line (written before the open-failure reason was redacted) can carry a
+            // credentialed URL in its reason; it must not become durable store metadata. The line
+            // itself stays verbatim in `ReplayFailure` — the caller needs it byte-exact.
+            if let Some(reason) = parsed.reason {
+                node.metadata.insert(
+                    "deadletter_reason".to_string(),
+                    serde_json::Value::String(redact_userinfo(&reason)),
+                );
+            }
         }
         if let Some(origin) = parsed.origin {
             node.metadata.insert(
@@ -1116,10 +1336,13 @@ pub fn replay_outbox(path: &Path, store: &mut dyn GraphStore) -> std::io::Result
         match store.upsert_nodes(&[node]) {
             Ok(()) if existed => report.already_present += 1,
             Ok(()) => report.replayed += 1,
-            Err(e) => report.failed.push(ReplayFailure {
-                line,
-                reason: format!("store write failed: {e}"),
-            }),
+            Err(e) => {
+                report.failed.push(ReplayFailure {
+                    line,
+                    reason: redact_userinfo(&format!("store write failed: {e}")),
+                });
+                stopped = stop_on_store_error;
+            }
         }
     }
     Ok(report)
@@ -1615,104 +1838,122 @@ mod tests {
     // ---- crew#2155: the emit seam on a shared Postgres store ----
 
     use super::{
-        copy_events, drain_queue_once, pause_drain_for_test, team_event_id, DrainOutcome,
-        QUEUE_FILE,
+        copy_events, drain_with, emit_to_team_store_as, pause_drain_for_test, team_event_id,
+        DrainOutcome, MAX_STORE_ATTEMPTS, QUEUE_FILE,
     };
+    use crate::AnyStore;
+    use std::path::{Path, PathBuf};
 
-    /// Every spool record carries its own `event_id`, and the replay id is built from it: two events with
-    /// the same envelope in the same millisecond (two hosts, equal pid and origin) are two events; one
-    /// record replayed twice is one. Falsifier: the content-hash id collapsed the two lines into one.
-    #[test]
-    fn spool_records_carry_an_event_id_and_identical_envelopes_do_not_collapse() {
-        let ev = EmitEvent::new(
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-apps-{tag}-{}-{}",
+            std::process::id(),
+            super::new_event_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn event() -> EmitEvent {
+        EmitEvent::new(
             EV_POLICY_EVALUATED,
             "wicked-governance",
             "governance.evaluation",
             serde_json::json!({"k": 1}),
+        )
+    }
+
+    fn queued_line(event_id: &str, ts: u64) -> String {
+        let mut r = event().spool_record_with("queued for the team store", event_id, ts);
+        r["queued"] = serde_json::Value::Bool(true);
+        r.to_string()
+    }
+
+    fn lines_of(path: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// A SQLite estate store that exists on disk, and the same store opened read-only: a deterministic
+    /// "the store refuses every write" without a fake backend.
+    fn read_only_store(dir: &Path) -> impl FnMut() -> anyhow::Result<AnyStore> {
+        let db = dir.join("ro.db");
+        drop(crate::open_store(Some(db.to_str().unwrap())).unwrap());
+        move || crate::open_store_ro(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+    }
+
+    /// An event's node id is built from its `event_id` and stamp whatever its line says: the same event
+    /// under two different reasons (two different lines) lands once; two events with different ids land
+    /// twice. Falsifier: the content-hash id made the first two different nodes.
+    #[test]
+    fn replay_id_is_the_emitted_identity_not_the_line() {
+        let ev = event();
+        let eid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let a = ev.spool_record_with("reason one", eid, 1_700_000_000_000);
+        let b = ev.spool_record_with("a different reason", eid, 1_700_000_000_000);
+        let c = ev.spool_record_with(
+            "reason one",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            1_700_000_000_000,
         );
-        let a = ev.spool_record_with("r", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1_700_000_000_000);
-        let b = ev.spool_record_with("r", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1_700_000_000_000);
-        assert_ne!(a["event_id"], b["event_id"]);
-        let dir = std::env::temp_dir().join(format!("wicked-apps-evid-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("evid");
         let outbox = dir.join("o.ndjson");
-        std::fs::write(&outbox, format!("{a}\n{b}\n{a}\n")).unwrap();
+        std::fs::write(&outbox, format!("{a}\n{b}\n{c}\n")).unwrap();
         let mut store = SqliteStore::in_memory().unwrap();
         let report = replay_outbox(&outbox, &mut store).unwrap();
         assert_eq!(
             (report.read, report.replayed, report.already_present),
             (3, 2, 1)
         );
-        assert_eq!(
-            count_events(&store).unwrap(),
-            2,
-            "two distinct events, the repeated line landed once"
-        );
-        assert_eq!(team_event_id(1, "x"), "00000000000001000000-e-x");
+        assert_eq!(count_events(&store).unwrap(), 2);
+        let want = team_event_id(1_700_000_000_000, eid);
+        assert!(store
+            .get_node(&crate::synthetic_symbol(EVENT, &want))
+            .unwrap()
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The live id's process tag differs per process: equal timestamp, pid and sequence give different ids
-    /// for different tags (two hosts, one shared store).
+    /// The live id's process tag is part of the id (two hosts, one shared store).
     #[test]
     fn live_event_ids_carry_the_process_tag() {
-        let ev = EmitEvent::new(EV_POLICY_EVALUATED, "d", "s", serde_json::json!({}));
-        let node = super::event_to_node(&ev, 1, 7);
+        let node = super::event_to_node(&event(), 1, 7);
         let id = node.location.file.split_once('/').unwrap().1.to_string();
         assert!(id.contains(&format!("-{}-", super::process_tag())), "{id}");
         assert_eq!(super::process_tag().len(), 8);
     }
 
-    /// A daemon (an outbox is named) emitting to a store it cannot reach never waits on the network and
-    /// never loses the event: it is in the queue, durably, with its identity and no credential, and the
-    /// dead-letter outbox stays empty (a queued event is not a dead letter). A dead store keeps the
-    /// drain retrying; the queue is intact.
+    /// A daemon (an outbox is named) emitting to a store it cannot reach appends to a file and returns:
+    /// the event is in the queue with its identity and no credential, and the dead-letter outbox stays
+    /// empty (a queued event is not a dead letter).
     #[test]
-    fn unreachable_team_store_queues_without_waiting_and_without_the_credential() {
+    fn team_emit_queues_the_event_without_the_credential() {
         let _g = lock_env();
-        let dir = std::env::temp_dir().join(format!("wicked-apps-pgq-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("pgq");
         let outbox = dir.join("emit-outbox.ndjson");
         let prior = (
             std::env::var_os(DEADLETTER_ENV),
             std::env::var_os(ESTATE_DB_ENV),
         );
-        // Port 1 on loopback: refused at once. The credential is distinctive, plain and percent-encoded.
-        let spec = "postgres://wk_user:Zx9Qv7Lm2Rt@127.0.0.1:1/d?schema=gov";
         pause_drain_for_test(true);
         unsafe {
             std::env::set_var(DEADLETTER_ENV, &outbox);
-            std::env::set_var(ESTATE_DB_ENV, spec);
+            std::env::set_var(
+                ESTATE_DB_ENV,
+                "postgres://wk_user:Zx9Qv7Lm2Rt@127.0.0.1:1/d?schema=gov",
+            );
         }
-        let ev = EmitEvent::new(
-            EV_POLICY_EVALUATED,
-            "wicked-governance",
-            "governance.evaluation",
-            serde_json::json!({"k": 1}),
-        );
-        let started = std::time::Instant::now();
-        assert!(!emit_event(&ev), "queued, not yet stored");
-        assert!(!emit_event(&ev));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "an emit only appends to a file"
-        );
-        let queue = dir.join(QUEUE_FILE);
-        // The drain may have moved the queue aside to deliver it; either file holds the two records.
-        let draining = dir.join(format!("{QUEUE_FILE}.draining"));
-        let text = std::fs::read_to_string(&queue).unwrap_or_default()
-            + &std::fs::read_to_string(&draining).unwrap_or_default();
-        let lines: Vec<serde_json::Value> = text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2, "both events are queued, none dropped");
-        assert_ne!(
-            lines[0]["event_id"], lines[1]["event_id"],
-            "each emit has its own identity"
-        );
+        assert!(!emit_event(&event()), "queued, not yet stored");
+        assert!(!emit_event(&event()));
+        let queued = lines_of(&dir.join(QUEUE_FILE));
+        assert_eq!(queued.len(), 2, "both events are queued, none dropped");
+        assert_ne!(queued[0]["event_id"], queued[1]["event_id"]);
+        assert_eq!(queued[0]["queued"], true);
+        let text = std::fs::read_to_string(dir.join(QUEUE_FILE)).unwrap();
         assert!(
             !text.contains("Zx9Qv7Lm2Rt"),
             "the credential is never written to the queue"
@@ -1732,58 +1973,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A drain that cannot reach the store loses nothing: the records stay in the queue (or the file the
-    /// drain moved them to) and the pass reports `Unavailable`. The unresolvable host fails without the pool
-    /// waiting out its acquire timeout.
+    /// A short-lived process (no outbox named) writes synchronously; when the store cannot be opened the
+    /// event is spooled, with a reason that carries no credential.
     #[test]
-    fn a_failed_drain_leaves_every_record_in_place() {
+    fn synchronous_team_emit_spools_without_the_credential() {
         let _g = lock_env();
-        let dir = std::env::temp_dir().join(format!("wicked-apps-pgfail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let outbox = dir.join("emit-outbox.ndjson");
+        let dir = scratch("pgsync");
         let prior = (
             std::env::var_os(DEADLETTER_ENV),
             std::env::var_os(ESTATE_DB_ENV),
         );
-        pause_drain_for_test(true);
+        let spool = dir.join("o.ndjson");
         unsafe {
-            std::env::set_var(DEADLETTER_ENV, &outbox);
+            std::env::remove_var(DEADLETTER_ENV);
             std::env::set_var(
                 ESTATE_DB_ENV,
-                "postgres://u:pw1234@no-such-host.invalid:5432/d?schema=gov",
+                "postgres://wk_user:Zx9Qv7Lm2Rt@no-such-host.invalid:5432/d?schema=gov",
             );
         }
-        let ev = EmitEvent::new(
-            EV_POLICY_EVALUATED,
-            "wicked-governance",
-            "governance.evaluation",
-            serde_json::json!({}),
+        // The spool path of a process with no outbox is process-scoped; read it where the seam says.
+        let path = deadletter_path();
+        let _ = std::fs::remove_file(&path);
+        assert!(!emit_event(&event()));
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!text.is_empty(), "the event is spooled, not dropped");
+        assert!(
+            !text.contains("Zx9Qv7Lm2Rt"),
+            "no credential in the spool reason"
         );
-        for _ in 0..3 {
-            assert!(!emit_event(&ev));
-        }
-        let started = std::time::Instant::now();
-        assert_eq!(drain_queue_once(), DrainOutcome::Unavailable);
-        assert_eq!(
-            drain_queue_once(),
-            DrainOutcome::Unavailable,
-            "a second pass resumes the file the first moved aside"
-        );
-        let count = |name: &str| {
-            std::fs::read_to_string(dir.join(name))
-                .unwrap_or_default()
-                .lines()
-                .filter(|l| !l.is_empty())
-                .count()
-        };
-        assert_eq!(
-            count(QUEUE_FILE) + count(&format!("{QUEUE_FILE}.draining")),
-            3,
-            "no record lost"
-        );
-        eprintln!("failed drain took {:?}", started.elapsed());
-        pause_drain_for_test(false);
+        assert!(lines_of(&path)[0]["event_id"].is_string());
+        let _ = std::fs::remove_file(&path);
+        let _ = spool;
         unsafe {
             match prior.0 {
                 Some(v) => std::env::set_var(DEADLETTER_ENV, v),
@@ -1794,6 +2014,183 @@ mod tests {
                 None => std::env::remove_var(ESTATE_DB_ENV),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pass delivers the queue, stores a queued record as the direct write would (no replay
+    /// markers), and removes the file it moved aside.
+    #[test]
+    fn drain_lands_the_queue_and_leaves_nothing_behind() {
+        let dir = scratch("drain1");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(
+            &queue,
+            format!(
+                "{}\n{}\n",
+                queued_line("11111111111111111111111111111111", 1_700_000_000_001),
+                queued_line("22222222222222222222222222222222", 1_700_000_000_002)
+            ),
+        )
+        .unwrap();
+        let db = dir.join("t.db");
+        let out = drain_with(&queue, &outbox, &mut || {
+            crate::open_store(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+        });
+        assert_eq!(out, DrainOutcome::Landed);
+        let store = crate::open_store(Some(db.to_str().unwrap())).unwrap();
+        assert_eq!(count_events(&store).unwrap(), 2);
+        let node = store
+            .get_node(&crate::synthetic_symbol(
+                EVENT,
+                &team_event_id(1_700_000_000_001, "11111111111111111111111111111111"),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(
+            node.metadata.get("replayed").is_none(),
+            "a queued event is not a replayed dead letter"
+        );
+        assert!(!queue.exists() && !outbox.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".draining.")));
+        assert_eq!(
+            drain_with(&queue, &outbox, &mut || unreachable!()),
+            DrainOutcome::Empty
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store that refuses writes: the pass stops at the first record (the rest are untouched), the
+    /// refused record goes back with its attempt count raised, and after the limit it is dead-lettered
+    /// to the outbox instead of holding the drain in permanent retry.
+    #[test]
+    fn a_refusing_store_stops_the_pass_and_a_poison_record_is_dead_lettered() {
+        let dir = scratch("drain2");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        let mut open = read_only_store(&dir);
+        std::fs::write(
+            &queue,
+            format!(
+                "{}\n{}\n{}\n",
+                queued_line("11111111111111111111111111111111", 1_700_000_000_001),
+                queued_line("22222222222222222222222222222222", 1_700_000_000_002),
+                queued_line("33333333333333333333333333333333", 1_700_000_000_003)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            drain_with(&queue, &outbox, &mut open),
+            DrainOutcome::Unavailable
+        );
+        let back = lines_of(&queue);
+        assert_eq!(back.len(), 3, "nothing lost");
+        assert_eq!(
+            back[0]["attempts"], 1,
+            "the record that was tried is counted"
+        );
+        assert!(
+            back[1].get("attempts").is_none() && back[2].get("attempts").is_none(),
+            "the rest were not attempted, so not counted"
+        );
+        assert!(!outbox.exists());
+        for _ in 1..MAX_STORE_ATTEMPTS {
+            let _ = drain_with(&queue, &outbox, &mut open);
+        }
+        let dead = lines_of(&outbox);
+        assert_eq!(
+            dead.len(),
+            1,
+            "the poison record gave up after the limit: {dead:?}"
+        );
+        assert!(dead[0]["deadletter_reason"]
+            .as_str()
+            .unwrap()
+            .contains("refused it"));
+        assert_eq!(lines_of(&queue).len(), 2, "the others stay queued");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line that is not a spool record, and a line that is not UTF-8, go to the outbox at once: they
+    /// can never land, and must not wedge the records behind them.
+    #[test]
+    fn unreadable_lines_go_to_the_outbox_and_do_not_wedge_the_queue() {
+        let dir = scratch("drain3");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        let mut bytes = b"not json at all\n".to_vec();
+        bytes.extend_from_slice(b"{\"type\":\"x\xff\xfe\"}\n");
+        bytes.extend_from_slice(
+            format!(
+                "{}\n",
+                queued_line("44444444444444444444444444444444", 1_700_000_000_004)
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&queue, bytes).unwrap();
+        let db = dir.join("t.db");
+        let out = drain_with(&queue, &outbox, &mut || {
+            crate::open_store(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+        });
+        assert_eq!(out, DrainOutcome::Landed);
+        assert_eq!(
+            count_events(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&outbox).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pass the process died in leaves its moved-aside file; the next pass finishes it before the live
+    /// queue. And if a refused record cannot be put back (here the queue path is unwritable), the file is
+    /// KEPT, not deleted: nothing is lost.
+    #[test]
+    fn a_leftover_is_finished_first_and_never_deleted_while_a_record_cannot_be_put_back() {
+        let dir = scratch("drain4");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        let leftover = dir.join(format!("{QUEUE_FILE}.draining.crashed"));
+        std::fs::write(
+            &leftover,
+            format!(
+                "{}\n",
+                queued_line("55555555555555555555555555555555", 1_700_000_000_005)
+            ),
+        )
+        .unwrap();
+        let db = dir.join("t.db");
+        let landed = drain_with(&queue, &outbox, &mut || {
+            crate::open_store(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+        });
+        assert_eq!(landed, DrainOutcome::Landed);
+        assert!(!leftover.exists());
+        assert_eq!(
+            count_events(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            1
+        );
+        // Now a refused record that cannot be queued again: make the queue path a directory.
+        std::fs::write(
+            &leftover,
+            format!(
+                "{}\n",
+                queued_line("66666666666666666666666666666666", 1_700_000_000_006)
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&queue).unwrap();
+        let mut open = read_only_store(&dir);
+        assert_eq!(
+            drain_with(&queue, &outbox, &mut open),
+            DrainOutcome::Unavailable
+        );
+        assert!(
+            leftover.exists(),
+            "the file stays while a record could not be put back"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1830,6 +2227,44 @@ mod tests {
         assert_eq!(count_events(&from).unwrap(), 3, "the source is untouched");
     }
 
+    /// Two local stores written before live ids carried a process tag can hold DIFFERENT events under one
+    /// id: the second copy keeps both (derived id, counted `renamed`), once, and an identical event is not
+    /// mistaken for a collision.
+    #[test]
+    fn copy_keeps_a_colliding_event_under_a_derived_id() {
+        let mut a = SqliteStore::in_memory().unwrap();
+        assert!(emit_event_to(&mut a, &event()));
+        let mut node = a
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap()
+            .remove(0);
+        let mut to = SqliteStore::in_memory().unwrap();
+        assert_eq!(copy_events(&a, &mut to, false).unwrap().copied, 1);
+        let same = copy_events(&a, &mut to, false).unwrap();
+        assert_eq!(
+            (same.copied, same.renamed, same.already_present),
+            (0, 0, 1),
+            "identical is not a collision"
+        );
+        node.metadata.insert(
+            "payload".to_string(),
+            serde_json::json!({"k": "another host"}),
+        );
+        let mut b = SqliteStore::in_memory().unwrap();
+        b.upsert_nodes(&[node]).unwrap();
+        let kept = copy_events(&b, &mut to, false).unwrap();
+        assert_eq!((kept.copied, kept.renamed), (1, 1));
+        assert_eq!(
+            copy_events(&b, &mut to, false).unwrap().copied,
+            0,
+            "and only once"
+        );
+        assert_eq!(count_events(&to).unwrap(), 2);
+    }
+
     /// Against a real Postgres (`TEST_POSTGRES_URL`, the CI round-trip job): a daemon's queued events are
     /// delivered by the drain under their emitted identity; the synchronous path (no outbox named) writes
     /// directly under the SAME id scheme, so a later replay of its record changes nothing; a copy from a
@@ -1842,7 +2277,8 @@ mod tests {
             return;
         };
         let _g = lock_env();
-        let schema = format!("gov_emit_{}", std::process::id());
+        // A name of its own per run (a reused pid must not meet an earlier run's schema).
+        let schema = format!("gov_emit_{}", &super::new_event_id()[..16]);
         let sep = if base.contains('?') { '&' } else { '?' };
         let spec = format!("{base}{sep}schema={schema}");
         let dir = std::env::temp_dir().join(format!("wicked-apps-pgq2-{}", std::process::id()));
@@ -1895,23 +2331,26 @@ mod tests {
             0,
             "the queue is empty once delivered"
         );
-        assert_eq!(drain_queue_once(), DrainOutcome::Empty);
+        assert_eq!(super::drain_queue_once(), DrainOutcome::Empty);
 
-        // 3. Replaying a record under its emitted identity lands nothing twice.
-        let rec = ev.spool_record_with(
-            "test",
-            "0123456789abcdef0123456789abcdef",
-            1_700_000_000_000,
-        );
+        // 3. One identity, three paths: the synchronous write, the queue's replay and a second replay of
+        // the same record all land ONE node (the id is built from the emitted event_id, not the line).
+        let eid = "0123456789abcdef0123456789abcdef";
+        let ts = 1_700_000_000_000u64;
+        unsafe { std::env::remove_var(DEADLETTER_ENV) }; // no outbox named: the synchronous path
+        assert!(emit_to_team_store_as(&ev, &spec, eid, ts), "direct write");
+        let before = count_events(&crate::open_store_any_ro(Some(&spec)).unwrap()).unwrap();
+        let rec = ev.spool_record_with("a reason the direct write never had", eid, ts);
         let replay = dir.join("r.ndjson");
         std::fs::write(&replay, format!("{rec}\n")).unwrap();
         let mut rw = crate::open_store_any(Some(&spec)).unwrap();
-        assert_eq!(replay_outbox(&replay, &mut rw).unwrap().replayed, 1);
+        let r = replay_outbox(&replay, &mut rw).unwrap();
         assert_eq!(
-            replay_outbox(&replay, &mut rw).unwrap().replayed,
-            0,
-            "second replay lands nothing"
+            (r.replayed, r.already_present),
+            (0, 1),
+            "the replay found the direct write's node"
         );
+        assert_eq!(count_events(&rw).unwrap(), before, "nothing duplicated");
 
         // 4. A copy from SQLite keeps ids and is idempotent; a colliding id with other content is kept.
         let mut local = SqliteStore::in_memory().unwrap();
@@ -1944,7 +2383,7 @@ mod tests {
             "and only once"
         );
         let total = count_events(&rw).unwrap();
-        assert_eq!(total, 5);
+        assert_eq!(total, before + 2);
         let all = rw
             .find_symbols(&SymbolQuery {
                 kinds: vec![NodeKind::Other(EVENT.to_string())],

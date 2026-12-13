@@ -1124,6 +1124,9 @@ impl Core {
     /// every handle is dropped.
     #[napi(factory)]
     pub fn spawn(path: String) -> Core {
+        // A daemon restarting with events its last run left in the team queue delivers them now,
+        // not at the next governance event (a no-op without a Postgres store and a named outbox).
+        wicked_apps_core::emit::resume_queue();
         Core {
             inner: wicked_core::Core::spawn(path.clone()),
             db_path: path,
