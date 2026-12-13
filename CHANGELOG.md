@@ -14,6 +14,7 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Governance events can land on the team's Postgres store (Refs crew#2155).** The emit seam wrote only to SQLite, so in a team profile every conformance claim, phase transition and rule event sat on one machine's disk. `emit_event` now opens the store through the engine's own `AnyStore` opener, so a `postgres://...?schema=` value of `WICKED_ESTATE_DB` works. A Postgres store first passes a 2-second TCP probe, and after any failure the seam skips the store for 30 seconds and spools to the outbox instead, so a partition never holds the emitting thread for the pool's 30-second acquire timeout; replay drains the outbox idempotently. `Core.eventStoreCount` and `Core.replayEmitOutbox` take a Postgres spec, and the new `Core.copyGovernanceEvents(fromDb, toDb, dryRun)` copies a local store's events to the team store keeping ids (safe to repeat, never changes the source). A live event id now also carries a per-process tag, so two daemons on different hosts of one store cannot collide on pid and sequence. SQLite behaviour is unchanged.
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

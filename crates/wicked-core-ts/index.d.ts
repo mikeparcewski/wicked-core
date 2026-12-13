@@ -395,6 +395,8 @@ export declare class Core {
    * a READ-ONLY connection (never the single-writer actor's handle; the store must already
    * exist). crew's `GET /diagnostics` reports it as `governance.records.total` and derives
    * `sinceBoot` from a boot baseline; an addon without this static answers `null` there.
+   * `dbPath` may also be a `postgres://...?schema=` spec (the team profile, crew#2155); a schema that
+   * holds no store yet is refused as "holds no complete estate store" (nothing has landed).
    */
   static eventStoreCount(dbPath: string): Promise<string>
   /**
@@ -421,9 +423,18 @@ export declare class Core {
    * spool line's content hash plus its original stamp, so the same line replayed twice lands
    * once. Resolves to the JSON report `{ read, replayed, already_present, failed: [{ line,
    * reason }] }`; a failed entry carries its ORIGINAL line so the caller can keep it
-   * dead-lettered. Behind `wicked-crew governance replay`.
+   * dead-lettered. Behind `wicked-crew governance replay`. `dbPath` may be a
+   * `postgres://...?schema=` spec (crew#2155).
    */
   static replayEmitOutbox(outboxPath: string, dbPath: string): Promise<string>
+  /**
+   * Copy every governance EVENT node of the local store at `fromDb` (SQLite) onto the team store
+   * at `toDb` (a `postgres://...?schema=` spec), keeping each node's id (crew#2155). Idempotent and
+   * resumable (a node the target holds is skipped), never changes the source; `dryRun` writes
+   * nothing. Resolves to the JSON report `{ read, already_present, copied, dry_run, by_type,
+   * failed }`. Behind `wicked-crew governance migrate --to-team`.
+   */
+  static copyGovernanceEvents(fromDb: string, toDb: string, dryRun: boolean): Promise<string>
   /**
    * Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
    * convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
