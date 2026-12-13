@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **A review item landed as carried stays carried (core#2230).** Landing a review over carried items records each item's identity (its number, the checklist criterion and the intent amendments it was judged under). When a later step sends the build back and the same review runs again, those items re-raised are a note on the unit, not a FAIL, and the reviewer's brief lists them as decided. A new item, or the same item after the criterion or an amendment changed, still fails the unit.
+
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.
   Each backend has a name, a base URL as it works on the daemon's host (`http://127.0.0.1:11434/v1`)

@@ -279,6 +279,59 @@ pub(crate) fn carried_items(verdict: &str) -> Vec<String> {
     vec![tail(verdict, ROUND_FINDINGS_CAP)]
 }
 
+/// (core#2230) The identity of review item `n` under the words it is judged against: the item
+/// number, the intent's checklist criterion at that number and every approved intent amendment. A
+/// carried decision is the operator's on THAT criterion: when the criterion or an amendment
+/// changes, the key changes and the item is judged afresh.
+pub(crate) fn carried_key(intent: &str, amendments: &[IntentAmendment], n: u32) -> String {
+    let criterion = done_when_items(intent)
+        .get((n as usize).wrapping_sub(1))
+        .cloned()
+        .unwrap_or_default();
+    let amended: Vec<&str> = amendments.iter().map(|a| a.text.trim()).collect();
+    format!("{n}|{}|{}", criterion.trim(), amended.join("\u{1f}"))
+}
+
+/// The identities of the FAIL items of a landed verdict (see [`carried_key`]).
+pub(crate) fn carried_keys(
+    intent: &str,
+    amendments: &[IntentAmendment],
+    verdict: &str,
+) -> Vec<String> {
+    parse_review_items(verdict)
+        .into_iter()
+        .filter(|i| i.status == "FAIL")
+        .map(|i| carried_key(intent, amendments, i.n))
+        .collect()
+}
+
+/// (core#2230) Whether a NOT-PASS `verdict` only re-raises items this unit's operator already
+/// landed as carried: it has at least one ITEM line, every FAIL item's identity is in `carried`,
+/// and a verdict with no item lines (nothing to match) never inherits. Returns the re-raised item
+/// lines, so the unit can show them as still carried.
+pub(crate) fn inherited_carried(
+    carried: &[String],
+    intent: &str,
+    amendments: &[IntentAmendment],
+    verdict: &str,
+) -> Option<Vec<String>> {
+    if carried.is_empty() {
+        return None;
+    }
+    let fails: Vec<ReviewItem> = parse_review_items(verdict)
+        .into_iter()
+        .filter(|i| i.status == "FAIL")
+        .collect();
+    if fails.is_empty()
+        || !fails
+            .iter()
+            .all(|i| carried.contains(&carried_key(intent, amendments, i.n)))
+    {
+        return None;
+    }
+    Some(fails.into_iter().map(|i| i.line).collect())
+}
+
 /// The items the run's reviews DEFERRED to delivery, as `(evaluator ord, item line)`, in unit
 /// then item order. Every Evaluator agent unit before `deliver_ord` that counted (`Done`) is read
 /// through `verdict_of`: `verdict_of(u, None)` is its approved verdict; for a review the operator
@@ -613,6 +666,22 @@ pub(crate) fn evaluator_brief(
             ord,
             format!("[prior verdicts — unit {ord}]"),
             p.trim_end().to_string(),
+        ));
+    }
+
+    // (core#2230) Items the operator landed as carried on an earlier round of this review.
+    if !unit.carried_items.is_empty() {
+        let mut k = String::from(
+            "The operator LANDED these items as carried: they are decided. Answer each one RULED \
+             (never FAIL) unless the tree now breaks it in a new way:\n",
+        );
+        for line in &unit.carried_items {
+            k.push_str(&format!("- {line}\n"));
+        }
+        out.push((
+            ord,
+            format!("[carried items — unit {ord}]"),
+            k.trim_end().to_string(),
         ));
     }
 
@@ -1262,5 +1331,52 @@ mod tests {
             one.contains("1 check the review deferred") && one.contains("check it there"),
             "{one}"
         );
+    }
+
+    /// (core#2230) The brief tells the reviewer which items are already carried.
+    #[test]
+    fn the_brief_lists_the_items_the_operator_landed_as_carried() {
+        let mut review = WorkUnit::pending("r:3", "r", 3, "review");
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        review.carried_items = vec!["ITEM 1: FAIL — a gap".to_string()];
+        let b = evaluator_brief(
+            "Done when:\n- one\n",
+            &[],
+            &[review.clone()],
+            &review,
+            None,
+            None,
+        );
+        let (_, _, text) = b
+            .iter()
+            .find(|(_, l, _)| l.starts_with("[carried items"))
+            .expect("a carried block");
+        assert!(
+            text.contains("ITEM 1: FAIL — a gap") && text.contains("RULED"),
+            "{text}"
+        );
+    }
+
+    /// (core#2230) Identity: the item number under the same criterion and amendments; no item
+    /// lines or any other FAIL item never inherits.
+    #[test]
+    fn a_carried_item_is_inherited_only_under_the_same_words() {
+        let intent = "Done when:\n- one\n- two\n";
+        let verdict = "ITEM 1: FAIL — x\nITEM 2: PASS — ok\nVERDICT: FAIL";
+        let keys = carried_keys(intent, &[], verdict);
+        assert_eq!(keys.len(), 1);
+        let again = "ITEM 1: FAIL — reworded\nITEM 2: PASS\nVERDICT: FAIL";
+        assert_eq!(
+            inherited_carried(&keys, intent, &[], again),
+            Some(vec!["ITEM 1: FAIL — reworded".to_string()])
+        );
+        assert!(
+            inherited_carried(&keys, intent, &[], "ITEM 2: FAIL — no\nVERDICT: FAIL").is_none()
+        );
+        assert!(
+            inherited_carried(&keys, "Done when:\n- one changed\n- two\n", &[], again).is_none()
+        );
+        assert!(inherited_carried(&keys, intent, &[], "no items\nVERDICT: FAIL").is_none());
+        assert!(inherited_carried(&[], intent, &[], again).is_none());
     }
 }
