@@ -2301,7 +2301,8 @@ pub(crate) fn with_seat_args(mut argv: Vec<String>, seat_args: Vec<String>) -> V
 }
 
 /// (core#2204) A model the unit's own argv already chose wins over the seat's default: the
-/// engine's pi `--provider/--model` are left out when `argv` carries its own. Everything else stays.
+/// engine's pi `--provider/--model` and codex `-c model_provider=...` (the ChatGPT route's override
+/// included) are left out when `argv` carries its own. Everything else stays.
 fn without_overridden(argv: &[String], seat_args: Vec<String>) -> Vec<String> {
     let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     let own = &argv[..end];
@@ -2311,11 +2312,21 @@ fn without_overridden(argv: &[String], seat_args: Vec<String>) -> Vec<String> {
             || a.starts_with("--provider=")
             || a.starts_with("--model=")
     });
+    let codex_chose = own.windows(2).any(|w| {
+        (w[0] == "-c" || w[0] == "--config") && w[1].trim_start().starts_with("model_provider=")
+    });
     let mut out = Vec::new();
     let mut i = 0;
     while i < seat_args.len() {
         let a = seat_args[i].as_str();
-        if pi_chose && (a == "--provider" || a == "--model") {
+        let pair = seat_args.get(i + 1).map(String::as_str).unwrap_or("");
+        let drop = (pi_chose && (a == "--provider" || a == "--model"))
+            || (codex_chose
+                && a == "-c"
+                && (pair.starts_with("model_provider=")
+                    || pair.starts_with("model=")
+                    || pair.starts_with("model_providers.wicked-gateway")));
+        if drop {
             i += 2;
         } else {
             out.push(seat_args[i].clone());
@@ -3018,7 +3029,28 @@ fn placeholder_handoff_with(
     } else {
         key.bearer = key.key.clone();
     }
-    let env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    let mut env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    if cli == "codex"
+        && local
+            .routes
+            .iter()
+            .any(|r| r.wires.iter().any(|w| w == "responses"))
+    {
+        // The local provider's header reads the REGISTERED key from here (never an argument).
+        env.push((
+            crate::seat_gateway::LOCAL_UNIT_KEY_ENV.to_string(),
+            key.bearer.clone(),
+        ));
+    }
+    if cli == "claude" {
+        // A local default replaces the cloud route's base URL and token for this unit.
+        let local_env =
+            crate::seat_gateway::local_claude_env(local.routes, local.default, &key.bearer);
+        if !local_env.is_empty() {
+            env.retain(|(k, _)| !local_env.iter().any(|(n, _)| n == k));
+            env.extend(local_env);
+        }
+    }
     (key, env, files)
 }
 
@@ -3538,7 +3570,13 @@ pub(crate) fn arm_noting(
                 }
                 crate::k8s::clock::mark("sign_in");
                 let unit = gateway_unit(run_id, ord);
-                let mut seat_args = crate::seat_gateway::seat_args_for(cli, kind.kind);
+                // A codex seat whose declared default is a local model runs on it, not on the
+                // ChatGPT route's provider override (which would win over the default).
+                let mut seat_args = if cli == "codex" && local_default.is_some() {
+                    crate::seat_gateway::seat_args_for(cli, None)
+                } else {
+                    crate::seat_gateway::seat_args_for(cli, kind.kind)
+                };
                 seat_args.extend(crate::seat_gateway::local_seat_args(
                     cli,
                     &local_routes,
@@ -8444,6 +8482,63 @@ esac
     /// core#989: a sign-in's route arguments go LAST (before a `--`), where codex's innermost
     /// subcommand reads them (a root-level `-c` is dropped once `exec` has its own); an empty
     /// argv stays empty.
+    /// core#2204 follow-up: the unit's env for a codex or claude seat on a local default. codex reads
+    /// its REGISTERED key from the env for the provider's header (never an argument); claude gets the
+    /// listener, the key header and the local model, and no other seat gets either.
+    #[test]
+    fn codex_and_claude_env_for_a_local_default() {
+        let route = |seat: &str, wires: &[&str]| crate::seat_gateway::LocalRoute {
+            name: "ollama".into(),
+            port: 4100,
+            upstream: "192.168.5.2:11434".into(),
+            keyed: false,
+            models: vec!["qwen3-coder:30b".into()],
+            seats: vec![seat.into()],
+            wires: wires.iter().map(|w| w.to_string()).collect(),
+        };
+        let none = crate::seat_credentials::SeatSignIn {
+            kind: None,
+            subscriptions: Vec::new(),
+        };
+        let handoff = |cli: &str, r: &crate::seat_gateway::LocalRoute| {
+            let routes = [r.clone()];
+            placeholder_handoff_with(
+                cli,
+                none.clone(),
+                "run",
+                "unit",
+                crate::seat_credentials::LocalProviders {
+                    routes: &routes,
+                    default: Some("ollama/qwen3-coder:30b"),
+                },
+            )
+        };
+        let get = |env: &[(String, String)], k: &str| {
+            env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let (key, env, _) = handoff("codex", &route("codex", &["responses"]));
+        assert_eq!(get(&env, "WICKED_LOCAL_UNIT_KEY"), Some(key.bearer.clone()));
+        let (_, env, _) = handoff("claude", &route("claude", &["messages"]));
+        assert_eq!(
+            get(&env, "ANTHROPIC_BASE_URL").as_deref(),
+            Some("http://agw:4100")
+        );
+        assert_eq!(
+            get(&env, "ANTHROPIC_MODEL").as_deref(),
+            Some("qwen3-coder:30b")
+        );
+        assert!(get(&env, "ANTHROPIC_CUSTOM_HEADERS")
+            .unwrap()
+            .starts_with("x-wicked-unit: "));
+        // Another seat gets neither, and a codex route without Responses sets no key variable.
+        let (_, env, _) = handoff("pi", &route("pi", &["chat"]));
+        assert!(
+            get(&env, "WICKED_LOCAL_UNIT_KEY").is_none() && get(&env, "ANTHROPIC_MODEL").is_none()
+        );
+        let (_, env, _) = handoff("codex", &route("codex", &["chat"]));
+        assert!(get(&env, "WICKED_LOCAL_UNIT_KEY").is_none());
+    }
+
     #[test]
     fn a_model_the_unit_chose_wins_over_the_seats_default() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -8465,6 +8560,40 @@ esac
                 "m",
                 "--flag"
             ])
+        );
+        // codex: a provider the unit picked beats the ChatGPT override and the declared default.
+        let codex = s(&[
+            "-c",
+            "model_provider=\"wicked-gateway-ab\"",
+            "-c",
+            "model_providers.wicked-gateway-ab={x=1}",
+            "-c",
+            "analytics.enabled=false",
+        ]);
+        assert_eq!(
+            with_seat_args(
+                s(&[
+                    "codex",
+                    "exec",
+                    "-c",
+                    "model_provider=\"local-ollama\"",
+                    "go"
+                ]),
+                codex.clone()
+            ),
+            s(&[
+                "codex",
+                "exec",
+                "-c",
+                "model_provider=\"local-ollama\"",
+                "go",
+                "-c",
+                "analytics.enabled=false"
+            ])
+        );
+        assert_eq!(
+            with_seat_args(s(&["codex", "exec", "go"]), codex.clone()).len(),
+            3 + codex.len()
         );
         assert_eq!(
             with_seat_args(s(&["pi", "--", "--model", "x"]), pi.clone())[1..5],

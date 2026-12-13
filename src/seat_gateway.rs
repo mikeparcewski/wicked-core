@@ -144,7 +144,7 @@ pub(crate) struct LocalStatus {
 /// (core#2204) The CLIs the engine has admitted to local routes. A CLI joins only with its own
 /// live proof against a local route (pi: core#2204 follow-up; codex, claude and copilot not
 /// yet): a backend that enables another CLI shows `cli_not_admitted:<cli>` and mints it no key.
-pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi"];
+pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi", "codex", "claude"];
 
 /// The admitted CLIs whose local adapter has been proven live (a scripted model through the
 /// gateway under the CLI's own governance), for the roster's `local_cli_proof`. A statement about
@@ -161,6 +161,14 @@ pub(crate) const LOCAL_ROUTE_CALLS: &[(&str, &str)] = &[
     ("POST", "/v1/responses"),
     ("POST", "/v1/embeddings"),
     ("GET", "/v1/models"),
+];
+
+/// (core#2204) The Anthropic Messages calls a local route admits, for a backend that speaks them
+/// (claude): the message call and its token count. Served by a second route in the same listener,
+/// on the `anthropic` provider (passthrough to the backend's `/v1/messages`).
+pub(crate) const LOCAL_MESSAGES_CALLS: &[(&str, &str)] = &[
+    ("POST", "/v1/messages"),
+    ("POST", "/v1/messages/count_tokens"),
 ];
 
 impl LocalRoute {
@@ -207,29 +215,53 @@ impl LocalRoute {
                 "/broker/{}",
                 crate::local_models::key_file(&self.name)
             )}}});
-            policies["requestHeaderModifier"] = json!({"remove": [UNIT_HEADER]});
+            policies["requestHeaderModifier"] = json!({"remove": [UNIT_HEADER, "x-api-key"]});
         } else {
             // No key: nothing the seat sent as a credential goes upstream.
-            policies["requestHeaderModifier"] = json!({"remove": [UNIT_HEADER, "authorization"]});
+            policies["requestHeaderModifier"] =
+                json!({"remove": [UNIT_HEADER, "authorization", "x-api-key"]});
         }
         let matches: Vec<Value> = LOCAL_ROUTE_CALLS
             .iter()
             .map(|(method, path)| json!({"path": {"exact": path}, "method": method}))
             .collect();
-        json!({
-            "port": self.port,
-            "listeners": [{ "routes": [{
-                "matches": matches,
-                "policies": policies,
-                // Plain http to the backend (no backendTLS): it is on the host or in the cluster.
+        let chat_route = json!({
+            "matches": matches,
+            "policies": policies,
+            // Plain http to the backend (no backendTLS): it is on the host or in the cluster.
+            "backends": [{"ai": {
+                "name": self.provider_id(),
+                "provider": {"openAI": {}},
+                "hostOverride": self.upstream
+            }}]
+        });
+        let mut routes = vec![chat_route];
+        if self.wires.iter().any(|w| w == "messages") {
+            // Same admission and credential handling, the backend's Messages API on the `anthropic`
+            // provider (shape proved through the gateway with the seat image's claude 2.1.296).
+            let mut messages_policies = policies_for_messages(&routes[0]["policies"]);
+            messages_policies["ai"] =
+                json!({"routes": {"/v1/messages": "messages", "*": "passthrough"}});
+            routes.push(json!({
+                "matches": LOCAL_MESSAGES_CALLS
+                    .iter()
+                    .map(|(method, path)| json!({"path": {"exact": path}, "method": method}))
+                    .collect::<Vec<Value>>(),
+                "policies": messages_policies,
                 "backends": [{"ai": {
-                    "name": self.provider_id(),
-                    "provider": {"openAI": {}},
+                    "name": format!("{}-messages", self.provider_id()),
+                    "provider": {"anthropic": {}},
                     "hostOverride": self.upstream
                 }}]
-            }]}]
-        })
+            }));
+        }
+        json!({"port": self.port, "listeners": [{ "routes": routes }]})
     }
+}
+
+/// The policies of the chat route, for the Messages route beside it.
+fn policies_for_messages(chat: &Value) -> Value {
+    chat.clone()
 }
 
 /// The route file codex's ChatGPT sign-in is served from (the legacy account's owner).
@@ -1211,10 +1243,64 @@ pub(crate) const CODEX_NON_MODEL_OFF: [&str; 5] = [
     "chatgpt_base_url=\"http://127.0.0.1:9/backend-api\"",
 ];
 
+/// (core#2204) The env variable a codex seat's local provider reads its unit key from (codex's
+/// `env_http_headers`), so the key is in no argument and no file. Its value is the unit's
+/// REGISTERED key (for a ChatGPT-signed-in seat the full JWT the route authenticates by).
+pub(crate) const LOCAL_UNIT_KEY_ENV: &str = "WICKED_LOCAL_UNIT_KEY";
+
+/// (core#2204) A claude seat's env for its local default: the gateway listener's Messages API with
+/// the unit's key in a header (claude's `ANTHROPIC_CUSTOM_HEADERS`) and a placeholder token, and the
+/// local model for every model slot (else its background calls ask the backend for a Claude name
+/// and 404); tool search off (its tool references are an Anthropic-only block). Shape proved with
+/// the seat image's claude 2.1.296 against Ollama through the gateway. Empty unless the declared
+/// default for claude is a served route that speaks `messages`.
+pub(crate) fn local_claude_env(
+    routes: &[LocalRoute],
+    default: Option<&str>,
+    registered_key: &str,
+) -> Vec<(String, String)> {
+    let Some((name, model)) = default.and_then(|d| d.split_once('/')) else {
+        return Vec::new();
+    };
+    let Some(r) = routes
+        .iter()
+        .find(|r| r.name == name && r.models.iter().any(|m| m == model))
+        .filter(|r| r.wires.iter().any(|w| w == "messages"))
+    else {
+        return Vec::new();
+    };
+    let mut env = vec![
+        ("ANTHROPIC_BASE_URL".to_string(), r.gateway_url()),
+        (
+            "ANTHROPIC_CUSTOM_HEADERS".to_string(),
+            format!("{UNIT_HEADER}: {registered_key}"),
+        ),
+        (
+            "ANTHROPIC_AUTH_TOKEN".to_string(),
+            "PLACEHOLDER-not-a-token".to_string(),
+        ),
+        ("ENABLE_TOOL_SEARCH".to_string(), "false".to_string()),
+    ];
+    for var in [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ] {
+        env.push((var.to_string(), model.to_string()));
+    }
+    env
+}
+
 /// (core#2204) The arguments that point a seat at its local routes (`routes`: only those enabled
 /// for `cli`, as [`crate::container_floor`] filters them), and nothing for a CLI with no adapter
 /// that rides arguments. They are per execution, so nothing persists in a reused seat home when a
 /// declaration changes (a default removed, a backend dropped).
+/// - codex: one `-c model_providers.local-<name>={...}` per route on the Responses wire (codex
+///   0.162+ refuses `wire_api = "chat"`; shape proved on 0.162.1 and 0.176.0), no OpenAI sign-in
+///   needed, the key read from [`LOCAL_UNIT_KEY_ENV`]; and `-c model_provider` / `-c model` only
+///   when the declared default for codex is served.
 /// - pi: `--provider local-<name> --model <model>` when its declared default is served (its
 ///   providers are in the seat's `models.json`).
 pub(crate) fn local_seat_args(
@@ -1230,6 +1316,32 @@ pub(crate) fn local_seat_args(
             .map(|r| (r, model))
     });
     let mut args = Vec::new();
+    if cli == "codex" {
+        for r in routes
+            .iter()
+            .filter(|r| r.wires.iter().any(|w| w == "responses"))
+        {
+            args.extend([
+                "-c".to_string(),
+                format!(
+                    "model_providers.{id}={{name=\"{} (local)\",base_url=\"{}/v1\",\
+                     wire_api=\"responses\",requires_openai_auth=false,\
+                     env_http_headers={{\"{UNIT_HEADER}\"=\"{LOCAL_UNIT_KEY_ENV}\"}}}}",
+                    r.name,
+                    r.gateway_url(),
+                    id = r.provider_id()
+                ),
+            ]);
+        }
+        if let Some((r, model)) = chosen.filter(|(r, _)| r.wires.iter().any(|w| w == "responses")) {
+            args.extend([
+                "-c".to_string(),
+                format!("model_provider=\"{}\"", r.provider_id()),
+                "-c".to_string(),
+                format!("model=\"{model}\""),
+            ]);
+        }
+    }
     if cli == "pi" {
         if let Some((r, model)) = chosen {
             args.extend([
@@ -3976,6 +4088,91 @@ mod tests {
         assert!(load_config(&temp.0).unwrap().local_status.is_empty());
     }
 
+    /// core#2204 follow-up: a backend that speaks the Anthropic Messages API gets a second route in
+    /// its listener (`/v1/messages` and the token count, provider `anthropic`, the same admission
+    /// and credential handling); one that does not gets none.
+    #[test]
+    fn a_messages_backend_gets_a_second_route_on_the_anthropic_provider() {
+        let mut config = plain_config();
+        config.units.push(UnitKey::new("run-a", "7", "claude"));
+        let mut r = local_route("ollama", 4100, "192.168.5.2:11434", false);
+        r.seats = vec!["claude".into(), "opencode".into()];
+        r.wires = vec!["chat".into(), "messages".into()];
+        let plain = local_route("vllm", 4101, "192.168.5.2:8000", false);
+        config.local_routes = vec![r, plain];
+        let rendered = render(&config);
+        let routes = local_bind(&rendered, 4100)["listeners"][0]["routes"].clone();
+        let routes = routes.as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        let m = &routes[1];
+        assert_eq!(
+            m["matches"],
+            json!([
+                {"path": {"exact": "/v1/messages"}, "method": "POST"},
+                {"path": {"exact": "/v1/messages/count_tokens"}, "method": "POST"}
+            ])
+        );
+        assert_eq!(m["backends"][0]["ai"]["provider"], json!({"anthropic": {}}));
+        assert_eq!(m["backends"][0]["ai"]["hostOverride"], "192.168.5.2:11434");
+        assert_eq!(m["policies"]["ai"]["routes"]["/v1/messages"], "messages");
+        // The same admission (claude's unit key) and nothing a seat sent goes upstream.
+        assert_eq!(m["policies"]["apiKey"], routes[0]["policies"]["apiKey"]);
+        let strip = m["policies"]["requestHeaderModifier"]["remove"].to_string();
+        assert!(
+            strip.contains("x-api-key") && strip.contains("authorization"),
+            "{strip}"
+        );
+        // The chat route never carries the Messages calls, and a chat-only backend has one route.
+        assert!(!routes[0]["matches"].to_string().contains("messages"));
+        assert_eq!(
+            local_bind(&rendered, 4101)["listeners"][0]["routes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// claude's env for a local default: the listener, the key in a header, the placeholder token,
+    /// the local model in every slot; nothing unless the default is served and speaks `messages`.
+    #[test]
+    fn claude_gets_its_local_default_through_the_listener_env() {
+        let mut r = local_route("ollama", 4100, "192.168.5.2:11434", false);
+        r.seats = vec!["claude".into()];
+        r.wires = vec!["messages".into()];
+        let env = local_claude_env(
+            &[r.clone()],
+            Some("ollama/qwen3-coder:30b"),
+            "wk-registered",
+        );
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://agw:4100"));
+        assert_eq!(
+            get("ANTHROPIC_CUSTOM_HEADERS"),
+            Some("x-wicked-unit: wk-registered")
+        );
+        assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("PLACEHOLDER-not-a-token"));
+        assert_eq!(get("ENABLE_TOOL_SEARCH"), Some("false"));
+        for var in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        ] {
+            assert_eq!(get(var), Some("qwen3-coder:30b"), "{var}");
+        }
+        let all: String = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert!(
+            !all.contains("192.168.5.2") && !all.contains("11434"),
+            "{all}"
+        );
+        assert!(local_claude_env(&[r.clone()], None, "k").is_empty());
+        assert!(local_claude_env(&[r.clone()], Some("ollama/other"), "k").is_empty());
+        r.wires = vec!["chat".into()];
+        assert!(local_claude_env(&[r], Some("ollama/qwen3-coder:30b"), "k").is_empty());
+    }
+
     #[test]
     fn a_local_route_admits_only_the_units_of_the_clis_it_serves() {
         let mut config = plain_config();
@@ -4001,7 +4198,8 @@ mod tests {
                 .map(|k| k["metadata"]["seat"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(seats(4100), ["opencode", "pi"]);
+        // The default config also holds a claude unit; copilot is not admitted and never appears.
+        assert_eq!(seats(4100), ["claude", "opencode", "pi", "codex", "claude"]);
         assert_eq!(seats(4101), ["opencode"]);
         // An older persisted route (no `seats`/`wires` recorded) still means opencode, chat.
         let old: LocalRoute = serde_json::from_value(json!({
@@ -4067,7 +4265,7 @@ mod tests {
         assert!(policies.get("backendTLS").is_none());
         assert_eq!(
             policies["requestHeaderModifier"]["remove"],
-            json!([UNIT_HEADER, "authorization"])
+            json!([UNIT_HEADER, "authorization", "x-api-key"])
         );
         assert_eq!(
             policies["ai"]["routes"]["/v1/chat/completions"],
@@ -4092,7 +4290,7 @@ mod tests {
         );
         assert_eq!(
             keyed["policies"]["requestHeaderModifier"]["remove"],
-            json!([UNIT_HEADER])
+            json!([UNIT_HEADER, "x-api-key"])
         );
         assert_eq!(
             keyed["backends"][0]["ai"]["hostOverride"],

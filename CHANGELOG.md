@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **Local models reach codex and claude too (Refs core#2204).** The engine admits `codex` and `claude` to local routes beside opencode and pi. codex gets each backend that speaks the Responses wire as a per-execution `-c model_providers.local-<name>` (codex refuses `wire_api = "chat"`), its unit key read from a seat env variable by `env_http_headers` (never an argument), and `-c model_provider`/`model` only when `[defaults] codex` names one; a local default replaces the ChatGPT route's provider override, and a model the unit's own arguments chose still wins. claude gets a backend that speaks the Anthropic Messages API (`wires = ["messages"]`) through a second route in the same gateway listener (`/v1/messages` and its token count on the `anthropic` provider, the same admission and credential handling), and, for its declared default, the listener as `ANTHROPIC_BASE_URL`, the key in `ANTHROPIC_CUSTOM_HEADERS`, a placeholder token, the local model in every model slot and tool search off. Their roster `local_cli_proof` reads `unproven` until the fresh-daemon live proof. copilot is not admitted yet.
+
 - **Local models reach pi too, with a status for every backend (Refs core#2204).** A backend may list the CLIs it
   serves, `seats = ["opencode", "pi"]` (default `["opencode"]`, so every earlier file means what it did), and the
   wires it speaks, `wires = ["chat"]` (default; opencode and pi need `chat`, else `wire_missing:<cli>:chat`), and a

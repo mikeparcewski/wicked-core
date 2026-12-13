@@ -1169,12 +1169,18 @@ wires = ["chat", "responses"]
     fn a_cli_is_served_only_when_admitted_and_its_wire_is_there() {
         let m = parse(MULTI).unwrap();
         let (served, notes) = served_seats(&m.backends[0]);
-        assert_eq!(served, ["opencode", "pi"]);
-        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
+        assert_eq!(served, ["opencode", "pi", "codex"]);
+        assert_eq!(notes, ["wire_missing:claude:messages"]);
         let chat_only = parse(&MULTI.replace("wires = [\"chat\", \"responses\"]", "")).unwrap();
         let (served, notes) = served_seats(&chat_only.backends[0]);
         assert_eq!(served, ["opencode", "pi"]);
-        assert_eq!(notes, ["cli_not_admitted:codex", "cli_not_admitted:claude"]);
+        assert_eq!(
+            notes,
+            [
+                "wire_missing:codex:responses",
+                "wire_missing:claude:messages"
+            ]
+        );
         // A Responses-only backend serves neither opencode nor pi (both speak chat completions),
         // and a Messages-only one serves no admitted CLI at all.
         let responses_only = parse(&MULTI.replace(
@@ -1183,14 +1189,13 @@ wires = ["chat", "responses"]
         ))
         .unwrap();
         let (served, notes) = served_seats(&responses_only.backends[0]);
-        assert!(served.is_empty());
+        assert_eq!(served, ["codex"]);
         assert_eq!(
             notes,
             [
                 "wire_missing:opencode:chat",
                 "wire_missing:pi:chat",
-                "cli_not_admitted:codex",
-                "cli_not_admitted:claude"
+                "wire_missing:claude:messages"
             ]
         );
         let messages_only = parse(&MULTI.replace(
@@ -1198,14 +1203,15 @@ wires = ["chat", "responses"]
             "wires = [\"messages\"]",
         ))
         .unwrap();
-        assert!(served_seats(&messages_only.backends[0]).0.is_empty());
+        // Messages-only serves claude alone.
+        assert_eq!(served_seats(&messages_only.backends[0]).0, ["claude"]);
         assert_eq!(
             model_ids_for(&m, "pi"),
             ["local-ollama/qwen3-coder:30b", "local-ollama/llama3.3"]
         );
         assert!(model_ids_for(&m, "claude").is_empty());
         let (routes, _, _) = routes(&m, Some("192.168.5.2"), |_| None);
-        assert_eq!(routes[0].seats, ["opencode", "pi"]);
+        assert_eq!(routes[0].seats, ["opencode", "pi", "codex"]);
         assert_eq!(routes[0].wires, ["chat", "responses"]);
     }
 
@@ -1219,10 +1225,7 @@ wires = ["chat", "responses"]
         let m = parse(&text).unwrap();
         let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
         let st = statuses(&m, &served, true, |_| None);
-        assert_eq!(
-            st[0].state,
-            "routed; cli_not_admitted:codex, cli_not_admitted:claude"
-        );
+        assert_eq!(st[0].state, "routed; wire_missing:claude:messages");
         assert_eq!(
             (st[1].name.as_str(), st[1].state.as_str()),
             ("vllm", "key_missing")
@@ -1238,14 +1241,11 @@ wires = ["chat", "responses"]
     /// A backend no admitted CLI can use serves nobody: it is `not_served`, never `routed`.
     #[test]
     fn a_backend_that_serves_no_cli_is_not_routed() {
-        let text = format!("{OLLAMA}seats = [\"codex\", \"claude\"]\n");
+        let text = format!("{OLLAMA}seats = [\"copilot\"]\n");
         let m = parse(&text).unwrap();
         let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
         let st = statuses(&m, &served, true, |_| None);
-        assert_eq!(
-            st[0].state,
-            "not_served; cli_not_admitted:codex, cli_not_admitted:claude"
-        );
+        assert_eq!(st[0].state, "not_served; cli_not_admitted:copilot");
         // opencode on a Responses-only backend: no seat can use it either.
         let text = format!("{OLLAMA}wires = [\"responses\"]\n");
         let m = parse(&text).unwrap();
