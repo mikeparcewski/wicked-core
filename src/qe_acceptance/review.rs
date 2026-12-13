@@ -404,7 +404,8 @@ pub(crate) fn reviewer_input(
                 || p.label.starts_with(crate::repo::REQUIREMENTS_RECORD_LABEL)
                 || p.label
                     .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
-                || p.label.starts_with(crate::review_context::CARRIED_LABEL)
+                || p.label
+                    .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
         })
         .cloned()
         .collect();
@@ -434,16 +435,16 @@ pub(crate) fn reviewer_input(
              their absence from the evidence is not a gap.",
         );
     }
-    // (core#2256) Items the operator already landed as carried are decided: the QE verdict does
-    // not fail on them again (a real defect the evidence shows beyond them still fails it).
-    if engine_records
-        .iter()
-        .any(|p| p.label.starts_with(crate::review_context::CARRIED_LABEL))
-    {
+    // (core#2256) QE stays independent: an earlier review's landing on this same tree is
+    // information to report on, never an instruction about the verdict.
+    if engine_records.iter().any(|p| {
+        p.label
+            .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
+    }) {
         unit.description.push_str(
-            " The [carried items] block beside this brief lists findings the operator already landed as \
-             carried: they are decided. Do not make them the reason for a FAIL; judge the rest of the \
-             evidence as ever.",
+            " The [earlier landed items] block beside this brief lists findings an earlier review \
+             step's operator accepted on this same tree. Report on them as evidence and state \
+             whether you reproduced them on THIS tree; they do not change your verdict.",
         );
     }
     // (core#2109) The engine's own run of the executor's declared acceptance cases: the record

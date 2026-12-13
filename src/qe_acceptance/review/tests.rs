@@ -3407,11 +3407,11 @@ fn the_same_cause_is_the_same_whichever_party_recorded_it() {
 /// (core#2256) The isolated QE reviewer is handed the items the operator already landed as carried
 /// (the engine's block rides its turn) and told they are decided.
 #[test]
-fn the_qe_reviewer_is_handed_the_carried_items_block() {
+fn the_qe_reviewer_is_told_of_an_earlier_landing_as_information_only() {
     let l = Ledger::new("carried-2256");
     let mut input = input_for(qe_unit("claude", &l.root));
     input.prior_outputs.push(PriorUnitOutput {
-        label: "[carried items — unit 3]".into(),
+        label: "[earlier landed items — unit 3]".into(),
         output: "- ITEM 2: FAIL — a pending edit moves".into(),
     });
     let rev = reviewer_input(
@@ -3423,14 +3423,22 @@ fn the_qe_reviewer_is_handed_the_carried_items_block() {
     assert!(
         rev.prior_outputs
             .iter()
-            .any(|p| p.label == "[carried items — unit 3]"),
+            .any(|p| p.label == "[earlier landed items — unit 3]"),
         "the block rides the reviewer's turn"
     );
     assert!(
-        rev.unit.description.contains("already landed as carried"),
+        rev.unit.description.contains("do not change your verdict"),
         "{}",
         rev.unit.description
     );
+    // QE stays independent (core#2256): never an instruction to pass or stop failing on them.
+    for forbidden in ["Do not make them", "decided", "RULED", "never FAIL"] {
+        assert!(
+            !rev.unit.description.contains(forbidden),
+            "{forbidden}: {}",
+            rev.unit.description
+        );
+    }
     // Without the block the sentence is absent.
     let plain = reviewer_input(
         &input_for(qe_unit("claude", &l.root)),
@@ -3438,5 +3446,5 @@ fn the_qe_reviewer_is_handed_the_carried_items_block() {
         "/l/.wicked-qe/evidence/x",
         "n-1",
     );
-    assert!(!plain.unit.description.contains("landed as carried"));
+    assert!(!plain.unit.description.contains("earlier landed items"));
 }

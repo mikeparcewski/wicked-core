@@ -24844,7 +24844,8 @@ fn land_with_carried_items(
     let attempt = u.last_attempt.unwrap_or(0);
     let verdict = u.denial_reason.clone().unwrap_or_default();
     u.carried_items = crate::review_context::carried_items(&verdict);
-    // (core#2230) The decision persists for the run: the identity of each landed item.
+    // (core#2230) The decision's identity per landed item, on the tree it was ruled on (core#2256).
+    u.carried_tree = u.worktree_baseline.as_ref().map(|b| b.tree.clone());
     for k in
         crate::review_context::carried_keys(&session.problem, &session.intent_amendments, &verdict)
     {
@@ -25281,6 +25282,9 @@ fn rewind_writes(
         u.worktree_mutation = None;
         u.denial = None;
         u.denial_reason = None;
+        // (core#2256) The work changes: a decision ruled on the old tree does not carry over.
+        u.carried_keys.clear();
+        u.carried_tree = None;
         // (DES-EDITOR-CONFORMANCE-HOST) A record judged the tree before this rework: never cited again.
         u.editor_conformance = None;
         // (PLAN G12) A page count measured the draft before this rework: never cited again.
@@ -30899,12 +30903,19 @@ mod request_changes_tests {
 
     /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
     /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
+    /// A worktree snapshot of `tree`, as a dispatch stamps it.
+    fn baseline(tree: &str) -> crate::worktree_guard::WorktreeSnapshot {
+        serde_json::from_value(serde_json::json!({"head": "h1", "tree": tree, "taken_at_ms": 0}))
+            .unwrap()
+    }
+
     fn refold_landed_verify(
         store: &mut dyn GraphStore,
         subs: &mut crate::event_log::EventSink,
         run_id: &str,
         attempt: u32,
         verdict: &str,
+        tree: &str,
     ) -> StepApplied {
         let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
         s.status = SessionStatus::Executing;
@@ -30916,7 +30927,7 @@ mod request_changes_tests {
         v.status = UnitStatus::Distributed;
         v.denial = None;
         v.denial_reason = None;
-        v.worktree_baseline = None;
+        v.worktree_baseline = Some(baseline(tree));
         v.last_attempt = Some(attempt);
         put_node(store, v.to_node()).unwrap();
         let (tx, _rx) = channel::<Command>();
@@ -30961,6 +30972,10 @@ mod request_changes_tests {
             let mut store = open_store(Some(":memory:")).unwrap();
             let mut subs = crate::event_log::EventSink::default();
             fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
+            // The tree the review ran on (a dispatch stamps it).
+            let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+            units[3].worktree_baseline = Some(baseline("t1"));
+            put_node(&mut store, units[3].to_node()).unwrap();
             let status = gate(
                 &mut store,
                 &mut subs,
@@ -30974,6 +30989,7 @@ mod request_changes_tests {
             assert_eq!(status, SessionStatus::Completed);
             let units = crate::domain::session_units(&store, &run_id).unwrap();
             assert_eq!(units[3].carried_keys.len(), 2, "the decision is recorded");
+            assert_eq!(units[3].carried_tree.as_deref(), Some("t1"), "…on its tree");
             (store, subs, run_id)
         };
 
@@ -30982,7 +30998,7 @@ mod request_changes_tests {
         let again =
             "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
                      FAIL — the prompt drops a verb.\nVERDICT: FAIL";
-        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again, "t1");
         assert!(
             !matches!(applied, StepApplied::Paused),
             "a carried item re-raised opens no gate"
@@ -30995,7 +31011,7 @@ mod request_changes_tests {
         // A NEW item fails as ever.
         let (mut store, mut subs, run_id) = land("new");
         let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
-        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item, "t1");
         assert!(matches!(applied, StepApplied::Paused));
 
         // A NEW defect under a carried item's number is not the carried finding: it fails.
@@ -31006,8 +31022,18 @@ mod request_changes_tests {
             &run_id,
             3,
             "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+            "t1",
         );
         assert!(matches!(applied, StepApplied::Paused));
+
+        // (core#2256) The same items again, on a CHANGED tree (a rework or new commit): the
+        // decision was ruled on the old tree, so it is a normal fail and the gate opens.
+        let (mut store, mut subs, run_id) = land("tree");
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again, "t2");
+        assert!(
+            matches!(applied, StepApplied::Paused),
+            "a changed tree is not carried"
+        );
 
         // An intent amendment changes the words the decision was made under: judged afresh.
         let (mut store, mut subs, run_id) = land("amended");
@@ -31026,8 +31052,34 @@ mod request_changes_tests {
             &run_id,
             3,
             "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+            "t1",
         );
         assert!(matches!(applied, StepApplied::Paused));
+    }
+
+    /// (core#2256) A send-back rewind voids carried decisions: the work changes, so what was
+    /// ruled on the old tree is not carried onto the new one.
+    #[test]
+    fn a_request_changes_rewind_clears_the_carried_decisions() {
+        let run_id = format!("adj-rewind-clear-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let mut subs = crate::event_log::EventSink::default();
+        fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, THIRD_FAIL);
+        let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+        units[3].carried_keys = vec!["1||".into()];
+        units[3].carried_tree = Some("t1".into());
+        put_node(&mut store, units[3].to_node()).unwrap();
+        gate(
+            &mut store,
+            &mut subs,
+            &run_id,
+            HumanDecision::RequestChanges {
+                note: Some("one more".into()),
+            },
+        )
+        .unwrap();
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert!(units[3].carried_keys.is_empty() && units[3].carried_tree.is_none());
     }
 
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary

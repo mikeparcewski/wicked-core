@@ -220,6 +220,7 @@ pub(super) fn after_pass(
                 u.operator_rulings.clear();
                 // (core#2230) A carried decision was made on the previous page's work.
                 u.carried_keys.clear();
+                u.carried_tree = None;
                 u.floor_auto_retries = 0;
                 if ix == unit_ix {
                     u.repeat_passes = pass;
