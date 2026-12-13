@@ -97,6 +97,18 @@ impl EmitEvent {
         }
     }
 
+    /// This event with every payload string passed through [`redact_userinfo`]: what a TEAM store, its queue and its outbox
+    /// get (crew#2155, W12 review), so a credential-bearing URL in a payload never reaches a file or the shared store. The
+    /// default local (SQLite) path stores the payload exactly as emitted and never calls this.
+    pub fn redacted(&self) -> EmitEvent {
+        EmitEvent {
+            event_type: self.event_type.clone(),
+            domain: self.domain.clone(),
+            subdomain: self.subdomain.clone(),
+            payload: redact_json(&self.payload),
+        }
+    }
+
     /// The outbox record: the envelope plus the reason it was spooled, stamped with WHEN (`ts`,
     /// epoch milliseconds — the CoreEvent convention) and BY WHOM (`pid`, and `origin` when the
     /// launcher set [`ORIGIN_ENV`]). Serialized as one NDJSON line. Before the stamps (crew#495 /
@@ -298,13 +310,48 @@ fn new_event_id() -> String {
 /// across the network.
 static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// One queue file operation at a time across THREADS and PROCESSES: the in-process mutex plus an exclusive advisory
+/// file lock on `<queue>.lock`, so a process that inherited the outbox variable (a child that also holds a Postgres
+/// spec) cannot append between another's rename and read, and a second drainer's rename waits its turn. The file lock
+/// is released when the guard drops (or the process dies). If the lock file cannot be opened the in-process mutex alone
+/// holds, which is the previous guarantee.
+struct QueueGuard {
+    _m: std::sync::MutexGuard<'static, ()>,
+    _f: Option<std::fs::File>,
+}
+
+fn lock_queue(queue: &Path) -> QueueGuard {
+    let m = QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let f = queue
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .and_then(|d| {
+            let _ = std::fs::create_dir_all(&d);
+            let name = format!(
+                "{}.lock",
+                queue
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(QUEUE_FILE)
+            );
+            // read + write, not append-only: on Windows `LockFileEx` needs write access, and without it the lock would
+            // silently never be taken.
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(d.join(name))
+                .ok()
+        })
+        .and_then(|f| f.lock().ok().map(|()| f));
+    QueueGuard { _m: m, _f: f }
+}
+
 /// One drain pass at a time per process (the public [`drain_queue_once`] can be called by more than the
 /// drain thread). Held for the whole pass, which is the point: a pass owns the files it moved aside.
 static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_queue() -> std::sync::MutexGuard<'static, ()> {
-    QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 /// Emit to a shared Postgres store. With a queue (a daemon): append the record, wake the drain, return
 /// `false` (queued, not yet stored). Without one (a short-lived process): write synchronously and spool
@@ -314,6 +361,9 @@ fn emit_to_team_store(event: &EmitEvent, spec: &str) -> bool {
 }
 
 fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u64) -> bool {
+    // Everything below (queue record, outbox spool, direct write) is the team path: redact once, up front, before any write.
+    let redacted = event.redacted();
+    let event = &redacted;
     if !cfg!(feature = "postgres") {
         // Fail loudly and closed, as the SQLite-only seam did: nothing could ever deliver this event.
         spool_with_id(
@@ -328,7 +378,7 @@ fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u
         let mut record = event.spool_record_with("queued for the team store", event_id, ts_ms);
         record["queued"] = serde_json::Value::Bool(true);
         let appended = {
-            let _g = lock_queue();
+            let _g = lock_queue(&queue);
             append_record(&queue, &record)
         };
         return match appended {
@@ -384,6 +434,8 @@ fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u
 }
 
 fn spool_with_id(event: &EmitEvent, reason: &str, event_id: &str, ts_ms: u64) {
+    let reason = redact_userinfo(reason);
+    let reason = reason.as_str();
     eprintln!(
         "{DEADLETTER_MARKER} event `{}` not stored ({reason}); spooling to outbox",
         event.event_type
@@ -537,6 +589,24 @@ pub fn drain_with(
     outbox: &Path,
     open: &mut dyn FnMut() -> anyhow::Result<crate::AnyStore>,
 ) -> DrainOutcome {
+    drain_with_probe(queue, outbox, open, &|store| {
+        // A trivial read on the same store: if even that fails the store is away (an outage), whatever the failed write said.
+        store
+            .get_node(&synthetic_symbol(EVENT, "drain-probe"))
+            .is_ok()
+    })
+}
+
+/// [`drain_with`] with the liveness probe injected: `probe(store)` is true when the store still answers. A refused WRITE
+/// counts as an attempt against its record only when the store is alive (the database said no to THIS record); a failure
+/// while the store does not answer (a dropped connection, a pooler up with the database down) is an outage and leaves
+/// every counter alone, so a flapping link can never dead-letter healthy records.
+pub fn drain_with_probe(
+    queue: &Path,
+    outbox: &Path,
+    open: &mut dyn FnMut() -> anyhow::Result<crate::AnyStore>,
+    probe: &dyn Fn(&mut crate::AnyStore) -> bool,
+) -> DrainOutcome {
     let _pass = PASS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut landed_any = false;
     loop {
@@ -553,7 +623,7 @@ pub fn drain_with(
                     new_event_id()
                 ));
                 let moved = {
-                    let _g = lock_queue();
+                    let _g = lock_queue(queue);
                     match std::fs::metadata(queue) {
                         Ok(m) if m.len() > 0 => std::fs::rename(queue, &aside).is_ok(),
                         _ => false,
@@ -591,14 +661,18 @@ pub fn drain_with(
                 return DrainOutcome::Unavailable;
             }
         };
+        let alive = !report
+            .failed
+            .iter()
+            .any(|f| f.reason.starts_with("store write failed"))
+            || probe(&mut store);
         // Put every leftover back FIRST; only if all of them are safe does the file go.
         let mut all_safe = true;
         let mut store_trouble = false;
         {
-            let _g = lock_queue();
+            let _g = lock_queue(queue);
             for failure in &report.failed {
-                let attempted = failure.reason.starts_with("store write failed")
-                    || failure.reason.starts_with("store read failed");
+                let attempted = failure.reason.starts_with("store write failed") && alive;
                 let transient = failure.reason.starts_with("store ");
                 let mut record = serde_json::from_str::<serde_json::Value>(&failure.line)
                     .unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
@@ -610,6 +684,8 @@ pub fn drain_with(
                         record["attempts"] = serde_json::json!(attempts);
                     }
                     if attempts >= MAX_STORE_ATTEMPTS {
+                        // A dead letter is no longer merely queued: a later replay keeps its markers and this reason.
+                        record["queued"] = serde_json::Value::Bool(false);
                         record["deadletter_reason"] = serde_json::json!(format!(
                             "the team store refused it {attempts} times: {}",
                             redact_userinfo(&failure.reason)
@@ -652,6 +728,21 @@ fn next_draining(queue: &Path) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// [`redact_userinfo`] over every string of a JSON value (keys untouched), so a payload that carries a credential-bearing URL
+/// is stored without it.
+pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(t) => serde_json::Value::String(redact_userinfo(t)),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(redact_json).collect())
+        }
+        serde_json::Value::Object(o) => {
+            serde_json::Value::Object(o.iter().map(|(k, x)| (k.clone(), redact_json(x))).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// Redact the userinfo of every `scheme://user:password@host` URL inside `text` (`scheme://***@host`),
@@ -2118,6 +2209,232 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// W12 review: a credential-bearing URL that rides in an event's payload or reason is redacted BEFORE the queue write and
+    /// is in no field of the stored node (name, doc, signature, location, every metadata value), with the credential
+    /// distinctive (a bare-substring check on a common word proved nothing).
+    #[test]
+    fn a_credential_in_a_payload_never_reaches_the_queue_or_a_stored_node() {
+        const PW: &str = "Zx9Qv7Lm2RtKq";
+        let dir = scratch("cred");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            serde_json::json!({"note": format!("connect postgres://wk:{PW}@db.internal:5432/d?schema=x failed"), "nested": [{"u": format!("postgresql://a:{PW}@h/d")}]}),
+        );
+        let mut rec = ev.redacted().spool_record_with(
+            &redact_userinfo(&format!("open failed: postgres://wk:{PW}@h/d")),
+            "88888888888888888888888888888888",
+            1_700_000_000_008,
+        );
+        rec["queued"] = serde_json::Value::Bool(true);
+        assert!(
+            !rec.to_string().contains(PW),
+            "the record written to the queue carries the credential: {rec}"
+        );
+        std::fs::write(&queue, format!("{rec}\n")).unwrap();
+        let db = dir.join("t.db");
+        assert_eq!(
+            drain_with(&queue, &outbox, &mut || crate::open_store(Some(
+                db.to_str().unwrap()
+            ))
+            .map(AnyStore::sqlite)),
+            DrainOutcome::Landed
+        );
+        let store = crate::open_store(Some(db.to_str().unwrap())).unwrap();
+        let nodes = store
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        for (field, text) in [
+            ("name", n.name.clone()),
+            ("doc", n.doc.clone().unwrap_or_default()),
+            ("signature", n.signature.clone().unwrap_or_default()),
+            ("location", n.location.file.clone()),
+            ("symbol", format!("{:?}", n.symbol)),
+            ("metadata", serde_json::to_string(&n.metadata).unwrap()),
+        ] {
+            assert!(
+                !text.contains(PW),
+                "the credential is in the stored node's {field}: {text}"
+            );
+        }
+        // The direct (synchronous) path redacts the payload too.
+        let direct = super::node_with_id(&ev.redacted(), "x".to_string(), 1, 0);
+        assert!(!serde_json::to_string(&direct.metadata)
+            .unwrap()
+            .contains(PW));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W12 delta review: the DEFAULT local (SQLite) path stores a payload exactly as emitted (a URL with userinfo, an email in a
+    /// query, an ssh URL), and its spool record is unchanged; only the team path redacts.
+    #[test]
+    fn the_local_sqlite_path_stores_the_payload_byte_identical() {
+        let payload = serde_json::json!({
+            "a": "https://host/p?email=a@b.com",
+            "b": "ssh://git@github.com/x/y.git",
+        });
+        // (The estate store itself scrubs a credential-bearing URL on write, before and after this change; the cases below are
+        // the ones that must come back untouched.)
+        let with_creds = serde_json::json!({"c": ["postgres://u:pw@h/d"]});
+        let ev = EmitEvent::new(
+            EV_POLICY_EVALUATED,
+            "wicked-governance",
+            "governance.evaluation",
+            payload.clone(),
+        );
+        let mut store = SqliteStore::in_memory().unwrap();
+        assert!(emit_event_to(&mut store, &ev));
+        let nodes = store
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            nodes[0].metadata["payload"], payload,
+            "the local store mangled the payload"
+        );
+        assert_eq!(
+            ev.spool_record_with("r", "e", 1)["payload"],
+            payload,
+            "the local spool record mangled the payload"
+        );
+        assert_eq!(
+            EmitEvent::new(EV_POLICY_EVALUATED, "d", "s", with_creds.clone())
+                .spool_record_with("r", "e", 1)["payload"],
+            with_creds,
+            "the local spool record is not the team path"
+        );
+        // The team path redacts (the same event).
+        assert_ne!(ev.redacted().payload, payload);
+        assert!(!ev.redacted().payload.to_string().contains(":pw@"));
+        // And a replay of an old local spool line into a store keeps its payload as written.
+        let dir = scratch("localid");
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(
+            &outbox,
+            format!(
+                "{}\n",
+                ev.spool_record_with("r", "99999999999999999999999999999999", 1_700_000_000_009)
+            ),
+        )
+        .unwrap();
+        let mut rep = SqliteStore::in_memory().unwrap();
+        replay_outbox(&outbox, &mut rep).unwrap();
+        let n = rep
+            .find_symbols(&SymbolQuery {
+                kinds: vec![NodeKind::Other(EVENT.to_string())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n[0].metadata["payload"], payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W12): a connection-level outage must never dead-letter healthy records. The store refuses the write AND does
+    /// not answer the probe, ten passes in a row: no attempt is counted, nothing reaches the outbox, and when the store
+    /// answers again the record lands.
+    #[test]
+    fn an_outage_leaves_the_attempt_counter_alone_and_the_record_lands_after() {
+        let dir = scratch("outage");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(
+            &queue,
+            format!(
+                "{}\n",
+                queued_line("77777777777777777777777777777777", 1_700_000_000_007)
+            ),
+        )
+        .unwrap();
+        let mut open = read_only_store(&dir);
+        for _ in 0..(MAX_STORE_ATTEMPTS * 2) {
+            assert_eq!(
+                super::drain_with_probe(&queue, &outbox, &mut open, &|_| false),
+                DrainOutcome::Unavailable
+            );
+        }
+        assert!(!outbox.exists(), "an outage dead-lettered a healthy record");
+        let back = lines_of(&queue);
+        assert_eq!(back.len(), 1);
+        assert!(
+            back[0].get("attempts").is_none(),
+            "an outage was counted as a refusal: {back:?}"
+        );
+        let db = dir.join("ok.db");
+        let landed = drain_with(&queue, &outbox, &mut || {
+            crate::open_store(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+        });
+        assert_eq!(landed, DrainOutcome::Landed);
+        assert_eq!(
+            count_events(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W10): another PROCESS holding the queue lock (here: a second open file description on the lock file) holds an
+    /// append off until it lets go, so an append can never land between a drainer's rename and its read.
+    #[test]
+    fn the_queue_lock_holds_another_process_off() {
+        let dir = scratch("xproc");
+        let queue = dir.join(QUEUE_FILE);
+        let lock_path = dir.join(format!("{QUEUE_FILE}.lock"));
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        other.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = queue.clone();
+        let t = std::thread::spawn(move || {
+            let _g = super::lock_queue(&q);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(400))
+                .is_err(),
+            "the lock was granted while another holder had it"
+        );
+        drop(other);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the lock was never granted after release"
+        );
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W10): a spec the seam queues as Postgres (other letter case, leading space) is never opened as a SQLite path:
+    /// without the feature it is refused (fail closed), and no file named after it appears.
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn a_postgres_spec_in_any_case_is_never_opened_as_a_path() {
+        for spec in [
+            " postgres://u:pw@h:5432/d?schema=a",
+            "Postgres://u:pw@h:5432/d?schema=a",
+            "POSTGRESQL://u@h:5432/d?schema=a",
+        ] {
+            let err = crate::open_store_any(Some(spec))
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("postgres"), "{err}");
+            assert!(!err.contains(":pw@"), "{err}");
+        }
+    }
+
     /// A line that is not a spool record, and a line that is not UTF-8, go to the outbox at once: they
     /// can never land, and must not wedge the records behind them.
     #[test]
@@ -2395,15 +2712,28 @@ mod tests {
             })
             .unwrap();
         let dump = serde_json::to_string(&all).unwrap();
-        // The test database's password, when its URL has one, is in no stored node.
+        // No credential in any stored node, whatever the test database's password is: no URL userinfo, no `:<password>@`, no
+        // password parameter. (The bare password is not searched for: a short or common one, CI's is `wicked`, is a substring of
+        // ordinary fields such as the `wicked-crew` domain.)
         let password = base
             .split_once("://")
             .and_then(|(_, r)| r.split_once('@'))
             .and_then(|(userinfo, _)| userinfo.split_once(':'))
             .map(|(_, p)| p.to_string())
-            .filter(|p| p.len() >= 4);
+            .filter(|p| !p.is_empty());
+        assert!(
+            !dump.contains("postgres://") && !dump.contains("postgresql://"),
+            "a connection URL in a stored node"
+        );
+        assert!(
+            !dump.to_ascii_lowercase().contains("password"),
+            "a password parameter in a stored node"
+        );
         if let Some(pw) = password {
-            assert!(!dump.contains(&pw), "no credential in a stored node");
+            assert!(
+                !dump.contains(&format!(":{pw}@")),
+                "userinfo with the password in a stored node"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
         unsafe {
