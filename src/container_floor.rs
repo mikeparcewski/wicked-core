@@ -215,8 +215,8 @@ const SEAT_PACKAGES: &[(&str, SeatPackage)] = &[
     ),
     ("opencode", SeatPackage::Npm("@opencode/cli@2.0.25")),
     ("copilot", SeatPackage::Npm("@github/copilot@1.0.96")),
-    // Not on npm. Benched until its timed ballot (the registry's enabled flags); an online agy
-    // seat has no gateway credential route yet ([`gateway_route_defined`]), so none runs online.
+    // Not on npm. An official seat (core#1103); its online route is the gateway's Gemini API-key
+    // route ([`gateway_route_defined`]).
     ("agy", SeatPackage::Tarball(&AGY_TARBALL)),
 ];
 

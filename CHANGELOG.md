@@ -26,6 +26,30 @@ Two release tracks share this file, newest entry first regardless of track:
   backend (`routed`, with notes, `host_unresolved`, `key_missing`, `not_served`: fixed words and names, never a value),
   kept in the gateway config. The launcher's roster names each served CLI's models in `local_models` and adds
   `local_cli_proof` (`proven` or `unproven`, about the CLI's local adapter and never a backend's reachability, which its status reports; only opencode is `proven` until pi passes the fresh-daemon live proof).
+- **agy (Google Antigravity) is an official work seat (core#1103).** The registry now admits it as a WORK seat
+  (`seat_eligible_for_work = true`, a creator seat on the OS-sandbox floor like codex and copilot). It is NOT a
+  council or judge seat yet: `enabled_for_council` stays false for answer-only turns (ballot, judge, validator,
+  triage, tool-less) until agy has a read-only lever, because the container floor grants it
+  `--dangerously-skip-permissions` on every turn kind and nothing can deny its writes. Council and judge duty
+  follows in a later change. The container carrier, the Gemini API-key sign-in and the gateway route had already
+  landed (core#1049, core#1051). Governance names no model.
+  - **Routing.** `distribute::eligible_seats` seats agy only when the launcher reports it usable (signed in);
+    with no reading (unproven) or a signed-out one it is never seated. A failover or reassignment never moves
+    work onto an agy seat (the session holds no health reading), and the triage judge pool never holds one.
+    Every other seat keeps "no reading means usable".
+  - **A soft-denied turn is not done.** Headless agy soft-denies an action it was not granted and exits 0 with a
+    `SUCCESS` result; a result that lists `denied_actions` now settles as not done and names the denial.
+  - **What agy has no lever for.** agy has no read-only mode, so a read-only turn relies on the floor: Landlock,
+    the gateway as the only egress, and a judge's throwaway view whose writes are never written back. The host
+    floor has no grant and no confinement: governed agy refuses there, and the council dispatcher runs plain
+    `agy -p`.
+  - **Proof.** Goldens: the registry record's headless argv through the real dispatcher
+    (`an_agy_seat_runs_headless_with_p_first`), and real agy 1.5.30 signed-out and tool-denied captures through
+    the stream adapter. There is no signed-in run yet: the operator signs in with a Gemini API key, then one
+    governed unit on agy. A user registry can bench agy with `seat_eligible_for_work = false`; an override that
+    omits the flags inherits the work-only state. The container pin stays agy 1.4.2.
+
+
 - **Governance events can land on the team's Postgres store (Refs crew#2155).** The emit seam wrote only to SQLite, so in a team profile every conformance claim, phase transition and rule event sat on one machine's disk. A `postgres://...?schema=` value of `WICKED_ESTATE_DB` now works through the engine's own `AnyStore` opener. In a daemon (one that names an outbox with `WICKED_APPS_EMIT_DEADLETTER`) an event bound for Postgres is first appended to a local queue (`emit-queue.ndjson`, beside the outbox) and a drain thread delivers it, so no emitting thread ever waits on DNS, TCP, authentication, SQL or a lock. An unreachable store leaves the queue growing and the drain retrying (1 s doubling to 60 s, not shortened by new events), never an event lost: a pass owns the file it moved aside, finishes leftovers of an interrupted pass first, stops at the first store error, and deletes its file only after every refused record is back in the queue; a record the store refuses 8 times, a line that is not a spool record and a line that is not UTF-8 go to the dead-letter outbox. The drain thread restarts if it dies, wakes by itself every minute, and `Core.spawn` starts it for what a previous run left. A short-lived process with no outbox writes synchronously and spools on failure. Every spool record now carries a unique `event_id`, and the node id is built from it on every path (direct write, queue, replay), so a retry never duplicates and two hosts' identical events never collapse; a queued event is stored without replay markers. `Core.eventStoreCount` and `Core.replayEmitOutbox` take a Postgres spec, and the new `Core.copyGovernanceEvents(fromDb, toDb, dryRun)` copies a local store's events to the team store keeping ids (safe to repeat, never changes the source; an event whose id the target holds for a different event is kept under a derived id). Live event ids now also carry a per-process tag, so a SQLite store's new ids are longer; SQLite behaviour is otherwise unchanged.
 - **A review item landed as carried stays carried (core#2230).** Landing a review over carried items records each item's identity (its number, the checklist criterion and the intent amendments it was judged under). When a later step sends the build back and the same review runs again, those items re-raised are a note on the unit, not a FAIL, and the reviewer's brief lists them as decided. A new item, or the same item after the criterion or an amendment changed, still fails the unit.
 - **QE evidence is told to seats as a skill, not a shell command (core#2228).** The QE step's directive named `wicked-garden-qe` as something to "run"; a reviewer or executor seat took that literally, got exit 127 and failed the QE-evidence item, round after round. It now says to use the skill, and a QE redo is not offered again when the same missing-command cause (exit 127, command not found, not installed) already recurred on the tree: the gate names the cause once and leaves fixing it or skipping QE with a reason.
