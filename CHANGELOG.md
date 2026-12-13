@@ -14,6 +14,7 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- `wicked-core cluster status --json` now reports `daemonNamespace` (`present` or `missing`): a fresh state home boots against a shared controller with no namespace of its own until `cluster install`, and the first seat sign-in then failed with kubectl's `namespaces ... not found`. A lookup the engine's own account cannot make leaves the field out; it never reads as missing. Crew's cluster row uses it to say what to run (Refs the RC1 known-limits list, item 3).
 - **agy (Google Antigravity) is an official work seat (core#1103).** The registry now admits it as a WORK seat
   (`seat_eligible_for_work = true`, a creator seat on the OS-sandbox floor like codex and copilot). It is NOT a
   council or judge seat yet: `enabled_for_council` stays false for answer-only turns (ballot, judge, validator,
