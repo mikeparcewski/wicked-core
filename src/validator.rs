@@ -2702,11 +2702,20 @@ fn no_verdict_error(seat: &str, out: &str) -> anyhow::Error {
 /// EMPTY answer, which no transcript classifier can read — [`JUDGE_EMPTY_ANSWER`], the marker the
 /// bench maps to its own reason token.
 fn judge_refusal_text(output: &str) -> &str {
+    if wicked_council::types::SeatFailureReason::in_tool_copilot_denials(output).is_some() {
+        return JUDGE_TOOLING_DENIED;
+    }
     match output.trim() {
         "" => JUDGE_EMPTY_ANSWER,
         t => t,
     }
 }
+
+/// (core#2210, core#2212) The refusal text reported for a judge seat whose own tooling was denied
+/// by copilot's headless approval gate: the launcher's frame, so the bench classifies it as
+/// `approval_unavailable` however far back in a long transcript the denials sit.
+pub(crate) const JUDGE_TOOLING_DENIED: &str = "(judge seat could not run its tooling: no \
+     interactive user response was available, no one to approve)";
 
 /// Whether a judge answer names a verdict word (`PASS` / `REJECT`) on any line: a seat that did
 /// has ANSWERED, and its words are parsed fail-closed by `parse_agent_verdict`.
@@ -2754,6 +2763,16 @@ pub(crate) fn judge_seat_refusal(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
         return Some("answered nothing (empty output)".to_string());
+    }
+    // (core#2212) A judge whose own tooling was refused over and over (copilot's headless
+    // approval gate) did not review: whatever verdict word it then wrote rests on checks it could
+    // not run. That is the SEAT failing, not the work failing: benched and replaced from the
+    // roster, never booked as a failed review round.
+    if SeatFailureReason::in_tool_copilot_denials(trimmed).is_some() {
+        return Some(format!(
+            "{}: its tooling was denied",
+            SeatFailureReason::ApprovalUnavailable.verb()
+        ));
     }
     // A seat that wrote a verdict word on any line has ANSWERED — whatever else it said (a REJECT
     // about an endpoint that "accepts unauthenticated requests", a finding quoting a provider's
@@ -8433,6 +8452,29 @@ mod tests {
     /// (core#772) The classifier's boundary: a seat that SAID something of its own — a verdict, a
     /// malformed verdict, prose that merely MENTIONS a quota — has answered. Only the provider's
     /// own refusal sentence, a sign-in refusal or an empty answer is a seat failure.
+    /// core#2212 (RED before): a judge whose own tooling copilot's headless gate refused (the shape
+    /// run 20171756 printed) is a SEAT failure even when it then wrote a verdict word: benched as
+    /// `approval_unavailable` and replaced from the roster, never a failed review round.
+    #[test]
+    fn a_judge_whose_tooling_was_denied_is_a_seat_failure_not_a_verdict() {
+        let block =
+            "\u{2717} Run npm test  \u{2514} Permission denied because no interactive user \
+            response was available. Retry in an interactive session so the user can approve it. \
+            Approval check  \u{2514} \u{2717} Denied, no one to approve";
+        let out = format!(
+            "{}\nREJECT\nthe checks could not run\nREJECT",
+            block.repeat(3)
+        );
+        assert!(names_a_verdict(&out));
+        assert!(judge_seat_refusal(&out).is_some(), "not a verdict");
+        let (_, refusal) = crate::cli_runner::judge_refusal("copilot", judge_refusal_text(&out))
+            .expect("benched like a worker's approval refusal");
+        assert_eq!(refusal.reason, "approval_unavailable");
+        // Fewer than three denials is the judge's own review (it may have judged from its reads).
+        let one = format!("{}\nPASS\nfine\nPASS", block);
+        assert!(judge_seat_refusal(&one).is_none());
+    }
+
     #[test]
     fn judge_seat_refusal_recognises_provider_refusals_and_nothing_else() {
         assert!(judge_seat_refusal("Error: You have exceeded your monthly quota").is_some());

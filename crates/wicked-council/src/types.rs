@@ -1042,6 +1042,21 @@ impl SeatFailureReason {
         (refused >= IN_TOOL_REFUSAL_MIN && !ran).then_some(refused)
     }
 
+    /// (core#2210) The IN-TOOL shape for copilot: a headless launch with no allow policy answers
+    /// every edit and shell write with its own gate's block ("Permission denied because no
+    /// interactive user response was available ... Denied, no one to approve") while its READS
+    /// still run, so there is no "ran nothing" test here: `Some(n)` when the framed denial
+    /// appears at least [`IN_TOOL_REFUSAL_MIN`] times (the head phrase must be present too, so
+    /// prose that quotes one half stays innocent). A seat that cannot write cannot do the unit.
+    pub fn in_tool_copilot_denials(output: &str) -> Option<usize> {
+        if !contains_ignore_ascii_case(output, COPILOT_DENIAL_HEAD) {
+            return None;
+        }
+        let lower = output.to_ascii_lowercase();
+        let n = lower.matches(COPILOT_DENIAL_TAIL).count();
+        (n >= IN_TOOL_REFUSAL_MIN).then_some(n)
+    }
+
     /// The reason for a stable wire token ([`Self::as_str`]), `None` for anything else — the
     /// fold reads a judge refusal back off `UnitEvidence.judge_refusals` by its token.
     pub fn from_token(token: &str) -> Option<Self> {
@@ -1229,7 +1244,16 @@ fn refusal_line_head(line: &str) -> &str {
 const APPROVAL_UNAVAILABLE: &[&[&str]] = &[
     &["approval request failed", "exec_command failed"],
     &["approval is not supported in exec mode", "codex_app_server"],
+    // (core#2210) copilot's own gate in a headless launch with no allow policy: its tool-result
+    // block reads "Permission denied because no interactive user response was available ...
+    // Approval check └ ✗ Denied, no one to approve". Both halves, in that frame.
+    &[COPILOT_DENIAL_HEAD, COPILOT_DENIAL_TAIL],
 ];
+
+/// (core#2210) The two halves of copilot's headless approval-gate denial (see
+/// [`APPROVAL_UNAVAILABLE`]); ASCII-case-insensitive.
+const COPILOT_DENIAL_HEAD: &str = "no interactive user response was available";
+const COPILOT_DENIAL_TAIL: &str = "no one to approve";
 
 /// (core#670) A HOST-forced approval refusal in the judged text: one of [`APPROVAL_UNAVAILABLE`]'s
 /// phrase+frame pairs, every part present.
@@ -2261,6 +2285,48 @@ mod failure_reason_tests {
                 "…\n(wicked-core: the seat ran no command — 4 exec_command failed: approval request failed; core#769)",
                 false
             ),
+            Some(SeatFailureReason::ApprovalUnavailable)
+        );
+    }
+
+    /// core#2210: copilot's own headless approval gate, in the shape the real run printed (the
+    /// published RC set, run 20171756: every edit and shell write, reads fine). It is a SEAT
+    /// failure (`approval_unavailable`: benched for the run, the unit fails over), never a
+    /// failed review round or a three-attempt human gate.
+    #[test]
+    fn copilots_headless_approval_denials_are_an_in_tool_seat_failure() {
+        let block =
+            "\u{2717} Edit domain-store.mjs  \u{2502} lib/domain-store.mjs  \u{2514} Permission \
+            denied because no interactive user response was available. Retry in an interactive    \
+            session so the user can approve it, or try an alternative that does not require this \
+            permission.  Approval check    \u{2514} \u{2717} Denied, no one to approve";
+        let read = "\u{25cf} Read domain-store.mjs  \u{2502} lib/domain-store.mjs  \u{2514} L190:215 (26 lines read)";
+        let body = |n: usize| format!("{read}{}", block.repeat(n));
+        assert_eq!(
+            SeatFailureReason::in_tool_copilot_denials(&body(3)),
+            Some(3)
+        );
+        assert_eq!(
+            SeatFailureReason::in_tool_copilot_denials(&body(IN_TOOL_REFUSAL_MIN - 1)),
+            None,
+            "one or two refusals could be one risky command"
+        );
+        // Reads that ran are no counter-example (copilot reads fine; only writes are denied).
+        assert_eq!(
+            SeatFailureReason::in_tool_copilot_denials(&format!(
+                "{} succeeded in 12ms:\nok",
+                body(4)
+            )),
+            Some(4)
+        );
+        // Prose quoting one half, however often, is innocent.
+        let prose = "the seat said no one to approve\n".repeat(5);
+        assert_eq!(SeatFailureReason::in_tool_copilot_denials(&prose), None);
+        let prose2 = "no interactive user response was available\n".repeat(5);
+        assert_eq!(SeatFailureReason::in_tool_copilot_denials(&prose2), None);
+        // The engine's appended marker classifies through the ordinary transcript path.
+        assert_eq!(
+            SeatFailureReason::classify_refusal(&format!("...\n{block}"), false),
             Some(SeatFailureReason::ApprovalUnavailable)
         );
     }

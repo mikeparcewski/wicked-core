@@ -7935,6 +7935,17 @@ fn apply_step_result(
                  approval request failed; core#769)"
             ));
         }
+        // (core#2210, core#2212) copilot's own headless gate: its writes (and an evaluator's
+        // shell) refused for want of an allow policy. Not a verdict, even a FAIL one: the seat
+        // could not do the unit, so a review it "failed" for that cause is not a failed review
+        // round — the seat is benched and the unit fails over to another seat from the roster.
+        else if let Some(n) = copilot_denials(unit, &output) {
+            output.status = crate::workflow::StepStatus::Failed;
+            output.output.push_str(&format!(
+                "\n(wicked-core: the seat could not act — {n} tool calls denied: no interactive \
+                 user response was available, no one to approve; core#2210)"
+            ));
+        }
     }
     if unit.status == crate::domain::UnitStatus::Done {
         return Ok(StepApplied::Stale);
@@ -14389,6 +14400,18 @@ pub(crate) fn approval_refusals(
         .flatten()
 }
 
+/// (core#2210) The fold's copilot approval-gate tripwire: an Ok agent step whose transcript holds
+/// copilot's framed headless denials ([`SeatFailureReason::in_tool_copilot_denials`]) — how many.
+/// Unlike [`approval_refusals`] it holds for an evaluator's FAIL too: the denial is why it failed.
+pub(crate) fn copilot_denials(
+    unit: &crate::domain::WorkUnit,
+    output: &crate::workflow::StepOutput,
+) -> Option<usize> {
+    (unit.tool_cmd.is_none() && matches!(output.status, crate::workflow::StepStatus::Ok))
+        .then(|| wicked_council::types::SeatFailureReason::in_tool_copilot_denials(&output.output))
+        .flatten()
+}
+
 /// (core#1390) The tree reads the fold of a step needs, taken on the WORKER thread right after the
 /// step (nothing else changes the run's tree between then and the fold), for every worker path —
 /// in-process and bus-mediated alike: whether the worktree is clean, and, for an attempt the fold
@@ -14404,7 +14427,8 @@ pub(crate) fn post_step_reads(
     let clean = worktree_is_clean(Some(&wd.to_string_lossy()));
     let failed = output.status != crate::workflow::StepStatus::Ok
         || unknown_command_noop(&input.unit, output)
-        || approval_refusals(&input.unit, output).is_some();
+        || approval_refusals(&input.unit, output).is_some()
+        || copilot_denials(&input.unit, output).is_some();
     let tree = failed
         .then(|| {
             input
@@ -41518,6 +41542,102 @@ mod seat_failover_tests {
             e,
             CoreEvent::SeatBenched { cli, .. } if cli == "codex"
         )));
+    }
+
+    /// (core#2210, core#2212) A copilot seat that "completes" a unit with every edit and shell
+    /// write denied by its own headless approval gate (the transcript shape run 20171756
+    /// printed) did no work, and an evaluator that says FAIL because its tooling was denied did
+    /// not review: the Ok fold takes the failure path, the seat is BENCHED for the run
+    /// (`approval_unavailable`) and the unit fails over to the next seat. No gate, no retry.
+    #[test]
+    fn copilots_headless_denials_bench_the_seat_and_fail_over_for_creator_and_evaluator() {
+        for role in [PhaseRole::Creator, PhaseRole::Evaluator] {
+            let run_id = format!("copilot-denials-{role:?}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_session(
+                &mut store,
+                &run_id,
+                &["copilot", "claude"],
+                SessionStatus::Executing,
+                0,
+            );
+            seed_unit(
+                &mut store,
+                &run_id,
+                1,
+                "build",
+                "copilot",
+                role,
+                &[],
+                UnitStatus::Distributed,
+            );
+            let denied = "\u{2717} Edit domain-store.mjs  \u{2502} lib/domain-store.mjs  \u{2514} Permission denied because no interactive user response was available. Retry in an interactive    session so the user can approve it, or try an alternative that does not require this permission.  Approval check    \u{2514} \u{2717} Denied, no one to approve";
+            let transcript = if role == PhaseRole::Evaluator {
+                format!(
+                    "{}\nVERDICT: FAIL\nthe checks could not run",
+                    denied.repeat(4)
+                )
+            } else {
+                format!("{}I could not make the fix.", denied.repeat(4))
+            };
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            let mut subs = crate::event_log::EventSink::default();
+            let (esub, erx) = channel();
+            subs.push(esub);
+            apply_step_result(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                StepOutput {
+                    run_id: run_id.clone(),
+                    unit_ix: 0,
+                    attempt: 0,
+                    output: transcript,
+                    status: StepStatus::Ok,
+                    usage: None,
+                    files: Vec::new(),
+                    tools: Vec::new(),
+                    governed: true,
+                },
+                None,
+                crate::workflow::UnitEvidence::default(),
+                "",
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            )
+            .unwrap();
+            let session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                session
+                    .benched_seats
+                    .iter()
+                    .any(|b| b.cli == "copilot" && b.source == "worker"),
+                "{:?}",
+                session.benched_seats
+            );
+            let units = crate::domain::session_units(&store, &run_id).unwrap();
+            assert_ne!(
+                units[0].status,
+                UnitStatus::Done,
+                "never Done on the denying seat"
+            );
+            assert!(
+                units[0].worker_failed_clis.iter().any(|c| c == "copilot"),
+                "{:?}",
+                units[0].worker_failed_clis
+            );
+            let evs: Vec<CoreEvent> = std::iter::from_fn(|| erx.try_recv().ok()).collect();
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                CoreEvent::SeatBenched { cli, .. } if cli == "copilot"
+            )));
+        }
     }
 
     /// PRODUCT-WORKS J6 (run 9bd0f728): a build attempt that fails as a WORKER and leaves the tree

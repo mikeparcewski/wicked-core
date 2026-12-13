@@ -7048,8 +7048,13 @@ pub(crate) fn resolve_seat_posture(cli_key: &str) -> Vec<String> {
 /// own path check (cwd + temp), the engine's OS floor where it arms, the MCP pin and, on a
 /// read-only phase, `--deny-tool write`. NOT `--sandbox` (copilot's MXC Seatbelt nests under the
 /// floor and every shell command fails). Measured on copilot 1.0.94.
-pub(crate) fn copilot_worker_grant(binary: &str, mut posture: Vec<String>) -> Vec<String> {
-    if known_seat(binary) == Some("copilot") && !posture.iter().any(|f| f == "--allow-all-tools") {
+pub(crate) fn copilot_worker_grant(binary: &str, posture: Vec<String>) -> Vec<String> {
+    apply_copilot_grant(known_seat(binary), posture)
+}
+
+/// [`copilot_worker_grant`] for an already-recognised seat (the testable seam).
+fn apply_copilot_grant(seat: Option<&str>, mut posture: Vec<String>) -> Vec<String> {
+    if seat == Some("copilot") && !posture.iter().any(|f| f == "--allow-all-tools") {
         posture.push("--allow-all-tools".to_string());
     }
     posture
@@ -7468,10 +7473,35 @@ pub(crate) fn cli_stem(binary: &str) -> String {
 /// unresolvable name is unknown, never guessed), a path is taken as spelled. The registry key
 /// plays no part.
 fn known_seat(binary: &str) -> Option<&'static str> {
+    known_seat_with(
+        binary,
+        crate::container_floor::container_mode(),
+        crate::validator::find_on_path,
+    )
+}
+
+/// [`known_seat`] with its two environment reads injected (the testable seam).
+///
+/// (core#2210) Under the container floor the seat's binary lives in the SEAT IMAGE, not on the
+/// daemon host's `PATH`: a host with no `copilot` (or `codex`, or `pi`) installed made every
+/// bare-name seat "unknown", so a copilot creator never got its `--allow-all-tools` grant (every
+/// edit and shell write was then denied by copilot's own approval gate, "no interactive user
+/// response was available") and a copilot judge never got its `--deny-tool write` lever. A bare
+/// name the host cannot resolve is therefore read by its stem when the unit runs in a seat
+/// container; on the host floor it stays unknown, as before (it could not launch at all).
+fn known_seat_with(
+    binary: &str,
+    container_mode: bool,
+    on_path: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Option<&'static str> {
     let resolved: Option<String> = if binary.contains(['/', '\\']) {
         Some(binary.to_string())
     } else {
-        crate::validator::find_on_path(binary).map(|p| p.to_string_lossy().into_owned())
+        match on_path(binary) {
+            Some(p) => Some(p.to_string_lossy().into_owned()),
+            None if container_mode => Some(binary.to_string()),
+            None => None,
+        }
     };
     let stem = cli_stem(&resolved?);
     // (core#366) copilot ships as `copilot` and as the registry's alt binary `gh-copilot`.
@@ -15696,6 +15726,36 @@ mod tests {
                 "--deny-tool",
                 "write"
             ])
+        );
+    }
+
+    /// core#2210 (RED before the fix): under the container floor the seat binary is in the seat
+    /// image, not on the daemon host's PATH. A host with no copilot made `copilot` an unknown seat,
+    /// so the creator launched with no `--allow-all-tools` (every edit and shell write denied by
+    /// copilot's own approval gate) and a copilot judge got no `--deny-tool write` lever.
+    #[test]
+    fn a_seat_binary_absent_from_the_host_path_is_known_by_name_in_the_container_floor() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let nowhere = |_: &str| None;
+        for (name, seat) in [
+            ("copilot", "copilot"),
+            ("gh-copilot", "copilot"),
+            ("codex", "codex"),
+            ("pi", "pi"),
+        ] {
+            assert_eq!(known_seat_with(name, true, nowhere), Some(seat), "{name}");
+            // The host floor still never guesses: an unresolvable bare name cannot launch.
+            assert_eq!(known_seat_with(name, false, nowhere), None, "{name}");
+        }
+        // Not a seat image's binary: still unknown (fails closed).
+        assert_eq!(known_seat_with("mystery", true, nowhere), None);
+        // A host PATH hit still wins and is judged by its own stem.
+        let hit = |_: &str| Some(std::path::PathBuf::from("/usr/bin/not-copilot"));
+        assert_eq!(known_seat_with("copilot", true, hit), None);
+        // What the recognition buys: the grant and the read-only lever (golden argv).
+        assert_eq!(
+            apply_copilot_grant(known_seat_with("copilot", true, nowhere), vec![]),
+            s(&["--allow-all-tools"])
         );
     }
 
