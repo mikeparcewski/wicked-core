@@ -1695,7 +1695,6 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
         local_routes,
         local_default,
         local_cli_defaults,
-        local_status,
     )
     .map_err(gwerr)?;
     let r = gw.exec(&init_broker_script(&config), None, EXEC_TIMEOUT);
@@ -1728,6 +1727,9 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
     let served = cluster::gateway_ready(kube, &ns, READY_TIMEOUT).map_err(gwerr)?;
     gw.pod = served.pod;
     gw.service_ip = served.service_ip;
+    // (core#2204) The status of each local backend is recorded only now: the gateway has published
+    // and answers, so it never names a route the gateway does not serve.
+    crate::seat_gateway::record_local_status(dir, local_status).map_err(gwerr)?;
     settle_revoking_locked(&gw).map_err(gwerr)?;
     if let Ok(mut o) = crate::seat_gateway::OWNED.lock() {
         if !o.iter().any(|d| d == dir) {

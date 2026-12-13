@@ -146,8 +146,9 @@ pub(crate) struct LocalStatus {
 /// yet): a backend that enables another CLI shows `cli_not_admitted:<cli>` and mints it no key.
 pub(crate) const LOCAL_ROUTE_SEATS: &[&str] = &["opencode", "pi"];
 
-/// The admitted CLIs whose local route has been proven live (a scripted model through the
-/// gateway under the CLI's own governance), for the roster's `local_proof`.
+/// The admitted CLIs whose local adapter has been proven live (a scripted model through the
+/// gateway under the CLI's own governance), for the roster's `local_cli_proof`. A statement about
+/// the CLI's adapter, never about a backend's reachability: that is the backend's status.
 pub(crate) const LOCAL_PROVEN_SEATS: &[&str] = &["opencode"];
 
 /// (core#2204) The only calls a local route admits, `(method, exact path)`: the OpenAI API's
@@ -1766,18 +1767,16 @@ pub(crate) fn provision_config(
         local_routes,
         local_default,
         Default::default(),
-        Vec::new(),
     )
 }
 
-/// [`provision_config`] with the other CLIs' local defaults and the status of each backend.
+/// [`provision_config`] with the other CLIs' local defaults.
 pub(crate) fn provision_config_with(
     dir: &Path,
     egress_hosts: Vec<String>,
     local_routes: Vec<LocalRoute>,
     local_default: Option<String>,
     local_cli_defaults: std::collections::BTreeMap<String, String>,
-    local_status: Vec<LocalStatus>,
 ) -> Result<GatewayConfig, String> {
     let mut config = load_config(dir)?;
     reconcile_routes(&mut config);
@@ -1785,11 +1784,20 @@ pub(crate) fn provision_config_with(
     config.local_routes = stable_ports(&config.local_routes, local_routes);
     config.local_default = local_default;
     config.local_cli_defaults = local_cli_defaults;
-    config.local_status = local_status;
     let mut settings = config.clone();
     settings.units.clear();
     atomic_json(&dir.join("config/gateway.json"), &settings)?;
     Ok(config)
+}
+
+/// (core#2204) Record what the gateway did with each declared backend, AFTER the config is
+/// published and the gateway answers: a failed publish leaves the last published status, so the
+/// status never advertises routes the gateway does not serve.
+pub(crate) fn record_local_status(dir: &Path, status: Vec<LocalStatus>) -> Result<(), String> {
+    let mut config = load_config(dir)?;
+    config.local_status = status;
+    config.units.clear();
+    atomic_json(&dir.join("config/gateway.json"), &config)
 }
 
 /// (core#2204) `routes` with each one still declared in `served` on its served port.
@@ -3944,6 +3952,30 @@ mod tests {
     /// backend overridden to the backend's address over plain http, admitting only opencode
     /// units' keys (from `x-wicked-unit`), with nothing the seat sent as a credential going
     /// upstream; a keyed backend gets the broker's key file, never a value.
+    /// The status is recorded only after the gateway published: provisioning replaces the routes
+    /// and leaves the last published status, so a failed publish never advertises absent routes.
+    #[test]
+    fn the_status_is_recorded_after_the_publish_not_with_the_routes() {
+        let temp = TempDir::new();
+        let route = local_route("ollama", 4100, "192.168.5.2:11434", false);
+        let first = vec![LocalStatus {
+            name: "ollama".into(),
+            state: "routed".into(),
+        }];
+        provision_config(&temp.0, Vec::new(), vec![route.clone()], None).unwrap();
+        assert!(load_config(&temp.0).unwrap().local_status.is_empty());
+        record_local_status(&temp.0, first.clone()).unwrap();
+        assert_eq!(load_config(&temp.0).unwrap().local_status, first);
+        // A later provision that never reaches the record step (a failed publish) keeps the last
+        // published status, and a removed backend's route goes while its status waits for the record.
+        provision_config(&temp.0, Vec::new(), Vec::new(), None).unwrap();
+        let c = load_config(&temp.0).unwrap();
+        assert!(c.local_routes.is_empty());
+        assert_eq!(c.local_status, first);
+        record_local_status(&temp.0, Vec::new()).unwrap();
+        assert!(load_config(&temp.0).unwrap().local_status.is_empty());
+    }
+
     #[test]
     fn a_local_route_admits_only_the_units_of_the_clis_it_serves() {
         let mut config = plain_config();

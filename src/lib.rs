@@ -121,11 +121,11 @@ mod roster_local_models_tests {
             match seat["key"].as_str().unwrap() {
                 "opencode" => {
                     assert_eq!(seat["local_models"], want);
-                    assert_eq!(seat["local_proof"], "proven");
+                    assert_eq!(seat["local_cli_proof"], "proven");
                 }
                 "pi" => {
                     assert_eq!(seat["local_models"], want);
-                    assert_eq!(seat["local_proof"], "unproven");
+                    assert_eq!(seat["local_cli_proof"], "unproven");
                 }
                 // claude is declared but not admitted: nothing is claimed for it.
                 other => assert!(seat.get("local_models").is_none(), "{other}"),
@@ -937,7 +937,8 @@ pub fn registry_roster_json() -> serde_json::Value {
 
 /// The roster with each admitted CLI's local models (`local_models`: `local-<backend>/<model>`
 /// qualified ids. opencode takes one as `-m`; pi as `--provider local-<backend> --model <model>`) and
-/// `local_proof` (`proven` when the CLI's local route was proven live, else `unproven`): only on
+/// `local_cli_proof` (`proven` when the CLI's local adapter was proven live, else `unproven`; about the
+/// CLI, never about a backend's reachability, which its status reports): only on
 /// a CLI some declared backend serves.
 fn roster_json_with_local(
     roster: &[AgenticCli],
@@ -961,7 +962,7 @@ fn roster_json_with_local(
             "unproven"
         };
         seat["local_models"] = serde_json::json!(ids);
-        seat["local_proof"] = serde_json::json!(proof);
+        seat["local_cli_proof"] = serde_json::json!(proof);
     }
     value
 }

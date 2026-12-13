@@ -25,7 +25,7 @@ Two release tracks share this file, newest entry first regardless of track:
   named in its status (`cli_not_admitted:<cli>`) and get no key. Each gateway provision records what it did with every
   backend (`routed`, with notes, `host_unresolved`, `key_missing`, `not_served`: fixed words and names, never a value),
   kept in the gateway config. The launcher's roster names each served CLI's models in `local_models` and adds
-  `local_proof` (`proven` or `unproven`; only opencode is `proven` until pi passes the fresh-daemon live proof).
+  `local_cli_proof` (`proven` or `unproven`, about the CLI's local adapter and never a backend's reachability, which its status reports; only opencode is `proven` until pi passes the fresh-daemon live proof).
 
 - **Local models for governed seats (core#2204).** The operator declares OpenAI-compatible model
   servers (Ollama, LM Studio, vLLM, llama.cpp) in a TOML file named by `WICKED_LOCAL_MODELS_FILE`.

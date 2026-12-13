@@ -316,9 +316,13 @@ pub(crate) fn seat_files_with_local(
         });
     }
     pi_local_providers(&mut models, local, unit_key);
-    if !sign_in.subscriptions.is_empty() || models != json!({}) {
-        files.push((PathBuf::from("models.json"), models.to_string()));
+    // Always written, like auth.json: pi's run home persists across units, and a local provider
+    // (with its gateway port and an old unit key) of an earlier unit or declaration must not
+    // survive into this one.
+    if models == json!({}) {
+        models = json!({"providers": {}});
     }
+    files.push((PathBuf::from("models.json"), models.to_string()));
     // Always written: pi's run home persists across units, and a placeholder of a provider the
     // broker no longer holds must not survive into this one.
     files.push((PathBuf::from("auth.json"), auth.to_string()));
@@ -1147,11 +1151,32 @@ mod tests {
             body_of(&files, "settings.json").is_none(),
             "no persisted default"
         );
-        // No local route: pi's files are exactly what they were (auth.json only, signed out).
+        // No local route: models.json is still written, empty, so a reused run home keeps no
+        // provider (gateway port, old unit key) of an earlier unit or a removed declaration.
         let none = seat_files_with_local("pi", &signed_out(), KEY, "", LocalProviders::NONE);
         assert_eq!(
             none.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
-            vec![PathBuf::from("auth.json")]
+            vec![PathBuf::from("models.json"), PathBuf::from("auth.json")]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body_of(&none, "models.json").unwrap()).unwrap(),
+            json!({"providers": {}})
+        );
+        // A route enabled for another CLI only (opencode) leaves pi's models.json empty too.
+        let other = [route_for(&["opencode"], &["chat"])];
+        let files = seat_files_with_local(
+            "pi",
+            &signed_out(),
+            KEY,
+            "",
+            LocalProviders {
+                routes: &other,
+                default: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body_of(&files, "models.json").unwrap()).unwrap(),
+            json!({"providers": {}})
         );
     }
 

@@ -480,6 +480,36 @@ fn valid_model(s: &str) -> bool {
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:-/@+".contains(c))
+        && !key_shaped(s)
+}
+
+/// A model id that has the shape of a credential: it would reach a seat file and the roster, so a
+/// key pasted where a model name belongs is refused (the file is refused whole, the value never
+/// repeated). Known key prefixes with a body, or a long run of mixed-case letters and digits (real
+/// model ids are lowercase).
+fn key_shaped(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "wk-",
+    ];
+    if PREFIXES.iter().any(|p| s.starts_with(p)) && s.len() >= 16 {
+        return true;
+    }
+    s.len() >= 32
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars().any(|c| c.is_ascii_lowercase())
+        && s.chars().any(|c| c.is_ascii_digit())
+        && !s.contains([':', '.', '/', '@'])
 }
 
 fn valid_env_name(s: &str) -> bool {
@@ -633,11 +663,13 @@ pub(crate) fn statuses(
         .iter()
         .map(|b| {
             let state = if served.iter().any(|r| r.name == b.name) {
-                let notes = served_seats(b).1;
-                if notes.is_empty() {
-                    "routed".to_string()
-                } else {
-                    format!("routed; {}", notes.join(", "))
+                let (seats, notes) = served_seats(b);
+                // A route no admitted CLI can use (every declared CLI is unadmitted or lacks its
+                // wire) is not "routed": it serves nobody.
+                match (seats.is_empty(), notes.is_empty()) {
+                    (true, _) => format!("not_served; {}", notes.join(", ")),
+                    (false, true) => "routed".to_string(),
+                    (false, false) => format!("routed; {}", notes.join(", ")),
                 }
             } else if matches!(b.target, Target::Host { .. }) && !host_resolved {
                 "host_unresolved".to_string()
@@ -1201,5 +1233,54 @@ wires = ["chat", "responses"]
         let (served, _, _) = routes(&parse(OLLAMA).unwrap(), Some("10.0.0.9"), |_| None);
         let st = statuses(&parse(OLLAMA).unwrap(), &served, true, |_| None);
         assert_eq!(st[0].state, "routed");
+    }
+
+    /// A backend no admitted CLI can use serves nobody: it is `not_served`, never `routed`.
+    #[test]
+    fn a_backend_that_serves_no_cli_is_not_routed() {
+        let text = format!("{OLLAMA}seats = [\"codex\", \"claude\"]\n");
+        let m = parse(&text).unwrap();
+        let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
+        let st = statuses(&m, &served, true, |_| None);
+        assert_eq!(
+            st[0].state,
+            "not_served; cli_not_admitted:codex, cli_not_admitted:claude"
+        );
+        // opencode on a Responses-only backend: no seat can use it either.
+        let text = format!("{OLLAMA}wires = [\"responses\"]\n");
+        let m = parse(&text).unwrap();
+        let (served, _, _) = routes(&m, Some("10.0.0.9"), |_| None);
+        assert_eq!(
+            statuses(&m, &served, true, |_| None)[0].state,
+            "not_served; wire_missing:opencode:chat"
+        );
+    }
+
+    /// A credential pasted where a model id belongs is refused whole (it would reach a seat file
+    /// and the roster), without repeating it; real model ids are unaffected.
+    #[test]
+    fn a_key_shaped_model_id_is_refused() {
+        for bad in [
+            "sk-proj-abcdefghijklmnopqrstuvwx", // ggignore: made-up test value
+            "ghp_abcdefghijklmnopqrstuvwxyz0123", // ggignore: made-up test value
+            "wk-0123456789abcdef0123456789abcdef", // ggignore: made-up test value
+            "AbCdEfGh0123456789AbCdEfGh0123456789", // ggignore: made-up test value
+        ] {
+            let text = OLLAMA.replace("\"llama3.3\"", &format!("\"{bad}\""));
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains("model id"), "{bad}: {e}");
+            assert!(!e.contains(bad), "{e}");
+        }
+        for ok in [
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "llama3.3",
+            "gemma4:26b",
+            "hf.co/org/model-Q4_K_M",
+        ] {
+            assert!(
+                parse(&OLLAMA.replace("\"llama3.3\"", &format!("\"{ok}\""))).is_ok(),
+                "{ok}"
+            );
+        }
     }
 }
