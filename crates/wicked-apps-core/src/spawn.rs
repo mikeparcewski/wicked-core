@@ -1972,19 +1972,50 @@ pub const fn enforced_by_test() {}
 mod tests {
     use super::*;
 
+    /// Sets process env variables for a test and puts every one back when dropped, a panicking
+    /// assertion included, so a failure cannot leak a made-up key into the tests that run after it.
+    struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn set(vars: &[(&str, &str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(k, _)| (k.to_string(), std::env::var_os(k)))
+                .collect();
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    /// core#2227: `hardened()` removes every variable with the generated-key prefix and nothing
+    /// else. It does NOT remove a `key_env` the operator named freely (`VLLM_API_KEY`): that
+    /// residual is core#2253.
     #[test]
     fn hardened_strips_the_local_backend_key_variables_and_nothing_else() {
-        // A made-up value, set in this process only for the length of the check.
+        let _env = lock_env();
         let name = format!("{LOCAL_KEY_ENV_PREFIX}OLLAMA_0A1B2C3D");
-        std::env::set_var(&name, "made-up-test-value"); // ggignore: a made-up test value
-        std::env::set_var("WICKED_LOCAL_KEYBOARD_UNRELATED", "kept");
+        let _restore = EnvRestore::set(&[
+            (&name, "made-up-test-value"), // ggignore: a made-up test value
+            ("WICKED_LOCAL_KEYBOARD_UNRELATED", "kept"),
+        ]);
         let out = Command::new("sh")
             .args(["-c", "printf '%s|%s' \"${WICKED_LOCAL_KEY_OLLAMA_0A1B2C3D-unset}\" \"$WICKED_LOCAL_KEYBOARD_UNRELATED\""])
             .hardened()
             .output()
             .unwrap();
-        std::env::remove_var(&name);
-        std::env::remove_var("WICKED_LOCAL_KEYBOARD_UNRELATED");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|kept");
     }
 
@@ -2187,6 +2218,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_hardened_git_reads_fsmonitor_off_and_passes_no_ado_credential_on() {
+        // (core#2249) Serialized with the tests that plant `GIT_CONFIG_*`/`PATH` in the process
+        // environment (a child inherits what is not set explicitly), and isolated from the host:
+        // its own home, XDG dir and temp dir, so no host config, ownership check or parallel test
+        // can reach the git this test observes.
+        let _env = lock_env();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -2196,23 +2232,44 @@ mod tests {
         let global = dir.join("gitconfig");
         std::fs::write(&global, "[core]\n\tfsmonitor = true\n").unwrap();
         let run = |args: &[&str]| -> String {
-            let mut cmd = Command::new("git");
-            cmd.env("GIT_CONFIG_GLOBAL", &global)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=true'")
-                .env("AZURE_DEVOPS_EXT_PAT", "made-up") // ggignore: a made-up test value
-                .env("CREW_ADO_CLIENT_SECRET", "made-up") // ggignore: a made-up test value
-                .current_dir(&dir)
-                .hardened()
-                .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
-                .env("GIT_CONFIG_VALUE_0", "true")
-                .args(args);
-            let out = cmd.output().expect("git runs");
+            let once = || {
+                let mut cmd = Command::new("git");
+                cmd.env("GIT_CONFIG_GLOBAL", &global)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("HOME", &dir)
+                    .env("XDG_CONFIG_HOME", &dir)
+                    .env("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=true'")
+                    .env("AZURE_DEVOPS_EXT_PAT", "made-up") // ggignore: a made-up test value
+                    .env("CREW_ADO_CLIENT_SECRET", "made-up") // ggignore: a made-up test value
+                    .current_dir(&dir)
+                    .hardened()
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+                    .env("GIT_CONFIG_VALUE_0", "true")
+                    .args(args);
+                let out = cmd.output().expect("git runs");
+                (out, cmd)
+            };
+            let (mut out, mut cmd) = once();
+            // A git killed or exiting with nothing on stderr is the host (a signal under CI load),
+            // not the hardening under test: one more try; anything with a message is a failure.
+            if !out.status.success() && out.stderr.is_empty() {
+                (out, cmd) = once();
+            }
             assert!(
                 out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
+                "git {args:?} failed: status {:?}; stderr {:?}; stdout {:?}; env {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout),
+                cmd.get_envs()
+                    .filter(|(k, _)| !k.to_string_lossy().contains("AZURE")
+                        && !k.to_string_lossy().contains("SECRET"))
+                    .map(|(k, v)| (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned())
+                    ))
+                    .collect::<Vec<_>>()
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };

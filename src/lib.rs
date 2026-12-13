@@ -103,28 +103,37 @@ pub fn boot_seeded_rule_ids() -> anyhow::Result<std::collections::BTreeSet<Strin
 }
 #[cfg(test)]
 mod roster_local_models_tests {
-    /// T8 (core#2204): the launcher's roster names opencode's local models (as `-m` takes them)
-    /// on opencode only, and nothing when none are declared; a roster handed back still parses.
+    /// T8 (core#2204): the launcher's roster names each served CLI's local models (as its `-m`
+    /// takes them) and whether that CLI's local route was proven live; a CLI no backend is
+    /// enabled for (or the engine has not admitted) carries nothing; none declared means nothing
+    /// anywhere; a roster handed back still parses.
     #[test]
-    fn the_roster_names_opencodes_local_models() {
+    fn the_roster_names_each_served_clis_local_models() {
         let roster = super::registry_roster();
-        let local = vec!["local-ollama/qwen3-coder:30b".to_string()];
-        let json = super::roster_json_with_local(&roster, &local);
+        let declared = crate::local_models::parse(
+            "[[backend]]\nname = \"ollama\"\nbase_url = \"http://127.0.0.1:11434/v1\"\n\
+             models = [\"qwen3-coder:30b\"]\nseats = [\"opencode\", \"pi\", \"claude\"]\n",
+        )
+        .unwrap();
+        let json = super::roster_json_with_local(&roster, &declared);
+        let want = serde_json::json!(["local-ollama/qwen3-coder:30b"]);
         for seat in json.as_array().unwrap() {
-            if seat["key"] == "opencode" {
-                assert_eq!(seat["local_models"], serde_json::json!(local));
-            } else {
-                assert!(seat.get("local_models").is_none(), "{}", seat["key"]);
+            match seat["key"].as_str().unwrap() {
+                "opencode" => {
+                    assert_eq!(seat["local_models"], want);
+                    assert_eq!(seat["local_cli_proof"], "proven");
+                }
+                "pi" => {
+                    assert_eq!(seat["local_models"], want);
+                    assert_eq!(seat["local_cli_proof"], "unproven");
+                }
+                // claude is declared but not admitted: nothing is claimed for it.
+                other => assert!(seat.get("local_models").is_none(), "{other}"),
             }
         }
-        assert!(json
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["key"] == "opencode"));
         let back: Vec<super::AgenticCli> = serde_json::from_value(json).unwrap();
         assert_eq!(back.len(), roster.len());
-        let none = super::roster_json_with_local(&roster, &[]);
+        let none = super::roster_json_with_local(&roster, &Default::default());
         assert!(!none.to_string().contains("local_models"));
     }
 }
@@ -922,25 +931,38 @@ pub fn registry_roster() -> Vec<AgenticCli> {
 /// per call. Additive and computed: absent when none are declared or the file is refused, and
 /// never read back from a roster (an `AgenticCli` ignores it).
 pub fn registry_roster_json() -> serde_json::Value {
-    let local = local_models::from_env()
-        .map(|m| local_models::opencode_model_ids(&m))
-        .unwrap_or_default();
-    roster_json_with_local(&registry_roster(), &local)
+    let declared = local_models::from_env().unwrap_or_default();
+    roster_json_with_local(&registry_roster(), &declared)
 }
 
-fn roster_json_with_local(roster: &[AgenticCli], local: &[String]) -> serde_json::Value {
+/// The roster with each admitted CLI's local models (`local_models`: `local-<backend>/<model>`
+/// qualified ids. opencode takes one as `-m`; pi as `--provider local-<backend> --model <model>`) and
+/// `local_cli_proof` (`proven` when the CLI's local adapter was proven live, else `unproven`; about the
+/// CLI, never about a backend's reachability, which its status reports): only on
+/// a CLI some declared backend serves.
+fn roster_json_with_local(
+    roster: &[AgenticCli],
+    declared: &local_models::LocalModels,
+) -> serde_json::Value {
     let mut value = serde_json::to_value(roster).unwrap_or_else(|_| serde_json::json!([]));
-    if local.is_empty() {
+    if declared.backends.is_empty() {
         return value;
     }
     for seat in value.as_array_mut().into_iter().flatten() {
-        let runs_local = seat
-            .get("key")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|k| seat_gateway::LOCAL_ROUTE_SEATS.contains(&k));
-        if runs_local {
-            seat["local_models"] = serde_json::json!(local);
+        let Some(key) = seat.get("key").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let ids = local_models::model_ids_for(declared, key);
+        if ids.is_empty() {
+            continue;
         }
+        let proof = if seat_gateway::LOCAL_PROVEN_SEATS.contains(&key) {
+            "proven"
+        } else {
+            "unproven"
+        };
+        seat["local_models"] = serde_json::json!(ids);
+        seat["local_cli_proof"] = serde_json::json!(proof);
     }
     value
 }

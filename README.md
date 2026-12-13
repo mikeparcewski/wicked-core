@@ -214,7 +214,13 @@ name = "ollama"                          # opencode picks it as -m local-ollama/
 base_url = "http://127.0.0.1:11434/v1"   # the URL that works on the daemon's host
 models = ["qwen3-coder:30b"]
 # key_env = "VLLM_API_KEY"               # optional: the NAME of the env variable holding the key
+# seats = ["opencode", "pi"]             # optional: the CLIs it serves (default: opencode)
+# wires = ["chat"]                       # optional: what it speaks (default: chat)
 ```
+
+`[defaults]` (before the first `[[backend]]`) sets a default model per CLI: `pi = "ollama/qwen3-coder:30b"`.
+opencode and pi see a backend as a provider named `local-<name>` (both need the `chat` wire); codex, claude and copilot are not admitted yet,
+and a backend that lists them reports `cli_not_admitted:<cli>` in its status.
 
 Write `base_url` as it works on the host (`127.0.0.1` or `localhost`), never as a container
 alias. The gateway reaches the host at the address it resolves for it (`host.lima.internal` on
@@ -228,7 +234,7 @@ only the inference and discovery calls (`POST /v1/chat/completions`, `/v1/comple
 `/v1/responses`, `/v1/embeddings` and `GET /v1/models`); a server's own admin API, such as
 Ollama's `/api/delete` or `/api/pull`, is refused at the gateway. Each backend gets a gateway
 listener (4100-4115) that it keeps while it stays declared, the daemon re-reads the file on every
-gateway provision, and opencode seats get every backend as an enabled provider. With no sign-in, an opencode seat runs on these backends alone. A
+gateway provision, and each admitted seat (opencode, pi) gets the backends that list it in `seats` as providers: opencode `-m local-<name>/<model>`, pi `--provider local-<name> --model <model>`; pi's default is a per-execution argument, so nothing outlives the declaration in a reused seat home. With no sign-in, an opencode seat runs on these backends alone. A
 unit's gateway evidence names the backend and model it ran on (`local:<name>`), and the roster
 lists them as opencode's `local_models`.
 

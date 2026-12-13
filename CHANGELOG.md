@@ -14,8 +14,20 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
-- **A local model backend's key reaches no child process the engine starts (Refs core#2227).** Crew resolves a keyed backend's key from the OS keychain into the daemon's environment as `WICKED_LOCAL_KEY_<NAME>_<digest>`, where the in-process engine reads it (`key_env`, core#2204). `HardenedCommand::hardened()` now removes every variable with that prefix from what a child would inherit, unconditionally, like the other engine-internal removals; the engine itself keeps reading it. Test: a set variable is absent from a hardened child, and an unrelated `WICKED_LOCAL_KEY...`-lookalike name survives.
+- **The generated local-backend key variables reach no child process the engine starts (Refs core#2227, core#2253).** Crew resolves a keyed backend's key from the OS keychain into the daemon's environment as `WICKED_LOCAL_KEY_<NAME>_<digest>`, where the in-process engine reads it (`key_env`, core#2204). `HardenedCommand::hardened()` now removes every variable with exactly that prefix from what a child would inherit, unconditionally, like the other engine-internal removals; the engine itself keeps reading it. **Known limit (core#2253, W8-10):** a `key_env` the operator names freely (`VLLM_API_KEY`, the documented file example) is not removed: the engine has no list of those names at spawn time, so such a variable set in the daemon's own environment is still inherited by engine children, including the indexer's git subprocess. Use crew's keychain reference (the prefixed variable) for a key until that is fixed. Test: a prefixed variable is absent from a hardened child and a lookalike name survives; it takes the env lock and restores its variables even if an assertion panics.
 
+- **Local models reach pi too, with a status for every backend (Refs core#2204).** A backend may list the CLIs it
+  serves, `seats = ["opencode", "pi"]` (default `["opencode"]`, so every earlier file means what it did), and the
+  wires it speaks, `wires = ["chat"]` (default; opencode and pi need `chat`, else `wire_missing:<cli>:chat`), and a
+  `[defaults]` table gives a default model per CLI (`pi = "ollama/qwen3-coder:30b"`; `opencode` there is the
+  top-level `default`). pi gets the backend as a `models.json` provider at its gateway listener (`openai-completions`,
+  the unit's key in a header); its default is a per-execution `--provider/--model` (nothing outlives a declaration in
+  a reused seat home), and a model the unit's own arguments chose wins. A listener admits only the unit keys of the
+  CLIs it serves and the engine has admitted (`opencode`, `pi`): codex, claude and copilot declared on a backend are
+  named in its status (`cli_not_admitted:<cli>`) and get no key. Each gateway provision records what it did with every
+  backend (`routed`, with notes, `host_unresolved`, `key_missing`, `not_served`: fixed words and names, never a value),
+  kept in the gateway config. The launcher's roster names each served CLI's models in `local_models` and adds
+  `local_cli_proof` (`proven` or `unproven`, about the CLI's local adapter and never a backend's reachability, which its status reports; only opencode is `proven` until pi passes the fresh-daemon live proof).
 - **agy (Google Antigravity) is an official work seat (core#1103).** The registry now admits it as a WORK seat
   (`seat_eligible_for_work = true`, a creator seat on the OS-sandbox floor like codex and copilot). It is NOT a
   council or judge seat yet: `enabled_for_council` stays false for answer-only turns (ballot, judge, validator,
