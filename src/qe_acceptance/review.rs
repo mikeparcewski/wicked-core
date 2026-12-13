@@ -404,6 +404,7 @@ pub(crate) fn reviewer_input(
                 || p.label.starts_with(crate::repo::REQUIREMENTS_RECORD_LABEL)
                 || p.label
                     .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
+                || p.label.starts_with(crate::review_context::CARRIED_LABEL)
         })
         .cloned()
         .collect();
@@ -431,6 +432,18 @@ pub(crate) fn reviewer_input(
              editor conformance cases on this host, not part of the evidence directory: cite it for \
              the conformance cases; never run them yourself (no seat has a headless browser), and \
              their absence from the evidence is not a gap.",
+        );
+    }
+    // (core#2256) Items the operator already landed as carried are decided: the QE verdict does
+    // not fail on them again (a real defect the evidence shows beyond them still fails it).
+    if engine_records
+        .iter()
+        .any(|p| p.label.starts_with(crate::review_context::CARRIED_LABEL))
+    {
+        unit.description.push_str(
+            " The [carried items] block beside this brief lists findings the operator already landed as \
+             carried: they are decided. Do not make them the reason for a FAIL; judge the rest of the \
+             evidence as ever.",
         );
     }
     // (core#2109) The engine's own run of the executor's declared acceptance cases: the record

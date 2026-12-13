@@ -559,6 +559,9 @@ fn deferred_team_findings(creator: Option<&WorkUnit>) -> Vec<String> {
         .collect()
 }
 
+/// The label head of a carried-items block (`[carried items — unit N]`).
+pub(crate) const CARRIED_LABEL: &str = "[carried items — unit";
+
 /// The evaluator's brief, as `(ord, label, text)` context blocks in the order they are handed:
 /// `[review checklist — unit N]` always; `[prior verdicts — unit N]` when the unit returned a
 /// NOT-PASS verdict before; `[operator rulings — unit N]` when a human note amended it or the
@@ -704,28 +707,40 @@ pub(crate) fn evaluator_brief(
         ));
     }
 
-    // (core#2230) Items the operator landed as carried on an earlier round of this review.
-    let still_carried: Vec<&String> = unit
-        .carried_items
+    // (core#2230, core#2256) Items the operator landed as carried: on this review's own earlier
+    // rounds AND on every earlier review step of the run (a later test or QE step re-derived them
+    // from the prior verdict and failed the run over them again). Only items whose identity still
+    // holds under the current checklist and amendments.
+    for earlier in units
         .iter()
-        .filter(|line| {
-            parse_review_items(line).first().is_some_and(|i| {
-                unit.carried_keys
-                    .contains(&carried_key(intent, amendments, i.n))
+        .filter(|u| u.ord <= ord && u.role == crate::workflow::PhaseRole::Evaluator)
+    {
+        let still_carried: Vec<&String> = earlier
+            .carried_items
+            .iter()
+            .filter(|line| {
+                parse_review_items(line).first().is_some_and(|i| {
+                    earlier
+                        .carried_keys
+                        .contains(&carried_key(intent, amendments, i.n))
+                })
             })
-        })
-        .collect();
-    if !still_carried.is_empty() {
-        let mut k = String::from(
-            "The operator LANDED these items as carried: they are decided. Answer each one RULED \
-             (never FAIL) unless the tree now breaks it in a new way:\n",
+            .collect();
+        if still_carried.is_empty() {
+            continue;
+        }
+        let mut k = format!(
+            "The operator LANDED these items as carried on unit {}: they are decided, whatever \
+             step re-checks them. Answer each one RULED (never FAIL, and never a unit-level \
+             FAIL for them) unless the tree now breaks it in a new way:\n",
+            earlier.ord
         );
         for line in still_carried {
             k.push_str(&format!("- {line}\n"));
         }
         out.push((
             ord,
-            format!("[carried items — unit {ord}]"),
+            format!("{CARRIED_LABEL} {}]", earlier.ord),
             k.trim_end().to_string(),
         ));
     }
@@ -1461,5 +1476,45 @@ mod tests {
             "ITEM 2: FAIL — the prompt drops a verb",
             "item 2: FAIL —  The prompt drops a  verb."
         ));
+    }
+
+    /// (core#2256) A later test or QE step is handed the items an EARLIER review landed as
+    /// carried (it re-derived them from the prior verdict and failed the run again); an item whose
+    /// criterion or amendment changed since is not.
+    #[test]
+    fn a_later_step_is_handed_the_items_an_earlier_review_landed_as_carried() {
+        let intent = "Done when:\n- one\n- two\n";
+        let mut review = WorkUnit::pending("r:3", "r", 3, "review");
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        review.carried_items = vec!["ITEM 1: FAIL — a gap".to_string()];
+        review.carried_keys = carried_keys(intent, &[], "ITEM 1: FAIL — a gap");
+        let mut test = WorkUnit::pending("r:5", "r", 5, "test");
+        test.role = crate::workflow::PhaseRole::Evaluator;
+        let units = [review.clone(), test.clone()];
+        let b = evaluator_brief(intent, &[], &units, &test, None, None);
+        let (_, label, text) = b
+            .iter()
+            .find(|(_, l, _)| l.starts_with(CARRIED_LABEL))
+            .expect("the test step is handed unit 3's carried items");
+        assert_eq!(label, "[carried items — unit 3]");
+        assert!(
+            text.contains("ITEM 1: FAIL — a gap") && text.contains("RULED"),
+            "{text}"
+        );
+        // An earlier step is never handed a LATER unit's landing.
+        let early = evaluator_brief(intent, &[], &units, &review, None, None);
+        assert!(early.iter().all(|(o, _, _)| *o == 3));
+        // A changed criterion invalidates the decision: nothing is handed.
+        let changed = evaluator_brief(
+            "Done when:\n- one changed\n- two\n",
+            &[],
+            &units,
+            &test,
+            None,
+            None,
+        );
+        assert!(changed
+            .iter()
+            .all(|(_, l, _)| !l.starts_with(CARRIED_LABEL)));
     }
 }

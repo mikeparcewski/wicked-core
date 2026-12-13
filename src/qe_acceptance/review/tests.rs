@@ -3403,3 +3403,40 @@ fn the_same_cause_is_the_same_whichever_party_recorded_it() {
     u.qe_review = Some(other);
     assert_eq!(redo_offer(&u), Ok(0));
 }
+
+/// (core#2256) The isolated QE reviewer is handed the items the operator already landed as carried
+/// (the engine's block rides its turn) and told they are decided.
+#[test]
+fn the_qe_reviewer_is_handed_the_carried_items_block() {
+    let l = Ledger::new("carried-2256");
+    let mut input = input_for(qe_unit("claude", &l.root));
+    input.prior_outputs.push(PriorUnitOutput {
+        label: "[carried items — unit 3]".into(),
+        output: "- ITEM 2: FAIL — a pending edit moves".into(),
+    });
+    let rev = reviewer_input(
+        &input,
+        &seat("codex", BASIS_DISTINCT),
+        "/l/.wicked-qe/evidence/x",
+        "n-1",
+    );
+    assert!(
+        rev.prior_outputs
+            .iter()
+            .any(|p| p.label == "[carried items — unit 3]"),
+        "the block rides the reviewer's turn"
+    );
+    assert!(
+        rev.unit.description.contains("already landed as carried"),
+        "{}",
+        rev.unit.description
+    );
+    // Without the block the sentence is absent.
+    let plain = reviewer_input(
+        &input_for(qe_unit("claude", &l.root)),
+        &seat("codex", BASIS_DISTINCT),
+        "/l/.wicked-qe/evidence/x",
+        "n-1",
+    );
+    assert!(!plain.unit.description.contains("landed as carried"));
+}
