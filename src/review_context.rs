@@ -712,8 +712,11 @@ pub(crate) fn evaluator_brief(
     // (core#2230, core#2256) Items the operator landed as carried on THIS review step, while it
     // still reviews the tree they were ruled on (a rework voids them): decided, answered RULED.
     // Only items whose identity still holds under the current checklist and amendments.
+    // The tree under review is the reviewing unit's OWN dispatch baseline (stamped for every run
+    // that has a worktree), not the editor-conformance tree read: no baseline fails closed.
+    let review_tree = unit.worktree_baseline.as_ref().map(|b| b.tree.as_str());
     let carried_here = |earlier: &WorkUnit| -> Vec<String> {
-        let same_tree = current_tree.is_some() && earlier.carried_tree.as_deref() == current_tree;
+        let same_tree = review_tree.is_some() && earlier.carried_tree.as_deref() == review_tree;
         if !same_tree {
             return Vec::new();
         }
@@ -862,6 +865,12 @@ pub(crate) fn evaluator_brief(
 
 #[cfg(test)]
 mod tests {
+    /// A worktree snapshot of `tree`, as a dispatch stamps it.
+    fn snapshot(tree: &str) -> crate::worktree_guard::WorktreeSnapshot {
+        serde_json::from_value(serde_json::json!({"head": "h1", "tree": tree, "taken_at_ms": 0}))
+            .unwrap()
+    }
+
     use super::*;
 
     #[test]
@@ -1429,8 +1438,11 @@ mod tests {
         review.carried_items = vec!["ITEM 1: FAIL — a gap".to_string()];
         review.carried_keys = carried_keys(intent, &[], "ITEM 1: FAIL — a gap");
         review.carried_tree = Some("t1".into());
+        // The reviewing unit's own dispatch baseline is the tree under review.
         let brief = |tree: Option<&str>| {
-            evaluator_brief(intent, &[], &[review.clone()], &review, tree, None)
+            let mut r = review.clone();
+            r.worktree_baseline = tree.map(snapshot);
+            evaluator_brief(intent, &[], &[r.clone()], &r, None, None)
         };
         let b = brief(Some("t1"));
         let (_, _, text) = b
@@ -1524,8 +1536,14 @@ mod tests {
         review.carried_tree = Some("t1".into());
         let mut test = WorkUnit::pending("r:5", "r", 5, "test");
         test.role = crate::workflow::PhaseRole::Evaluator;
+        // The reviewing unit's own dispatch baseline is the tree under review.
+        let on = |tree: &str| {
+            let mut t = test.clone();
+            t.worktree_baseline = Some(snapshot(tree));
+            t
+        };
         let units = [review.clone(), test.clone()];
-        let b = evaluator_brief(intent, &[], &units, &test, Some("t1"), None);
+        let b = evaluator_brief(intent, &[], &units, &on("t1"), None, None);
         assert!(
             b.iter().all(|(_, l, _)| !l.starts_with(CARRIED_LABEL)),
             "never a ruling"
@@ -1537,11 +1555,22 @@ mod tests {
         assert_eq!(label, "[earlier landed items — unit 3]");
         assert!(text.contains("does not change your verdict"), "{text}");
         assert!(!text.contains("RULED"), "{text}");
-        let early = evaluator_brief(intent, &[], &units, &review, Some("t1"), None);
+        let early = evaluator_brief(
+            intent,
+            &[],
+            &units,
+            &{
+                let mut r = review.clone();
+                r.worktree_baseline = Some(snapshot("t1"));
+                r
+            },
+            None,
+            None,
+        );
         assert!(early
             .iter()
             .all(|(_, l, _)| !l.starts_with(EARLIER_LANDED_LABEL)));
-        let moved = evaluator_brief(intent, &[], &units, &test, Some("t2"), None);
+        let moved = evaluator_brief(intent, &[], &units, &on("t2"), None, None);
         assert!(
             moved
                 .iter()
@@ -1553,7 +1582,7 @@ mod tests {
             ord: 4,
             at: 1,
         }];
-        let changed = evaluator_brief(intent, &amended, &units, &test, Some("t1"), None);
+        let changed = evaluator_brief(intent, &amended, &units, &on("t1"), None, None);
         assert!(
             changed
                 .iter()

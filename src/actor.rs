@@ -30903,7 +30903,8 @@ mod request_changes_tests {
 
     /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
     /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
-    /// A worktree snapshot of `tree`, as a dispatch stamps it.
+    /// A worktree snapshot of `tree`, as a dispatch stamps a review unit's baseline (the tree
+    /// the review runs on: what `carried_tree` is compared with).
     fn baseline(tree: &str) -> crate::worktree_guard::WorktreeSnapshot {
         serde_json::from_value(serde_json::json!({"head": "h1", "tree": tree, "taken_at_ms": 0}))
             .unwrap()
@@ -31080,6 +31081,76 @@ mod request_changes_tests {
         .unwrap();
         let units = crate::domain::session_units(&store, &run_id).unwrap();
         assert!(units[3].carried_keys.is_empty() && units[3].carried_tree.is_none());
+    }
+
+    /// (core#2256, round 3) DISPATCH level, a plain (non-editor) run: the verify review's own
+    /// dispatch baseline is the tree under review, so the brief it is handed carries the items
+    /// landed on that tree, and drops them once the tree changed. (The brief used to read its tree
+    /// only for editor-conformance runs, so an ordinary run never saw the carry.)
+    #[test]
+    fn a_dispatched_review_is_handed_its_carried_items_on_the_same_tree_only() {
+        let carried_labels = |carried_tree: &str| -> Vec<String> {
+            let run_id = format!("carry-dispatch-{carried_tree}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_bug(&mut store, &run_id, true);
+            let problem = "Fix the gate.\n\n## Done when\n1. the gate opens\n2. tests pin it\n";
+            let mut s = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            s.problem = problem.into();
+            s.status = SessionStatus::Executing;
+            s.unit_ix = 3;
+            put_node(&mut store, s.to_node()).unwrap();
+            let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+            let v = &mut units[3];
+            v.status = UnitStatus::Pending;
+            v.carried_items = vec!["ITEM 1: FAIL — a gap".into()];
+            v.carried_keys =
+                crate::review_context::carried_keys(problem, &[], "ITEM 1: FAIL — a gap");
+            v.carried_tree = Some(carried_tree.into());
+            // The dispatch baseline of this attempt (stamped only when unset).
+            v.worktree_baseline = Some(baseline("t1"));
+            put_node(&mut store, v.to_node()).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            let (esub, erx) = channel();
+            subs.push(esub);
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            dispatch_unit(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                &run_id,
+                3,
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            )
+            .unwrap();
+            drain(&erx)
+                .into_iter()
+                .find_map(|e| match e {
+                    CoreEvent::UnitContextInjected {
+                        ord: 4,
+                        prior_units,
+                        ..
+                    } => Some(prior_units.into_iter().map(|p| p.label).collect()),
+                    _ => None,
+                })
+                .expect("the evaluator's dispatch injects context")
+        };
+        let same = carried_labels("t1");
+        assert!(
+            same.iter().any(|l| l == "[carried items — unit 4]"),
+            "{same:?}"
+        );
+        let moved = carried_labels("t0");
+        assert!(
+            moved.iter().all(|l| !l.starts_with("[carried items")),
+            "{moved:?}"
+        );
     }
 
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary

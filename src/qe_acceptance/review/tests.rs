@@ -3431,7 +3431,8 @@ fn the_qe_reviewer_is_told_of_an_earlier_landing_as_information_only() {
         "{}",
         rev.unit.description
     );
-    // QE stays independent (core#2256): never an instruction to pass or stop failing on them.
+    // QE stays independent (core#2256): the block is information; none of the words that would
+    // instruct the reviewer about its verdict may appear.
     for forbidden in ["Do not make them", "decided", "RULED", "never FAIL"] {
         assert!(
             !rev.unit.description.contains(forbidden),
