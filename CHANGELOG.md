@@ -14,6 +14,8 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **The generated local-backend key variables reach no child process the engine starts (Refs core#2227, core#2253).** Crew resolves a keyed backend's key from the OS keychain into the daemon's environment as `WICKED_LOCAL_KEY_<NAME>_<digest>`, where the in-process engine reads it (`key_env`, core#2204). `HardenedCommand::hardened()` now removes every variable with exactly that prefix from what a child would inherit, unconditionally, like the other engine-internal removals; the engine itself keeps reading it. **Known limit (core#2253, W8-10):** a `key_env` the operator names freely (`VLLM_API_KEY`, the documented file example) is not removed: the engine has no list of those names at spawn time, so such a variable set in the daemon's own environment is still inherited by engine children, including the indexer's git subprocess. Use crew's keychain reference (the prefixed variable) for a key until that is fixed. Test: a prefixed variable is absent from a hardened child and a lookalike name survives; it takes the env lock and restores its variables even if an assertion panics.
+
 - **Local models reach pi too, with a status for every backend (Refs core#2204).** A backend may list the CLIs it
   serves, `seats = ["opencode", "pi"]` (default `["opencode"]`, so every earlier file means what it did), and the
   wires it speaks, `wires = ["chat"]` (default; opencode and pi need `chat`, else `wire_missing:<cli>:chat`), and a
