@@ -3830,7 +3830,12 @@ impl WrappedCliStepRunner {
             // without the claude-only gate-hook. This is deliberately NOT the claude branch: claude
             // gets `--permission-mode acceptEdits` + the gate-hook, and its `--dangerously-skip-
             // permissions` trust flag would make those deny rules inert.
-            let posture = copilot_worker_grant(&binary, resolve_seat_posture(&cli_key));
+            let posture = launch_posture(
+                &binary,
+                resolve_seat_posture(&cli_key),
+                tool_less,
+                no_shell_grant_unit(&input.unit),
+            );
             // F-036: a unit whose phase declared `executes_code: false` (an evaluator, a recon
             // rung, a review) runs with a READ-ONLY tool posture where this seat has a lever —
             // codex `--sandbox read-only`, pi `--exclude-tools edit,write` — applied to the
@@ -7048,8 +7053,38 @@ pub(crate) fn resolve_seat_posture(cli_key: &str) -> Vec<String> {
 /// own path check (cwd + temp), the engine's OS floor where it arms, the MCP pin and, on a
 /// read-only phase, `--deny-tool write`. NOT `--sandbox` (copilot's MXC Seatbelt nests under the
 /// floor and every shell command fails). Measured on copilot 1.0.94.
-pub(crate) fn copilot_worker_grant(binary: &str, mut posture: Vec<String>) -> Vec<String> {
-    if known_seat(binary) == Some("copilot") && !posture.iter().any(|f| f == "--allow-all-tools") {
+pub(crate) fn copilot_worker_grant(binary: &str, posture: Vec<String>) -> Vec<String> {
+    apply_copilot_grant(known_seat(binary), posture)
+}
+
+/// (core#2210, R-B r1) The posture a wrapped non-claude launch starts from: the seat's resolved
+/// flags plus copilot's `--allow-all-tools` for a turn that must run commands (a creator, a
+/// read-only reviewer or QE reviewer, who then also get `--deny-tool write` from the read-only
+/// lever). A TOOL-LESS turn and the engine's own judge/triage/ballot calls get NO allow-all, so
+/// a copilot seat that newly counts as known (container floor, no host binary) never gains a
+/// shell grant it did not have: they take only the deny lever.
+pub(crate) fn launch_posture(
+    binary: &str,
+    posture: Vec<String>,
+    tool_less: bool,
+    no_shell_grant: bool,
+) -> Vec<String> {
+    if tool_less || no_shell_grant {
+        posture
+    } else {
+        copilot_worker_grant(binary, posture)
+    }
+}
+
+/// The engine's own verdict-only calls (the judge, validator authoring, triage, a council ballot):
+/// they judge what they are shown and are never handed a shell grant.
+pub(crate) fn no_shell_grant_unit(unit: &WorkUnit) -> bool {
+    matches!(unit.session_id.as_str(), "validator" | "triage") || is_council_ballot(unit)
+}
+
+/// [`copilot_worker_grant`] for an already-recognised seat (the testable seam).
+fn apply_copilot_grant(seat: Option<&str>, mut posture: Vec<String>) -> Vec<String> {
+    if seat == Some("copilot") && !posture.iter().any(|f| f == "--allow-all-tools") {
         posture.push("--allow-all-tools".to_string());
     }
     posture
@@ -7468,10 +7503,35 @@ pub(crate) fn cli_stem(binary: &str) -> String {
 /// unresolvable name is unknown, never guessed), a path is taken as spelled. The registry key
 /// plays no part.
 fn known_seat(binary: &str) -> Option<&'static str> {
+    known_seat_with(
+        binary,
+        crate::container_floor::container_mode(),
+        crate::validator::find_on_path,
+    )
+}
+
+/// [`known_seat`] with its two environment reads injected (the testable seam).
+///
+/// (core#2210) Under the container floor the seat's binary lives in the SEAT IMAGE, not on the
+/// daemon host's `PATH`: a host with no `copilot` (or `codex`, or `pi`) installed made every
+/// bare-name seat "unknown", so a copilot creator never got its `--allow-all-tools` grant (every
+/// edit and shell write was then denied by copilot's own approval gate, "no interactive user
+/// response was available") and a copilot judge never got its `--deny-tool write` lever. A bare
+/// name the host cannot resolve is therefore read by its stem when the unit runs in a seat
+/// container; on the host floor it stays unknown, as before (it could not launch at all).
+fn known_seat_with(
+    binary: &str,
+    container_mode: bool,
+    on_path: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Option<&'static str> {
     let resolved: Option<String> = if binary.contains(['/', '\\']) {
         Some(binary.to_string())
     } else {
-        crate::validator::find_on_path(binary).map(|p| p.to_string_lossy().into_owned())
+        match on_path(binary) {
+            Some(p) => Some(p.to_string_lossy().into_owned()),
+            None if container_mode => Some(binary.to_string()),
+            None => None,
+        }
     };
     let stem = cli_stem(&resolved?);
     // (core#366) copilot ships as `copilot` and as the registry's alt binary `gh-copilot`.
@@ -15697,6 +15757,86 @@ mod tests {
                 "write"
             ])
         );
+    }
+
+    /// core#2210 (RED before the fix): under the container floor the seat binary is in the seat
+    /// image, not on the daemon host's PATH. A host with no copilot made `copilot` an unknown seat,
+    /// so the creator launched with no `--allow-all-tools` (every edit and shell write denied by
+    /// copilot's own approval gate) and a copilot judge got no `--deny-tool write` lever.
+    #[test]
+    fn a_seat_binary_absent_from_the_host_path_is_known_by_name_in_the_container_floor() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let nowhere = |_: &str| None;
+        for (name, seat) in [
+            ("copilot", "copilot"),
+            ("gh-copilot", "copilot"),
+            ("codex", "codex"),
+            ("pi", "pi"),
+        ] {
+            assert_eq!(known_seat_with(name, true, nowhere), Some(seat), "{name}");
+            // The host floor still never guesses: an unresolvable bare name cannot launch.
+            assert_eq!(known_seat_with(name, false, nowhere), None, "{name}");
+        }
+        // Not a seat image's binary: still unknown (fails closed).
+        assert_eq!(known_seat_with("mystery", true, nowhere), None);
+        // A host PATH hit still wins and is judged by its own stem.
+        let hit = |_: &str| Some(std::path::PathBuf::from("/usr/bin/not-copilot"));
+        assert_eq!(known_seat_with("copilot", true, hit), None);
+        // What the recognition buys: the grant and the read-only lever (golden argv).
+        assert_eq!(
+            apply_copilot_grant(known_seat_with("copilot", true, nowhere), vec![]),
+            s(&["--allow-all-tools"])
+        );
+    }
+
+    /// core#2210 R-B r1: the argv per role in the container floor (copilot not on the host PATH).
+    /// Creator: the grant only. Read-only reviewer / QE reviewer: the grant under `--deny-tool
+    /// write` (they must run node and the suite). The internal judge and a tool-less turn: the
+    /// deny lever and NO allow-all.
+    #[test]
+    fn container_floor_copilot_argv_per_role() {
+        let _g = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var(crate::container_floor::SEAT_FLOOR_ENV).ok();
+        std::env::set_var(crate::container_floor::SEAT_FLOOR_ENV, "container");
+        let argv = |tool_less: bool, internal: bool, read_only: bool, tool_less_path: bool| {
+            let posture = launch_posture("copilot", vec![], tool_less, internal);
+            let mut a = vec!["copilot".to_string(), "-p".to_string()];
+            if tool_less_path {
+                apply_tool_less_posture(&mut a, posture, false, true).unwrap();
+            } else if read_only {
+                apply_no_code_posture(&mut a, posture, None).unwrap();
+            } else {
+                apply_seat_posture(&mut a, &posture);
+            }
+            a
+        };
+        let creator = argv(false, false, false, false);
+        let reviewer = argv(false, false, true, false);
+        let judge = argv(false, true, true, false);
+        let tool_less = argv(true, false, false, true);
+        match prev {
+            Some(v) => std::env::set_var(crate::container_floor::SEAT_FLOOR_ENV, v),
+            None => std::env::remove_var(crate::container_floor::SEAT_FLOOR_ENV),
+        }
+        let has = |a: &[String], f: &str| a.iter().any(|x| x == f);
+        let denies_write = |a: &[String]| {
+            a.windows(2)
+                .any(|w| w[0] == "--deny-tool" && w[1] == "write")
+        };
+        assert!(
+            has(&creator, "--allow-all-tools") && !denies_write(&creator),
+            "{creator:?}"
+        );
+        assert!(
+            has(&reviewer, "--allow-all-tools") && denies_write(&reviewer),
+            "{reviewer:?}"
+        );
+        for (name, a) in [("judge", &judge), ("tool-less", &tool_less)] {
+            assert!(!has(a, "--allow-all-tools"), "{name}: {a:?}");
+            assert!(denies_write(a), "{name}: {a:?}");
+        }
     }
 
     /// core#366: the copilot grant rides worker launches only (never the registry `trust_flags`
