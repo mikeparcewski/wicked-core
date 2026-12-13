@@ -613,6 +613,50 @@ pub(crate) fn sidecar_base(path: &str) -> String {
     }
 }
 
+/// (core#2217) Is an Estate store spec a Postgres URL (a team store)?
+pub(crate) fn estate_spec_is_postgres(spec: Option<&str>) -> bool {
+    spec.map(str::trim)
+        .is_some_and(|s| s.starts_with("postgres://") || s.starts_with("postgresql://"))
+}
+
+/// (core#2217) Open the actor's local memory and knowledge sidecars (`<base>.mem`,
+/// `<base>.knowledge`, plus the engine's `.memext` index). A store whose Estate spec
+/// (`WICKED_MEMORY_DB` / `WICKED_KNOWLEDGE_DB`) is a Postgres URL is NOT opened: opening creates
+/// the SQLite file, and a team runtime must hold zero local Estate stores. The command arms already
+/// treat `None` as "store unavailable" / empty recall, so nothing else changes.
+fn open_local_sidecars(
+    base: &str,
+    memory_spec: Option<&str>,
+    knowledge_spec: Option<&str>,
+) -> (
+    Option<crate::memory::RunMemory>,
+    Option<crate::knowledge::RunKnowledge>,
+) {
+    let memory = if estate_spec_is_postgres(memory_spec) {
+        None
+    } else {
+        match crate::memory::RunMemory::open(base) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("wicked-core: memory store unavailable ({e}); continuing without recall");
+                None
+            }
+        }
+    };
+    let knowledge = if estate_spec_is_postgres(knowledge_spec) {
+        None
+    } else {
+        match crate::knowledge::RunKnowledge::open(base) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("wicked-core: knowledge store unavailable ({e}); continuing without it");
+                None
+            }
+        }
+    };
+    (memory, knowledge)
+}
+
 /// (core#1131) The event-log root for the store `path`: `None` when SQLite opens it in memory,
 /// classified on the ORIGINAL spec (a `file:///…?mode=memory` URI holds `://`, which
 /// [`sidecar_base`] would replace with the estate default), else `<sidecar base>.events`.
@@ -696,6 +740,43 @@ mod wal_checkpoint_tests {
             ["b.rs", "a.rs", "c.rs"].map(String::from)
         );
         assert!(distinct_files(&[]).is_empty());
+    }
+
+    /// (core#2217) A boot with the Estate stores directed at Postgres leaves no local SQLite
+    /// counterpart or `.memext` sidecar; a local-store boot still creates them.
+    #[test]
+    fn postgres_directed_sidecars_are_not_created_and_local_ones_are() {
+        let pg = Some("postgres://u:p@127.0.0.1:1/never_connected"); // ggignore: made-up test value, never connected
+        let dir = std::env::temp_dir().join(format!("wicked-2217-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("core.db");
+        let base = db.to_str().unwrap();
+
+        let (m, k) = open_local_sidecars(base, pg, pg);
+        assert!(m.is_none() && k.is_none());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "no local Estate files, found {left:?}");
+
+        // Local fallback: unchanged, both stores open and files exist.
+        let (m, k) = open_local_sidecars(base, None, Some("/some/local.db"));
+        assert!(m.is_some() && k.is_some());
+        assert!(dir.join("core.db.mem").exists());
+        assert!(dir.join("core.db.knowledge").exists());
+        drop((m, k));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estate_spec_postgres_detection() {
+        assert!(estate_spec_is_postgres(Some("postgres://h/db")));
+        assert!(estate_spec_is_postgres(Some(" postgresql://h/db")));
+        assert!(!estate_spec_is_postgres(Some("/x/memory.db")));
+        assert!(!estate_spec_is_postgres(Some("")));
+        assert!(!estate_spec_is_postgres(None));
     }
 
     /// Perf #5: the idle-tick helper must empty all three actor-owned WALs via the actor's own
@@ -1056,23 +1137,14 @@ pub(crate) fn run(
 
     let sidecar_base: String = sidecar_base(&path);
 
-    // The orchestrator's episodic memory (a SEPARATE single-writer store, sibling of the estate db).
-    // Best-effort: a memory-open failure must never stop the engine, so it's an `Option`.
-    let mut memory = match crate::memory::RunMemory::open(&sidecar_base) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            eprintln!("wicked-core: memory store unavailable ({e}); continuing without recall");
-            None
-        }
-    };
-    // The orchestrator's knowledge base (documents) — also a separate single-writer store, best-effort.
-    let mut knowledge = match crate::knowledge::RunKnowledge::open(&sidecar_base) {
-        Ok(k) => Some(k),
-        Err(e) => {
-            eprintln!("wicked-core: knowledge store unavailable ({e}); continuing without it");
-            None
-        }
-    };
+    // The orchestrator's episodic memory and knowledge base (SEPARATE single-writer stores, siblings
+    // of the estate db). Best-effort: an open failure must never stop the engine, so each is an
+    // `Option`. (core#2217) A store directed at Postgres is never opened locally.
+    let (mut memory, mut knowledge) = open_local_sidecars(
+        &sidecar_base,
+        std::env::var("WICKED_MEMORY_DB").ok().as_deref(),
+        std::env::var("WICKED_KNOWLEDGE_DB").ok().as_deref(),
+    );
 
     // Fans out to live subscribers AND records to the durable per-run event log (FINDING-014), so a
     // run's evidence no longer depends on someone holding a socket while it happened. Rooted at
