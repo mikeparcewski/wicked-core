@@ -15,6 +15,7 @@ Two release tracks share this file, newest entry first regardless of track:
 ## [Unreleased]
 
 - **A review item landed as carried stays carried (core#2230).** Landing a review over carried items records each item's identity (its number, the checklist criterion and the intent amendments it was judged under). When a later step sends the build back and the same review runs again, those items re-raised are a note on the unit, not a FAIL, and the reviewer's brief lists them as decided. A new item, or the same item after the criterion or an amendment changed, still fails the unit.
+- **A prose line that starts with the word SCOPE no longer forces a plan-approval gate (core#2211).** The PA's scope answer is read strictly: a line counts only when what follows `SCOPE` is a JSON object. A prose line such as `SCOPE edits: ...` is ignored and named in the reason if no valid line follows; a line that is `{`-led or valid JSON of another kind (`SCOPE ["a"]`, `RISK 90`) is still malformed, and no valid line at all still fails closed at 100; the reason quotes at most 3 ignored lines, 200 characters, without backticks or control characters. The scope step's instructions now tell the planner that no other line may start with the word.
 - **A Copilot creator can edit in a container-floor run, and a seat whose tooling is denied is replaced
   (core#2210, core#2212).** The engine recognised a seat binary only when it resolved on the daemon
   host's `PATH`. Under the container floor the binary lives in the seat image, so on a host with no
