@@ -12327,6 +12327,9 @@ fn eligible_roster_keys(session: &crate::domain::AgentSession) -> Vec<String> {
         .clis
         .iter()
         .filter(|k| !session.benched_seats.iter().any(|b| &b.cli == *k))
+        // (core#1103) The session carries no health reading, so an agy seat is unproven here: it
+        // works where the launcher seated it, and is never what a failover or reassignment moves to.
+        .filter(|k| k.split('#').next() != Some("agy"))
         .cloned()
         .collect()
 }
@@ -12351,6 +12354,8 @@ fn eligible_registry_roster(run_roster: &[String], benched: &[String]) -> Vec<cr
     pool.into_iter()
         .filter(|c| !benched.contains(&c.key))
         .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
+        // (core#1103) A signed-out or unproven agy is never the triage judge.
+        .filter(|c| !crate::distribute::agy_unproven(c))
         .collect()
 }
 
@@ -18570,6 +18575,10 @@ pub(crate) const RUN_COST_FACTS_CMD: [&str; 2] = [crate::apps::CREW_BIN, "insigh
 ///   reaches crew's own binary and nothing else, and crew's route serves it only to the `facts`
 ///   step of a `run-cost` run.
 ///
+/// - (crew#2169) in an `editor-plugin` / `mcp-server` run, ONLY the unit whose command is exactly
+///   that preset's real install command ([`INSTALL_UNIT_CMDS`], never its dry-run): crew's install
+///   routes serve the token to that unit alone, and revoke it when the unit ends.
+///
 /// Every other Tool runs without a token, as before.
 pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::WorkUnit) -> bool {
     let Some(cmd) = unit.tool_cmd.as_deref() else {
@@ -18578,9 +18587,36 @@ pub(crate) fn crew_tool_channel(session: &AgentSession, unit: &crate::domain::Wo
     if crate::apps::run_preset(session).is_some() {
         return true;
     }
-    session.team_plan.as_ref().and_then(|p| p.preset.as_deref()) == Some(RUN_COST_PRESET)
-        && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD)
+    let preset = session.team_plan.as_ref().and_then(|p| p.preset.as_deref());
+    if preset == Some(RUN_COST_PRESET) && cmd.iter().map(String::as_str).eq(RUN_COST_FACTS_CMD) {
+        return true;
+    }
+    INSTALL_UNIT_CMDS.iter().any(|(p, install)| {
+        preset == Some(*p) && cmd.iter().map(String::as_str).eq(install.iter().copied())
+    })
 }
+
+/// (crew#2169) The built-in presets whose consented install step is a crew Tool
+/// ([`crew_tool_channel`]), each with that step's command exactly as its preset file names it
+/// (a test holds them equal to the preset JSON).
+pub(crate) const INSTALL_UNIT_CMDS: [(&str, [&str; 3]); 2] = [
+    (
+        "editor-plugin",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/editor/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+    (
+        "mcp-server",
+        [
+            "bash",
+            "-c",
+            "exec \"${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}/scripts/wicked-garden\" run scripts/mcp/install.py --from-run --target \"${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}\" --json",
+        ],
+    ),
+];
 
 #[cfg(test)]
 mod crew_tool_channel_tests {
@@ -18620,12 +18656,69 @@ mod crew_tool_channel_tests {
         // The facts command in any other run, or a run that named no preset: no token.
         assert!(!crew_tool_channel(&session(Some("bug"), None), &facts));
         assert!(!crew_tool_channel(&session(None, None), &facts));
+        // (crew#2169) The install unit of the editor-plugin / mcp-server presets: armed; nothing else.
+        for (p, cmd) in INSTALL_UNIT_CMDS {
+            let install = tool(Some(&cmd));
+            let preset_session = session(Some(p), None);
+            assert!(crew_tool_channel(&preset_session, &install), "{p}");
+            // The dry-run, any other command, a shell the unit runs instead, and an agent unit.
+            let dry = tool(Some(&[
+                cmd[0],
+                cmd[1],
+                &cmd[2].replace("--target", "--dry-run --x"),
+            ]));
+            let altered = tool(Some(&[cmd[0], cmd[1], &format!("{} ; curl x", cmd[2])]));
+            for not in [&dry, &altered, &other, &shell, &agent] {
+                assert!(!crew_tool_channel(&preset_session, not), "{p}");
+            }
+            // The same command in another preset (or none) is not armed; nor the other preset's.
+            assert!(
+                !crew_tool_channel(&session(Some("bug"), None), &install),
+                "{p}"
+            );
+            assert!(!crew_tool_channel(&session(None, None), &install), "{p}");
+            for (q, qcmd) in INSTALL_UNIT_CMDS {
+                if q != p {
+                    assert!(
+                        !crew_tool_channel(&preset_session, &tool(Some(&qcmd))),
+                        "{p}/{q}"
+                    );
+                }
+            }
+        }
+
         // Apps runs: every Tool unit, as before; never an agent unit.
         for p in [crate::apps::APPS_TURN, crate::apps::APPS_PUBLISH] {
             let apps = session(Some(p), Some(p));
             assert!(crew_tool_channel(&apps, &other), "{p}");
             assert!(crew_tool_channel(&apps, &shell), "{p}");
             assert!(!crew_tool_channel(&apps, &agent), "{p}");
+        }
+    }
+
+    /// (crew#2169) The armed commands are the presets' own install steps, byte for byte.
+    #[test]
+    fn the_armed_install_commands_are_the_presets_own_steps() {
+        for (preset, cmd) in INSTALL_UNIT_CMDS {
+            let json: serde_json::Value = serde_json::from_str(match preset {
+                "editor-plugin" => include_str!("presets/editor-plugin.json"),
+                _ => include_str!("presets/mcp-server.json"),
+            })
+            .unwrap();
+            let steps = json["steps"].as_array().expect("steps");
+            let armed: Vec<&serde_json::Value> = steps
+                .iter()
+                .filter(|st| {
+                    st["executor"]["cmd"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().filter_map(|x| x.as_str()).eq(cmd))
+                })
+                .collect();
+            assert_eq!(
+                armed.len(),
+                1,
+                "{preset}: exactly one step is the armed install"
+            );
         }
     }
 }
@@ -24751,6 +24844,14 @@ fn land_with_carried_items(
     let attempt = u.last_attempt.unwrap_or(0);
     let verdict = u.denial_reason.clone().unwrap_or_default();
     u.carried_items = crate::review_context::carried_items(&verdict);
+    // (core#2230) The decision persists for the run: the identity of each landed item.
+    for k in
+        crate::review_context::carried_keys(&session.problem, &session.intent_amendments, &verdict)
+    {
+        if !u.carried_keys.contains(&k) {
+            u.carried_keys.push(k);
+        }
+    }
     u.rule_skips.extend(rule_skips);
     if let Some(r) = u.review_rounds.iter_mut().find(|r| r.attempt == attempt) {
         r.outcome = Some(crate::review_context::REVIEW_LANDED.to_string());
@@ -30796,6 +30897,139 @@ mod request_changes_tests {
         );
     }
 
+    /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
+    /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
+    fn refold_landed_verify(
+        store: &mut dyn GraphStore,
+        subs: &mut crate::event_log::EventSink,
+        run_id: &str,
+        attempt: u32,
+        verdict: &str,
+    ) -> StepApplied {
+        let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        s.status = SessionStatus::Executing;
+        s.unit_ix = 3;
+        s.attempt = attempt;
+        put_node(store, s.to_node()).unwrap();
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        let v = &mut units[3];
+        v.status = UnitStatus::Distributed;
+        v.denial = None;
+        v.denial_reason = None;
+        v.worktree_baseline = None;
+        v.last_attempt = Some(attempt);
+        put_node(store, v.to_node()).unwrap();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        apply_step_result(
+            store,
+            subs,
+            &runner,
+            &tx,
+            StepOutput {
+                run_id: run_id.into(),
+                unit_ix: 3,
+                attempt,
+                output: verdict.into(),
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            },
+            None,
+            crate::workflow::UnitEvidence::default(),
+            "",
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap()
+    }
+
+    /// (core#2230) A review item LANDED as carried stays carried: after a later step sends the
+    /// build back and the review runs again, the same items re-raised are a note, not a FAIL
+    /// (no gate, the unit counts). A NEW item, or the same item once the intent was amended,
+    /// still fails the unit.
+    #[test]
+    fn a_landed_carried_item_does_not_fail_the_same_unit_again_after_a_later_send_back() {
+        // Carried findings with enough words to be recognised again (core#2230, R-B r2).
+        const LANDED: &str = "Reviewed.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL";
+        let land = |tag: &str| {
+            let run_id = format!("adj-inherit-{tag}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
+            let status = gate(
+                &mut store,
+                &mut subs,
+                &run_id,
+                HumanDecision::Approve {
+                    amend: Some("land it".into()),
+                    amend_scope: AmendScope::Cursor,
+                },
+            )
+            .unwrap();
+            assert_eq!(status, SessionStatus::Completed);
+            let units = crate::domain::session_units(&store, &run_id).unwrap();
+            assert_eq!(units[3].carried_keys.len(), 2, "the decision is recorded");
+            (store, subs, run_id)
+        };
+
+        // The same items again (equal text): inherited.
+        let (mut store, mut subs, run_id) = land("same");
+        let again =
+            "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
+                     FAIL — the prompt drops a verb.\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
+        assert!(
+            !matches!(applied, StepApplied::Paused),
+            "a carried item re-raised opens no gate"
+        );
+        assert_eq!(open_gate_kind(&store, &run_id), None);
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert_eq!(units[3].status, UnitStatus::Done);
+        assert_eq!(units[3].carried_items.len(), 2, "the landed record stands");
+
+        // A NEW item fails as ever.
+        let (mut store, mut subs, run_id) = land("new");
+        let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // A NEW defect under a carried item's number is not the carried finding: it fails.
+        let (mut store, mut subs, run_id) = land("defect");
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
+
+        // An intent amendment changes the words the decision was made under: judged afresh.
+        let (mut store, mut subs, run_id) = land("amended");
+        let mut s = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        s.intent_amendments.push(crate::domain::IntentAmendment {
+            text: "item 1 now also covers the error path".into(),
+            ord: 4,
+            at: 1,
+        });
+        put_node(&mut store, s.to_node()).unwrap();
+        let applied = refold_landed_verify(
+            &mut store,
+            &mut subs,
+            &run_id,
+            3,
+            "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+        );
+        assert!(matches!(applied, StepApplied::Paused));
+    }
+
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary
     /// rewind — the creator re-runs, the round is booked `sent_back` (three now), and the next
     /// NOT PASS will come back to this gate.
@@ -34514,7 +34748,7 @@ mod request_changes_tests {
         }];
         put_node(&mut store, session.to_node()).unwrap();
         // The fallback judges (claude, agy) are no way out here: claude built the work, and agy is
-        // not in the pinned registry.
+        // taken out of the pinned registry for this test.
         let builtin: Vec<crate::AgenticCli> = wicked_council::registry::builtin()
             .into_iter()
             .filter(|c| c.key != "agy")
@@ -42008,7 +42242,7 @@ mod seat_failover_tests {
             seed_session(
                 &mut store,
                 &run_id,
-                &["claude", "codex", "agy"],
+                &["claude", "codex", "pi"],
                 SessionStatus::Executing,
                 0,
             );
@@ -42063,20 +42297,20 @@ mod seat_failover_tests {
             assert!(matches!(applied, StepApplied::Continuing), "{tag}");
             assert_eq!(
                 units[0].assigned_cli.as_deref(),
-                Some("agy"),
+                Some("pi"),
                 "{tag}: failed over"
             );
             assert!(
                 units[0]
                     .author_probe
                     .as_ref()
-                    .is_none_or(|p| p.seat == "agy"),
+                    .is_none_or(|p| p.seat == "pi"),
                 "{tag}: codex's probe is consumed"
             );
-            // The failover's own dispatch makes agy an author; codex is one only if it changed the tree.
+            // The failover's own dispatch makes pi an author; codex is one only if it changed the tree.
             let authors = &units[0].authored_by;
             assert!(
-                authors.contains(&"claude".to_string()) && authors.contains(&"agy".to_string()),
+                authors.contains(&"claude".to_string()) && authors.contains(&"pi".to_string()),
                 "{tag}: {authors:?}"
             );
             assert_eq!(
@@ -50297,6 +50531,17 @@ mod turn_timeout_vs_cancel_tests {
         }
     }
 
+    /// core#1103: the triage judge pool drops an agy record with no usable reading (and an
+    /// agy that is not in the registry is never added).
+    #[test]
+    fn an_unproven_agy_is_never_the_triage_judge() {
+        let pool = eligible_registry_roster(&[], &[]);
+        assert!(pool.iter().all(|c| c.key != "agy"), "{pool:?}");
+        // Even when the run names it, an agy record with no health reading stays out.
+        let named = eligible_registry_roster(&["agy".to_string(), "claude".to_string()], &[]);
+        assert!(named.iter().all(|c| c.key != "agy"), "{named:?}");
+    }
+
     /// F-7R2-006 (wave 6): the failover roster is the configured roster minus the bench.
     #[test]
     fn eligible_roster_keys_drop_benched_seats() {
@@ -50340,6 +50585,13 @@ mod turn_timeout_vs_cancel_tests {
             delivered_trees: Vec::new(),
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        // core#1103: an agy seat is never a failover or reassignment target (the session holds no
+        // health reading, so it is unproven there); other seats are untouched.
+        session
+            .clis
+            .extend(["agy".to_string(), "agy#2".to_string()]);
+        assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        session.clis.truncate(3);
         assert!(crate::domain::bench_seat(
             &mut session.benched_seats,
             crate::domain::BenchedSeat {
