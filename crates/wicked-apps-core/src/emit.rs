@@ -298,13 +298,44 @@ fn new_event_id() -> String {
 /// across the network.
 static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// One queue file operation at a time across THREADS and PROCESSES: the in-process mutex plus an exclusive advisory
+/// file lock on `<queue>.lock`, so a process that inherited the outbox variable (a child that also holds a Postgres
+/// spec) cannot append between another's rename and read, and a second drainer's rename waits its turn. The file lock
+/// is released when the guard drops (or the process dies). If the lock file cannot be opened the in-process mutex alone
+/// holds, which is the previous guarantee.
+struct QueueGuard {
+    _m: std::sync::MutexGuard<'static, ()>,
+    _f: Option<std::fs::File>,
+}
+
+fn lock_queue(queue: &Path) -> QueueGuard {
+    let m = QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let f = queue
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .and_then(|d| {
+            let _ = std::fs::create_dir_all(&d);
+            let name = format!(
+                "{}.lock",
+                queue
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(QUEUE_FILE)
+            );
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join(name))
+                .ok()
+        })
+        .and_then(|f| f.lock().ok().map(|()| f));
+    QueueGuard { _m: m, _f: f }
+}
+
 /// One drain pass at a time per process (the public [`drain_queue_once`] can be called by more than the
 /// drain thread). Held for the whole pass, which is the point: a pass owns the files it moved aside.
 static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_queue() -> std::sync::MutexGuard<'static, ()> {
-    QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 /// Emit to a shared Postgres store. With a queue (a daemon): append the record, wake the drain, return
 /// `false` (queued, not yet stored). Without one (a short-lived process): write synchronously and spool
@@ -328,7 +359,7 @@ fn emit_to_team_store_as(event: &EmitEvent, spec: &str, event_id: &str, ts_ms: u
         let mut record = event.spool_record_with("queued for the team store", event_id, ts_ms);
         record["queued"] = serde_json::Value::Bool(true);
         let appended = {
-            let _g = lock_queue();
+            let _g = lock_queue(&queue);
             append_record(&queue, &record)
         };
         return match appended {
@@ -537,6 +568,24 @@ pub fn drain_with(
     outbox: &Path,
     open: &mut dyn FnMut() -> anyhow::Result<crate::AnyStore>,
 ) -> DrainOutcome {
+    drain_with_probe(queue, outbox, open, &|store| {
+        // A trivial read on the same store: if even that fails the store is away (an outage), whatever the failed write said.
+        store
+            .get_node(&synthetic_symbol(EVENT, "drain-probe"))
+            .is_ok()
+    })
+}
+
+/// [`drain_with`] with the liveness probe injected: `probe(store)` is true when the store still answers. A refused WRITE
+/// counts as an attempt against its record only when the store is alive (the database said no to THIS record); a failure
+/// while the store does not answer (a dropped connection, a pooler up with the database down) is an outage and leaves
+/// every counter alone, so a flapping link can never dead-letter healthy records.
+pub fn drain_with_probe(
+    queue: &Path,
+    outbox: &Path,
+    open: &mut dyn FnMut() -> anyhow::Result<crate::AnyStore>,
+    probe: &dyn Fn(&mut crate::AnyStore) -> bool,
+) -> DrainOutcome {
     let _pass = PASS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut landed_any = false;
     loop {
@@ -553,7 +602,7 @@ pub fn drain_with(
                     new_event_id()
                 ));
                 let moved = {
-                    let _g = lock_queue();
+                    let _g = lock_queue(queue);
                     match std::fs::metadata(queue) {
                         Ok(m) if m.len() > 0 => std::fs::rename(queue, &aside).is_ok(),
                         _ => false,
@@ -591,14 +640,18 @@ pub fn drain_with(
                 return DrainOutcome::Unavailable;
             }
         };
+        let alive = !report
+            .failed
+            .iter()
+            .any(|f| f.reason.starts_with("store write failed"))
+            || probe(&mut store);
         // Put every leftover back FIRST; only if all of them are safe does the file go.
         let mut all_safe = true;
         let mut store_trouble = false;
         {
-            let _g = lock_queue();
+            let _g = lock_queue(queue);
             for failure in &report.failed {
-                let attempted = failure.reason.starts_with("store write failed")
-                    || failure.reason.starts_with("store read failed");
+                let attempted = failure.reason.starts_with("store write failed") && alive;
                 let transient = failure.reason.starts_with("store ");
                 let mut record = serde_json::from_str::<serde_json::Value>(&failure.line)
                     .unwrap_or_else(|_| serde_json::json!({"raw": failure.line}));
@@ -610,6 +663,8 @@ pub fn drain_with(
                         record["attempts"] = serde_json::json!(attempts);
                     }
                     if attempts >= MAX_STORE_ATTEMPTS {
+                        // A dead letter is no longer merely queued: a later replay keeps its markers and this reason.
+                        record["queued"] = serde_json::Value::Bool(false);
                         record["deadletter_reason"] = serde_json::json!(format!(
                             "the team store refused it {attempts} times: {}",
                             redact_userinfo(&failure.reason)
@@ -2116,6 +2171,100 @@ mod tests {
             .contains("refused it"));
         assert_eq!(lines_of(&queue).len(), 2, "the others stay queued");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W12): a connection-level outage must never dead-letter healthy records. The store refuses the write AND does
+    /// not answer the probe, ten passes in a row: no attempt is counted, nothing reaches the outbox, and when the store
+    /// answers again the record lands.
+    #[test]
+    fn an_outage_leaves_the_attempt_counter_alone_and_the_record_lands_after() {
+        let dir = scratch("outage");
+        let queue = dir.join(QUEUE_FILE);
+        let outbox = dir.join("o.ndjson");
+        std::fs::write(
+            &queue,
+            format!(
+                "{}\n",
+                queued_line("77777777777777777777777777777777", 1_700_000_000_007)
+            ),
+        )
+        .unwrap();
+        let mut open = read_only_store(&dir);
+        for _ in 0..(MAX_STORE_ATTEMPTS * 2) {
+            assert_eq!(
+                super::drain_with_probe(&queue, &outbox, &mut open, &|_| false),
+                DrainOutcome::Unavailable
+            );
+        }
+        assert!(!outbox.exists(), "an outage dead-lettered a healthy record");
+        let back = lines_of(&queue);
+        assert_eq!(back.len(), 1);
+        assert!(
+            back[0].get("attempts").is_none(),
+            "an outage was counted as a refusal: {back:?}"
+        );
+        let db = dir.join("ok.db");
+        let landed = drain_with(&queue, &outbox, &mut || {
+            crate::open_store(Some(db.to_str().unwrap())).map(AnyStore::sqlite)
+        });
+        assert_eq!(landed, DrainOutcome::Landed);
+        assert_eq!(
+            count_events(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W10): another PROCESS holding the queue lock (here: a second open file description on the lock file) holds an
+    /// append off until it lets go, so an append can never land between a drainer's rename and its read.
+    #[test]
+    fn the_queue_lock_holds_another_process_off() {
+        let dir = scratch("xproc");
+        let queue = dir.join(QUEUE_FILE);
+        let lock_path = dir.join(format!("{QUEUE_FILE}.lock"));
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .unwrap();
+        other.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = queue.clone();
+        let t = std::thread::spawn(move || {
+            let _g = super::lock_queue(&q);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(400))
+                .is_err(),
+            "the lock was granted while another holder had it"
+        );
+        drop(other);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the lock was never granted after release"
+        );
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-B (W10): a spec the seam queues as Postgres (other letter case, leading space) is never opened as a SQLite path:
+    /// without the feature it is refused (fail closed), and no file named after it appears.
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn a_postgres_spec_in_any_case_is_never_opened_as_a_path() {
+        for spec in [
+            " postgres://u:pw@h:5432/d?schema=a",
+            "Postgres://u:pw@h:5432/d?schema=a",
+            "POSTGRESQL://u@h:5432/d?schema=a",
+        ] {
+            let err = crate::open_store_any(Some(spec))
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("postgres"), "{err}");
+            assert!(!err.contains(":pw@"), "{err}");
+        }
     }
 
     /// A line that is not a spool record, and a line that is not UTF-8, go to the outbox at once: they
