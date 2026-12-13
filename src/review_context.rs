@@ -160,6 +160,18 @@ pub(crate) const DEFERRED: &str = "DEFERRED";
 /// an item number wins (a reviewer restating an item). Decoration (`-`, `*`, `#`, `>`, backticks)
 /// is tolerated; a line whose status is none of the four is not an item line.
 pub(crate) fn parse_review_items(text: &str) -> Vec<ReviewItem> {
+    parse_items(text, true)
+}
+
+/// (core#2230) Whether one item number is answered twice in `text` (the dedup above would hide it).
+fn has_duplicate_items(text: &str) -> bool {
+    let all = parse_items(text, false);
+    all.iter()
+        .enumerate()
+        .any(|(i, a)| all[..i].iter().any(|b| b.n == a.n))
+}
+
+fn parse_items(text: &str, last_wins: bool) -> Vec<ReviewItem> {
     let mut out: Vec<ReviewItem> = Vec::new();
     for line in text.lines() {
         let bare = line
@@ -202,7 +214,9 @@ pub(crate) fn parse_review_items(text: &str) -> Vec<ReviewItem> {
             end = end.strip_suffix('`').unwrap_or(end);
         }
         let line = end.trim_end_matches('*').trim().to_string();
-        out.retain(|i| i.n != n);
+        if last_wins {
+            out.retain(|i| i.n != n);
+        }
         out.push(ReviewItem { n, status, line });
     }
     out.sort_by_key(|i| i.n);
@@ -305,24 +319,83 @@ pub(crate) fn carried_keys(
         .collect()
 }
 
+/// Generic filler a finding line is full of: shared by unrelated findings, so it proves nothing.
+const FILLER: &[&str] = &[
+    "still",
+    "that",
+    "this",
+    "with",
+    "from",
+    "have",
+    "does",
+    "doesn",
+    "when",
+    "then",
+    "than",
+    "there",
+    "their",
+    "into",
+    "only",
+    "also",
+    "been",
+    "were",
+    "will",
+    "would",
+    "should",
+    "could",
+    "test",
+    "tests",
+    "regression",
+    "missing",
+    "case",
+    "cases",
+    "code",
+    "line",
+    "lines",
+    "item",
+    "items",
+    "file",
+    "files",
+    "fail",
+    "fails",
+    "failed",
+    "found",
+    "again",
+    "issue",
+    "problem",
+    "not",
+    "the",
+    "and",
+    "for",
+    "are",
+    "but",
+    "has",
+    "its",
+    "any",
+    "all",
+    "one",
+    "no",
+];
+
 /// The words of an item line that carry its meaning: lowercase alphanumeric runs of 4+ characters
-/// after the `ITEM n: FAIL` head.
+/// after the `ITEM n: FAIL` head, minus [`FILLER`].
 fn item_words(line: &str) -> std::collections::HashSet<String> {
     let body = line.split_once(':').map_or(line, |(_, r)| r);
     body.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4 && *w != "fail")
+        .filter(|w| w.chars().count() >= 4 && !FILLER.contains(w))
         .map(str::to_string)
         .collect()
 }
 
 /// (core#2230) Whether a re-raised FAIL line is the carried finding again, in other words: it
-/// shares at least a third of the smaller line's meaningful words. A defect the rework introduced
-/// under the same criterion shares few words with the finding the operator accepted.
+/// shares at least TWO meaningful words and at least a third of the smaller line's. A line with
+/// fewer than two meaningful words cannot be proven the same finding, so it is not (fails closed:
+/// the gate opens as before).
 fn same_finding(carried: &str, raised: &str) -> bool {
     let (a, b) = (item_words(carried), item_words(raised));
-    let min = a.len().min(b.len());
-    min > 0 && a.intersection(&b).count() * 3 >= min
+    let shared = a.intersection(&b).count();
+    shared >= 2 && shared * 3 >= a.len().min(b.len())
 }
 
 /// (core#2230) Whether a NOT-PASS `verdict` only re-raises items this unit's operator already
@@ -337,7 +410,8 @@ pub(crate) fn inherited_carried(
     amendments: &[IntentAmendment],
     verdict: &str,
 ) -> bool {
-    if carried.is_empty() {
+    // One number answered twice is ambiguous: refused, never resolved by picking one.
+    if carried.is_empty() || has_duplicate_items(verdict) {
         return false;
     }
     let lines: Vec<ReviewItem> = parse_review_items(&carried_lines.join("\n"));
@@ -1391,8 +1465,9 @@ mod tests {
     }
 
     /// (core#2230) Identity: the item number under the same criterion and amendments, and the
-    /// same finding in other words; no item lines, a new item, a new defect under the carried
-    /// number or a changed criterion never inherits.
+    /// same finding in other words (two meaningful words shared, filler ignored); no item lines, a
+    /// new item, a new defect under the carried number, a changed criterion or a duplicate ITEM n
+    /// never inherits.
     #[test]
     fn a_carried_item_is_inherited_only_under_the_same_words() {
         let intent = "Done when:\n- one\n- two\n";
@@ -1402,14 +1477,53 @@ mod tests {
         let lines = carried_items(landed);
         let inh = |intent: &str, v: &str| inherited_carried(&keys, &lines, intent, &[], v);
         let again = "ITEM 1: FAIL — the nested anchor still omits a shared line\nITEM 2: PASS\nVERDICT: FAIL";
-        assert!(inh(intent, again));
-        assert!(!inh(intent, "ITEM 2: FAIL — no\nVERDICT: FAIL"), "a new item");
+        assert!(inh(intent, again), "a true re-wording still matches");
         assert!(
-            !inh(intent, "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"),
+            !inh(intent, "ITEM 2: FAIL — no\nVERDICT: FAIL"),
+            "a new item"
+        );
+        assert!(
+            !inh(
+                intent,
+                "ITEM 1: FAIL — the save handler drops user data on reload\nVERDICT: FAIL"
+            ),
             "a new defect under the carried number"
         );
-        assert!(!inh("Done when:\n- one changed\n- two\n", again), "a changed criterion");
+        assert!(
+            !inh("Done when:\n- one changed\n- two\n", again),
+            "a changed criterion"
+        );
         assert!(!inh(intent, "no items\nVERDICT: FAIL"));
         assert!(!inherited_carried(&[], &lines, intent, &[], again));
+        // Duplicate ITEM 1 (one matching, one new): ambiguous, refused.
+        let dup = format!("{again}\nITEM 1: FAIL — saving corrupts the file");
+        assert!(!inh(intent, &dup), "{dup}");
+    }
+
+    /// (core#2230, R-B r2) Generic filler shared by unrelated findings is not the same finding.
+    #[test]
+    fn shared_filler_words_do_not_make_one_finding() {
+        assert!(!same_finding(
+            "ITEM 1: FAIL — still no regression test",
+            "ITEM 1: FAIL — still corrupts saved data on reload"
+        ));
+        assert!(
+            !same_finding(
+                "ITEM 1: FAIL — still no regression test",
+                "ITEM 1: FAIL — still no regression test for the new handler"
+            ),
+            "fewer than two meaningful words cannot be proven the same"
+        );
+        assert!(same_finding(
+            "ITEM 2: FAIL — the prompt drops a verb",
+            "ITEM 2: FAIL — the prompt still drops a verb"
+        ));
+        assert!(
+            !same_finding(
+                "ITEM 3: FAIL — nested anchor omitted",
+                "ITEM 3: FAIL — nested loops slow everything"
+            ),
+            "one shared meaningful word is not enough"
+        );
     }
 }

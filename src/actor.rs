@@ -30648,11 +30648,13 @@ mod request_changes_tests {
     /// still fails the unit.
     #[test]
     fn a_landed_carried_item_does_not_fail_the_same_unit_again_after_a_later_send_back() {
+        // Carried findings with enough words to be recognised again (core#2230, R-B r2).
+        const LANDED: &str = "Reviewed.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL";
         let land = |tag: &str| {
             let run_id = format!("adj-inherit-{tag}-{}", std::process::id());
             let mut store = open_store(Some(":memory:")).unwrap();
             let mut subs = crate::event_log::EventSink::default();
-            fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, THIRD_FAIL);
+            fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
             let status = gate(
                 &mut store,
                 &mut subs,
@@ -30671,7 +30673,8 @@ mod request_changes_tests {
 
         // The same items again, in new words: inherited.
         let (mut store, mut subs, run_id) = land("same");
-        let again = "Reviewed again.\nITEM 1: FAIL — still no regression test, sorry\nITEM 2: \
+        let again =
+            "Reviewed again.\nITEM 1: FAIL — the nested anchor still omits a shared line\nITEM 2: \
                      FAIL — the prompt still drops a verb\nVERDICT: FAIL";
         let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
         assert!(
@@ -30685,7 +30688,7 @@ mod request_changes_tests {
 
         // A NEW item fails as ever.
         let (mut store, mut subs, run_id) = land("new");
-        let new_item = "ITEM 1: FAIL — still no regression test\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
+        let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
         let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
         assert!(matches!(applied, StepApplied::Paused));
 
@@ -30716,7 +30719,7 @@ mod request_changes_tests {
             &mut subs,
             &run_id,
             3,
-            "ITEM 1: FAIL — still no regression test\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+            "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
         );
         assert!(matches!(applied, StepApplied::Paused));
     }
