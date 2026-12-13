@@ -4088,6 +4088,34 @@ mod tests {
         assert!(load_config(&temp.0).unwrap().local_status.is_empty());
     }
 
+    /// Operator rule (a local single-person install needs ZERO new setup): with nothing declared
+    /// nothing changes. No local route renders, no CLI gets a local argument, env or file, and the
+    /// gateway holds no local listener.
+    #[test]
+    fn with_nothing_declared_nothing_local_exists() {
+        for cli in ["opencode", "pi", "codex", "claude", "copilot", "agy"] {
+            assert!(local_seat_args(cli, &[], None).is_empty(), "{cli}");
+            assert!(local_seat_args(cli, &[], Some("x/y")).is_empty(), "{cli}");
+        }
+        assert!(local_claude_env(&[], None, "k").is_empty());
+        assert!(local_claude_env(&[], Some("x/y"), "k").is_empty());
+        let config = plain_config();
+        assert!(config.local_routes.is_empty() && config.local_status.is_empty());
+        let rendered = render(&config);
+        let local_ports = rendered["binds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| (4100..4116).contains(&b["port"].as_u64().unwrap_or(0)))
+            .count();
+        assert_eq!(local_ports, 0, "no local listener without a declaration");
+        let declared = crate::local_models::parse("").unwrap();
+        let (routes, keys, warnings) =
+            crate::local_models::routes(&declared, Some("10.0.0.9"), |_| None);
+        assert!(routes.is_empty() && keys.is_empty() && warnings.is_empty());
+        assert!(crate::local_models::statuses(&declared, &routes, true, |_| None).is_empty());
+    }
+
     /// core#2204 follow-up: a backend that speaks the Anthropic Messages API gets a second route in
     /// its listener (`/v1/messages` and the token count, provider `anthropic`, the same admission
     /// and credential handling); one that does not gets none.
