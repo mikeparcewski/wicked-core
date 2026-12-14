@@ -465,6 +465,31 @@ export declare class Core {
    */
   static liveQeIngestSupported(): boolean
   /**
+   * Append crew's audit, decision or broker-call lines to the team store at `toDb` (`postgres://...?schema=<prefix>_audit`),
+   * crew#2155. `kind` is `audit_record`, `decision_line` or `broker_call`; `recordsJson` is a JSON array of `{ id, line }` (the
+   * id is caller-assigned `<source>/<file>/<byte offset>`, the line is the file's JSON line). One transaction, idempotent by id,
+   * append-only (an id holding a different record is rejected and the whole call writes nothing), credentials redacted. `dryRun`
+   * writes nothing. Resolves to the JSON report `{ received, appended, already_present, dry_run, rejected: [[index, reason]],
+   * target_missing }`.
+   */
+  static appendTeamRecords(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>
+  /**
+   * Read one page of `kind` records from the team store at `toDb` (crew#2155; a read-only open): `filterJson` is
+   * `{ since_ms?, until_ms?, actor?, run_id?, limit?, after?: [ts, id] }`. Default window: the last seven days; at most 400 days; at
+   * most 500 a page, ordered `(ts, id)`. Resolves to `{ records: [{ id, ts, content }], next: [ts, id] | null }`. The caller (crew's
+   * admin-only route) decides who may read; the engine only reads.
+   */
+  static listTeamRecords(toDb: string, kind: string, filterJson: string): Promise<string>
+  /**
+   * Every record id of `kind` on the team store at `toDb` (read-only) as a JSON array of strings: the proof that every local line is
+   * stored compares ids, not just totals (crew#2155).
+   */
+  static teamRecordIds(toDb: string, kind: string): Promise<string>
+  /**
+   * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string.
+   */
+  static countTeamRecords(toDb: string, kind: string): Promise<string>
+  /**
    * Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
    * convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
    * a JSON string (`{ type, ...fields }`); parse it in JS. Events arrive in emission order. Call

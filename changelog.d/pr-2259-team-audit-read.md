@@ -1,0 +1,2 @@
+category: added
+**The team's audit, decision and broker records can be read back (Refs wicked-crew#2155).** `Core.listTeamRecords(toDb, kind, filterJson)` returns a page from the team audit store: a time window by UTC day through the scope index (default 7 days, at most 400), filter by actor and run, keyset paging, 500 a page. A record's day comes from the field crew's writer uses (`ts`, `at`, or the broker's ISO `start`). `Core.teamRecordIds(toDb, kind)` lists the stored ids for the proof step. The engine only reads; who may read is crew's admin-only route.
