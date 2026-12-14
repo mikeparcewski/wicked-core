@@ -1,0 +1,80 @@
+{
+  "name": "wicked-ledger",
+  "version": "0.7.0",
+  "description": "Infra: the wicked evidence ledger — verdict/run/scenario DomainStore + oracle queries + additive SQLite migrations. Shared by QE writers and gate readers.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.mts",
+      "default": "./lib/index.mjs"
+    },
+    "./domain-store": {
+      "types": "./lib/domain-store.d.mts",
+      "default": "./lib/domain-store.mjs"
+    },
+    "./oracle-queries": {
+      "types": "./lib/oracle-queries.d.mts",
+      "default": "./lib/oracle-queries.mjs"
+    },
+    "./manifest": {
+      "types": "./lib/manifest.d.mts",
+      "default": "./lib/manifest.mjs"
+    },
+    "./migrate": {
+      "types": "./lib/migrate.d.mts",
+      "default": "./lib/migrate.mjs"
+    },
+    "./bus-emit": {
+      "types": "./lib/bus-emit.d.mts",
+      "default": "./lib/bus-emit.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./lib/index.mjs",
+  "types": "./lib/index.d.mts",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mikeparcewski/wicked-ledger.git"
+  },
+  "homepage": "https://github.com/mikeparcewski/wicked-ledger#readme",
+  "bugs": {
+    "url": "https://github.com/mikeparcewski/wicked-ledger/issues"
+  },
+  "keywords": [
+    "evidence",
+    "ledger",
+    "verdict",
+    "domain-store",
+    "sqlite",
+    "better-sqlite3",
+    "migrations",
+    "local-first",
+    "ai-agents",
+    "developer-tools",
+    "qe",
+    "acceptance-testing"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "lib/",
+    "docs/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/smoke.mjs && node test/coherence.mjs && node --test test/team-runtime.mjs",
+    "typecheck": "tsc -p test/types/tsconfig.json"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}

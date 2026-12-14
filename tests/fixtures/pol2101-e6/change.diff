@@ -1,0 +1,45 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5b6a8ed..3486960 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,9 @@ Each release entry states both, so a consumer can read compat at a glance.
+ 
+ ## [Unreleased]
+ 
++### Fixed
++- `DomainStore.create` refuses an id that is not a single path segment (`ERR_INVALID_RECORD`).
++
+ ## [0.7.0] — 2026-12-11
+ 
+ Breaking API change (0.x minor).
+diff --git a/lib/domain-store.mjs b/lib/domain-store.mjs
+index f74e4ac..951fd1a 100644
+--- a/lib/domain-store.mjs
++++ b/lib/domain-store.mjs
+@@ -658,6 +658,8 @@ export class DomainStore {
+     // a record to its id exactly. Minted only when none is given.
+     const id = payload.id ?? randomUUID();
+     if (typeof id !== "string" || id === "") throw invalidRecord(source, "id must be a non-empty string");
++    // An id becomes <root>/<source>/<id>.json: refuse anything that is not one path segment.
++    if (id === "." || id === ".." || /[\\/\0]/.test(id)) throw invalidRecord(source, "id must be a single path segment");
+     const record = {
+       id,
+       ...payload,
+diff --git a/test/coherence.mjs b/test/coherence.mjs
+index ae1902d..afadea8 100644
+--- a/test/coherence.mjs
++++ b/test/coherence.mjs
+@@ -87,6 +87,13 @@ process.stdout.write("FND-LDG-01 — merged-record validation before any write\n
+   check("update cannot clear the verdict (null) — ERR_INVALID_VERDICT", () => {
+     throwsCode(() => store.update("verdicts", verdict.id, { verdict: null }), "ERR_INVALID_VERDICT");
+   });
++  check("create with an id that is not a single path segment throws ERR_INVALID_RECORD, nothing written", () => {
++    const before = readdirSync(join(root, "verdicts")).length;
++    for (const id of ["../scenarios/x", "a/b", "..", "a\\b"]) {
++      throwsCode(() => store.create("verdicts", { id, run_id: run.id, verdict: "PASS", reviewer: "r" }), "ERR_INVALID_RECORD");
++    }
++    assert.equal(readdirSync(join(root, "verdicts")).length, before);
++  });
+   check("create without a required column (reviewer) throws, nothing written", () => {
+     const before = readdirSync(join(root, "verdicts")).length;
+     throwsCode(() => store.create("verdicts", { run_id: run.id, verdict: "PASS" }), "ERR_INVALID_RECORD");
