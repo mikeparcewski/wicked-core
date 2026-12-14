@@ -201,8 +201,16 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
         let mut out = Vec::new();
         let mut cut = false;
         loop {
+            // readdir answers NULL for both the end and an error; only errno tells them apart. An error is a failed directory, never
+            // an empty rest (the report would look complete after an incomplete import).
+            unsafe { *errno_ptr() = 0 };
             let e = unsafe { libc::readdir(d) };
             if e.is_null() {
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error().unwrap_or(0) != 0 {
+                    unsafe { libc::closedir(d) };
+                    return Err(errno.kind());
+                }
                 break;
             }
             let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
@@ -218,6 +226,15 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
         unsafe { libc::closedir(d) };
         out.sort();
         Ok((out, cut))
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__error()
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno_location()
     }
 
     fn rec(dir: &OwnedFd, rel: &str, depth: usize, visited: &mut usize, on: &mut dyn FnMut(Event)) {
@@ -346,7 +363,17 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
             ));
             continue;
         };
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES).collect();
+        let mut entries: Vec<_> = Vec::new();
+        for item in rd.take(MAX_DIR_ENTRIES) {
+            match item {
+                Ok(e) => entries.push(e),
+                // An entry the directory iterator could not read is a failed file, never a silent omission.
+                Err(e) => on(Event::Failed(
+                    rel_of(root, &dir),
+                    format!("a directory entry could not be read: {}", e.kind()),
+                )),
+            }
+        }
         entries.sort_by_key(|e| e.file_name());
         let mut subdirs = Vec::new();
         for entry in entries {
@@ -493,7 +520,12 @@ fn ingest_file(
     m.insert("sha256".to_string(), sha_full.into());
     m.insert("bytes".to_string(), serde_json::json!(total));
     m.insert("content_kind".to_string(), content_kind.into());
-    m.insert("content".to_string(), content);
+    // Credentials: URL userinfo and token shapes are redacted, and a string under a credential-named key (`password`, `api_key`,
+    // `*_token` ...) is masked; estate scrubs the recognised patterns again on write. An opaque value in free text cannot be found.
+    m.insert(
+        "content".to_string(),
+        mask_secret_keys(crate::emit::redact_json(&content)),
+    );
     // Same id means same label, scope, path and bytes, so two hosts racing here write the same node.
     to.upsert_nodes(std::slice::from_ref(&node)).map_err(|e| {
         format!(
@@ -512,6 +544,47 @@ pub fn count_records(store: &dyn GraphRead) -> anyhow::Result<usize> {
         kinds: vec![NodeKind::Other(TEAM_RECORD.to_string())],
         ..Default::default()
     })?)
+}
+
+/// Whether a JSON key names a credential: its STRING value is masked (an opaque token has no shape to find, only a place).
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        k.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "private_key"
+    ) || ["_token", "_secret", "_password", "_passwd", "_api_key"]
+        .iter()
+        .any(|x| k.ends_with(x))
+}
+
+fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => serde_json::Value::Object(
+            m.into_iter()
+                .map(|(k, val)| {
+                    let masked = if is_secret_key(&k) && val.is_string() {
+                        serde_json::Value::String("[redacted]".to_string())
+                    } else {
+                        mask_secret_keys(val)
+                    };
+                    (k, masked)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.into_iter().map(mask_secret_keys).collect())
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +937,46 @@ mod tests {
             "{:?}",
             again.failed
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Codex check (W20): a credential in an imported evidence file does not reach the shared store: a URL's userinfo, a token shape
+    /// and the string under a credential-named key are all masked, and numbers and structure are kept.
+    #[test]
+    fn credentials_in_evidence_files_are_masked_before_they_are_stored() {
+        let root = tree("cred");
+        let shaped = format!("ghp_{}", "a1B2".repeat(9)); // built at run time: not a literal credential
+        let body = serde_json::json!({
+            "url": "postgres://u:Zx9Qv7Lm2RtKq@h:5432/d",
+            "password": "opaque-value-1", "nested": {"api_key": "opaque-value-2", "deploy_token": "opaque-value-3"},
+            "note": shaped, "attempts": 3
+        });
+        std::fs::write(root.join("e.json"), body.to_string()).unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let r = ingest_tree(
+            &root,
+            &IngestOptions::new("qe-ledger", "c1"),
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.ingested, r.failed.len()), (1, 0));
+        let id = record_id("qe-ledger", "c1", "e.json", &first_hash(&root, "e.json"));
+        let n = store
+            .get_node(&synthetic_symbol(TEAM_RECORD, &id))
+            .unwrap()
+            .unwrap();
+        let dump = serde_json::to_string(&n).unwrap();
+        for leaked in [
+            "Zx9Qv7Lm2RtKq",
+            "opaque-value-1",
+            "opaque-value-2",
+            "opaque-value-3",
+            &shaped,
+        ] {
+            assert!(!dump.contains(leaked), "{leaked} reached the store: {dump}");
+        }
+        assert_eq!(n.metadata["content"]["attempts"], 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
