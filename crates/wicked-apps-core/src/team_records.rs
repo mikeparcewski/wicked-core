@@ -560,9 +560,16 @@ pub fn list_records(
         .after
         .as_ref()
         .map_or(since, |(ats, _)| since.max(*ats));
+    if since > until {
+        anyhow::bail!("the cursor is after the end of the window: start again without it");
+    }
     let first_day = since / 86_400_000;
     let last_day = until / 86_400_000;
-    if last_day - first_day >= MAX_DAYS {
+    // `since <= until` holds here, so the subtraction cannot underflow; checked anyway.
+    if last_day
+        .checked_sub(first_day)
+        .is_none_or(|d| d >= MAX_DAYS)
+    {
         anyhow::bail!("the window is longer than {MAX_DAYS} days: narrow it");
     }
     let limit = filter.limit.unwrap_or(100).clamp(1, 500);
@@ -611,13 +618,22 @@ pub fn list_records(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // Already-served records (at or before the cursor) never join the page.
+            if filter
+                .after
+                .as_ref()
+                .is_some_and(|(ats, aid)| (ts, &id) <= (*ats, aid))
+            {
+                continue;
+            }
             found.push(StoredRecord { id, ts, content });
+        }
+        // Days come in time order, so once whole days hold more than a page, every later day sorts after them: stop reading.
+        if found.len() > limit {
+            break;
         }
     }
     found.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
-    if let Some((ats, aid)) = &filter.after {
-        found.retain(|r| (r.ts, &r.id) > (*ats, aid));
-    }
     let more = found.len() > limit;
     found.truncate(limit);
     let next = if more {
@@ -1062,6 +1078,79 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Delta review of core#2259: a cursor past the window is refused (no underflow), a malformed cursor does not parse, ties order by id,
+    /// records at the day edges land in their own day, exactly 400 days is allowed and 401 is not, and a page stops reading once full.
+    #[test]
+    fn cursors_ties_day_edges_and_the_window_bound_are_exact() {
+        let day = 86_400_000u64;
+        let d0 = 1_797_033_600_000u64; // 2026-12-12T00:00:00Z
+        assert_eq!(d0 % day, 0);
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mk = |ts: u64| serde_json::json!({"ts": ts, "action": "x"});
+        append_records(
+            AUDIT_RECORD,
+            &[
+                rec("s/f/b", mk(d0 + 5)),
+                rec("s/f/a", mk(d0 + 5)),        // same ts: ordered by id
+                rec("s/f/e1", mk(d0 + day - 1)), // last millisecond of day 0
+                rec("s/f/e2", mk(d0 + day)),     // first millisecond of day 1
+            ],
+            &mut store,
+            false,
+        )
+        .unwrap();
+        let until = d0 + 2 * day;
+        let list = |after: Option<(u64, &str)>, since: Option<u64>, limit: usize| {
+            list_records(
+                &store,
+                AUDIT_RECORD,
+                &ListFilter {
+                    since_ms: since,
+                    until_ms: Some(until),
+                    limit: Some(limit),
+                    after: after.map(|(t, i)| (t, i.to_string())),
+                    ..Default::default()
+                },
+                until,
+            )
+        };
+        let all = list(None, Some(d0), 10).unwrap();
+        let ids: Vec<&str> = all.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["s/f/a", "s/f/b", "s/f/e1", "s/f/e2"]);
+        // Paging by two walks every record once, ties and the day edge included.
+        let p1 = list(None, Some(d0), 2).unwrap();
+        assert_eq!(
+            p1.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["s/f/a", "s/f/b"]
+        );
+        let (t, i) = p1.next.clone().unwrap();
+        let p2 = list(Some((t, &i)), Some(d0), 2).unwrap();
+        assert_eq!(
+            p2.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["s/f/e1", "s/f/e2"]
+        );
+        assert!(p2.next.is_none());
+        // A cursor after the end of the window is a clear error, never a panic or a wrapped count.
+        let err = list(Some((until + day * 5, "z")), Some(d0), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cursor is after the end"), "{err}");
+        // A cursor that is not `[ts, id]` does not parse.
+        assert!(serde_json::from_str::<ListFilter>(r#"{"after":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<ListFilter>(r#"{"after":[1]}"#).is_err());
+        // Exactly 400 days (400 calendar days: first day .. first day + 399) is allowed; 401 is refused.
+        let f = |days: u64| ListFilter {
+            since_ms: Some(d0),
+            until_ms: Some(d0 + days * day - 1),
+            ..Default::default()
+        };
+        assert!(list_records(&store, AUDIT_RECORD, &f(400), until).is_ok());
+        let e = list_records(&store, AUDIT_RECORD, &f(401), until)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("longer than 400 days"), "{e}");
     }
 
     /// A read of a window returns only that window's records, filtered, ordered (ts, id), paged by keyset, and a reader never sees
