@@ -446,8 +446,7 @@ export declare class Core {
    */
   static appendTeamRecords(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>
   /**
-   * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): the proof that every local
-   * line is stored. Resolves to the count as a JSON number string.
+   * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string.
    */
   static countTeamRecords(toDb: string, kind: string): Promise<string>
   /**

@@ -104,30 +104,130 @@ fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Text (`.env`, `.ini`, `.yaml`, `.jsonl`, logs): the value after every `key=` / `key:` whose key is credential-named is masked (up to
-/// the closing quote, or the next space, comma or `;`). The same key rule as [`mask_secret_keys`].
+/// Text (`.env`, `.ini`, `.yaml`, `.jsonl`, `.log`, `.md`, curl output): conservative masking.
+/// - After every `key=` / `key:` whose key is credential-named, the value is masked: through its closing quote (escaped quotes
+///   skipped) when quoted, through its matching bracket when it starts an array or object, else to the END OF THE LINE (a value with
+///   spaces, `Bearer x`, a header, all of it).
+/// - A YAML block scalar (`password: |`, `>`) masks the indented lines that follow it.
+/// - An authorization shape, `Bearer <v>`, `Basic <v>` or `Token <v>`, is masked wherever it stands in a line.
 fn mask_text_pairs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut block: Option<usize> = None;
     for (n, line) in text.split('\n').enumerate() {
         if n > 0 {
             out.push('\n');
         }
-        out.push_str(&mask_line(line));
+        let indent = line.len() - line.trim_start().len();
+        if let Some(k) = block {
+            if line.trim().is_empty() || indent > k {
+                out.push_str(if line.trim().is_empty() {
+                    line
+                } else {
+                    "[redacted]"
+                });
+                continue;
+            }
+            block = None;
+        }
+        let (masked, opens_block) = mask_line(line);
+        out.push_str(&masked);
+        if opens_block {
+            block = Some(indent);
+        }
     }
     out
 }
 
-fn mask_line(line: &str) -> String {
+/// The word `bearer`/`basic`/`token` (any case) at `i` followed by one space and a value: the value's byte range.
+fn scheme_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && b[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let rest = &b[i..];
+    let (name, min) = [
+        (&b"bearer"[..], 1usize),
+        (&b"basic"[..], 6),
+        (&b"token"[..], 8),
+    ]
+    .into_iter()
+    .find(|(w, _)| rest.len() > w.len() && rest[..w.len()].eq_ignore_ascii_case(w))?;
+    if rest[name.len()] != b' ' {
+        return None;
+    }
+    let start = i + name.len() + 1;
+    let len = b[start..]
+        .iter()
+        .take_while(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+        })
+        .count();
+    (len >= min).then_some((start, start + len))
+}
+
+/// The end (exclusive) of the value starting at `v`: its closing quote, its matching bracket, or the end of the line.
+fn value_end(b: &[u8], v: usize) -> usize {
+    match b[v] {
+        q @ (b'"' | b'\'') => {
+            let mut j = v + 1;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j += 2;
+                } else if b[j] == q {
+                    return j + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            b.len()
+        }
+        b'[' | b'{' => {
+            let (mut depth, mut j, mut quote) = (0i32, v, 0u8);
+            while j < b.len() {
+                let c = b[j];
+                if quote != 0 {
+                    if c == b'\\' {
+                        j += 1;
+                    } else if c == quote {
+                        quote = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = c;
+                } else if c == b'[' || c == b'{' {
+                    depth += 1;
+                } else if c == b']' || c == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                j += 1;
+            }
+            b.len()
+        }
+        _ => b.len(),
+    }
+}
+
+/// One line masked; the flag says it opened a YAML block scalar under a credential key.
+fn mask_line(line: &str) -> (String, bool) {
     let b = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     let mut last = 0;
+    let mut opens_block = false;
     while i < b.len() {
+        if let Some((vs, ve)) = scheme_value(b, i) {
+            out.push_str(&line[last..vs]);
+            out.push_str("[redacted]");
+            last = ve;
+            i = ve;
+            continue;
+        }
         if b[i] != b'=' && b[i] != b':' {
             i += 1;
             continue;
         }
-        // The key: the identifier before the delimiter, a closing quote skipped.
+        // The key: the identifier before the delimiter (spaces and one closing quote skipped).
         let mut k_end = i;
         while k_end > 0 && b[k_end - 1] == b' ' {
             k_end -= 1;
@@ -147,19 +247,15 @@ fn mask_line(line: &str) -> String {
         while v < b.len() && b[v] == b' ' {
             v += 1;
         }
-        if !key.is_empty() && is_secret_key(key) && v < b.len() {
-            let end = if b[v] == b'"' || b[v] == b'\'' {
-                let q = b[v];
-                b[v + 1..]
-                    .iter()
-                    .position(|c| *c == q)
-                    .map_or(b.len(), |p| v + 1 + p + 1)
-            } else {
-                b[v..]
-                    .iter()
-                    .position(|c| matches!(c, b' ' | b',' | b';' | b'}' | b']'))
-                    .map_or(b.len(), |p| v + p)
-            };
+        if !key.is_empty() && is_secret_text_key(key) && v < b.len() {
+            let rest = line[v..].trim();
+            if matches!(
+                rest.split('#').next().unwrap_or("").trim(),
+                "|" | ">" | "|-" | ">-" | "|+" | ">+"
+            ) {
+                opens_block = true;
+            }
+            let end = value_end(b, v);
             out.push_str(&line[last..i + 1]);
             out.push_str(" [redacted]");
             last = end;
@@ -169,7 +265,35 @@ fn mask_line(line: &str) -> String {
         i += 1;
     }
     out.push_str(&line[last..]);
-    out
+    (out, opens_block)
+}
+
+/// The key rule for TYPED TEXT (an operator's words, a log line): the same as [`is_secret_key`] minus the words that are ordinary
+/// English before a colon (`session: 3`, `auth: none`, `pass: yes`, `private: true`, `salt`, `cert`, `dsn`, `signature`, `oauth`), so
+/// a decision's words keep their meaning. A JSON key still uses the full rule.
+fn is_secret_text_key(key: &str) -> bool {
+    use wicked_estate_core::redact::{deny_key, key_words};
+    const AMBIGUOUS: [&str; 9] = [
+        "session",
+        "auth",
+        "pass",
+        "private",
+        "salt",
+        "cert",
+        "dsn",
+        "signature",
+        "oauth",
+    ];
+    if key.eq_ignore_ascii_case("auth_mode") {
+        return false;
+    }
+    let words = key_words(key);
+    words
+        .iter()
+        .any(|w| deny_key(w) && !AMBIGUOUS.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|p| deny_key(&format!("{} {}", p[0], p[1])))
 }
 
 /// What the store will hold for `node`: estate scrubs every node on write, so the comparison with a held record is made on that form
@@ -488,7 +612,45 @@ mod tests {
         }
         assert_eq!(n.metadata["content"]["origin"]["auth_mode"], "token");
         assert_eq!(n.metadata["content"]["detail"]["attempts"], 3);
-        assert!(dump.contains("deploy with") && dump.contains("please"));
+        assert!(dump.contains("deploy with"));
+    }
+
+    /// Round 3 (fresh review W12 + codex W20): a recognisable credential in typed words never lands, and ordinary words survive.
+    #[test]
+    fn typed_authorization_shapes_are_masked_and_ordinary_words_keep_their_meaning() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let words = "run curl -H \"Authorization: Bearer abc123\" then retry with Token ghp1234567890abcd; password: correct horse; \
+                     session: 3, auth: none, pass: yes, private: true, deploy to staging";
+        let line = serde_json::json!({"op": "record", "at": 1_797_191_521_000u64, "words": words, "detail": {"tokens": ["arr-1", "arr-2"]}});
+        append_records(DECISION_LINE, &[rec("s/d/1", line)], &mut store, false).unwrap();
+        let n = store
+            .get_node(&synthetic_symbol(DECISION_LINE, "s/d/1"))
+            .unwrap()
+            .unwrap();
+        let dump = serde_json::to_string(&n).unwrap();
+        for leaked in ["abc123", "ghp1234567890abcd", "horse", "arr-1", "arr-2"] {
+            assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
+        }
+        // After a credential key the rest of the line goes (conservative); the words BEFORE it and the ordinary labels are kept.
+        let kept = n.metadata["content"]["words"].as_str().unwrap();
+        assert!(
+            kept.starts_with("run curl -H \"Authorization: [redacted]"),
+            "{kept}"
+        );
+        let ordinary =
+            mask_text_pairs("session: 3, auth: none, pass: yes, private: true, deploy to staging");
+        assert_eq!(
+            ordinary,
+            "session: 3, auth: none, pass: yes, private: true, deploy to staging"
+        );
+        assert_eq!(
+            mask_text_pairs("secret: |\n  l1\n  l2\nregion: eu"),
+            "secret: [redacted]\n[redacted]\n[redacted]\nregion: eu"
+        );
+        assert_eq!(
+            mask_text_pairs("{\"password\":\"ab\\\"cd\",\"n\":2}"),
+            "{\"password\": [redacted],\"n\":2}"
+        );
     }
 
     #[test]

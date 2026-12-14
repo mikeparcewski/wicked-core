@@ -1514,8 +1514,7 @@ impl Core {
         })
     }
 
-    /// Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): the proof that every local
-    /// line is stored. Resolves to the count as a JSON number string.
+    /// Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn count_team_records(to_db: String, kind: String) -> AsyncTask<CoreTask> {
         task(move || {
