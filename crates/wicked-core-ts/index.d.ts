@@ -446,6 +446,13 @@ export declare class Core {
    */
   static appendTeamRecords(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>
   /**
+   * Read one page of `kind` records from the team store at `toDb` (crew#2155; a read-only open): `filterJson` is
+   * `{ since_ms?, until_ms?, actor?, run_id?, limit?, after?: [ts, id] }`. Default window: the last seven days; at most 400 days; at
+   * most 500 a page, ordered `(ts, id)`. Resolves to `{ records: [{ id, ts, content }], next: [ts, id] | null }`. The caller (crew's
+   * admin-only route) decides who may read; the engine only reads.
+   */
+  static listTeamRecords(toDb: string, kind: string, filterJson: string): Promise<string>
+  /**
    * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): the proof that every local
    * line is stored. Resolves to the count as a JSON number string.
    */

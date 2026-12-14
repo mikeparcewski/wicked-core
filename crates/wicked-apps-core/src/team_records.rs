@@ -68,6 +68,27 @@ pub fn valid_id(id: &str) -> bool {
         })
 }
 
+/// `team:<kind>/day:<YYYY-MM-DD>` (UTC) for a record stamped `ts_ms`, `day:undated` without a stamp.
+fn scope_path(kind: &str, ts_ms: Option<u64>) -> String {
+    let day = ts_ms.map_or_else(|| "undated".to_string(), |t| day_of(t / 1000));
+    format!("team:{kind}/day:{day}")
+}
+
+/// The civil UTC date of `secs` since the epoch (days-from-civil inverse; no time crate).
+fn day_of(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn node_for(kind: &str, rec: &NewRecord) -> Node {
     let full = format!("{kind}/{}", rec.id);
     let mut node = Node::new(
@@ -78,6 +99,11 @@ fn node_for(kind: &str, rec: &NewRecord) -> Node {
         Location::new(full, Span::ZERO),
     );
     let content = redact_json(&rec.line);
+    // Partitioned by UTC day so a read of a time window is pushed into the store's scope index, never a scan of every record.
+    node.scope = wicked_estate_core::Scope::parse(&scope_path(
+        kind,
+        content.get("ts").and_then(|t| t.as_u64()),
+    ));
     let m = &mut node.metadata;
     m.insert("kind".to_string(), kind.into());
     m.insert("record_id".to_string(), rec.id.clone().into());
@@ -168,6 +194,122 @@ pub fn append_records(
     }
     report.appended = fresh.len();
     Ok(report)
+}
+
+/// What a read asks for. `since_ms` defaults to seven days before `now_ms`; the window is at most [`MAX_DAYS`] days.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListFilter {
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    /// Only records whose `actor.id` is this.
+    pub actor: Option<String>,
+    /// Only records whose `runId` is this.
+    pub run_id: Option<String>,
+    /// At most this many (default 100, at most 500).
+    pub limit: Option<usize>,
+    /// Keyset cursor: continue after this `(ts, id)`.
+    pub after: Option<(u64, String)>,
+}
+
+pub const MAX_DAYS: u64 = 400;
+
+/// One stored record as a reader sees it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredRecord {
+    pub id: String,
+    pub ts: u64,
+    pub content: serde_json::Value,
+}
+
+/// A page of records ordered by `(ts, id)` and the cursor of the next page (`None` at the end).
+#[derive(Debug, Clone, Serialize)]
+pub struct Page {
+    pub records: Vec<StoredRecord>,
+    pub next: Option<(u64, String)>,
+}
+
+/// Read records of `kind` in a time window, filtered, ordered `(ts, id)`, one page. The window is read one UTC day at a time through the
+/// store's scope index (see [`scope_path`]), so a read costs the days it names, not the whole store.
+pub fn list_records(
+    store: &dyn GraphRead,
+    kind: &str,
+    filter: &ListFilter,
+    now_ms: u64,
+) -> anyhow::Result<Page> {
+    use wicked_estate_core::SymbolQuery;
+    if !valid_kind(kind) {
+        anyhow::bail!("unknown team record kind");
+    }
+    let until = filter.until_ms.unwrap_or(now_ms);
+    let since = filter
+        .since_ms
+        .unwrap_or_else(|| until.saturating_sub(7 * 86_400_000));
+    if since > until {
+        anyhow::bail!("since is after until");
+    }
+    let first_day = since / 86_400_000;
+    let last_day = until / 86_400_000;
+    if last_day - first_day >= MAX_DAYS {
+        anyhow::bail!("the window is longer than {MAX_DAYS} days: narrow it");
+    }
+    let limit = filter.limit.unwrap_or(100).clamp(1, 500);
+    let mut found: Vec<StoredRecord> = Vec::new();
+    for day in first_day..=last_day {
+        let prefix = scope_path(kind, Some(day * 86_400_000));
+        let nodes = store.find_symbols(&SymbolQuery {
+            kinds: vec![NodeKind::Other(kind.to_string())],
+            scope_prefix: Some(prefix),
+            ..Default::default()
+        })?;
+        for n in nodes {
+            let ts = n.metadata.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
+            if ts < since || ts > until {
+                continue;
+            }
+            let content = n
+                .metadata
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(a) = &filter.actor {
+                let ok = content.pointer("/actor/id").and_then(|v| v.as_str()) == Some(a.as_str())
+                    || content.pointer("/origin/actor/id").and_then(|v| v.as_str())
+                        == Some(a.as_str());
+                if !ok {
+                    continue;
+                }
+            }
+            if let Some(r) = &filter.run_id {
+                if content.get("runId").and_then(|v| v.as_str()) != Some(r.as_str())
+                    && content.get("run_id").and_then(|v| v.as_str()) != Some(r.as_str())
+                {
+                    continue;
+                }
+            }
+            let id = n
+                .metadata
+                .get("record_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            found.push(StoredRecord { id, ts, content });
+        }
+    }
+    found.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
+    if let Some((ats, aid)) = &filter.after {
+        found.retain(|r| (r.ts, &r.id) > (*ats, aid));
+    }
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = if more {
+        found.last().map(|r| (r.ts, r.id.clone()))
+    } else {
+        None
+    };
+    Ok(Page {
+        records: found,
+        next,
+    })
 }
 
 /// Count of records of `kind` on `store` (a count, never the payloads), for the proof that every local line is stored.
@@ -327,6 +469,125 @@ mod tests {
         assert_eq!((r.rejected.len(), r.appended), (1, 0));
     }
 
+    #[test]
+    fn days_are_civil_utc() {
+        assert_eq!(day_of(0), "1970-01-01");
+        assert_eq!(day_of(1_797_123_880), "2026-12-13");
+        assert_eq!(day_of(951_782_400), "2000-02-29");
+        assert_eq!(
+            scope_path(AUDIT_RECORD, None),
+            "team:audit_record/day:undated"
+        );
+    }
+
+    /// A read of a window returns only that window's records, filtered, ordered (ts, id), paged by keyset, and a reader never sees
+    /// another kind's records.
+    #[test]
+    fn a_window_is_filtered_ordered_and_paged() {
+        let day = 86_400_000u64;
+        let base = 1_797_100_000_000u64; // 2026-12-12
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mk = |ts: u64, actor: &str, run: &str| serde_json::json!({"ts": ts, "action": "x", "actor": {"id": actor, "kind": "human", "trust": "admin"}, "runId": run});
+        let batch = vec![
+            rec("s/f/10", mk(base, "alice", "r1")),
+            rec("s/f/20", mk(base + 5, "bob", "r1")),
+            rec("s/f/30", mk(base + day, "alice", "r2")),
+            rec("s/f/40", mk(base - 30 * day, "alice", "r0")),
+        ];
+        append_records(AUDIT_RECORD, &batch, &mut store, false).unwrap();
+        append_records(
+            DECISION_LINE,
+            &[rec("s/d/0", mk(base, "alice", "r1"))],
+            &mut store,
+            false,
+        )
+        .unwrap();
+        let now = base + 2 * day;
+        let all = list_records(&store, AUDIT_RECORD, &ListFilter::default(), now).unwrap();
+        assert_eq!(
+            all.records
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s/f/10", "s/f/20", "s/f/30"],
+            "the 30-day-old record is outside the default 7-day window; decisions are another kind"
+        );
+        let alice = list_records(
+            &store,
+            AUDIT_RECORD,
+            &ListFilter {
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(alice.records.len(), 2);
+        let run2 = list_records(
+            &store,
+            AUDIT_RECORD,
+            &ListFilter {
+                run_id: Some("r2".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(run2.records[0].id, "s/f/30");
+        let p1 = list_records(
+            &store,
+            AUDIT_RECORD,
+            &ListFilter {
+                limit: Some(2),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(p1.records.len(), 2);
+        let p2 = list_records(
+            &store,
+            AUDIT_RECORD,
+            &ListFilter {
+                limit: Some(2),
+                after: p1.next.clone(),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            p2.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["s/f/30"]
+        );
+        assert!(p2.next.is_none());
+        let wide = list_records(
+            &store,
+            AUDIT_RECORD,
+            &ListFilter {
+                since_ms: Some(base - 40 * day),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(wide.records.len(), 4);
+        assert!(
+            list_records(
+                &store,
+                AUDIT_RECORD,
+                &ListFilter {
+                    since_ms: Some(0),
+                    ..Default::default()
+                },
+                now
+            )
+            .is_err(),
+            "a window over 400 days is refused"
+        );
+        assert!(list_records(&store, "nope", &ListFilter::default(), now).is_err());
+    }
+
     /// Against a real Postgres (`TEST_POSTGRES_URL`): one transaction, idempotent, read-only count.
     #[cfg(feature = "postgres")]
     #[test]
@@ -354,5 +615,23 @@ mod tests {
         assert_eq!((again.appended, again.already_present), (0, 50));
         let ro = crate::open_store_any_ro(Some(&spec)).unwrap();
         assert_eq!(count_records(&ro, AUDIT_RECORD).unwrap(), 50);
+        // The scope index serves a window read on Postgres too.
+        let page = list_records(
+            &ro,
+            AUDIT_RECORD,
+            &ListFilter {
+                since_ms: Some(0),
+                until_ms: Some(2_000),
+                limit: Some(500),
+                ..Default::default()
+            },
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(page.records.len(), 50);
+        assert!(page
+            .records
+            .windows(2)
+            .all(|w| (w[0].ts, &w[0].id) <= (w[1].ts, &w[1].id)));
     }
 }

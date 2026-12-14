@@ -1509,6 +1509,35 @@ impl Core {
         })
     }
 
+    /// Read one page of `kind` records from the team store at `toDb` (crew#2155; a read-only open): `filterJson` is
+    /// `{ since_ms?, until_ms?, actor?, run_id?, limit?, after?: [ts, id] }`. Default window: the last seven days; at most 400 days; at
+    /// most 500 a page, ordered `(ts, id)`. Resolves to `{ records: [{ id, ts, content }], next: [ts, id] | null }`. The caller (crew's
+    /// admin-only route) decides who may read; the engine only reads.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn list_team_records(
+        to_db: String,
+        kind: String,
+        filter_json: String,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            let filter: wicked_apps_core::team_records::ListFilter =
+                serde_json::from_str(&filter_json).map_err(err)?;
+            let store = wicked_apps_core::open_store_any_ro(Some(to_db.as_str())).map_err(err)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let page = wicked_apps_core::team_records::list_records(&store, &kind, &filter, now)
+                .map_err(err)?;
+            serde_json::to_string(&page).map_err(err)
+        })
+    }
+
     /// Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): the proof that every local
     /// line is stored. Resolves to the count as a JSON number string.
     #[napi(ts_return_type = "Promise<string>")]
