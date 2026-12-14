@@ -448,7 +448,7 @@ export declare class Core {
   static ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>
   /**
    * (crew#2155, coord ruling O1: one daemon per team store) Claim the team store for this process for its life: a
-   * Postgres advisory lock keyed by the team database, taken without waiting. Resolves to `not-team` (no team
+   * Postgres advisory lock keyed by the team store (the schema of `WICKED_STORE_URL`), taken without waiting. Resolves to `not-team` (no team
    * store: nothing to guard), `claimed`, `held-elsewhere` (another daemon runs on this team store: this one must not
    * start) or `unknown: <reason>` (the store could not be asked; the reason shows no password). Idempotent.
    */

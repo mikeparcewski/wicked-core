@@ -926,22 +926,52 @@ pub fn try_claim_team_daemon() -> anyhow::Result<Option<TeamGraphLock>> {
         .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
     let spec = team.graph_spec("wicked/team-daemon")?;
     // The team store is its schema in the operator's URL ([`TeamStore`] drops it from its base): two teams in one database must not
-    // share a claim. A URL naming none is one store of its own.
-    let team_schema = std::env::var(STORE_URL_ENV)
-        .ok()
-        .and_then(|raw| {
-            raw.split_once('?').and_then(|(_, q)| {
-                q.split('&')
-                    .find_map(|p| p.strip_prefix("schema=").map(str::to_string))
-            })
-        })
-        .unwrap_or_default();
+    // share a claim. Absent and `public` are the same store.
+    let team_schema = team_schema_of(&std::env::var(STORE_URL_ENV).unwrap_or_default());
     hold_team_lock(
         &spec,
         |_| format!("wicked-core.team-daemon:{team_schema}"),
         "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
         false,
     )
+}
+
+/// The schema a team store URL names, percent-decoded (`schema=team%5Fa` is `team_a`); absent, empty and `public` are one key.
+fn team_schema_of(raw: &str) -> String {
+    let decoded = raw
+        .split_once('?')
+        .and_then(|(_, q)| {
+            q.split('&')
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| *k == "schema")
+                .map(|(_, v)| percent_decode(v))
+        })
+        .unwrap_or_default();
+    if decoded.is_empty() {
+        "public".to_string()
+    } else {
+        decoded
+    }
+}
+
+fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() {
+            out.push((hex(b[i + 1]).unwrap() * 16 + hex(b[i + 2]).unwrap()) as u8);
+            i += 3;
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What [`claim_team_daemon`] found.
@@ -1850,6 +1880,33 @@ mod tests {
         assert!(third.is_some(), "the claim is free once its holder is gone");
     }
 
+    /// Fresh review of core#2239: the schema is parsed from the URL and percent-decoded; absent and `public` are one key.
+    #[test]
+    fn the_claim_schema_is_url_parsed_decoded_and_public_by_default() {
+        assert_eq!(
+            team_schema_of("postgres://u@h:5432/d?schema=team_a"),
+            "team_a"
+        );
+        assert_eq!(
+            team_schema_of("postgres://u@h:5432/d?sslmode=require&schema=team%5Fa"),
+            "team_a"
+        );
+        assert_eq!(
+            team_schema_of("postgres://u@h:5432/d?schema=Team%5fA"),
+            "Team_A"
+        );
+        assert_eq!(team_schema_of("postgres://u@h:5432/d"), "public");
+        assert_eq!(team_schema_of("postgres://u@h:5432/d?schema="), "public");
+        assert_eq!(
+            team_schema_of("postgres://u@h:5432/d?schema=public"),
+            "public"
+        );
+        assert_ne!(
+            team_schema_of("postgres://u@h/d?schema=a"),
+            team_schema_of("postgres://u@h/d?schema=b")
+        );
+    }
+
     /// Codex check on core#2239 (W16): two team stores (distinct schemas) in one database each get their own daemon.
     #[cfg(feature = "postgres")]
     #[test]
@@ -1934,6 +1991,63 @@ mod tests {
             Some(true),
             "the claim was answered from the cache but is not held"
         );
+    }
+
+    /// Fresh review of core#2239: after this process loses its session and ANOTHER daemon takes the lock, `claim_team_daemon` says
+    /// `HeldElsewhere` (and the lost guard is dropped, not answered from the cache).
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_lost_claim_taken_by_another_daemon_is_held_elsewhere() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(
+            STORE_URL_ENV,
+            format!(
+                "{}?schema=held_{}",
+                url.split('?').next().unwrap(),
+                std::process::id()
+            ),
+        );
+        let first = claim_team_daemon();
+        {
+            let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+            drop(slot.take()); // the session ends: the server releases the lock
+            *slot = Some(TeamGraphLock {
+                conn: None,
+                key: String::new(),
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let other = loop {
+            let t = try_claim_team_daemon().unwrap();
+            if t.is_some() || std::time::Instant::now() >= deadline {
+                break t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let after = claim_team_daemon();
+        let live = team_daemon_live();
+        drop(other);
+        {
+            let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert_eq!(first, DaemonClaim::Claimed);
+        assert!(other_was_taken(&after), "{after:?}");
+        assert_eq!(live, None, "the lost guard was kept");
+    }
+
+    #[cfg(feature = "postgres")]
+    fn other_was_taken(c: &DaemonClaim) -> bool {
+        *c == DaemonClaim::HeldElsewhere
     }
 
     #[test]
