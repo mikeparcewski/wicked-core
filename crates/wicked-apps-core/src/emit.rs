@@ -669,9 +669,12 @@ pub fn drain_with_probe(
         // Put every leftover back FIRST; only if all of them are safe does the file go.
         let mut all_safe = true;
         let mut store_trouble = false;
+        // A record that timed out goes back BEHIND the ones this pass did not reach, so the next pass tries those first: a statement
+        // that keeps timing out cannot hold every later event behind it for the 24 passes it takes to spend its attempts.
+        let failed = timeouts_last(&report.failed);
         {
             let _g = lock_queue(queue);
-            for failure in &report.failed {
+            for failure in failed {
                 let was_write = failure.reason.starts_with("store write failed");
                 let transient = failure.reason.starts_with("store ");
                 let mut record = serde_json::from_str::<serde_json::Value>(&failure.line)
@@ -679,13 +682,7 @@ pub fn drain_with_probe(
                 // Structural (wicked-estate#764): the attempt follows the error KIND carried in the reason, not its text. An outage
                 // (read-only interval, connection loss, serialization, deadlock) spends nothing; a statement timeout spends one
                 // attempt per TIMEOUTS_PER_ATTEMPT; a refusal by a store that still answers its probe spends one.
-                use crate::store_failure::{classify, count_timeout, FailureClass};
-                let attempted = was_write
-                    && match classify(&failure.reason) {
-                        FailureClass::Outage => false,
-                        FailureClass::Timeout => count_timeout(&mut record),
-                        FailureClass::Refused => alive,
-                    };
+                let attempted = attempt_spent(was_write, &failure.reason, alive, &mut record);
                 let target = if transient {
                     store_trouble = true;
                     let attempts = record.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0)
@@ -723,6 +720,39 @@ pub fn drain_with_probe(
             return DrainOutcome::Unavailable;
         }
     }
+}
+
+/// Whether a failed write spends one of a record's poison attempts (wicked-estate#764: by the error KIND carried in the reason, not its
+/// text). An outage (read-only interval, connection loss, serialization, deadlock) spends nothing; a statement timeout spends one per
+/// TIMEOUTS_PER_ATTEMPT but only while the store answers its probe (against one that does not, it is an outage); a refusal by a store
+/// that still answers spends one.
+fn attempt_spent(
+    was_write: bool,
+    reason: &str,
+    alive: bool,
+    record: &mut serde_json::Value,
+) -> bool {
+    use crate::store_failure::{classify, count_timeout, FailureClass};
+    was_write
+        && match classify(reason) {
+            FailureClass::Outage => false,
+            FailureClass::Timeout => alive && count_timeout(record),
+            FailureClass::Refused => alive,
+        }
+}
+
+/// The failures in the order they go back on the queue: a record that timed out behind the ones this pass did not reach, so the next
+/// pass tries those first (a statement that keeps timing out cannot hold every later event behind it while its attempts are spent).
+fn timeouts_last(failed: &[ReplayFailure]) -> Vec<&ReplayFailure> {
+    let mut v: Vec<&ReplayFailure> = failed.iter().collect();
+    v.sort_by_key(|f| {
+        f.reason.starts_with("store write failed")
+            && matches!(
+                crate::store_failure::classify(&f.reason),
+                crate::store_failure::FailureClass::Timeout
+            )
+    });
+    v
 }
 
 /// The oldest moved-aside file an interrupted pass left beside `queue`, if any.
@@ -2389,6 +2419,41 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Codex check on core#2238: a timeout against a store that does not answer its probe is an outage (spends nothing); one against a
+    /// live store spends an attempt every third time; and a record that timed out goes back behind the ones not reached.
+    #[test]
+    fn timeouts_spend_only_against_a_live_store_and_go_last() {
+        use wicked_estate_core::{Error, ErrorKind};
+        let timeout = format!(
+            "store write failed: {}",
+            Error::storage_classified(ErrorKind::Timeout, Some("57014"), "canceling statement")
+        );
+        let mut rec = serde_json::json!({});
+        for _ in 0..9 {
+            assert!(!super::attempt_spent(true, &timeout, false, &mut rec));
+        }
+        assert!(rec.get("timeouts").is_none(), "an outage counted timeouts");
+        let spent: Vec<bool> = (0..6)
+            .map(|_| super::attempt_spent(true, &timeout, true, &mut rec))
+            .collect();
+        assert_eq!(spent, [false, false, true, false, false, true]);
+        let fails = vec![
+            super::ReplayFailure {
+                line: "a".into(),
+                reason: timeout.clone(),
+            },
+            super::ReplayFailure {
+                line: "b".into(),
+                reason: "store not attempted: an earlier record failed".into(),
+            },
+        ];
+        let order: Vec<&str> = super::timeouts_last(&fails)
+            .iter()
+            .map(|f| f.line.as_str())
+            .collect();
+        assert_eq!(order, ["b", "a"]);
     }
 
     /// R-B (W10): another PROCESS holding the queue lock (here: a second open file description on the lock file) holds an
