@@ -201,8 +201,16 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
         let mut out = Vec::new();
         let mut cut = false;
         loop {
+            // readdir answers NULL for both the end and an error; only errno tells them apart. An error is a failed directory, never
+            // an empty rest (the report would look complete after an incomplete import).
+            unsafe { *errno_ptr() = 0 };
             let e = unsafe { libc::readdir(d) };
             if e.is_null() {
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error().unwrap_or(0) != 0 {
+                    unsafe { libc::closedir(d) };
+                    return Err(errno.kind());
+                }
                 break;
             }
             let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
@@ -218,6 +226,15 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
         unsafe { libc::closedir(d) };
         out.sort();
         Ok((out, cut))
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__error()
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno_location()
     }
 
     fn rec(dir: &OwnedFd, rel: &str, depth: usize, visited: &mut usize, on: &mut dyn FnMut(Event)) {
@@ -346,7 +363,16 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
             ));
             continue;
         };
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES).collect();
+        let (mut entries, cut) = take_dir_entries(rd, MAX_DIR_ENTRIES, |k| {
+            // An entry the directory iterator could not read is a failed file, never a silent omission.
+            on(Event::Failed(
+                rel_of(root, &dir),
+                format!("a directory entry could not be read: {k}"),
+            ));
+        });
+        if cut {
+            on(Event::Truncated);
+        }
         entries.sort_by_key(|e| e.file_name());
         let mut subdirs = Vec::new();
         for entry in entries {
@@ -444,12 +470,10 @@ fn ingest_file(
     let sha_full: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let id = record_id(&opts.label, &opts.scope, rel, &hex16(&digest));
     let symbol = synthetic_symbol(TEAM_RECORD, &id);
-    if let Some(held) = to.get_node(&symbol).map_err(|e| {
-        format!(
-            "store read failed: {}",
-            crate::emit::redact_userinfo(&e.to_string())
-        )
-    })? {
+    if let Some(held) = to
+        .get_node(&symbol)
+        .map_err(|e| format!("store read failed: {}", scrub_message(&e.to_string())))?
+    {
         // The id carries only 16 hex of the hash: confirm the stored full hash, so a truncated-hash collision is reported,
         // never silently counted as already present.
         return match held.metadata.get("sha256").and_then(|v| v.as_str()) {
@@ -493,14 +517,16 @@ fn ingest_file(
     m.insert("sha256".to_string(), sha_full.into());
     m.insert("bytes".to_string(), serde_json::json!(total));
     m.insert("content_kind".to_string(), content_kind.into());
-    m.insert("content".to_string(), content);
+    // Credentials: URL userinfo and token shapes are redacted, and a string under a credential-named key (`password`, `api_key`,
+    // `*_token` ...) is masked; estate scrubs the recognised patterns again on write. An opaque value in free text cannot be found.
+    let content = match content {
+        serde_json::Value::String(t) => serde_json::Value::String(mask_text_pairs(&t)),
+        other => mask_secret_keys(other),
+    };
+    m.insert("content".to_string(), crate::emit::redact_json(&content));
     // Same id means same label, scope, path and bytes, so two hosts racing here write the same node.
-    to.upsert_nodes(std::slice::from_ref(&node)).map_err(|e| {
-        format!(
-            "store write failed: {}",
-            crate::emit::redact_userinfo(&e.to_string())
-        )
-    })?;
+    to.upsert_nodes(std::slice::from_ref(&node))
+        .map_err(|e| format!("store write failed: {}", scrub_message(&e.to_string())))?;
     Ok(Outcome::Landed)
 }
 
@@ -512,6 +538,230 @@ pub fn count_records(store: &dyn GraphRead) -> anyhow::Result<usize> {
         kinds: vec![NodeKind::Other(TEAM_RECORD.to_string())],
         ..Default::default()
     })?)
+}
+
+/// Whether a key names a credential: estate's own rule (words split on punctuation and camelCase, so `accessToken`, `client_secret`,
+/// `DB_PASSWORD`, `pwd`, `pass`, `cookie`, `auth`, `session`, `signature` all count), plus `sas`.
+fn is_secret_key(key: &str) -> bool {
+    use wicked_estate_core::redact::{deny_key, key_words};
+    deny_key(key) || key_words(key).iter().any(|w| w == "sas")
+}
+
+/// `v` with the WHOLE value of every credential-named key masked, whatever its type (a string, a number, an array, an object subtree).
+fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => serde_json::Value::Object(
+            m.into_iter()
+                .map(|(k, val)| {
+                    let masked = if is_secret_key(&k) {
+                        serde_json::Value::String("[redacted]".to_string())
+                    } else {
+                        mask_secret_keys(val)
+                    };
+                    (k, masked)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.into_iter().map(mask_secret_keys).collect())
+        }
+        serde_json::Value::String(t) => serde_json::Value::String(mask_text_pairs(&t)),
+        other => other,
+    }
+}
+
+/// Text (`.env`, `.ini`, `.yaml`, `.jsonl`, `.log`, `.md`, curl output): conservative masking.
+/// - After every `key=` / `key:` whose key is credential-named, the value is masked: through its closing quote (escaped quotes
+///   skipped) when quoted, through its matching bracket when it starts an array or object, else to the END OF THE LINE (a value with
+///   spaces, `Bearer x`, a header, all of it).
+/// - A YAML block scalar (`password: |`, `>`) masks the indented lines that follow it.
+/// - An authorization shape, `Bearer <v>`, `Basic <v>` or `Token <v>`, is masked wherever it stands in a line.
+fn mask_text_pairs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut block: Option<usize> = None;
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(k) = block {
+            if line.trim().is_empty() || indent > k {
+                out.push_str(if line.trim().is_empty() {
+                    line
+                } else {
+                    "[redacted]"
+                });
+                continue;
+            }
+            block = None;
+        }
+        let (masked, opens_block) = mask_line(line);
+        out.push_str(&masked);
+        if opens_block {
+            block = Some(indent);
+        }
+    }
+    out
+}
+
+/// The word `bearer`/`basic`/`token` (any case) at `i` followed by one space and a value: the value's byte range.
+fn scheme_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && b[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let rest = &b[i..];
+    let (name, min) = [
+        (&b"bearer"[..], 1usize),
+        (&b"basic"[..], 6),
+        (&b"token"[..], 8),
+    ]
+    .into_iter()
+    .find(|(w, _)| rest.len() > w.len() && rest[..w.len()].eq_ignore_ascii_case(w))?;
+    if rest[name.len()] != b' ' {
+        return None;
+    }
+    let start = i + name.len() + 1;
+    let len = b[start..]
+        .iter()
+        .take_while(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+        })
+        .count();
+    (len >= min).then_some((start, start + len))
+}
+
+/// The end (exclusive) of the value starting at `v`: its closing quote, its matching bracket, or the end of the line.
+fn value_end(b: &[u8], v: usize) -> usize {
+    match b[v] {
+        q @ (b'"' | b'\'') => {
+            let mut j = v + 1;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j += 2;
+                } else if b[j] == q {
+                    return j + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            b.len()
+        }
+        b'[' | b'{' => {
+            let (mut depth, mut j, mut quote) = (0i32, v, 0u8);
+            while j < b.len() {
+                let c = b[j];
+                if quote != 0 {
+                    if c == b'\\' {
+                        j += 1;
+                    } else if c == quote {
+                        quote = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = c;
+                } else if c == b'[' || c == b'{' {
+                    depth += 1;
+                } else if c == b']' || c == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                j += 1;
+            }
+            b.len()
+        }
+        _ => b.len(),
+    }
+}
+
+/// One line masked; the flag says it opened a YAML block scalar under a credential key.
+fn mask_line(line: &str) -> (String, bool) {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut last = 0;
+    let mut opens_block = false;
+    while i < b.len() {
+        if let Some((vs, ve)) = scheme_value(b, i) {
+            out.push_str(&line[last..vs]);
+            out.push_str("[redacted]");
+            last = ve;
+            i = ve;
+            continue;
+        }
+        if b[i] != b'=' && b[i] != b':' {
+            i += 1;
+            continue;
+        }
+        // The key: the identifier before the delimiter (spaces and one closing quote skipped).
+        let mut k_end = i;
+        while k_end > 0 && b[k_end - 1] == b' ' {
+            k_end -= 1;
+        }
+        if k_end > 0 && (b[k_end - 1] == b'"' || b[k_end - 1] == b'\'') {
+            k_end -= 1;
+        }
+        let mut k_start = k_end;
+        while k_start > 0
+            && (b[k_start - 1].is_ascii_alphanumeric()
+                || matches!(b[k_start - 1], b'_' | b'-' | b'.'))
+        {
+            k_start -= 1;
+        }
+        let key = &line[k_start..k_end];
+        let mut v = i + 1;
+        while v < b.len() && b[v] == b' ' {
+            v += 1;
+        }
+        if !key.is_empty() && is_secret_key(key) && v < b.len() {
+            let rest = line[v..].trim();
+            if matches!(
+                rest.split('#').next().unwrap_or("").trim(),
+                "|" | ">" | "|-" | ">-" | "|+" | ">+"
+            ) {
+                opens_block = true;
+            }
+            let end = value_end(b, v);
+            out.push_str(&line[last..i + 1]);
+            out.push_str(" [redacted]");
+            last = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&line[last..]);
+    (out, opens_block)
+}
+
+/// An error message with URL userinfo and token shapes scrubbed (a store error can echo a value it was handed).
+fn scrub_message(msg: &str) -> String {
+    mask_text_pairs(&crate::emit::redact_userinfo(
+        &wicked_estate_core::redact::scrub(msg),
+    ))
+}
+
+/// The entries of a directory listing, at most `max`: an entry that could not be read is reported through `on_err`, and a listing
+/// longer than `max` is cut with `true` (the report must say so, never look complete). Shared by the Windows walk and its test.
+#[cfg(any(test, not(unix)))]
+fn take_dir_entries<T>(
+    it: impl Iterator<Item = std::io::Result<T>>,
+    max: usize,
+    mut on_err: impl FnMut(std::io::ErrorKind),
+) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    let mut cut = false;
+    for item in it {
+        if out.len() >= max {
+            cut = true;
+            break;
+        }
+        match item {
+            Ok(e) => out.push(e),
+            Err(e) => on_err(e.kind()),
+        }
+    }
+    (out, cut)
 }
 
 #[cfg(test)]
@@ -865,6 +1115,175 @@ mod tests {
             again.failed
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Codex check (W20): a credential in an imported evidence file does not reach the shared store: a URL's userinfo, a token shape
+    /// and the string under a credential-named key are all masked, and numbers and structure are kept.
+    #[test]
+    fn credentials_in_evidence_files_are_masked_before_they_are_stored() {
+        let root = tree("cred");
+        let shaped = format!("ghp_{}", "a1B2".repeat(9)); // built at run time: not a literal credential
+        let body = serde_json::json!({
+            "url": "postgres://u:Zx9Qv7Lm2RtKq@h:5432/d",
+            "password": "opaque-value-1", "nested": {"api_key": "opaque-value-2", "deploy_token": "opaque-value-3"},
+            "note": shaped, "attempts": 3
+        });
+        std::fs::write(root.join("e.json"), body.to_string()).unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let r = ingest_tree(
+            &root,
+            &IngestOptions::new("qe-ledger", "c1"),
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.ingested, r.failed.len()), (1, 0));
+        let id = record_id("qe-ledger", "c1", "e.json", &first_hash(&root, "e.json"));
+        let n = store
+            .get_node(&synthetic_symbol(TEAM_RECORD, &id))
+            .unwrap()
+            .unwrap();
+        let dump = serde_json::to_string(&n).unwrap();
+        for leaked in [
+            "Zx9Qv7Lm2RtKq",
+            "opaque-value-1",
+            "opaque-value-2",
+            "opaque-value-3",
+            &shaped,
+        ] {
+            assert!(!dump.contains(leaked), "{leaked} reached the store: {dump}");
+        }
+        assert_eq!(n.metadata["content"]["attempts"], 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fresh review of core#2234 (W12): every spelling of a credential key, every value type, and the text formats.
+    #[test]
+    fn credential_keys_are_masked_in_every_spelling_value_type_and_text_format() {
+        let j = mask_secret_keys(serde_json::json!({
+            "accessToken": "a1", "clientSecret": "a2", "refreshToken": "a3", "pwd": "a4", "pass": "a5", "secret_key": "a6",
+            "access_key": "a7", "cookie": "a8", "Authorization": "a9", "sasToken": "b1",
+            "credentials": {"user": "u", "pass": "b2"}, "tokens": ["b3", "b4"], "password": 12345, "apiKey": {"v": "b5"},
+            "attempts": 3, "name": "ok"
+        }));
+        let dump = j.to_string();
+        for leaked in [
+            "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1", "b2", "b3", "b4", "b5",
+            "12345", "\"u\"",
+        ] {
+            assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
+        }
+        assert_eq!(j["attempts"], 3);
+        assert_eq!(j["name"], "ok");
+        let t = mask_text_pairs("DB_PASSWORD=hunter2\nexport API_KEY='k-123' # note\npassword: hunter3\n[auth]\nclient_secret = s3cr3t\n{\"accessToken\":\"jt-1\",\"n\":1}\nurl=http://h/x?a=1&b=2 retries=4\nuser: bob\n");
+        for leaked in ["hunter2", "k-123", "hunter3", "s3cr3t", "jt-1"] {
+            assert!(!t.contains(leaked), "{leaked} survived: {t}");
+        }
+        assert!(
+            t.contains("retries=4") && t.contains("user: bob") && t.contains("\"n\":1"),
+            "{t}"
+        );
+    }
+
+    /// The same, end to end through the importer: an `.env` and a `.jsonl` file land masked, and a store error echoing a token shape is scrubbed.
+    #[test]
+    fn text_evidence_files_and_error_messages_are_scrubbed() {
+        let root = tree("textcred");
+        std::fs::write(root.join("run.env"), "DB_PASSWORD=hunter2\nREGION=eu\n").unwrap();
+        std::fs::write(
+            root.join("l.jsonl"),
+            "{\"clientSecret\":\"sec-9\",\"ok\":1}\n",
+        )
+        .unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let r = ingest_tree(
+            &root,
+            &IngestOptions::new("qe-ledger", "c1"),
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.ingested, r.failed.len()), (2, 0));
+        for rel in ["run.env", "l.jsonl"] {
+            let id = record_id("qe-ledger", "c1", rel, &first_hash(&root, rel));
+            let n = store
+                .get_node(&synthetic_symbol(TEAM_RECORD, &id))
+                .unwrap()
+                .unwrap();
+            let dump = serde_json::to_string(&n).unwrap();
+            assert!(
+                !dump.contains("hunter2") && !dump.contains("sec-9"),
+                "{rel}: {dump}"
+            );
+        }
+        let shaped = format!("boom ghp_{}", "a1B2".repeat(9));
+        assert!(
+            !scrub_message(&shaped).contains("a1B2a1B2"),
+            "{}",
+            scrub_message(&shaped)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 3 (fresh review, W12): a recognisable credential must not leak from text. Each shape below leaked on 8f284f68.
+    #[test]
+    fn authorization_shapes_blocks_arrays_and_escaped_quotes_are_masked_conservatively() {
+        let t = mask_text_pairs(concat!(
+            "curl -H \"Authorization: Bearer abc123\" https://h/api\n",
+            "curl -H 'X: 1' -H \"Proxy: Basic dXNlcjpwYXNzd29yZA==\"\n",
+            "retry with Token ghp1234567890abcd please\n",
+            "password: correct horse battery staple\n",
+            "{\"tokens\":[\"arr-1\",\"arr-2\"],\"n\":1}\n",
+            "{\"password\":\"ab\\\"cd-esc\",\"after\":2}\n",
+            "secret: |\n",
+            "  block-line-1\n",
+            "  block-line-2\n",
+            "region: eu\n",
+        ));
+        for leaked in [
+            "abc123",
+            "dXNlcjpwYXNzd29yZA",
+            "ghp1234567890abcd",
+            "horse",
+            "staple",
+            "arr-1",
+            "arr-2",
+            "cd-esc",
+            "block-line-1",
+            "block-line-2",
+        ] {
+            assert!(!t.contains(leaked), "{leaked} survived:\n{t}");
+        }
+        assert!(
+            t.contains("region: eu") && t.contains("\"n\":1") && t.contains("\"after\":2"),
+            "{t}"
+        );
+        // The same shapes in a JSON string value and in a store error message.
+        let j = mask_secret_keys(
+            serde_json::json!({"cmd": "curl -H 'Authorization: Bearer jv-77'", "note": "sent Bearer zz9top"}),
+        );
+        assert!(
+            !j.to_string().contains("jv-77") && !j.to_string().contains("zz9top"),
+            "{j}"
+        );
+        assert!(!scrub_message("refused: Authorization: Bearer err-55").contains("err-55"));
+    }
+
+    /// The Windows listing helper (shared with the Unix test run): unreadable entries are reported, an over-long listing is cut and says so.
+    #[test]
+    fn a_directory_listing_reports_unreadable_entries_and_a_cut() {
+        let items: Vec<std::io::Result<u32>> = vec![
+            Ok(1),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            Ok(2),
+            Ok(3),
+        ];
+        let mut errs = Vec::new();
+        let (got, cut) = take_dir_entries(items.into_iter(), 2, |k| errs.push(k));
+        assert_eq!((got, cut), (vec![1, 2], true));
+        assert_eq!(errs, [std::io::ErrorKind::PermissionDenied]);
+        let (all, cut) = take_dir_entries((1..=3).map(Ok::<u32, std::io::Error>), 3, |_| {});
+        assert_eq!((all.len(), cut), (3, false));
     }
 
     /// Against a real Postgres (`TEST_POSTGRES_URL`): the same tree lands on a team schema once, a second run
