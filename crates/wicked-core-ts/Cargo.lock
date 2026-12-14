@@ -3527,7 +3527,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-core"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "async-trait",
  "regex",
@@ -3539,7 +3539,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-knowledge"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "anyhow",
  "serde",
@@ -3555,7 +3555,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-memory"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-memory-api"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "serde",
  "wicked-estate-memory-core",
@@ -3581,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-memory-core"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "gaoya",
  "serde",
@@ -3593,7 +3593,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-observe"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -3603,7 +3603,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-overlay"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "rusqlite",
  "tokio",
@@ -3614,7 +3614,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-rank"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "petgraph",
  "serde",
@@ -3624,7 +3624,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-retrieve"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "model2vec-rs",
  "serde",
@@ -3637,7 +3637,7 @@ dependencies = [
 [[package]]
 name = "wicked-estate-store"
 version = "0.40.0"
-source = "git+https://github.com/mikeparcewski/wicked-estate?rev=32f5a5da95b755ab2ac74f2a08ef3f6880228c44#32f5a5da95b755ab2ac74f2a08ef3f6880228c44"
+source = "git+https://github.com/mikeparcewski/wicked-estate?rev=c10da20cfadd948377749aa1b224c6f9bde8277f#c10da20cfadd948377749aa1b224c6f9bde8277f"
 dependencies = [
  "async-trait",
  "deadpool",
