@@ -14,6 +14,10 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.0-rc.4** — 2026-12-14. Fourth release candidate for 0.19.0, published on the npm dist-tag `next`; `latest` stays at 0.18.11.
+
+  It carries every [Unreleased] entry below (rc.3's entries plus core#2260), built against wicked-estate 0.40.0-rc.3 (unchanged: the `[patch.crates-io]` revs point at the estate `v0.40.0-rc.3` tag commit). Install it with `npm install wicked-core-ts@next` or the exact version. The final 0.19.0 follows once the candidate passes certification. Refs [wicked-crew#1130](https://github.com/mikeparcewski/wicked-crew/issues/1130).
+
 - **core-ts 0.19.0-rc.3** — 2026-12-14. Third release candidate for 0.19.0, published on the npm dist-tag `next`; `latest` stays at 0.18.11.
 
   It carries every [Unreleased] entry below (including the team-store pieces core#2234, #2238, #2239 and #2259), built against wicked-estate 0.40.0-rc.3 (the `[patch.crates-io]` revs point at the estate `v0.40.0-rc.3` tag commit). Install it with `npm install wicked-core-ts@next` or the exact version. The final 0.19.0 follows once the candidate passes certification. Refs [wicked-crew#1130](https://github.com/mikeparcewski/wicked-crew/issues/1130).
