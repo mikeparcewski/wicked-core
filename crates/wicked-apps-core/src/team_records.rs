@@ -161,7 +161,13 @@ fn scheme_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
             c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
         })
         .count();
-    (len >= min).then_some((start, start + len))
+    // `Basic`/`Token` are also ordinary English ("basic requirements"): only a value shaped like a credential (a digit, or the
+    // base64 characters `+ / =`) is masked. A `Bearer` value is always masked.
+    let shaped = min == 1
+        || b[start..start + len]
+            .iter()
+            .any(|c| c.is_ascii_digit() || matches!(c, b'+' | b'/' | b'='));
+    (len >= min && shaped).then_some((start, start + len))
 }
 
 /// The end (exclusive) of the value starting at `v`: its closing quote, its matching bracket, or the end of the line.
@@ -247,7 +253,17 @@ fn mask_line(line: &str) -> (String, bool) {
         while v < b.len() && b[v] == b' ' {
             v += 1;
         }
-        if !key.is_empty() && is_secret_text_key(key) && v < b.len() {
+        // An ambiguous label (`session`, `pass`, `auth` ...) is a credential only when its value looks like one (estate's entropy rule):
+        // `session: 3` stays, `session=Zx9Qv7Lm2RtKq4Wp` goes.
+        let first = line[v.min(line.len())..]
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '\'')
+            .find(|t| !t.is_empty())
+            .unwrap_or("");
+        if !key.is_empty()
+            && v < b.len()
+            && (is_secret_text_key(key)
+                || (is_secret_key(key) && wicked_estate_core::redact::value_looks_secret(first)))
+        {
             let rest = line[v..].trim();
             if matches!(
                 rest.split('#').next().unwrap_or("").trim(),
@@ -631,6 +647,7 @@ mod tests {
         for leaked in ["abc123", "ghp1234567890abcd", "horse", "arr-1", "arr-2"] {
             assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
         }
+
         // After a credential key the rest of the line goes (conservative); the words BEFORE it and the ordinary labels are kept.
         let kept = n.metadata["content"]["words"].as_str().unwrap();
         assert!(
@@ -650,6 +667,20 @@ mod tests {
         assert_eq!(
             mask_text_pairs("{\"password\":\"ab\\\"cd\",\"n\":2}"),
             "{\"password\": [redacted],\"n\":2}"
+        );
+    }
+
+    /// codex-check round 4: an opaque value under an ambiguous label is masked, ordinary English is not.
+    #[test]
+    fn ambiguous_labels_mask_credential_shaped_values_only_and_basic_prose_is_kept() {
+        let t =
+            mask_text_pairs("session=Zx9Qv7Lm2RtKq4WpHs8Nc3Yb and pass: Zx9Qv7Lm2RtKq4WpHs8Nc3Yb");
+        assert!(!t.contains("Zx9Qv7Lm2RtKq4WpHs8Nc3Yb"), "{t}");
+        let kept = "basic requirements: token budget, session: 3, pass: yes, auth: none";
+        assert_eq!(mask_text_pairs(kept), kept);
+        assert!(
+            !mask_text_pairs("Authorization: Basic dXNlcjpwYXNzd29yZA==")
+                .contains("dXNlcjpwYXNzd29yZA")
         );
     }
 
