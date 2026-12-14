@@ -1523,6 +1523,35 @@ impl Core {
         })
     }
 
+    /// (crew#2155, coord ruling O1: one daemon per team store) Claim the team store for this process for its life: a
+    /// Postgres advisory lock keyed by the team store (the schema of `WICKED_STORE_URL`), taken without waiting. Resolves to `not-team` (no team
+    /// store: nothing to guard), `claimed`, `held-elsewhere` (another daemon runs on this team store: this one must not
+    /// start) or `unknown: <reason>` (the store could not be asked; the reason shows no password). Idempotent.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn claim_team_daemon() -> AsyncTask<CoreTask> {
+        task(move || {
+            Ok(match wicked_apps_core::claim_team_daemon() {
+                wicked_apps_core::DaemonClaim::NotTeam => "not-team".to_string(),
+                wicked_apps_core::DaemonClaim::Claimed => "claimed".to_string(),
+                wicked_apps_core::DaemonClaim::HeldElsewhere => "held-elsewhere".to_string(),
+                wicked_apps_core::DaemonClaim::Unknown(why) => format!("unknown: {why}"),
+            })
+        })
+    }
+
+    /// Whether this process still holds its claim, asked of the server (a dropped session or a restarted server ends
+    /// an advisory lock silently): the string `true`, `false`, or `null` (it never claimed).
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn team_daemon_live() -> AsyncTask<CoreTask> {
+        task(move || {
+            Ok(match wicked_apps_core::team_daemon_live() {
+                Some(true) => "true".to_string(),
+                Some(false) => "false".to_string(),
+                None => "null".to_string(),
+            })
+        })
+    }
+
     /// Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
     /// `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
     /// variable only when this answers true.
