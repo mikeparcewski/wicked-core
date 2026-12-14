@@ -3367,16 +3367,7 @@ fn reviewer_record(input: &CheckInput<'_>) -> Option<String> {
             lines.push(l);
         }
     }
-    let mut out = lines.join("\n");
-    if out.len() > STACK_FACTS_BYTES {
-        let mut end = STACK_FACTS_BYTES;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-        out.push_str(" ...");
-    }
-    (!out.is_empty()).then_some(out)
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// (review on #1426) Whether the runner cut the reviewer's capture: its STACK-CHECK line may be in
@@ -5292,7 +5283,16 @@ pub(crate) fn stack_facts_at(
             lines.push(format!("{path}: {}", parts.join("; ")));
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let mut out = lines.join("\n");
+    if out.len() > STACK_FACTS_BYTES {
+        let mut end = STACK_FACTS_BYTES;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str(" ...");
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// A name safe to show a judge as data: package and crate names only.
