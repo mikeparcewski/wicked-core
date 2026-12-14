@@ -404,6 +404,8 @@ pub(crate) fn reviewer_input(
                 || p.label.starts_with(crate::repo::REQUIREMENTS_RECORD_LABEL)
                 || p.label
                     .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
+                || p.label
+                    .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
         })
         .cloned()
         .collect();
@@ -431,6 +433,18 @@ pub(crate) fn reviewer_input(
              editor conformance cases on this host, not part of the evidence directory: cite it for \
              the conformance cases; never run them yourself (no seat has a headless browser), and \
              their absence from the evidence is not a gap.",
+        );
+    }
+    // (core#2256) QE stays independent: an earlier review's landing on this same tree is
+    // information to report on, never an instruction about the verdict.
+    if engine_records.iter().any(|p| {
+        p.label
+            .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
+    }) {
+        unit.description.push_str(
+            " The [earlier landed items] block beside this brief lists findings an earlier review \
+             step's operator accepted on this same tree. Report on them as evidence and state \
+             whether you reproduced them on THIS tree; they do not change your verdict.",
         );
     }
     // (core#2109) The engine's own run of the executor's declared acceptance cases: the record
@@ -1730,6 +1744,9 @@ pub(crate) fn run(
         match bind_verdict(ledger, &id, &input.run_id, &nonce, &token) {
             Ok((v, reason)) => {
                 review.attempts.push(attempt("verdict".to_string()));
+                // (crew#2155) The ledger is settled: queue it for the team store. One appended line and a
+                // wake-up, never the network on this thread; inert without a team QE store.
+                let _ = wicked_apps_core::team_ingest_queue::schedule(ledger, &input.run_id);
                 // (j4-gates) A non-PASS the reviewer itself calls inconclusive — it could not run
                 // the checks it judges on this seat — is no FAIL of the work: it names what could
                 // not run, and the gate keeps the operator's judgment. So is a ledger verdict that

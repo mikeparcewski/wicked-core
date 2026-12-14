@@ -1676,11 +1676,25 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
         .as_ref()
         .filter(|(name, _)| local_routes.iter().any(|r| &r.name == name))
         .map(|(name, model)| format!("{name}/{model}"));
-    let mut config = crate::seat_gateway::provision_config(
+    let local_status = crate::local_models::statuses(&local, &local_routes, ip.is_some(), |var| {
+        std::env::var(var).ok()
+    });
+    let local_cli_defaults: std::collections::BTreeMap<String, String> = local
+        .cli_defaults
+        .iter()
+        .filter(|(cli, name, _)| {
+            local_routes
+                .iter()
+                .any(|r| &r.name == name && r.seats.contains(cli))
+        })
+        .map(|(cli, name, model)| (cli.clone(), format!("{name}/{model}")))
+        .collect();
+    let mut config = crate::seat_gateway::provision_config_with(
         dir,
         crate::seat_gateway::egress_hosts_from_env(),
         local_routes,
         local_default,
+        local_cli_defaults,
     )
     .map_err(gwerr)?;
     let r = gw.exec(&init_broker_script(&config), None, EXEC_TIMEOUT);
@@ -1713,6 +1727,9 @@ pub(crate) fn ensure(kube: &Kube, dir: &Path) -> Result<Gw, (FloorUnarmed, Strin
     let served = cluster::gateway_ready(kube, &ns, READY_TIMEOUT).map_err(gwerr)?;
     gw.pod = served.pod;
     gw.service_ip = served.service_ip;
+    // (core#2204) The status of each local backend is recorded only now: the gateway has published
+    // and answers, so it never names a route the gateway does not serve.
+    crate::seat_gateway::record_local_status(dir, local_status).map_err(gwerr)?;
     settle_revoking_locked(&gw).map_err(gwerr)?;
     if let Ok(mut o) = crate::seat_gateway::OWNED.lock() {
         if !o.iter().any(|d| d == dir) {
@@ -3186,6 +3203,8 @@ esac
             upstream: "10.0.0.9:8000".into(),
             keyed,
             models: vec!["m".into()],
+            seats: vec!["opencode".into()],
+            wires: vec!["chat".into()],
         };
         let config = crate::seat_gateway::GatewayConfig {
             local_routes: vec![route("ollama", false), route("vllm", true)],

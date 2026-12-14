@@ -1127,6 +1127,7 @@ impl Core {
         // A daemon restarting with events its last run left in the team queue delivers them now,
         // not at the next governance event (a no-op without a Postgres store and a named outbox).
         wicked_apps_core::emit::resume_queue();
+        wicked_apps_core::team_ingest_queue::resume();
         Core {
             inner: wicked_core::Core::spawn(path.clone()),
             db_path: path,
@@ -1437,6 +1438,12 @@ impl Core {
         dry_run: bool,
     ) -> AsyncTask<CoreTask> {
         task(move || {
+            // The target is a TEAM store; a local path is never a destination for the team's records.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the copy target must be a postgres:// team store spec"
+                )));
+            }
             let from = wicked_apps_core::open_store_any_ro(Some(from_db.as_str())).map_err(err)?;
             // A dry run never creates the target. A schema that holds no complete store is counted as
             // empty and SAID so (`target_missing`): it can also be a store missing a table, which a real
@@ -1461,6 +1468,205 @@ impl Core {
             let mut json = serde_json::to_value(&report).map_err(err)?;
             json["target_missing"] = serde_json::Value::Bool(target_missing);
             serde_json::to_string(&json).map_err(err)
+        })
+    }
+
+    /// Ingest a directory of local records onto the team store at `toDb` (a `postgres://...?schema=` spec),
+    /// read-only on the source (crew#2155): the QE acceptance ledger of a run (`<evidence root>/.wicked-qe`),
+    /// vault evidence, learnings. Every regular file becomes one append-only `team_record` node under the id
+    /// `<label>/<scope>/<relative path>@<sha256 16 hex>`, so it is safe to repeat and never overwrites; a link is
+    /// never followed. `dryRun` writes nothing and does not create a missing target. Resolves to the JSON report
+    /// `{ files, already_present, ingested, dry_run, skipped_links, by_source, failed, truncated,
+    /// target_missing }`. Behind `wicked-crew qe migrate --to-team`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn ingest_team_records(
+        root: String,
+        label: String,
+        scope: String,
+        to_db: String,
+        dry_run: bool,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            // The target is a TEAM store: a path would let the writer create or migrate a SQLite file, possibly
+            // inside the tree being read.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the ingest target must be a postgres:// team store spec"
+                )));
+            }
+            let mut target_missing = false;
+            let mut to = if dry_run {
+                match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
+                    Ok(s) => s,
+                    Err(e) if e.to_string().contains("holds no complete estate store") => {
+                        target_missing = true;
+                        wicked_apps_core::AnyStore::sqlite(
+                            wicked_apps_core::open_store(Some(":memory:")).map_err(err)?,
+                        )
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            } else {
+                wicked_apps_core::open_store_any(Some(to_db.as_str())).map_err(err)?
+            };
+            let opts = wicked_apps_core::team_ingest::IngestOptions::new(label, scope);
+            let report = wicked_apps_core::team_ingest::ingest_tree(
+                std::path::Path::new(&root),
+                &opts,
+                &mut to,
+                dry_run,
+            )
+            .map_err(err)?;
+            let mut json = serde_json::to_value(&report).map_err(err)?;
+            json["target_missing"] = serde_json::Value::Bool(target_missing);
+            serde_json::to_string(&json).map_err(err)
+        })
+    }
+
+    /// (crew#2155, coord ruling O1: one daemon per team store) Claim the team store for this process for its life: a
+    /// Postgres advisory lock keyed by the team store (the schema of `WICKED_STORE_URL`), taken without waiting. Resolves to `not-team` (no team
+    /// store: nothing to guard), `claimed`, `held-elsewhere` (another daemon runs on this team store: this one must not
+    /// start) or `unknown: <reason>` (the store could not be asked; the reason shows no password). Idempotent.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn claim_team_daemon() -> AsyncTask<CoreTask> {
+        task(move || {
+            Ok(match wicked_apps_core::claim_team_daemon() {
+                wicked_apps_core::DaemonClaim::NotTeam => "not-team".to_string(),
+                wicked_apps_core::DaemonClaim::Claimed => "claimed".to_string(),
+                wicked_apps_core::DaemonClaim::HeldElsewhere => "held-elsewhere".to_string(),
+                wicked_apps_core::DaemonClaim::Unknown(why) => format!("unknown: {why}"),
+            })
+        })
+    }
+
+    /// Whether this process still holds its claim, asked of the server (a dropped session or a restarted server ends
+    /// an advisory lock silently): the string `true`, `false`, or `null` (it never claimed).
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn team_daemon_live() -> AsyncTask<CoreTask> {
+        task(move || {
+            Ok(match wicked_apps_core::team_daemon_live() {
+                Some(true) => "true".to_string(),
+                Some(false) => "false".to_string(),
+                None => "null".to_string(),
+            })
+        })
+    }
+
+    /// Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
+    /// `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
+    /// variable only when this answers true.
+    #[napi]
+    pub fn live_qe_ingest_supported() -> bool {
+        true
+    }
+
+    /// Append crew's audit, decision or broker-call lines to the team store at `toDb` (`postgres://...?schema=<prefix>_audit`),
+    /// crew#2155. `kind` is `audit_record`, `decision_line` or `broker_call`; `recordsJson` is a JSON array of `{ id, line }` (the
+    /// id is caller-assigned `<source>/<file>/<byte offset>`, the line is the file's JSON line). One transaction, idempotent by id,
+    /// append-only (an id holding a different record is rejected and the whole call writes nothing), credentials redacted. `dryRun`
+    /// writes nothing. Resolves to the JSON report `{ received, appended, already_present, dry_run, rejected: [[index, reason]],
+    /// target_missing }`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn append_team_records(
+        to_db: String,
+        kind: String,
+        records_json: String,
+        dry_run: bool,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            if records_json.len() > wicked_apps_core::team_records::MAX_BATCH_BYTES + 64 * 1024 {
+                return Err(err(anyhow::anyhow!(
+                    "the records are larger than one call takes"
+                )));
+            }
+            let records: Vec<wicked_apps_core::team_records::NewRecord> =
+                serde_json::from_str(&records_json).map_err(err)?;
+            let mut target_missing = false;
+            let mut to = if dry_run {
+                match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
+                    Ok(s) => s,
+                    Err(e) if e.to_string().contains("holds no complete estate store") => {
+                        target_missing = true;
+                        wicked_apps_core::AnyStore::sqlite(
+                            wicked_apps_core::open_store(Some(":memory:")).map_err(err)?,
+                        )
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            } else {
+                wicked_apps_core::open_store_any(Some(to_db.as_str())).map_err(err)?
+            };
+            let report =
+                wicked_apps_core::team_records::append_records(&kind, &records, &mut to, dry_run)
+                    .map_err(err)?;
+            let mut json = serde_json::to_value(&report).map_err(err)?;
+            json["target_missing"] = serde_json::Value::Bool(target_missing);
+            serde_json::to_string(&json).map_err(err)
+        })
+    }
+
+    /// Read one page of `kind` records from the team store at `toDb` (crew#2155; a read-only open): `filterJson` is
+    /// `{ since_ms?, until_ms?, actor?, run_id?, limit?, after?: [ts, id] }`. Default window: the last seven days; at most 400 days; at
+    /// most 500 a page, ordered `(ts, id)`. Resolves to `{ records: [{ id, ts, content }], next: [ts, id] | null }`. The caller (crew's
+    /// admin-only route) decides who may read; the engine only reads.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn list_team_records(
+        to_db: String,
+        kind: String,
+        filter_json: String,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            let filter: wicked_apps_core::team_records::ListFilter =
+                serde_json::from_str(&filter_json).map_err(err)?;
+            let store = wicked_apps_core::open_store_any_ro(Some(to_db.as_str())).map_err(err)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let page = wicked_apps_core::team_records::list_records(&store, &kind, &filter, now)
+                .map_err(err)?;
+            serde_json::to_string(&page).map_err(err)
+        })
+    }
+
+    /// Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn count_team_records(to_db: String, kind: String) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            let store = wicked_apps_core::open_store_any_ro(Some(to_db.as_str())).map_err(err)?;
+            let n = wicked_apps_core::team_records::count_records(&store, &kind).map_err(err)?;
+            Ok(n.to_string())
+        })
+    }
+
+    /// Every record id of `kind` on the team store at `toDb` (read-only), as a JSON array of strings: the E6 proof compares them with the
+    /// ids the local files should have produced.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn team_record_ids(to_db: String, kind: String) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            let store = wicked_apps_core::open_store_any_ro(Some(to_db.as_str())).map_err(err)?;
+            let ids = wicked_apps_core::team_records::record_ids(&store, &kind).map_err(err)?;
+            serde_json::to_string(&ids).map_err(err)
         })
     }
 

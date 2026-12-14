@@ -1025,6 +1025,15 @@ impl OutputAdapter for AgyStreamJson {
                     out.text
                         .push(format!("agy: {status}: {error}").trim_end().to_string());
                 }
+                // A `SUCCESS` that soft-denied an action (headless agy denies every Ask action it was
+                // not granted, and exits 0): the turn did not do what it was asked.
+                let denied = agy_denied_actions(r);
+                if !denied.is_empty() {
+                    out.text.push(format!(
+                        "agy: the turn was soft-denied {} and did not do the work",
+                        denied.join(", ")
+                    ));
+                }
                 let one_turn = r.get("num_turns").and_then(|n| n.as_u64()).unwrap_or(0) <= 1;
                 if self.steps.is_none() && one_turn {
                     if let Some(u) = r.get("usage") {
@@ -1291,7 +1300,27 @@ fn agy_turn_succeeded(line: &str) -> bool {
         .is_some_and(|v| {
             v.get("event").and_then(|e| e.as_str()) == Some("result")
                 && v.pointer("/result/status").and_then(|s| s.as_str()) == Some("SUCCESS")
+                // A turn that soft-denied an action (exit 0, `denied_actions`) is not done.
+                && v.get("result").is_some_and(|r| agy_denied_actions(r).is_empty())
         })
+}
+
+/// The actions a `result` says agy soft-denied (`denied_actions[].action`).
+fn agy_denied_actions(result: &serde_json::Value) -> Vec<String> {
+    result
+        .get("denied_actions")
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|d| {
+                    d.get("action")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("an action")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether agy's stderr says its `--print-timeout` cut the turn off. agy then still exits 0 with a

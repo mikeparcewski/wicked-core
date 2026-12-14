@@ -11,6 +11,8 @@ const T2: &str = include_str!("../tests/fixtures/headless/agy-resume-t2.ndjson")
 const GW: &str = include_str!("../tests/fixtures/headless/agy-gw.ndjson");
 const TOOL_DENIED: &str = include_str!("../tests/fixtures/headless/agy-tool-denied.ndjson");
 const ERROR: &str = include_str!("../tests/fixtures/headless/agy-error.ndjson");
+/// Captured from agy 1.5.30 run signed out (scratch home, no credential): exit 1, one `result` line.
+const SIGNED_OUT: &str = include_str!("../tests/fixtures/headless/agy-signed-out.ndjson");
 const PRINT_TIMEOUT: &str = include_str!("../tests/fixtures/headless/agy-print-timeout.ndjson");
 const CONVERSATION: &str = "3f70ad3a-727d-409a-9d87-d8921c8eb88f";
 
@@ -157,9 +159,15 @@ fn the_agy_adapter_reads_the_answer_and_this_turns_usage() {
     assert_eq!(text, "VERDICT: PASS one\n");
     // A denied tool (no grant): the tool is named, there is no answer text.
     let (text, usage, tools, _) = drive(TOOL_DENIED);
-    assert!(text.is_empty(), "{text}");
     assert_eq!(tools, vec!["run_command".to_string()]);
     assert!(usage.is_some());
+    // ... and it is named, not passed off as an answer (a SUCCESS that did no work).
+    assert!(text.contains("soft-denied command"), "{text}");
+    assert_eq!(
+        headless_turn_completed(SeatCli::Agy, &TOOL_DENIED.lines().collect::<Vec<_>>()),
+        Some(false),
+        "a soft-denied agy turn is not a done turn"
+    );
     // A model error: the status and error are the text, and an all-zero usage is no usage.
     let (text, usage, ..) = drive(ERROR);
     assert!(
@@ -167,6 +175,14 @@ fn the_agy_adapter_reads_the_answer_and_this_turns_usage() {
         "{text}"
     );
     assert!(usage.is_none());
+    // Signed out (agy 1.5.30, real capture): the error is the text, the turn is not done.
+    let (text, usage, ..) = drive(SIGNED_OUT);
+    assert!(text.contains("authentication failed"), "{text}");
+    assert!(usage.is_none());
+    assert_eq!(
+        headless_turn_completed(SeatCli::Agy, &SIGNED_OUT.lines().collect::<Vec<_>>()),
+        Some(false)
+    );
     // Cut off by --print-timeout: no answer, no usage.
     let (text, usage, ..) = drive(PRINT_TIMEOUT);
     assert!(text.is_empty() && usage.is_none(), "{text}");

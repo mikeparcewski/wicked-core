@@ -215,8 +215,8 @@ const SEAT_PACKAGES: &[(&str, SeatPackage)] = &[
     ),
     ("opencode", SeatPackage::Npm("@opencode/cli@2.0.25")),
     ("copilot", SeatPackage::Npm("@github/copilot@1.0.96")),
-    // Not on npm. Benched until its timed ballot (the registry's enabled flags); an online agy
-    // seat has no gateway credential route yet ([`gateway_route_defined`]), so none runs online.
+    // Not on npm. An official seat (core#1103); its online route is the gateway's Gemini API-key
+    // route ([`gateway_route_defined`]).
     ("agy", SeatPackage::Tarball(&AGY_TARBALL)),
 ];
 
@@ -2294,9 +2294,35 @@ pub(crate) fn with_seat_args(mut argv: Vec<String>, seat_args: Vec<String>) -> V
     if argv.is_empty() {
         return argv;
     }
+    let seat_args = without_overridden(&argv, seat_args);
     let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     argv.splice(at..at, seat_args);
     argv
+}
+
+/// (core#2204) A model the unit's own argv already chose wins over the seat's default: the
+/// engine's pi `--provider/--model` are left out when `argv` carries its own. Everything else stays.
+fn without_overridden(argv: &[String], seat_args: Vec<String>) -> Vec<String> {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let own = &argv[..end];
+    let pi_chose = own.iter().any(|a| {
+        a == "--provider"
+            || a == "--model"
+            || a.starts_with("--provider=")
+            || a.starts_with("--model=")
+    });
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < seat_args.len() {
+        let a = seat_args[i].as_str();
+        if pi_chose && (a == "--provider" || a == "--model") {
+            i += 2;
+        } else {
+            out.push(seat_args[i].clone());
+            i += 1;
+        }
+    }
+    out
 }
 
 /// One seat's gateway identity: its unit key, its env, and its placeholder credential files.
@@ -2899,7 +2925,20 @@ fn local_routes_for(
         return (Vec::new(), None);
     }
     crate::seat_gateway::load_config(dir)
-        .map(|c| (c.local_routes, c.local_default))
+        .map(|c| {
+            let default = if cli == "opencode" {
+                c.local_default.clone()
+            } else {
+                c.local_cli_defaults.get(cli).cloned()
+            };
+            // Only the routes enabled for this CLI (a backend lists the CLIs it serves).
+            let routes: Vec<_> = c
+                .local_routes
+                .into_iter()
+                .filter(|r| r.seats.iter().any(|s| s == cli))
+                .collect();
+            (routes, default)
+        })
         .unwrap_or_default()
 }
 
@@ -3499,7 +3538,12 @@ pub(crate) fn arm_noting(
                 }
                 crate::k8s::clock::mark("sign_in");
                 let unit = gateway_unit(run_id, ord);
-                let seat_args = crate::seat_gateway::seat_args_for(cli, kind.kind);
+                let mut seat_args = crate::seat_gateway::seat_args_for(cli, kind.kind);
+                seat_args.extend(crate::seat_gateway::local_seat_args(
+                    cli,
+                    &local_routes,
+                    local_default.as_deref(),
+                ));
                 let copilot_account = (cli == "copilot"
                     && kind
                         .subscriptions
@@ -8400,6 +8444,34 @@ esac
     /// core#989: a sign-in's route arguments go LAST (before a `--`), where codex's innermost
     /// subcommand reads them (a root-level `-c` is dropped once `exec` has its own); an empty
     /// argv stays empty.
+    #[test]
+    fn a_model_the_unit_chose_wins_over_the_seats_default() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pi = s(&["--provider", "local-ollama", "--model", "m", "--flag"]);
+        // pi: the unit's own `--model` leaves the seat's default out (the rest stays).
+        assert_eq!(
+            with_seat_args(s(&["pi", "-p", "--model", "x", "hello"]), pi.clone()),
+            s(&["pi", "-p", "--model", "x", "hello", "--flag"])
+        );
+        assert_eq!(
+            with_seat_args(s(&["pi", "-p", "hello"]), pi.clone()),
+            s(&[
+                "pi",
+                "-p",
+                "hello",
+                "--provider",
+                "local-ollama",
+                "--model",
+                "m",
+                "--flag"
+            ])
+        );
+        assert_eq!(
+            with_seat_args(s(&["pi", "--", "--model", "x"]), pi.clone())[1..5],
+            pi[..4]
+        );
+    }
+
     #[test]
     fn seat_args_go_last_before_a_separator() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();

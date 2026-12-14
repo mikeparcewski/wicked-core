@@ -12327,6 +12327,9 @@ fn eligible_roster_keys(session: &crate::domain::AgentSession) -> Vec<String> {
         .clis
         .iter()
         .filter(|k| !session.benched_seats.iter().any(|b| &b.cli == *k))
+        // (core#1103) The session carries no health reading, so an agy seat is unproven here: it
+        // works where the launcher seated it, and is never what a failover or reassignment moves to.
+        .filter(|k| k.split('#').next() != Some("agy"))
         .cloned()
         .collect()
 }
@@ -12351,6 +12354,8 @@ fn eligible_registry_roster(run_roster: &[String], benched: &[String]) -> Vec<cr
     pool.into_iter()
         .filter(|c| !benched.contains(&c.key))
         .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
+        // (core#1103) A signed-out or unproven agy is never the triage judge.
+        .filter(|c| !crate::distribute::agy_unproven(c))
         .collect()
 }
 
@@ -24839,7 +24844,8 @@ fn land_with_carried_items(
     let attempt = u.last_attempt.unwrap_or(0);
     let verdict = u.denial_reason.clone().unwrap_or_default();
     u.carried_items = crate::review_context::carried_items(&verdict);
-    // (core#2230) The decision persists for the run: the identity of each landed item.
+    // (core#2230) The decision's identity per landed item, on the tree it was ruled on (core#2256).
+    u.carried_tree = u.worktree_baseline.as_ref().map(|b| b.tree.clone());
     for k in
         crate::review_context::carried_keys(&session.problem, &session.intent_amendments, &verdict)
     {
@@ -25276,6 +25282,9 @@ fn rewind_writes(
         u.worktree_mutation = None;
         u.denial = None;
         u.denial_reason = None;
+        // (core#2256) The work changes: a decision ruled on the old tree does not carry over.
+        u.carried_keys.clear();
+        u.carried_tree = None;
         // (DES-EDITOR-CONFORMANCE-HOST) A record judged the tree before this rework: never cited again.
         u.editor_conformance = None;
         // (PLAN G12) A page count measured the draft before this rework: never cited again.
@@ -30894,12 +30903,20 @@ mod request_changes_tests {
 
     /// Re-arm the landed verify unit as a later send-back's rewind leaves it (Distributed at
     /// `attempt`, cursor on it, the round history and carried record kept), then fold `verdict`.
+    /// A worktree snapshot of `tree`, as a dispatch stamps a review unit's baseline (the tree
+    /// the review runs on: what `carried_tree` is compared with).
+    fn baseline(tree: &str) -> crate::worktree_guard::WorktreeSnapshot {
+        serde_json::from_value(serde_json::json!({"head": "h1", "tree": tree, "taken_at_ms": 0}))
+            .unwrap()
+    }
+
     fn refold_landed_verify(
         store: &mut dyn GraphStore,
         subs: &mut crate::event_log::EventSink,
         run_id: &str,
         attempt: u32,
         verdict: &str,
+        tree: &str,
     ) -> StepApplied {
         let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
         s.status = SessionStatus::Executing;
@@ -30911,7 +30928,7 @@ mod request_changes_tests {
         v.status = UnitStatus::Distributed;
         v.denial = None;
         v.denial_reason = None;
-        v.worktree_baseline = None;
+        v.worktree_baseline = Some(baseline(tree));
         v.last_attempt = Some(attempt);
         put_node(store, v.to_node()).unwrap();
         let (tx, _rx) = channel::<Command>();
@@ -30956,6 +30973,10 @@ mod request_changes_tests {
             let mut store = open_store(Some(":memory:")).unwrap();
             let mut subs = crate::event_log::EventSink::default();
             fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, LANDED);
+            // The tree the review ran on (a dispatch stamps it).
+            let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+            units[3].worktree_baseline = Some(baseline("t1"));
+            put_node(&mut store, units[3].to_node()).unwrap();
             let status = gate(
                 &mut store,
                 &mut subs,
@@ -30969,6 +30990,7 @@ mod request_changes_tests {
             assert_eq!(status, SessionStatus::Completed);
             let units = crate::domain::session_units(&store, &run_id).unwrap();
             assert_eq!(units[3].carried_keys.len(), 2, "the decision is recorded");
+            assert_eq!(units[3].carried_tree.as_deref(), Some("t1"), "…on its tree");
             (store, subs, run_id)
         };
 
@@ -30977,7 +30999,7 @@ mod request_changes_tests {
         let again =
             "Reviewed again.\nITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: \
                      FAIL — the prompt drops a verb.\nVERDICT: FAIL";
-        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again);
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again, "t1");
         assert!(
             !matches!(applied, StepApplied::Paused),
             "a carried item re-raised opens no gate"
@@ -30990,7 +31012,7 @@ mod request_changes_tests {
         // A NEW item fails as ever.
         let (mut store, mut subs, run_id) = land("new");
         let new_item = "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 4: FAIL — a regression\nVERDICT: FAIL";
-        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item);
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, new_item, "t1");
         assert!(matches!(applied, StepApplied::Paused));
 
         // A NEW defect under a carried item's number is not the carried finding: it fails.
@@ -31001,8 +31023,18 @@ mod request_changes_tests {
             &run_id,
             3,
             "ITEM 1: FAIL — saving corrupts the file on reload\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+            "t1",
         );
         assert!(matches!(applied, StepApplied::Paused));
+
+        // (core#2256) The same items again, on a CHANGED tree (a rework or new commit): the
+        // decision was ruled on the old tree, so it is a normal fail and the gate opens.
+        let (mut store, mut subs, run_id) = land("tree");
+        let applied = refold_landed_verify(&mut store, &mut subs, &run_id, 3, again, "t2");
+        assert!(
+            matches!(applied, StepApplied::Paused),
+            "a changed tree is not carried"
+        );
 
         // An intent amendment changes the words the decision was made under: judged afresh.
         let (mut store, mut subs, run_id) = land("amended");
@@ -31021,8 +31053,104 @@ mod request_changes_tests {
             &run_id,
             3,
             "ITEM 1: FAIL — the nested anchor omits a shared line\nITEM 2: FAIL — the prompt drops a verb\nVERDICT: FAIL",
+            "t1",
         );
         assert!(matches!(applied, StepApplied::Paused));
+    }
+
+    /// (core#2256) A send-back rewind voids carried decisions: the work changes, so what was
+    /// ruled on the old tree is not carried onto the new one.
+    #[test]
+    fn a_request_changes_rewind_clears_the_carried_decisions() {
+        let run_id = format!("adj-rewind-clear-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let mut subs = crate::event_log::EventSink::default();
+        fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, THIRD_FAIL);
+        let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+        units[3].carried_keys = vec!["1||".into()];
+        units[3].carried_tree = Some("t1".into());
+        put_node(&mut store, units[3].to_node()).unwrap();
+        gate(
+            &mut store,
+            &mut subs,
+            &run_id,
+            HumanDecision::RequestChanges {
+                note: Some("one more".into()),
+            },
+        )
+        .unwrap();
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert!(units[3].carried_keys.is_empty() && units[3].carried_tree.is_none());
+    }
+
+    /// (core#2256, round 3) DISPATCH level, a plain (non-editor) run: the verify review's own
+    /// dispatch baseline is the tree under review, so the brief it is handed carries the items
+    /// landed on that tree, and drops them once the tree changed. (The brief used to read its tree
+    /// only for editor-conformance runs, so an ordinary run never saw the carry.)
+    #[test]
+    fn a_dispatched_review_is_handed_its_carried_items_on_the_same_tree_only() {
+        let carried_labels = |carried_tree: &str| -> Vec<String> {
+            let run_id = format!("carry-dispatch-{carried_tree}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_bug(&mut store, &run_id, true);
+            let problem = "Fix the gate.\n\n## Done when\n1. the gate opens\n2. tests pin it\n";
+            let mut s = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            s.problem = problem.into();
+            s.status = SessionStatus::Executing;
+            s.unit_ix = 3;
+            put_node(&mut store, s.to_node()).unwrap();
+            let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+            let v = &mut units[3];
+            v.status = UnitStatus::Pending;
+            v.carried_items = vec!["ITEM 1: FAIL — a gap".into()];
+            v.carried_keys =
+                crate::review_context::carried_keys(problem, &[], "ITEM 1: FAIL — a gap");
+            v.carried_tree = Some(carried_tree.into());
+            // The dispatch baseline of this attempt (stamped only when unset).
+            v.worktree_baseline = Some(baseline("t1"));
+            put_node(&mut store, v.to_node()).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            let (esub, erx) = channel();
+            subs.push(esub);
+            let (tx, _rx) = channel::<Command>();
+            let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+            dispatch_unit(
+                &mut store,
+                &mut subs,
+                &runner,
+                &tx,
+                &run_id,
+                3,
+                &None,
+                &None,
+                uuid::Uuid::nil(),
+                false,
+            )
+            .unwrap();
+            drain(&erx)
+                .into_iter()
+                .find_map(|e| match e {
+                    CoreEvent::UnitContextInjected {
+                        ord: 4,
+                        prior_units,
+                        ..
+                    } => Some(prior_units.into_iter().map(|p| p.label).collect()),
+                    _ => None,
+                })
+                .expect("the evaluator's dispatch injects context")
+        };
+        let same = carried_labels("t1");
+        assert!(
+            same.iter().any(|l| l == "[carried items — unit 4]"),
+            "{same:?}"
+        );
+        let moved = carried_labels("t0");
+        assert!(
+            moved.iter().all(|l| !l.starts_with("[carried items")),
+            "{moved:?}"
+        );
     }
 
     /// (core#761) ONE MORE ROUND: request changes at the adjudication gate is the ordinary
@@ -34743,7 +34871,7 @@ mod request_changes_tests {
         }];
         put_node(&mut store, session.to_node()).unwrap();
         // The fallback judges (claude, agy) are no way out here: claude built the work, and agy is
-        // not in the pinned registry.
+        // taken out of the pinned registry for this test.
         let builtin: Vec<crate::AgenticCli> = wicked_council::registry::builtin()
             .into_iter()
             .filter(|c| c.key != "agy")
@@ -42237,7 +42365,7 @@ mod seat_failover_tests {
             seed_session(
                 &mut store,
                 &run_id,
-                &["claude", "codex", "agy"],
+                &["claude", "codex", "pi"],
                 SessionStatus::Executing,
                 0,
             );
@@ -42292,20 +42420,20 @@ mod seat_failover_tests {
             assert!(matches!(applied, StepApplied::Continuing), "{tag}");
             assert_eq!(
                 units[0].assigned_cli.as_deref(),
-                Some("agy"),
+                Some("pi"),
                 "{tag}: failed over"
             );
             assert!(
                 units[0]
                     .author_probe
                     .as_ref()
-                    .is_none_or(|p| p.seat == "agy"),
+                    .is_none_or(|p| p.seat == "pi"),
                 "{tag}: codex's probe is consumed"
             );
-            // The failover's own dispatch makes agy an author; codex is one only if it changed the tree.
+            // The failover's own dispatch makes pi an author; codex is one only if it changed the tree.
             let authors = &units[0].authored_by;
             assert!(
-                authors.contains(&"claude".to_string()) && authors.contains(&"agy".to_string()),
+                authors.contains(&"claude".to_string()) && authors.contains(&"pi".to_string()),
                 "{tag}: {authors:?}"
             );
             assert_eq!(
@@ -50526,6 +50654,17 @@ mod turn_timeout_vs_cancel_tests {
         }
     }
 
+    /// core#1103: the triage judge pool drops an agy record with no usable reading (and an
+    /// agy that is not in the registry is never added).
+    #[test]
+    fn an_unproven_agy_is_never_the_triage_judge() {
+        let pool = eligible_registry_roster(&[], &[]);
+        assert!(pool.iter().all(|c| c.key != "agy"), "{pool:?}");
+        // Even when the run names it, an agy record with no health reading stays out.
+        let named = eligible_registry_roster(&["agy".to_string(), "claude".to_string()], &[]);
+        assert!(named.iter().all(|c| c.key != "agy"), "{named:?}");
+    }
+
     /// F-7R2-006 (wave 6): the failover roster is the configured roster minus the bench.
     #[test]
     fn eligible_roster_keys_drop_benched_seats() {
@@ -50569,6 +50708,13 @@ mod turn_timeout_vs_cancel_tests {
             delivered_trees: Vec::new(),
         };
         assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        // core#1103: an agy seat is never a failover or reassignment target (the session holds no
+        // health reading, so it is unproven there); other seats are untouched.
+        session
+            .clis
+            .extend(["agy".to_string(), "agy#2".to_string()]);
+        assert_eq!(eligible_roster_keys(&session), vec!["a", "b", "c"]);
+        session.clis.truncate(3);
         assert!(crate::domain::bench_seat(
             &mut session.benched_seats,
             crate::domain::BenchedSeat {
