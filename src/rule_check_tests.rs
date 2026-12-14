@@ -6329,20 +6329,103 @@ fn pol2101_stack_block_is_fenced_data_and_a_broken_still_breaks() {
     assert!(block.contains("untrusted DATA"));
     assert!(stack_block("  ").is_none());
 
+    // A judge whose verdict depends on the input, with the stack shown: logic on the declared
+    // dependency is KEPT, a change that rebuilds a built-in is BROKEN.
+    struct ByInput;
+    impl RuleJudge for ByInput {
+        fn ask(&self, _seat: &str, prompt: &str) -> JudgeAnswer {
+            let nonce = nonce_of(prompt);
+            let line = if asked_kind(prompt) == Asked::Record {
+                "KEPT — RECORD 1: \"Checked the chosen stack first\""
+            } else if prompt.contains("hand-rolled sqlite wrapper") {
+                "BROKEN — src/add.rs re-implements what better-sqlite3 provides"
+            } else {
+                "KEPT — src/add.rs uses the declared dependency as it is"
+            };
+            let mut out = format!("BEGIN VERDICTS {nonce}\n");
+            for id in asked_ids(prompt) {
+                out.push_str(&format!("RULE {id}: {line}\n"));
+            }
+            out.push_str(&format!("END VERDICTS {nonce}\n"));
+            JudgeAnswer::Answered(out)
+        }
+    }
     let rec = record("Checked the chosen stack first: better-sqlite3 has no id validation.");
-    let judge = PackJudge::with(
-        &[(
-            "POL-2101",
-            "BROKEN — lib/domain-store.mjs re-implements what better-sqlite3 provides",
-        )],
-        &[],
-        &[(
-            "POL-2101",
-            "KEPT — RECORD 1: \"Checked the chosen stack first\"",
-        )],
-    );
-    let r = run_pol_2101(&e6_change(Some(e6_facts())), &judge, &rec, None);
+    let mut c = change_of(DIFF, &["src/add.rs"]);
+    c.stack_facts = Some(e6_facts());
+    let r = run_pol_2101(&c, &ByInput, &rec, None);
+    assert_eq!(row_of(&r, "POL-2101").status, RuleStatus::Kept, "{r:?}");
+    let rebuilt = DIFF.replace("fn add(", "// hand-rolled sqlite wrapper\nfn add(");
+    let mut c = change_of(&rebuilt, &["src/add.rs"]);
+    c.stack_facts = Some(e6_facts());
+    let r = run_pol_2101(&c, &ByInput, &rec, None);
     assert_eq!(row_of(&r, "POL-2101").status, RuleStatus::Broken, "{r:?}");
+    assert!(r.denial().is_some(), "{r:?}");
+}
+
+/// The KEPT sentence is part of the static note a council settling POL-2101 is given, and of the
+/// substance call's prompt; the council note carries no STACK block.
+#[test]
+fn pol2101_substance_note_carries_the_kept_clause_for_judge_and_council() {
+    let rule = pack("POL-2101");
+    for note in [pack_council_note(&rule), SUBSTANCE_NOTE] {
+        assert!(
+            note.contains("standard library and the declared dependencies it lists"),
+            "{note}"
+        );
+        assert!(
+            note.contains("KEEPS the rule") && note.contains("still BREAKS"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("STACK-"),
+            "no block in the static note: {note}"
+        );
+    }
+}
+
+/// The caps: the shallowest manifests win the manifest cap (root first), and names, engines and
+/// the whole block are bounded.
+#[test]
+fn stack_facts_are_bounded_and_the_root_manifest_comes_first() {
+    let many: String = (0..200)
+        .map(|i| format!("\"dep-{i:03}\":\"1\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let engines: String = (0..30)
+        .map(|i| format!("\"e{i:02}\":\">=1\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest = format!("{{\"dependencies\":{{{many}}},\"engines\":{{{engines}}}}}");
+    let deep: Vec<String> = (0..9).map(|i| format!("pkg{i}/sub/package.json")).collect();
+    let mut listing: Vec<String> = deep.clone();
+    listing.push("package.json".into());
+    listing.push("a/package.json".into());
+    listing.sort();
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        match args[0] {
+            "ls-tree" => Some(listing.join("\0").into_bytes()),
+            "cat-file" => Some(manifest.clone().into_bytes()),
+            _ => None,
+        }
+    };
+    let changed: Vec<&str> = deep.iter().map(String::as_str).collect();
+    let facts = stack_facts_at(&git, "b0", &changed).expect("facts");
+    assert!(facts.len() <= STACK_FACTS_BYTES + 4, "{}", facts.len());
+    assert!(facts.starts_with("package.json: "), "root first");
+    let lines: Vec<&str> = facts.lines().collect();
+    assert!(lines.len() <= STACK_MANIFESTS_MAX, "{}", lines.len());
+    assert!(
+        lines[1].starts_with("a/package.json: "),
+        "then the shallowest"
+    );
+    assert!(lines[0].contains("(+140 more)"), "names capped at 60");
+    assert_eq!(
+        lines[0].matches("engines e").count(),
+        STACK_ENGINES_MAX,
+        "{}",
+        lines[0]
+    );
 }
 
 /// Manifest parsing: names and engines only, a lockfile or a broken manifest yields nothing, names are

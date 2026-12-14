@@ -3367,7 +3367,16 @@ fn reviewer_record(input: &CheckInput<'_>) -> Option<String> {
             lines.push(l);
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let mut out = lines.join("\n");
+    if out.len() > STACK_FACTS_BYTES {
+        let mut end = STACK_FACTS_BYTES;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str(" ...");
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// (review on #1426) Whether the runner cut the reviewer's capture: its STACK-CHECK line may be in
@@ -5217,6 +5226,9 @@ pub fn worktree_diff(
 /// The most manifests, names per list and bytes per manifest the stack facts read.
 const STACK_MANIFESTS_MAX: usize = 6;
 const STACK_NAMES_MAX: usize = 60;
+const STACK_ENGINES_MAX: usize = 8;
+/// The most bytes of facts one block carries.
+const STACK_FACTS_BYTES: usize = 8 * 1024;
 const STACK_MANIFEST_BYTES: usize = 256 * 1024;
 
 /// The manifest names the stack facts read (lockfiles are never among them).
@@ -5259,12 +5271,14 @@ pub(crate) fn stack_facts_at(
     args.extend(candidates.iter().map(String::as_str));
     let present = git(&args)?;
     let mut lines: Vec<String> = Vec::new();
-    for path in present
+    // ls-tree lists by name: the root manifest first, then the shallowest, before the cap.
+    let mut found: Vec<String> = present
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
-        .take(STACK_MANIFESTS_MAX)
-    {
-        let path = String::from_utf8_lossy(path).into_owned();
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    found.sort_by_key(|p| (p.matches('/').count(), p.clone()));
+    for path in found.into_iter().take(STACK_MANIFESTS_MAX) {
         let spec = format!("{base}:{path}");
         let Some(blob) = git(&["cat-file", "blob", spec.as_str()]) else {
             continue;
@@ -5334,7 +5348,7 @@ fn stack_parts(file: &str, text: &str) -> Option<Vec<String>> {
             };
             out.push(value_line("type", v.get("type").and_then(|t| t.as_str())));
             if let Some(e) = v.get("engines").and_then(|e| e.as_object()) {
-                for (k, val) in e {
+                for (k, val) in e.iter().take(STACK_ENGINES_MAX) {
                     if let Some(k) = stack_name(k) {
                         out.push(value_line(&format!("engines {k}"), val.as_str()));
                     }
