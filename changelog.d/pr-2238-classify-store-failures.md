@@ -1,0 +1,2 @@
+category: known-limits
+Failed team-store writes are classified by estate's `ErrorKind` (connection down vs refusal vs resource limit), and repeated timeouts are bounded (Refs crew#2155, core#2254). Known limits of the classification: the estate `Connection` kind covers dead or restarting connections, and also Postgres `53300` (too many connections) and a pool-acquire timeout, not only dead connections; and a held writer lock (`WRITER-BUSY`) is `Error::Invalid`, not a storage error, so it is not classified here.

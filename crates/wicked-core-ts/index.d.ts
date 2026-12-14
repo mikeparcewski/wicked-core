@@ -437,6 +437,22 @@ export declare class Core {
    */
   static copyGovernanceEvents(fromDb: string, toDb: string, dryRun: boolean): Promise<string>
   /**
+   * Ingest a directory of local records onto the team store at `toDb` (a `postgres://...?schema=` spec),
+   * read-only on the source (crew#2155): the QE acceptance ledger of a run (`<evidence root>/.wicked-qe`),
+   * vault evidence, learnings. Every regular file becomes one append-only `team_record` node under the id
+   * `<label>/<scope>/<relative path>@<sha256 16 hex>`, so it is safe to repeat and never overwrites; a link is
+   * never followed. `dryRun` writes nothing and does not create a missing target. Resolves to the JSON report
+   * `{ files, already_present, ingested, dry_run, skipped_links, by_source, failed, truncated,
+   * target_missing }`. Behind `wicked-crew qe migrate --to-team`.
+   */
+  static ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>
+  /**
+   * Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
+   * `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
+   * variable only when this answers true.
+   */
+  static liveQeIngestSupported(): boolean
+  /**
    * Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
    * convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
    * a JSON string (`{ type, ...fields }`); parse it in JS. Events arrive in emission order. Call

@@ -1127,6 +1127,7 @@ impl Core {
         // A daemon restarting with events its last run left in the team queue delivers them now,
         // not at the next governance event (a no-op without a Postgres store and a named outbox).
         wicked_apps_core::emit::resume_queue();
+        wicked_apps_core::team_ingest_queue::resume();
         Core {
             inner: wicked_core::Core::spawn(path.clone()),
             db_path: path,
@@ -1437,6 +1438,12 @@ impl Core {
         dry_run: bool,
     ) -> AsyncTask<CoreTask> {
         task(move || {
+            // The target is a TEAM store; a local path is never a destination for the team's records.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the copy target must be a postgres:// team store spec"
+                )));
+            }
             let from = wicked_apps_core::open_store_any_ro(Some(from_db.as_str())).map_err(err)?;
             // A dry run never creates the target. A schema that holds no complete store is counted as
             // empty and SAID so (`target_missing`): it can also be a store missing a table, which a real
@@ -1462,6 +1469,66 @@ impl Core {
             json["target_missing"] = serde_json::Value::Bool(target_missing);
             serde_json::to_string(&json).map_err(err)
         })
+    }
+
+    /// Ingest a directory of local records onto the team store at `toDb` (a `postgres://...?schema=` spec),
+    /// read-only on the source (crew#2155): the QE acceptance ledger of a run (`<evidence root>/.wicked-qe`),
+    /// vault evidence, learnings. Every regular file becomes one append-only `team_record` node under the id
+    /// `<label>/<scope>/<relative path>@<sha256 16 hex>`, so it is safe to repeat and never overwrites; a link is
+    /// never followed. `dryRun` writes nothing and does not create a missing target. Resolves to the JSON report
+    /// `{ files, already_present, ingested, dry_run, skipped_links, by_source, failed, truncated,
+    /// target_missing }`. Behind `wicked-crew qe migrate --to-team`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn ingest_team_records(
+        root: String,
+        label: String,
+        scope: String,
+        to_db: String,
+        dry_run: bool,
+    ) -> AsyncTask<CoreTask> {
+        task(move || {
+            // The target is a TEAM store: a path would let the writer create or migrate a SQLite file, possibly
+            // inside the tree being read.
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the ingest target must be a postgres:// team store spec"
+                )));
+            }
+            let mut target_missing = false;
+            let mut to = if dry_run {
+                match wicked_apps_core::open_store_any_ro(Some(to_db.as_str())) {
+                    Ok(s) => s,
+                    Err(e) if e.to_string().contains("holds no complete estate store") => {
+                        target_missing = true;
+                        wicked_apps_core::AnyStore::sqlite(
+                            wicked_apps_core::open_store(Some(":memory:")).map_err(err)?,
+                        )
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            } else {
+                wicked_apps_core::open_store_any(Some(to_db.as_str())).map_err(err)?
+            };
+            let opts = wicked_apps_core::team_ingest::IngestOptions::new(label, scope);
+            let report = wicked_apps_core::team_ingest::ingest_tree(
+                std::path::Path::new(&root),
+                &opts,
+                &mut to,
+                dry_run,
+            )
+            .map_err(err)?;
+            let mut json = serde_json::to_value(&report).map_err(err)?;
+            json["target_missing"] = serde_json::Value::Bool(target_missing);
+            serde_json::to_string(&json).map_err(err)
+        })
+    }
+
+    /// Whether this engine lands a settled QE ledger on the team store by itself (crew#2155): when the daemon exports
+    /// `WICKED_QE_TEAM_DB`, a QE unit that settles queues its `.wicked-qe` for a worker thread. crew exports the
+    /// variable only when this answers true.
+    #[napi]
+    pub fn live_qe_ingest_supported() -> bool {
+        true
     }
 
     /// Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
