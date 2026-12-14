@@ -66,6 +66,8 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     "WICKED_ESTATE_DB",
     // The team audit store the daemon's shipper appends to (crew#2155): carries the database credential.
     "WICKED_AUDIT_TEAM_DB",
+    // The team QE store the settled ledgers land on (crew#2155): carries the database credential.
+    "WICKED_QE_TEAM_DB",
     // The gate hook's store. Only the hook subprocess may resolve this; a worker's own tools seeing
     // it is the same leak wearing a different name.
     "WICKED_GATE_DB",
