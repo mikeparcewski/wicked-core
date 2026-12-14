@@ -1,0 +1,2 @@
+category: added
+**One daemon per team store, enforced (Refs crew#2155).** `Core.claimTeamDaemon()` takes a Postgres advisory lock keyed by the team database, without waiting, and keeps it for the process's life: `claimed`, `held-elsewhere` (another daemon runs on this team store), `not-team`, or `unknown: <reason>` (password-free). `Core.teamDaemonLive()` asks the server whether this process still holds it (a dropped session or restarted server ends an advisory lock silently). The lock is on a connection of its own and is released when the process dies.

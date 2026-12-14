@@ -1664,6 +1664,10 @@ pub struct WorkUnit {
     /// the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_keys: Vec<String>,
+    /// (core#2256) The tree the carried decision was ruled on: it applies only while the unit
+    /// reviews that same tree (any rework, rewind or new commit voids it). Skipped when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_tree: Option<String>,
     /// (core#686) The phase's AUTHORED instructions — for the deliver phase, the gate card the
     /// workflow wrote — carried as a field instead of only as the tail of [`Self::description`]
     /// after ` ||| `. The description still carries them (it is the worker's prompt).
@@ -2145,6 +2149,7 @@ impl WorkUnit {
             requested_rejudge: None,
             carried_items: Vec::new(),
             carried_keys: Vec::new(),
+            carried_tree: None,
             floor_auto_retries: 0,
             instructions: None,
             amendments: Vec::new(),

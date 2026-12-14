@@ -404,6 +404,8 @@ pub(crate) fn reviewer_input(
                 || p.label.starts_with(crate::repo::REQUIREMENTS_RECORD_LABEL)
                 || p.label
                     .starts_with(crate::qe_acceptance::cases::RECORD_LABEL)
+                || p.label
+                    .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
         })
         .cloned()
         .collect();
@@ -431,6 +433,18 @@ pub(crate) fn reviewer_input(
              editor conformance cases on this host, not part of the evidence directory: cite it for \
              the conformance cases; never run them yourself (no seat has a headless browser), and \
              their absence from the evidence is not a gap.",
+        );
+    }
+    // (core#2256) QE stays independent: an earlier review's landing on this same tree is
+    // information to report on, never an instruction about the verdict.
+    if engine_records.iter().any(|p| {
+        p.label
+            .starts_with(crate::review_context::EARLIER_LANDED_LABEL)
+    }) {
+        unit.description.push_str(
+            " The [earlier landed items] block beside this brief lists findings an earlier review \
+             step's operator accepted on this same tree. Report on them as evidence and state \
+             whether you reproduced them on THIS tree; they do not change your verdict.",
         );
     }
     // (core#2109) The engine's own run of the executor's declared acceptance cases: the record

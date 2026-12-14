@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::emit::{queue_path, redact_userinfo, DrainOutcome};
+use crate::store_failure::{classify, count_timeout, FailureClass};
 use crate::team_ingest::{ingest_tree, IngestOptions};
 use crate::{is_pg_spec, open_store_any, AnyStore};
 
@@ -168,6 +169,26 @@ pub fn drain_with_probe(
     open: &mut dyn FnMut() -> anyhow::Result<AnyStore>,
     probe: &dyn Fn(&mut AnyStore) -> bool,
 ) -> DrainOutcome {
+    drain_core(queue, dead, open, probe, &|root, opts, store| {
+        ingest_tree(root, opts, store, false)
+    })
+}
+
+/// The ingest step of one entry, injectable so a test can hand the worker a typed failure.
+pub type IngestFn<'a> = &'a dyn Fn(
+    &Path,
+    &IngestOptions,
+    &mut AnyStore,
+) -> anyhow::Result<crate::team_ingest::IngestReport>;
+
+/// [`drain_with_probe`] with the ingest step injected.
+pub fn drain_core(
+    queue: &Path,
+    dead: &Path,
+    open: &mut dyn FnMut() -> anyhow::Result<AnyStore>,
+    probe: &dyn Fn(&mut AnyStore) -> bool,
+    ingest: IngestFn<'_>,
+) -> DrainOutcome {
     let _pass = lock(&PASS_LOCK);
     let mut landed = false;
     loop {
@@ -213,6 +234,9 @@ pub fn drain_with_probe(
             Err(_) => return DrainOutcome::Unavailable,
         };
         let mut back: Vec<(PathBuf, serde_json::Value)> = Vec::new();
+        // Entries that failed in a way that must not hold the others up, appended AFTER the rest of the pass.
+        let mut deferred: Vec<(bool, serde_json::Value)> = Vec::new();
+        let mut deferred_trouble = false;
         let mut trouble = false;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let mut rec: serde_json::Value = match serde_json::from_str(line) {
@@ -245,8 +269,9 @@ pub fn drain_with_probe(
                 continue;
             }
             let label = rec["label"].as_str().unwrap_or(QE_LABEL).to_owned();
-            // (why, outage): `outage` is true when the failure says the STORE is away or not accepting writes right now.
-            let outcome: Result<(), (String, bool)> = match std::fs::symlink_metadata(&root) {
+            // (why, class): the class follows estate's ErrorKind (crate::store_failure), never the failure text.
+            let outcome: Result<(), (String, FailureClass)> = match std::fs::symlink_metadata(&root)
+            {
                 // A ledger that is gone is nothing to ingest, not a retry forever (stated limit: a root that vanished
                 // before its ingest, or a walk the caps truncated, is accepted as done).
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -254,39 +279,59 @@ pub fn drain_with_probe(
                     // A panic in one entry's ingest is a deterministic failure of THAT entry (it spends an attempt), so a
                     // poison entry dead-letters instead of wedging the queue behind it.
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ingest_tree(&root, &IngestOptions::new(label, scope), &mut store, false)
+                        ingest(&root, &IngestOptions::new(label, scope), &mut store)
                     }));
                     match run {
                         Ok(Ok(r)) if r.failed.is_empty() => Ok(()),
                         Ok(Ok(r)) => {
-                            let outage = r.failed.iter().any(|(_, why)| is_outage(why));
-                            Err((format!("{} file(s) did not land", r.failed.len()), outage))
+                            let class = worst(r.failed.iter().map(|(_, why)| classify(why)));
+                            Err((format!("{} file(s) did not land", r.failed.len()), class))
                         }
                         Ok(Err(e)) => {
                             let why = redact_userinfo(&e.to_string());
-                            let outage = is_outage(&why);
-                            Err((why, outage))
+                            let class = classify(&why);
+                            Err((why, class))
                         }
-                        Err(_) => Err(("the ingest panicked".to_string(), false)),
+                        Err(_) => Err(("the ingest panicked".to_string(), FailureClass::Refused)),
                     }
                 }
             };
-            if let Err((why, outage)) = outcome {
-                trouble = true;
-                // An attempt is spent only by a DETERMINISTIC per-entry failure: the store answers the probe and the failure
-                // is not the kind a failover, a read-only interval, a dropped connection or a serialization conflict
-                // produces. Those are an outage: no attempt, back off, the entry waits.
-                let spend = !outage && probe(&mut store);
-                let attempts = rec["attempts"].as_u64().unwrap_or(0) + u64::from(spend);
-                rec["attempts"] = serde_json::json!(attempts);
-                if attempts >= MAX_ATTEMPTS {
-                    rec["reason"] = serde_json::json!(why);
-                    back.push((dead.to_path_buf(), rec));
-                } else {
+            match outcome {
+                Ok(()) => {}
+                // The store is away or not taking writes: spend nothing, stop the pass (everything behind waits too), back off.
+                Err((_, FailureClass::Outage)) => {
+                    trouble = true;
                     back.push((queue.to_path_buf(), rec));
+                }
+                // A statement timeout: counted toward a bound of its own; the entry goes to the BACK of the queue and the
+                // pass goes on, so one heavy ledger cannot stall the ones behind it.
+                Err((why, FailureClass::Timeout)) => {
+                    deferred_trouble = true;
+                    let spend = count_timeout(&mut rec);
+                    defer(&mut deferred, rec, why, spend);
+                }
+                // The store answered and refused THIS entry (or it is our own refusal): spends an attempt (when the store
+                // still answers a probe) and goes to the back; the pass goes on.
+                Err((why, FailureClass::Refused)) => {
+                    deferred_trouble = true;
+                    if let Some(o) = rec.as_object_mut() {
+                        o.remove("timeouts");
+                    }
+                    let spend = probe(&mut store);
+                    defer(&mut deferred, rec, why, spend);
                 }
             }
         }
+        back.extend(deferred.into_iter().map(|(is_dead, rec)| {
+            let target = if is_dead {
+                dead.to_path_buf()
+            } else {
+                queue.to_path_buf()
+            };
+            (target, rec)
+        }));
+        // A deferred entry (timeout or refusal) means the pass was not clean: report it so the worker backs off.
+        trouble = trouble || deferred_trouble;
         let mut safe = true;
         {
             let _g = lock(&FILE_LOCK);
@@ -318,37 +363,34 @@ pub fn drain_with_probe(
     }
 }
 
-/// Whether a failure's text says the STORE is away or not taking writes right now, as opposed to refusing this entry: a read-only
-/// interval (failover, replica promotion: SQLSTATE 25006), a dropped or timed-out connection, a server starting up or shutting
-/// down (57P01/57P03, in recovery), a serialization failure or deadlock (40001/40P01), SQLite's read-only database.
-pub fn is_outage(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    [
-        "read-only",
-        "read only",
-        "readonly",
-        "25006",
-        "connection",
-        "timed out",
-        "timeout",
-        "pool ",
-        "broken pipe",
-        "terminating",
-        "shutting down",
-        "starting up",
-        "in recovery",
-        "could not serialize",
-        "serialization",
-        "40001",
-        "deadlock",
-        "40p01",
-        "57p01",
-        "57p03",
-        "i/o error",
-        "io error",
-    ]
-    .iter()
-    .any(|p| t.contains(p))
+/// The worst of several failure classes: an outage outranks a timeout, which outranks a refusal.
+fn worst(classes: impl Iterator<Item = FailureClass>) -> FailureClass {
+    let mut out = FailureClass::Refused;
+    for c in classes {
+        match c {
+            FailureClass::Outage => return FailureClass::Outage,
+            FailureClass::Timeout => out = FailureClass::Timeout,
+            FailureClass::Refused => {}
+        }
+    }
+    out
+}
+
+/// Put a failed entry on the deferred list with its attempt spent or not; it moves to `ingest-dead.ndjson` at the limit.
+fn defer(
+    deferred: &mut Vec<(bool, serde_json::Value)>,
+    mut rec: serde_json::Value,
+    why: String,
+    spend: bool,
+) {
+    let attempts = rec["attempts"].as_u64().unwrap_or(0) + u64::from(spend);
+    rec["attempts"] = serde_json::json!(attempts);
+    if attempts >= MAX_ATTEMPTS {
+        rec["reason"] = serde_json::json!(why);
+        deferred.push((true, rec));
+    } else {
+        deferred.push((false, rec));
+    }
 }
 
 fn next_draining(queue: &Path) -> Option<PathBuf> {
@@ -367,6 +409,7 @@ fn next_draining(queue: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store_failure::TIMEOUTS_PER_ATTEMPT;
     use crate::team_ingest::count_records;
     use std::sync::{Mutex, MutexGuard};
 
@@ -540,75 +583,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R-B (W12): a read-only interval (failover, replica promotion) makes WRITES fail while the READ probe succeeds. That is an
-    /// outage: sixteen passes spend no attempt, nothing is dead-lettered, and the ledger lands once writes are accepted again.
-    /// (A SQLite store opened read-only fails writes with "attempt to write a readonly database" and answers reads: the same shape.)
-    #[test]
-    fn a_read_only_interval_is_an_outage_not_a_poison_entry() {
-        let dir = scratch("rointerval");
-        let root = dir.join(".wicked-qe");
-        ledger(&root);
-        let q = dir.join(INGEST_QUEUE_FILE);
-        let dead = dir.join(INGEST_DEAD_FILE);
-        std::fs::write(&q, format!("{}\n", entry(&root, "run1"))).unwrap();
-        let db = dir.join("ro.db");
-        drop(crate::open_store(Some(db.to_str().unwrap())).unwrap());
-        let mut ro = || crate::open_store_ro(Some(db.to_str().unwrap())).map(AnyStore::sqlite);
-        for _ in 0..(MAX_ATTEMPTS * 2) {
-            // The default probe (a read) succeeds on this store.
-            assert_eq!(drain_with(&q, &dead, &mut ro), DrainOutcome::Unavailable);
+    fn typed(
+        kind: wicked_estate_core::ErrorKind,
+        state: Option<&str>,
+    ) -> crate::team_ingest::IngestReport {
+        crate::team_ingest::IngestReport {
+            files: 1,
+            failed: vec![(
+                "verdicts/v1.json".to_string(),
+                format!(
+                    "store write failed: {}",
+                    wicked_estate_core::Error::storage_classified(
+                        kind,
+                        state,
+                        "texte localise sans rapport"
+                    )
+                ),
+            )],
+            ..Default::default()
         }
-        assert!(
-            !dead.exists(),
-            "a healthy ledger was dead-lettered during a read-only interval"
-        );
-        let back = std::fs::read_to_string(&q).unwrap_or_default()
-            + &std::fs::read_dir(&dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().contains(".draining."))
-                .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
-                .collect::<String>();
-        for line in back.lines().filter(|l| !l.trim().is_empty()) {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(
-                v["attempts"].as_u64().unwrap_or(0),
-                0,
-                "an attempt was spent: {line}"
-            );
-        }
-        let ok = dir.join("ok.db");
-        assert_eq!(
-            drain_with(&q, &dead, &mut sqlite(ok.clone())),
-            DrainOutcome::Landed
-        );
-        assert_eq!(
-            count_records(&crate::open_store(Some(ok.to_str().unwrap())).unwrap()).unwrap(),
-            2
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R-B (W12, structural): read-only / connection / serialization / deadlock are outages whatever the (localized) text says: 16
+    /// passes spend no attempt, nothing dead-letters, the entry lands after.
     #[test]
-    fn the_outage_classifier_knows_failover_and_serialization_but_not_a_deterministic_refusal() {
-        for t in [
-            "store write failed: cannot execute INSERT in a read-only transaction",
-            "store write failed: error returned from database: 25006",
-            "store write failed: pool timed out while waiting for an open connection",
-            "terminating connection due to administrator command",
-            "could not serialize access due to concurrent update",
-            "deadlock detected",
-            "the database system is starting up",
+    fn outage_kinds_spend_no_attempt_whatever_the_text_says() {
+        use wicked_estate_core::ErrorKind::*;
+        for (kind, state) in [
+            (ReadOnly, Some("25006")),
+            (Connection, Some("08006")),
+            (Serialization, Some("40001")),
+            (Deadlock, Some("40P01")),
         ] {
-            assert!(is_outage(t), "{t}");
+            let dir = scratch("outage-kind");
+            let root = dir.join(".wicked-qe");
+            ledger(&root);
+            let q = dir.join(INGEST_QUEUE_FILE);
+            let dead = dir.join(INGEST_DEAD_FILE);
+            std::fs::write(&q, format!("{}\n", entry(&root, "run1"))).unwrap();
+            let db = dir.join("t.db");
+            let mut open = sqlite(db.clone());
+            for _ in 0..(MAX_ATTEMPTS * 2) {
+                let out = drain_core(&q, &dead, &mut open, &|_| true, &|_, _, _| {
+                    Ok(typed(kind, state))
+                });
+                assert_eq!(out, DrainOutcome::Unavailable, "{kind:?}");
+            }
+            assert!(
+                !dead.exists(),
+                "{kind:?}: a healthy ledger was dead-lettered"
+            );
+            let queued: String = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(INGEST_QUEUE_FILE)
+                })
+                .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+                .collect();
+            for line in queued.lines().filter(|l| !l.trim().is_empty()) {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(v["attempts"].as_u64().unwrap_or(0), 0, "{kind:?}: {line}");
+            }
+            assert_eq!(
+                drain_with(&q, &dead, &mut sqlite(dir.join("ok.db"))),
+                DrainOutcome::Landed
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        for t in [
-            "a different record already holds this id (hash mismatch): not ingested",
-            "larger than 67108864 bytes: not ingested",
-            "store write failed: value too long for type",
-        ] {
-            assert!(!is_outage(t), "{t}");
+    }
+
+    /// R-B (W16): a repeatable statement timeout is bounded and does not stall the ledgers behind it: three timeouts make ONE attempt,
+    /// eight attempts dead-letter it, and a healthy ledger queued behind it lands in the very first pass.
+    #[test]
+    fn a_repeatable_timeout_is_bounded_and_does_not_stall_later_ledgers() {
+        let dir = scratch("timeout");
+        let slow = dir.join("slow").join(".wicked-qe");
+        let good = dir.join("good").join(".wicked-qe");
+        ledger(&slow);
+        ledger(&good);
+        let q = dir.join(INGEST_QUEUE_FILE);
+        let dead = dir.join(INGEST_DEAD_FILE);
+        std::fs::write(
+            &q,
+            format!("{}\n{}\n", entry(&slow, "slow"), entry(&good, "good")),
+        )
+        .unwrap();
+        let db = dir.join("t.db");
+        let mut open = sqlite(db.clone());
+        let ingest = |root: &Path,
+                      opts: &IngestOptions,
+                      store: &mut AnyStore|
+         -> anyhow::Result<crate::team_ingest::IngestReport> {
+            if root.starts_with(dir.join("slow")) {
+                Ok(typed(wicked_estate_core::ErrorKind::Timeout, Some("57014")))
+            } else {
+                ingest_tree(root, opts, store, false)
+            }
+        };
+        // First pass: the slow entry is deferred, the good one behind it LANDED.
+        let first = drain_core(&q, &dead, &mut open, &|_| true, &ingest);
+        assert_eq!(first, DrainOutcome::Unavailable);
+        assert_eq!(
+            count_records(&crate::open_store(Some(db.to_str().unwrap())).unwrap()).unwrap(),
+            2,
+            "the ledger behind a timing-out one did not land"
+        );
+        // 3 timeouts = 1 attempt; 8 attempts = 24 timeouts dead-letter it.
+        for _ in 0..(TIMEOUTS_PER_ATTEMPT * MAX_ATTEMPTS) {
+            let _ = drain_core(&q, &dead, &mut open, &|_| true, &ingest);
         }
+        let dead_text = std::fs::read_to_string(&dead).unwrap();
+        assert!(
+            dead_text.contains("slow"),
+            "the repeatably timing-out entry was never dead-lettered: {dead_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R-B: an entry whose root is not a `.wicked-qe` directory is not ours: dead-lettered, never walked.
