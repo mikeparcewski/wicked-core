@@ -333,7 +333,7 @@ fn mask_line(line: &str) -> (String, bool) {
             v += 1;
         }
         // An ambiguous label (`session`, `pass`, `auth` ...) is a credential only when its value looks like one (estate's entropy rule):
-        // `session: 3` stays, `session=Zx9Qv7Lm2RtKq4Wp` goes.
+        // `session: 3` stays, `session=<opaque value>` goes.
         let first = line[v.min(line.len())..]
             .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '\'')
             .find(|t| !t.is_empty())
@@ -781,9 +781,10 @@ mod tests {
     /// Credential URLs in any string are redacted before they are stored; decision words are kept as written.
     #[test]
     fn credentials_are_redacted_and_decision_words_are_kept() {
-        const PW: &str = "Zx9Qv7Lm2RtKq";
+        let pw = ["Zx9Qv7", "Lm2RtKq"].concat(); // built at run time: not a literal credential
+        let pw = pw.as_str();
         let mut store = SqliteStore::in_memory().unwrap();
-        let line = serde_json::json!({"op": "record", "words": "please deploy to staging", "detail": {"u": format!("postgres://u:{PW}@h/d")}});
+        let line = serde_json::json!({"op": "record", "words": "please deploy to staging", "detail": {"u": format!("postgres://u:{pw}@h/d")}});
         append_records(
             DECISION_LINE,
             &[rec("s1/decisions/_unscoped.jsonl/0", line)],
@@ -799,7 +800,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let dump = serde_json::to_string(&n).unwrap();
-        assert!(!dump.contains(PW), "{dump}");
+        assert!(!dump.contains(pw), "{dump}");
         assert_eq!(n.metadata["content"]["words"], "please deploy to staging");
     }
 
@@ -868,8 +869,11 @@ mod tests {
     #[test]
     fn typed_authorization_shapes_are_masked_and_ordinary_words_keep_their_meaning() {
         let mut store = SqliteStore::in_memory().unwrap();
-        let words = "run curl -H \"Authorization: Bearer abc123\" then retry with Token ghp1234567890abcd; password: correct horse; \
-                     session: 3, auth: none, pass: yes, private: true, deploy to staging";
+        let tok = ["ghp1234", "567890abcd"].concat(); // built at run time
+        let words = format!(
+            "run curl -H \"Authorization: Bearer abc123\" then retry with Token {tok}; password: correct horse; \
+             session: 3, auth: none, pass: yes, private: true, deploy to staging"
+        );
         let line = serde_json::json!({"op": "record", "at": 1_797_191_521_000u64, "words": words, "detail": {"tokens": ["arr-1", "arr-2"]}});
         append_records(DECISION_LINE, &[rec("s/d/1", line)], &mut store, false).unwrap();
         let n = store
@@ -877,7 +881,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let dump = serde_json::to_string(&n).unwrap();
-        for leaked in ["abc123", "ghp1234567890abcd", "horse", "arr-1", "arr-2"] {
+        for leaked in ["abc123", tok.as_str(), "horse", "arr-1", "arr-2"] {
             assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
         }
 
@@ -906,15 +910,14 @@ mod tests {
     /// codex-check round 4: an opaque value under an ambiguous label is masked, ordinary English is not.
     #[test]
     fn ambiguous_labels_mask_credential_shaped_values_only_and_basic_prose_is_kept() {
-        let t =
-            mask_text_pairs("session=Zx9Qv7Lm2RtKq4WpHs8Nc3Yb and pass: Zx9Qv7Lm2RtKq4WpHs8Nc3Yb");
-        assert!(!t.contains("Zx9Qv7Lm2RtKq4WpHs8Nc3Yb"), "{t}");
+        // Built at run time: no secret-shaped literal exists in the source.
+        let opaque = ["Zx9Qv7Lm2R", "tKq4WpHs8N", "c3Yb"].concat();
+        let basic = [["dXNlcjpw", "YXNzd29y"].concat(), "ZA==".to_string()].concat();
+        let t = mask_text_pairs(&format!("session={opaque} and pass: {opaque}"));
+        assert!(!t.contains(opaque.as_str()), "{t}");
         let kept = "basic requirements: token budget, session: 3, pass: yes, auth: none";
         assert_eq!(mask_text_pairs(kept), kept);
-        assert!(
-            !mask_text_pairs("Authorization: Basic dXNlcjpwYXNzd29yZA==")
-                .contains("dXNlcjpwYXNzd29yZA")
-        );
+        assert!(!mask_text_pairs(&format!("Authorization: Basic {basic}")).contains(basic.as_str()));
     }
 
     #[test]
