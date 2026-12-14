@@ -1744,6 +1744,9 @@ pub(crate) fn run(
         match bind_verdict(ledger, &id, &input.run_id, &nonce, &token) {
             Ok((v, reason)) => {
                 review.attempts.push(attempt("verdict".to_string()));
+                // (crew#2155) The ledger is settled: queue it for the team store. One appended line and a
+                // wake-up, never the network on this thread; inert without a team QE store.
+                let _ = wicked_apps_core::team_ingest_queue::schedule(ledger, &input.run_id);
                 // (j4-gates) A non-PASS the reviewer itself calls inconclusive — it could not run
                 // the checks it judges on this seat — is no FAIL of the work: it names what could
                 // not run, and the gate keeps the operator's judgment. So is a ledger verdict that
