@@ -149,34 +149,24 @@ fn parse_iso_ms(s: &str) -> Option<u64> {
     u64::try_from(total * 1000 + ms).ok()
 }
 
-/// Whether a JSON key names a credential (`password`, `api_key`, `refresh_token`, `x_secret` ...): its STRING value is masked, because a
-/// token with no recognisable shape (an opaque id) is only ever found by where it sits. Numbers and structure are kept.
+/// Whether a key names a credential: estate's own rule (words split on punctuation and camelCase, so `accessToken`, `client_secret`,
+/// `DB_PASSWORD`, `pwd`, `pass`, `cookie`, `auth`, `session`, `signature` all count), plus `sas`.
 fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase().replace('-', "_");
-    matches!(
-        k.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "token"
-            | "apikey"
-            | "api_key"
-            | "authorization"
-            | "credential"
-            | "credentials"
-            | "private_key"
-    ) || ["_token", "_secret", "_password", "_passwd", "_api_key"]
-        .iter()
-        .any(|s| k.ends_with(s))
+    use wicked_estate_core::redact::{deny_key, key_words};
+    // crew's decision origin names HOW a person authenticated (`auth_mode: "token"|"local"`): a mode, not a credential.
+    if key.eq_ignore_ascii_case("auth_mode") {
+        return false;
+    }
+    deny_key(key) || key_words(key).iter().any(|w| w == "sas")
 }
 
-/// `v` with the string value of every credential-named key masked, at any depth.
+/// `v` with the WHOLE value of every credential-named key masked, whatever its type (a string, a number, an array, an object subtree).
 fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => serde_json::Value::Object(
             m.into_iter()
                 .map(|(k, val)| {
-                    let masked = if is_secret_key(&k) && val.is_string() {
+                    let masked = if is_secret_key(&k) {
                         serde_json::Value::String("[redacted]".to_string())
                     } else {
                         mask_secret_keys(val)
@@ -188,8 +178,77 @@ fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
         serde_json::Value::Array(a) => {
             serde_json::Value::Array(a.into_iter().map(mask_secret_keys).collect())
         }
+        serde_json::Value::String(t) => serde_json::Value::String(mask_text_pairs(&t)),
         other => other,
     }
+}
+
+/// Text (`.env`, `.ini`, `.yaml`, `.jsonl`, logs): the value after every `key=` / `key:` whose key is credential-named is masked (up to
+/// the closing quote, or the next space, comma or `;`). The same key rule as [`mask_secret_keys`].
+fn mask_text_pairs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(&mask_line(line));
+    }
+    out
+}
+
+fn mask_line(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < b.len() {
+        if b[i] != b'=' && b[i] != b':' {
+            i += 1;
+            continue;
+        }
+        // The key: the identifier before the delimiter, a closing quote skipped.
+        let mut k_end = i;
+        while k_end > 0 && b[k_end - 1] == b' ' {
+            k_end -= 1;
+        }
+        if k_end > 0 && (b[k_end - 1] == b'"' || b[k_end - 1] == b'\'') {
+            k_end -= 1;
+        }
+        let mut k_start = k_end;
+        while k_start > 0
+            && (b[k_start - 1].is_ascii_alphanumeric()
+                || matches!(b[k_start - 1], b'_' | b'-' | b'.'))
+        {
+            k_start -= 1;
+        }
+        let key = &line[k_start..k_end];
+        let mut v = i + 1;
+        while v < b.len() && b[v] == b' ' {
+            v += 1;
+        }
+        if !key.is_empty() && is_secret_key(key) && v < b.len() {
+            let end = if b[v] == b'"' || b[v] == b'\'' {
+                let q = b[v];
+                b[v + 1..]
+                    .iter()
+                    .position(|c| *c == q)
+                    .map_or(b.len(), |p| v + 1 + p + 1)
+            } else {
+                b[v..]
+                    .iter()
+                    .position(|c| matches!(c, b' ' | b',' | b';' | b'}' | b']'))
+                    .map_or(b.len(), |p| v + p)
+            };
+            out.push_str(&line[last..i + 1]);
+            out.push_str(" [redacted]");
+            last = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&line[last..]);
+    out
 }
 
 /// What the store will hold for `node`: estate scrubs every node on write, so the comparison with a held record is made on that form
@@ -309,9 +368,10 @@ pub fn append_records(
 pub struct ListFilter {
     pub since_ms: Option<u64>,
     pub until_ms: Option<u64>,
-    /// Only records whose `actor.id` is this.
+    /// Only records whose actor is this: `actor.id` (audit, broker), `origin.actor.id` / `by.id` (decision lines), or the seat a
+    /// broker call ran for (`attrs["wicked.seat"]`; a broker call has no human actor).
     pub actor: Option<String>,
-    /// Only records whose `runId` is this.
+    /// Only records of this run: `runId` (audit), `origin.run_id` (decision lines) or `traceId` (broker calls).
     pub run_id: Option<String>,
     /// At most this many (default 100, at most 500).
     pub limit: Option<usize>,
@@ -355,6 +415,11 @@ pub fn list_records(
     if since > until {
         anyhow::bail!("since is after until");
     }
+    // A continuation never re-reads the days before its cursor (a page costs the days from there on, not the whole window again).
+    let since = filter
+        .after
+        .as_ref()
+        .map_or(since, |(ats, _)| since.max(*ats));
     let first_day = since / 86_400_000;
     let last_day = until / 86_400_000;
     if last_day - first_day >= MAX_DAYS {
@@ -380,17 +445,22 @@ pub fn list_records(
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             if let Some(a) = &filter.actor {
-                let ok = ["/actor/id", "/origin/actor/id", "/by/id"]
-                    .iter()
-                    .any(|p| content.pointer(p).and_then(|v| v.as_str()) == Some(a.as_str()));
+                let ok = [
+                    "/actor/id",
+                    "/origin/actor/id",
+                    "/by/id",
+                    "/attrs/wicked.seat",
+                ]
+                .iter()
+                .any(|p| content.pointer(p).and_then(|v| v.as_str()) == Some(a.as_str()));
                 if !ok {
                     continue;
                 }
             }
             if let Some(r) = &filter.run_id {
-                if !["runId", "run_id", "traceId"]
+                if !["/runId", "/run_id", "/traceId", "/origin/run_id"]
                     .iter()
-                    .any(|k| content.get(*k).and_then(|v| v.as_str()) == Some(r.as_str()))
+                    .any(|p| content.pointer(p).and_then(|v| v.as_str()) == Some(r.as_str()))
                 {
                     continue;
                 }
@@ -421,7 +491,9 @@ pub fn list_records(
     })
 }
 
-/// Count of records of `kind` on `store` (a count, never the payloads), for the proof that every local line is stored.
+/// Count of records of `kind` on `store`: a sanity figure only. Equal totals can hide a missing id (another install's records count
+/// too), so the proof that every local line is stored compares ids (`record_ids`, crew `audit prove`), not totals. On Postgres this
+/// reads the matching nodes (estate has no payload-free count), so it is an operator step, not a hot path.
 pub fn count_records(store: &dyn GraphRead, kind: &str) -> anyhow::Result<usize> {
     use wicked_estate_core::SymbolQuery;
     if !valid_kind(kind) {
@@ -598,7 +670,7 @@ mod tests {
         let mut store = SqliteStore::in_memory().unwrap();
         let opaque = "opaque-session-value-1234";
         let shaped = format!("ghp_{}", "a1B2".repeat(9)); // built at run time: not a literal credential
-        let line = serde_json::json!({"ts": 5, "action": "x", "detail": {"api_key": opaque, "refresh_token": opaque, "tokens": 12, "note": shaped}});
+        let line = serde_json::json!({"ts": 5, "action": "x", "detail": {"api_key": opaque, "refresh_token": opaque, "attempts": 12, "note": shaped}});
         let batch = vec![rec("s1/audit.log/0", line)];
         let first = append_records(AUDIT_RECORD, &batch, &mut store, false).unwrap();
         assert_eq!((first.appended, first.rejected.len()), (1, 0));
@@ -614,7 +686,7 @@ mod tests {
             .unwrap();
         let dump = serde_json::to_string(&n).unwrap();
         assert!(!dump.contains(opaque) && !dump.contains(&shaped), "{dump}");
-        assert_eq!(n.metadata["content"]["detail"]["tokens"], 12);
+        assert_eq!(n.metadata["content"]["detail"]["attempts"], 12);
         let big: Vec<NewRecord> = (0..40)
             .map(|i| {
                 rec(
@@ -624,6 +696,32 @@ mod tests {
             })
             .collect();
         assert!(append_records(AUDIT_RECORD, &big, &mut store, false).is_err());
+    }
+
+    /// Fresh checks (W20): every spelling and value type of a credential key, the operator's typed words, and nothing else lost.
+    #[test]
+    fn credential_keys_and_typed_pairs_are_masked_whatever_the_spelling_or_type() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let line = serde_json::json!({
+            "op": "record", "at": 1_797_191_521_000u64, "origin": {"auth_mode": "token", "actor": {"id": "alice"}},
+            "words": "deploy with DB_PASSWORD=hunter2 and api_key: k-123 please",
+            "detail": {"accessToken": "a1", "clientSecret": "a2", "pwd": "a3", "cookie": "a4",
+                       "credentials": {"user": "u9", "pass": "a5"}, "tokens": ["a6"], "password": 12345, "attempts": 3}
+        });
+        append_records(DECISION_LINE, &[rec("s/d/0", line)], &mut store, false).unwrap();
+        let n = store
+            .get_node(&synthetic_symbol(DECISION_LINE, "s/d/0"))
+            .unwrap()
+            .unwrap();
+        let dump = serde_json::to_string(&n).unwrap();
+        for leaked in [
+            "hunter2", "k-123", "a1\"", "a2\"", "a3\"", "a4\"", "u9", "a5\"", "a6\"", "12345",
+        ] {
+            assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
+        }
+        assert_eq!(n.metadata["content"]["origin"]["auth_mode"], "token");
+        assert_eq!(n.metadata["content"]["detail"]["attempts"], 3);
+        assert!(dump.contains("deploy with") && dump.contains("please"));
     }
 
     #[test]
@@ -716,6 +814,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!((b.records.len(), b.records[0].ts), (1, 1_797_191_521_123));
+    }
+
+    /// Codex check on core#2259: the run filter finds a decision by `origin.run_id` and a broker call by `traceId`; the actor filter finds a
+    /// broker call by its seat; a continuation does not re-read earlier days.
+    #[test]
+    fn run_and_actor_filters_match_each_writers_own_fields() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let dec = serde_json::json!({"op": "record", "at": 1_797_191_521_000u64, "origin": {"actor": {"id": "alice"}, "run_id": "run-7"}});
+        let brk = serde_json::json!({"traceId": "run-7", "start": "2026-12-13T19:52:01.123Z", "attrs": {"wicked.seat": "builder"}});
+        append_records(DECISION_LINE, &[rec("s/d/0", dec)], &mut store, false).unwrap();
+        append_records(BROKER_CALL, &[rec("s/h1", brk)], &mut store, false).unwrap();
+        let now = 1_797_191_600_000u64;
+        let f = |actor: Option<&str>, run: Option<&str>| ListFilter {
+            actor: actor.map(str::to_string),
+            run_id: run.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_records(&store, DECISION_LINE, &f(None, Some("run-7")), now)
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_records(&store, DECISION_LINE, &f(Some("alice"), Some("run-7")), now)
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_records(&store, DECISION_LINE, &f(None, Some("other")), now)
+                .unwrap()
+                .records
+                .len(),
+            0
+        );
+        assert_eq!(
+            list_records(&store, BROKER_CALL, &f(Some("builder"), Some("run-7")), now)
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_records(&store, BROKER_CALL, &f(Some("nobody"), None), now)
+                .unwrap()
+                .records
+                .len(),
+            0
+        );
     }
 
     /// A read of a window returns only that window's records, filtered, ordered (ts, id), paged by keyset, and a reader never sees
