@@ -917,7 +917,7 @@ pub fn try_lock_team_graph(spec: &str) -> anyhow::Result<Option<TeamGraphLock>> 
 }
 
 /// (crew#2155, coord ruling O1) One daemon per team store for the first release: the lock a team daemon holds for its
-/// whole life, a Postgres advisory lock keyed by the team database (advisory locks are per database), taken without
+/// whole life, a Postgres advisory lock keyed by the team store's schema (advisory locks are per database, so the key carries the schema), taken without
 /// waiting. `Ok(None)` when another daemon on this team store holds it (this one must not run); `Err` when the store
 /// cannot be asked. Not a team store (no [`STORE_URL_ENV`]) is `Ok(Some(None))` through [`claim_team_daemon`].
 pub fn try_claim_team_daemon() -> anyhow::Result<Option<TeamGraphLock>> {
@@ -925,9 +925,20 @@ pub fn try_claim_team_daemon() -> anyhow::Result<Option<TeamGraphLock>> {
         .map_err(anyhow::Error::msg)?
         .ok_or_else(|| anyhow::anyhow!("this process has no team store ({STORE_URL_ENV})"))?;
     let spec = team.graph_spec("wicked/team-daemon")?;
+    // The team store is its schema in the operator's URL ([`TeamStore`] drops it from its base): two teams in one database must not
+    // share a claim. A URL naming none is one store of its own.
+    let team_schema = std::env::var(STORE_URL_ENV)
+        .ok()
+        .and_then(|raw| {
+            raw.split_once('?').and_then(|(_, q)| {
+                q.split('&')
+                    .find_map(|p| p.strip_prefix("schema=").map(str::to_string))
+            })
+        })
+        .unwrap_or_default();
     hold_team_lock(
         &spec,
-        |_| "wicked-core.team-daemon".to_string(),
+        |_| format!("wicked-core.team-daemon:{team_schema}"),
         "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
         false,
     )
@@ -949,8 +960,8 @@ pub enum DaemonClaim {
 static DAEMON_CLAIM: std::sync::Mutex<Option<TeamGraphLock>> = std::sync::Mutex::new(None);
 
 /// Claim the team store for this process for its life (see [`try_claim_team_daemon`]); idempotent while the claim holds, and
-/// re-asked (never answered from the cache) when the server no longer grants it. The key names the team DATABASE, not a
-/// schema: two team stores (schemas) in one database share one claim, and a transaction-pooled connection (pgbouncer in
+/// re-asked (never answered from the cache) when the server no longer grants it. The key names the team STORE (its schema):
+/// two team stores in one database claim independently, and a transaction-pooled connection (pgbouncer in
 /// transaction mode) cannot hold a session lock, so it is unsupported.
 pub fn claim_team_daemon() -> DaemonClaim {
     let mut slot = DAEMON_CLAIM.lock().unwrap_or_else(|p| p.into_inner());
@@ -1837,6 +1848,43 @@ mod tests {
         assert!(second.is_none(), "a second daemon was granted the claim");
         assert!(live);
         assert!(third.is_some(), "the claim is free once its holder is gone");
+    }
+
+    /// Codex check on core#2239 (W16): two team stores (distinct schemas) in one database each get their own daemon.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn two_team_stores_in_one_database_claim_independently() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let base = url.split('?').next().unwrap().to_string();
+        let _env = STORE_URL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(STORE_URL_ENV);
+        std::env::set_var(
+            STORE_URL_ENV,
+            format!("{base}?schema=team_a_{}", std::process::id()),
+        );
+        let a = try_claim_team_daemon().unwrap();
+        std::env::set_var(
+            STORE_URL_ENV,
+            format!("{base}?schema=team_b_{}", std::process::id()),
+        );
+        let b = try_claim_team_daemon().unwrap();
+        let b_again = try_claim_team_daemon().unwrap();
+        match prev {
+            Some(v) => std::env::set_var(STORE_URL_ENV, v),
+            None => std::env::remove_var(STORE_URL_ENV),
+        }
+        assert!(a.is_some(), "team A claims");
+        assert!(
+            b.is_some(),
+            "team B is not blocked by team A on the same database"
+        );
+        assert!(
+            b_again.is_none(),
+            "a second daemon on team B is still refused"
+        );
     }
 
     /// R-B: the claim is re-checked on the claim's own session each time it is asked for, and re-taken after a loss.
