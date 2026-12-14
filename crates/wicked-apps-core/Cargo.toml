@@ -30,3 +30,8 @@ sqlx = { version = "0.8", default-features = false, features = ["postgres", "run
 # core#2173 (coord R-B r2): the bound on a held lock's liveness check. The tokio estate-store
 # already builds (its runtime runs the check), so nothing new is resolved.
 tokio = { version = "1", default-features = false, features = ["time"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# (crew#2155) `O_NOFOLLOW | O_NONBLOCK` for `team_ingest`: the open itself refuses a final-component link and never
+# blocks on a planted FIFO. Already in the lockfile (wicked-core's own `read_no_follow` uses it).
+libc = "0.2"
