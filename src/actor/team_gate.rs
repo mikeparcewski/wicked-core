@@ -3650,6 +3650,7 @@ pub(super) fn carry_rule_state(k: &mut crate::domain::WorkUnit, o: &crate::domai
     // (core#2230) A landed review's carried decision survives a plan revision.
     k.carried_items = o.carried_items.clone();
     k.carried_keys = o.carried_keys.clone();
+    k.carried_tree = o.carried_tree.clone();
 }
 
 pub(super) fn revise_units(

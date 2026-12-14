@@ -1808,6 +1808,12 @@ pub(crate) fn apply_and_finish_unit(
         .as_ref()
         .filter(|v| !v.pass && v.token.as_deref() == Some("FAIL"))
         .zip(crate::domain::get_session(store, session_id).ok().flatten())
+        // (core#2256) …and only on the very tree the decision was ruled on.
+        .filter(|_| {
+            unit.carried_tree.is_some()
+                && unit.carried_tree.as_deref()
+                    == unit.worktree_baseline.as_ref().map(|b| b.tree.as_str())
+        })
         .is_some_and(|(v, s)| {
             crate::review_context::inherited_carried(
                 &unit.carried_keys,
