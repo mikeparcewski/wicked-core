@@ -2388,6 +2388,7 @@ pub(crate) fn delivery_rule_check(
         paths: Vec::new(),
         raw: text.into_bytes(),
         tree: None,
+        stack_facts: None,
     };
     let (seats, no_seat) = rule_judge_seats(
         &ctx.creators,
