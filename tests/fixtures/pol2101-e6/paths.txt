@@ -1,0 +1,3 @@
+CHANGELOG.md
+lib/domain-store.mjs
+test/coherence.mjs

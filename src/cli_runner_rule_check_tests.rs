@@ -4824,3 +4824,48 @@ fn each_judge_call_is_judged_on_its_own_launches_2128() {
     assert_eq!(judge.approval_failure(&pi.key), None);
     crate::observed_provider::take_receipts();
 }
+
+/// POL-2101's stack facts come from the run BASE through the same read as the change: the base's
+/// manifest names, never the creator's edit of it, never a lockfile, and a repo with no manifest
+/// has none.
+#[test]
+fn the_stack_facts_are_read_from_the_base_tree_not_the_change() {
+    let dir = std::env::temp_dir().join(format!("rule-check-stack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("lib")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("package.json"),
+        include_str!("../tests/fixtures/pol2101-e6/package.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"packages":{"node_modules/lock-only-name":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("lib/store.mjs"), "export const a = 1;\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    // The creator's change adds a dependency to the manifest and edits the store.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"added-by-the-change":"1"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("lib/store.mjs"), "export const a = 2;\n").unwrap();
+    let change = crate::rule_check::worktree_diff(&repo, None, &base).expect("read");
+    let facts = change.stack_facts.expect("a manifest at the base");
+    assert!(facts.contains("package.json: "), "{facts}");
+    assert!(facts.contains("dependencies: better-sqlite3"), "{facts}");
+    assert!(facts.contains("engines node >=22.0.0"), "{facts}");
+    assert!(!facts.contains("added-by-the-change"), "{facts}");
+    assert!(!facts.contains("lock-only-name"), "{facts}");
+
+    // A repo with no manifest at its base: no facts, the check is unchanged.
+    let (bare, bare_base, _db) = fixture("nostack");
+    let c = crate::rule_check::worktree_diff(&bare, None, &bare_base).expect("read");
+    assert!(c.stack_facts.is_none(), "{:?}", c.stack_facts);
+}
