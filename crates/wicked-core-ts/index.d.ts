@@ -453,6 +453,11 @@ export declare class Core {
    */
   static listTeamRecords(toDb: string, kind: string, filterJson: string): Promise<string>
   /**
+   * Every record id of `kind` on the team store at `toDb` (read-only) as a JSON array of strings: the proof that every local line is
+   * stored compares ids, not just totals (crew#2155).
+   */
+  static teamRecordIds(toDb: string, kind: string): Promise<string>
+  /**
    * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): the proof that every local
    * line is stored. Resolves to the count as a JSON number string.
    */

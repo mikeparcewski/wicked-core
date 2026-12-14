@@ -91,6 +91,64 @@ fn day_of(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// When a line happened, in unix millis, from the field each of crew's three writers uses: `ts` (the audit trail, `src/api/audit.ts`),
+/// `at` (decision lines, `src/decisions/types.ts` DecisionRecord/DecisionOutcome) or `start`, an ISO-8601 UTC string (the broker's call
+/// record, `src/mcp/broker.ts` `new Date(span.start).toISOString()`).
+fn record_ts_ms(v: &serde_json::Value) -> Option<u64> {
+    ["ts", "at"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|t| t.as_u64()))
+        .or_else(|| {
+            v.get("start")
+                .and_then(|t| t.as_str())
+                .and_then(parse_iso_ms)
+        })
+}
+
+/// `YYYY-MM-DDTHH:MM:SS(.mmm)Z` (what `Date.toISOString` writes) to unix millis; anything else is `None`.
+fn parse_iso_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || !s.is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !s.ends_with('Z')
+    {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mi, ss) = (
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    let ms = match s.get(19..s.len() - 1)? {
+        "" => 0,
+        f if f.starts_with('.') && f.len() > 1 => format!("{:0<3}", &f[1..f.len().min(4)])
+            .parse::<i64>()
+            .ok()?,
+        _ => return None,
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || ss > 60 {
+        return None;
+    }
+    // days from civil (Hinnant)
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = ((days * 24 + hh) * 60 + mi) * 60 + ss;
+    u64::try_from(total * 1000 + ms).ok()
+}
+
 /// Whether a JSON key names a credential (`password`, `api_key`, `refresh_token`, `x_secret` ...): its STRING value is masked, because a
 /// token with no recognisable shape (an opaque id) is only ever found by where it sits. Numbers and structure are kept.
 fn is_secret_key(key: &str) -> bool {
@@ -151,14 +209,11 @@ fn node_for(kind: &str, rec: &NewRecord) -> Node {
     );
     let content = mask_secret_keys(redact_json(&rec.line));
     // Partitioned by UTC day so a read of a time window is pushed into the store's scope index, never a scan of every record.
-    node.scope = wicked_estate_core::Scope::parse(&scope_path(
-        kind,
-        content.get("ts").and_then(|t| t.as_u64()),
-    ));
+    node.scope = wicked_estate_core::Scope::parse(&scope_path(kind, record_ts_ms(&content)));
     let m = &mut node.metadata;
     m.insert("kind".to_string(), kind.into());
     m.insert("record_id".to_string(), rec.id.clone().into());
-    if let Some(ts) = content.get("ts").and_then(|t| t.as_u64()) {
+    if let Some(ts) = record_ts_ms(&content) {
         m.insert("ts".to_string(), serde_json::json!(ts));
     }
     m.insert("content".to_string(), content);
@@ -325,16 +380,17 @@ pub fn list_records(
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             if let Some(a) = &filter.actor {
-                let ok = content.pointer("/actor/id").and_then(|v| v.as_str()) == Some(a.as_str())
-                    || content.pointer("/origin/actor/id").and_then(|v| v.as_str())
-                        == Some(a.as_str());
+                let ok = ["/actor/id", "/origin/actor/id", "/by/id"]
+                    .iter()
+                    .any(|p| content.pointer(p).and_then(|v| v.as_str()) == Some(a.as_str()));
                 if !ok {
                     continue;
                 }
             }
             if let Some(r) = &filter.run_id {
-                if content.get("runId").and_then(|v| v.as_str()) != Some(r.as_str())
-                    && content.get("run_id").and_then(|v| v.as_str()) != Some(r.as_str())
+                if !["runId", "run_id", "traceId"]
+                    .iter()
+                    .any(|k| content.get(*k).and_then(|v| v.as_str()) == Some(r.as_str()))
                 {
                     continue;
                 }
@@ -375,6 +431,30 @@ pub fn count_records(store: &dyn GraphRead, kind: &str) -> anyhow::Result<usize>
         kinds: vec![NodeKind::Other(kind.to_string())],
         ..Default::default()
     })?)
+}
+
+/// Every record id of `kind` held by `store`, sorted: the proof step compares them with the ids the local files should have produced
+/// (so a matching total cannot hide a missing record). Reads the kind's nodes; an operator's check, not a hot path.
+pub fn record_ids(store: &dyn GraphRead, kind: &str) -> anyhow::Result<Vec<String>> {
+    use wicked_estate_core::SymbolQuery;
+    if !valid_kind(kind) {
+        anyhow::bail!("unknown team record kind");
+    }
+    let mut ids: Vec<String> = store
+        .find_symbols(&SymbolQuery {
+            kinds: vec![NodeKind::Other(kind.to_string())],
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|n| {
+            n.metadata
+                .get("record_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    ids.sort();
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -566,6 +646,76 @@ mod tests {
             scope_path(AUDIT_RECORD, None),
             "team:audit_record/day:undated"
         );
+    }
+
+    /// The shapes crew's own writers produce, not the audit one: a decision line stamps `at` (types.ts DecisionOutcome: `at`, `by.id`),
+    /// a broker call stamps `start` as an ISO string and names its run `traceId` (broker.ts:727-733). All three must land in their day.
+    #[test]
+    fn record_ids_lists_every_id_of_the_kind_only() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        append_records(
+            AUDIT_RECORD,
+            &[rec("s/f/10", audit(1, "a")), rec("s/f/2", audit(2, "b"))],
+            &mut store,
+            false,
+        )
+        .unwrap();
+        append_records(
+            DECISION_LINE,
+            &[rec("s/d/0", audit(1, "a"))],
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            record_ids(&store, AUDIT_RECORD).unwrap(),
+            ["s/f/10", "s/f/2"]
+        );
+        assert!(record_ids(&store, "nope").is_err());
+    }
+
+    #[test]
+    fn decision_and_broker_lines_are_dated_and_filtered_by_their_own_fields() {
+        assert_eq!(
+            parse_iso_ms("2026-12-13T19:52:01.123Z"),
+            Some(1_797_191_521_123)
+        );
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso_ms("2026-12-13 19:52:01Z"), None);
+        let mut store = SqliteStore::in_memory().unwrap();
+        let outcome = serde_json::json!({"op": "outcome", "id": "d1", "at": 1_797_191_521_000u64, "state": "applied", "by": {"id": "alice", "kind": "human"}});
+        let call = serde_json::json!({"traceId": "run-9", "spanId": "s1", "parentSpanId": null, "name": "mcp.tool.call", "start": "2026-12-13T19:52:01.123Z", "end": "2026-12-13T19:52:01.200Z", "ms": 77, "status": {"code": "ok", "errorClass": null}, "outcome": "ok", "attrs": {"mcp.subject": "estate/memory.recall"}});
+        append_records(
+            DECISION_LINE,
+            &[rec("s/decisions/_unscoped.jsonl/0", outcome)],
+            &mut store,
+            false,
+        )
+        .unwrap();
+        append_records(BROKER_CALL, &[rec("s/h1", call)], &mut store, false).unwrap();
+        let now = 1_797_191_600_000u64;
+        let d = list_records(
+            &store,
+            DECISION_LINE,
+            &ListFilter {
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(d.records.len(), 1);
+        let b = list_records(
+            &store,
+            BROKER_CALL,
+            &ListFilter {
+                run_id: Some("run-9".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!((b.records.len(), b.records[0].ts), (1, 1_797_191_521_123));
     }
 
     /// A read of a window returns only that window's records, filtered, ordered (ts, id), paged by keyset, and a reader never sees

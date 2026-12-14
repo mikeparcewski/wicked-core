@@ -1559,6 +1559,22 @@ impl Core {
         })
     }
 
+    /// Every record id of `kind` on the team store at `toDb` (read-only), as a JSON array of strings: the E6 proof compares them with the
+    /// ids the local files should have produced.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn team_record_ids(to_db: String, kind: String) -> AsyncTask<CoreTask> {
+        task(move || {
+            if !wicked_apps_core::is_pg_spec(&to_db) {
+                return Err(err(anyhow::anyhow!(
+                    "the audit target must be a postgres:// team store spec"
+                )));
+            }
+            let store = wicked_apps_core::open_store_any_ro(Some(to_db.as_str())).map_err(err)?;
+            let ids = wicked_apps_core::team_records::record_ids(&store, &kind).map_err(err)?;
+            serde_json::to_string(&ids).map_err(err)
+        })
+    }
+
     /// Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
     /// convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
     /// a JSON string (`{ type, ...fields }`); parse it in JS. Events arrive in emission order. Call
