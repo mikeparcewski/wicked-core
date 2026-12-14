@@ -1483,6 +1483,11 @@ impl Core {
                     "the audit target must be a postgres:// team store spec"
                 )));
             }
+            if records_json.len() > wicked_apps_core::team_records::MAX_BATCH_BYTES + 64 * 1024 {
+                return Err(err(anyhow::anyhow!(
+                    "the records are larger than one call takes"
+                )));
+            }
             let records: Vec<wicked_apps_core::team_records::NewRecord> =
                 serde_json::from_str(&records_json).map_err(err)?;
             let mut target_missing = false;

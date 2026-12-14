@@ -27,6 +27,8 @@ pub const BROKER_CALL: &str = "broker_call";
 /// Most records in one call, and the largest one (serialized): the call is one transaction.
 pub const MAX_BATCH: usize = 1000;
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// The whole call's serialized size: a batch is read into memory, copied for redaction and written in one transaction, so it is bounded.
+pub const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// The variable naming the team store the audit records go to (`postgres://...?schema=<prefix>_audit`): exported by the daemon, read by
 /// crew's shipper through the engine, stripped from every spawn (it carries the credential).
@@ -68,6 +70,55 @@ pub fn valid_id(id: &str) -> bool {
         })
 }
 
+/// Whether a JSON key names a credential (`password`, `api_key`, `refresh_token`, `x_secret` ...): its STRING value is masked, because a
+/// token with no recognisable shape (an opaque id) is only ever found by where it sits. Numbers and structure are kept.
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        k.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "private_key"
+    ) || ["_token", "_secret", "_password", "_passwd", "_api_key"]
+        .iter()
+        .any(|s| k.ends_with(s))
+}
+
+/// `v` with the string value of every credential-named key masked, at any depth.
+fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => serde_json::Value::Object(
+            m.into_iter()
+                .map(|(k, val)| {
+                    let masked = if is_secret_key(&k) && val.is_string() {
+                        serde_json::Value::String("[redacted]".to_string())
+                    } else {
+                        mask_secret_keys(val)
+                    };
+                    (k, masked)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.into_iter().map(mask_secret_keys).collect())
+        }
+        other => other,
+    }
+}
+
+/// What the store will hold for `node`: estate scrubs every node on write, so the comparison with a held record is made on that form
+/// (an identical resend must be `already_present`, not a "different record").
+fn stored_form(node: Node) -> Node {
+    wicked_estate_core::redact::scrub_node(&node).unwrap_or(node)
+}
+
 fn node_for(kind: &str, rec: &NewRecord) -> Node {
     let full = format!("{kind}/{}", rec.id);
     let mut node = Node::new(
@@ -77,7 +128,7 @@ fn node_for(kind: &str, rec: &NewRecord) -> Node {
         Language::new(SYMBOL_SCHEME),
         Location::new(full, Span::ZERO),
     );
-    let content = redact_json(&rec.line);
+    let content = mask_secret_keys(redact_json(&rec.line));
     let m = &mut node.metadata;
     m.insert("kind".to_string(), kind.into());
     m.insert("record_id".to_string(), rec.id.clone().into());
@@ -106,6 +157,13 @@ pub fn append_records(
         dry_run,
         ..Default::default()
     };
+    let total: usize = records
+        .iter()
+        .map(|r| serde_json::to_string(&r.line).map_or(0, |s| s.len()))
+        .sum();
+    if total > MAX_BATCH_BYTES {
+        anyhow::bail!("a call carries at most {MAX_BATCH_BYTES} bytes of records");
+    }
     let mut fresh: Vec<Node> = Vec::new();
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, rec) in records.iter().enumerate() {
@@ -133,7 +191,7 @@ pub fn append_records(
             }
             continue;
         }
-        let node = node_for(kind, rec);
+        let node = stored_form(node_for(kind, rec));
         match to.get_node(&node.symbol)? {
             Some(held) if held.metadata.get("content") == node.metadata.get("content") => {
                 report.already_present += 1;
@@ -156,15 +214,10 @@ pub fn append_records(
     }
     if !fresh.is_empty() {
         to.begin_batch()?;
-        let wrote = to.upsert_nodes(&fresh);
-        match wrote {
-            Ok(()) => to.commit_batch()?,
-            Err(e) => {
-                // Close the batch so the connection is clean; the error is the caller's (nothing was committed).
-                let _ = to.commit_batch();
-                return Err(e.into());
-            }
-        }
+        // A failed write is returned WITHOUT committing: the open transaction is the caller's to drop (the engine opens a store per call
+        // and drops it, which rolls the batch back), so a half-written batch is never committed.
+        to.upsert_nodes(&fresh)?;
+        to.commit_batch()?;
     }
     report.appended = fresh.len();
     Ok(report)
@@ -314,6 +367,41 @@ mod tests {
         let dump = serde_json::to_string(&n).unwrap();
         assert!(!dump.contains(PW), "{dump}");
         assert_eq!(n.metadata["content"]["words"], "please deploy to staging");
+    }
+
+    /// A value under a credential-named key is masked (an opaque token has no shape to find); a resend of a line that estate itself
+    /// rewrites on write (a token-shaped string) is `already_present`, never "a different record"; an oversized call is refused.
+    #[test]
+    fn secret_keys_are_masked_a_scrubbed_resend_is_a_no_op_and_a_huge_call_is_refused() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let opaque = "opaque-session-value-1234";
+        let shaped = format!("ghp_{}", "a1B2".repeat(9)); // built at run time: not a literal credential
+        let line = serde_json::json!({"ts": 5, "action": "x", "detail": {"api_key": opaque, "refresh_token": opaque, "tokens": 12, "note": shaped}});
+        let batch = vec![rec("s1/audit.log/0", line)];
+        let first = append_records(AUDIT_RECORD, &batch, &mut store, false).unwrap();
+        assert_eq!((first.appended, first.rejected.len()), (1, 0));
+        let again = append_records(AUDIT_RECORD, &batch, &mut store, false).unwrap();
+        assert_eq!(
+            (again.appended, again.already_present, again.rejected.len()),
+            (0, 1, 0),
+            "{again:?}"
+        );
+        let n = store
+            .get_node(&synthetic_symbol(AUDIT_RECORD, "s1/audit.log/0"))
+            .unwrap()
+            .unwrap();
+        let dump = serde_json::to_string(&n).unwrap();
+        assert!(!dump.contains(opaque) && !dump.contains(&shaped), "{dump}");
+        assert_eq!(n.metadata["content"]["detail"]["tokens"], 12);
+        let big: Vec<NewRecord> = (0..40)
+            .map(|i| {
+                rec(
+                    &format!("s/f/{i}"),
+                    serde_json::json!({"ts": 1, "x": "y".repeat(500_000)}),
+                )
+            })
+            .collect();
+        assert!(append_records(AUDIT_RECORD, &big, &mut store, false).is_err());
     }
 
     #[test]
