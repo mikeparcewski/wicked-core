@@ -363,16 +363,15 @@ fn walk(root: &Path, on: &mut dyn FnMut(Event)) -> anyhow::Result<()> {
             ));
             continue;
         };
-        let mut entries: Vec<_> = Vec::new();
-        for item in rd.take(MAX_DIR_ENTRIES) {
-            match item {
-                Ok(e) => entries.push(e),
-                // An entry the directory iterator could not read is a failed file, never a silent omission.
-                Err(e) => on(Event::Failed(
-                    rel_of(root, &dir),
-                    format!("a directory entry could not be read: {}", e.kind()),
-                )),
-            }
+        let (mut entries, cut) = take_dir_entries(rd, MAX_DIR_ENTRIES, |k| {
+            // An entry the directory iterator could not read is a failed file, never a silent omission.
+            on(Event::Failed(
+                rel_of(root, &dir),
+                format!("a directory entry could not be read: {k}"),
+            ));
+        });
+        if cut {
+            on(Event::Truncated);
         }
         entries.sort_by_key(|e| e.file_name());
         let mut subdirs = Vec::new();
@@ -471,12 +470,10 @@ fn ingest_file(
     let sha_full: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let id = record_id(&opts.label, &opts.scope, rel, &hex16(&digest));
     let symbol = synthetic_symbol(TEAM_RECORD, &id);
-    if let Some(held) = to.get_node(&symbol).map_err(|e| {
-        format!(
-            "store read failed: {}",
-            crate::emit::redact_userinfo(&e.to_string())
-        )
-    })? {
+    if let Some(held) = to
+        .get_node(&symbol)
+        .map_err(|e| format!("store read failed: {}", scrub_message(&e.to_string())))?
+    {
         // The id carries only 16 hex of the hash: confirm the stored full hash, so a truncated-hash collision is reported,
         // never silently counted as already present.
         return match held.metadata.get("sha256").and_then(|v| v.as_str()) {
@@ -522,17 +519,14 @@ fn ingest_file(
     m.insert("content_kind".to_string(), content_kind.into());
     // Credentials: URL userinfo and token shapes are redacted, and a string under a credential-named key (`password`, `api_key`,
     // `*_token` ...) is masked; estate scrubs the recognised patterns again on write. An opaque value in free text cannot be found.
-    m.insert(
-        "content".to_string(),
-        mask_secret_keys(crate::emit::redact_json(&content)),
-    );
+    let content = match content {
+        serde_json::Value::String(t) => serde_json::Value::String(mask_text_pairs(&t)),
+        other => mask_secret_keys(other),
+    };
+    m.insert("content".to_string(), crate::emit::redact_json(&content));
     // Same id means same label, scope, path and bytes, so two hosts racing here write the same node.
-    to.upsert_nodes(std::slice::from_ref(&node)).map_err(|e| {
-        format!(
-            "store write failed: {}",
-            crate::emit::redact_userinfo(&e.to_string())
-        )
-    })?;
+    to.upsert_nodes(std::slice::from_ref(&node))
+        .map_err(|e| format!("store write failed: {}", scrub_message(&e.to_string())))?;
     Ok(Outcome::Landed)
 }
 
@@ -546,32 +540,20 @@ pub fn count_records(store: &dyn GraphRead) -> anyhow::Result<usize> {
     })?)
 }
 
-/// Whether a JSON key names a credential: its STRING value is masked (an opaque token has no shape to find, only a place).
+/// Whether a key names a credential: estate's own rule (words split on punctuation and camelCase, so `accessToken`, `client_secret`,
+/// `DB_PASSWORD`, `pwd`, `pass`, `cookie`, `auth`, `session`, `signature` all count), plus `sas`.
 fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase().replace('-', "_");
-    matches!(
-        k.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "token"
-            | "apikey"
-            | "api_key"
-            | "authorization"
-            | "credential"
-            | "credentials"
-            | "private_key"
-    ) || ["_token", "_secret", "_password", "_passwd", "_api_key"]
-        .iter()
-        .any(|x| k.ends_with(x))
+    use wicked_estate_core::redact::{deny_key, key_words};
+    deny_key(key) || key_words(key).iter().any(|w| w == "sas")
 }
 
+/// `v` with the WHOLE value of every credential-named key masked, whatever its type (a string, a number, an array, an object subtree).
 fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => serde_json::Value::Object(
             m.into_iter()
                 .map(|(k, val)| {
-                    let masked = if is_secret_key(&k) && val.is_string() {
+                    let masked = if is_secret_key(&k) {
                         serde_json::Value::String("[redacted]".to_string())
                     } else {
                         mask_secret_keys(val)
@@ -585,6 +567,102 @@ fn mask_secret_keys(v: serde_json::Value) -> serde_json::Value {
         }
         other => other,
     }
+}
+
+/// Text (`.env`, `.ini`, `.yaml`, `.jsonl`, logs): the value after every `key=` / `key:` whose key is credential-named is masked (up to
+/// the closing quote, or the next space, comma or `;`). The same key rule as [`mask_secret_keys`].
+fn mask_text_pairs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(&mask_line(line));
+    }
+    out
+}
+
+fn mask_line(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < b.len() {
+        if b[i] != b'=' && b[i] != b':' {
+            i += 1;
+            continue;
+        }
+        // The key: the identifier before the delimiter, a closing quote skipped.
+        let mut k_end = i;
+        while k_end > 0 && b[k_end - 1] == b' ' {
+            k_end -= 1;
+        }
+        if k_end > 0 && (b[k_end - 1] == b'"' || b[k_end - 1] == b'\'') {
+            k_end -= 1;
+        }
+        let mut k_start = k_end;
+        while k_start > 0
+            && (b[k_start - 1].is_ascii_alphanumeric()
+                || matches!(b[k_start - 1], b'_' | b'-' | b'.'))
+        {
+            k_start -= 1;
+        }
+        let key = &line[k_start..k_end];
+        let mut v = i + 1;
+        while v < b.len() && b[v] == b' ' {
+            v += 1;
+        }
+        if !key.is_empty() && is_secret_key(key) && v < b.len() {
+            let end = if b[v] == b'"' || b[v] == b'\'' {
+                let q = b[v];
+                b[v + 1..]
+                    .iter()
+                    .position(|c| *c == q)
+                    .map_or(b.len(), |p| v + 1 + p + 1)
+            } else {
+                b[v..]
+                    .iter()
+                    .position(|c| matches!(c, b' ' | b',' | b';' | b'}' | b']'))
+                    .map_or(b.len(), |p| v + p)
+            };
+            out.push_str(&line[last..i + 1]);
+            out.push_str(" [redacted]");
+            last = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&line[last..]);
+    out
+}
+
+/// An error message with URL userinfo and token shapes scrubbed (a store error can echo a value it was handed).
+fn scrub_message(msg: &str) -> String {
+    crate::emit::redact_userinfo(&wicked_estate_core::redact::scrub(msg))
+}
+
+/// The entries of a directory listing, at most `max`: an entry that could not be read is reported through `on_err`, and a listing
+/// longer than `max` is cut with `true` (the report must say so, never look complete). Shared by the Windows walk and its test.
+#[cfg(any(test, not(unix)))]
+fn take_dir_entries<T>(
+    it: impl Iterator<Item = std::io::Result<T>>,
+    max: usize,
+    mut on_err: impl FnMut(std::io::ErrorKind),
+) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    let mut cut = false;
+    for item in it {
+        if out.len() >= max {
+            cut = true;
+            break;
+        }
+        match item {
+            Ok(e) => out.push(e),
+            Err(e) => on_err(e.kind()),
+        }
+    }
+    (out, cut)
 }
 
 #[cfg(test)]
@@ -978,6 +1056,91 @@ mod tests {
         }
         assert_eq!(n.metadata["content"]["attempts"], 3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fresh review of core#2234 (W12): every spelling of a credential key, every value type, and the text formats.
+    #[test]
+    fn credential_keys_are_masked_in_every_spelling_value_type_and_text_format() {
+        let j = mask_secret_keys(serde_json::json!({
+            "accessToken": "a1", "clientSecret": "a2", "refreshToken": "a3", "pwd": "a4", "pass": "a5", "secret_key": "a6",
+            "access_key": "a7", "cookie": "a8", "Authorization": "a9", "sasToken": "b1",
+            "credentials": {"user": "u", "pass": "b2"}, "tokens": ["b3", "b4"], "password": 12345, "apiKey": {"v": "b5"},
+            "attempts": 3, "name": "ok"
+        }));
+        let dump = j.to_string();
+        for leaked in [
+            "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1", "b2", "b3", "b4", "b5",
+            "12345", "\"u\"",
+        ] {
+            assert!(!dump.contains(leaked), "{leaked} survived: {dump}");
+        }
+        assert_eq!(j["attempts"], 3);
+        assert_eq!(j["name"], "ok");
+        let t = mask_text_pairs("DB_PASSWORD=hunter2\nexport API_KEY='k-123' # note\npassword: hunter3\n[auth]\nclient_secret = s3cr3t\n{\"accessToken\":\"jt-1\",\"n\":1}\nurl=http://h/x?a=1&b=2 retries=4\nuser: bob\n");
+        for leaked in ["hunter2", "k-123", "hunter3", "s3cr3t", "jt-1"] {
+            assert!(!t.contains(leaked), "{leaked} survived: {t}");
+        }
+        assert!(
+            t.contains("retries=4") && t.contains("user: bob") && t.contains("\"n\":1"),
+            "{t}"
+        );
+    }
+
+    /// The same, end to end through the importer: an `.env` and a `.jsonl` file land masked, and a store error echoing a token shape is scrubbed.
+    #[test]
+    fn text_evidence_files_and_error_messages_are_scrubbed() {
+        let root = tree("textcred");
+        std::fs::write(root.join("run.env"), "DB_PASSWORD=hunter2\nREGION=eu\n").unwrap();
+        std::fs::write(
+            root.join("l.jsonl"),
+            "{\"clientSecret\":\"sec-9\",\"ok\":1}\n",
+        )
+        .unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        let r = ingest_tree(
+            &root,
+            &IngestOptions::new("qe-ledger", "c1"),
+            &mut store,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.ingested, r.failed.len()), (2, 0));
+        for rel in ["run.env", "l.jsonl"] {
+            let id = record_id("qe-ledger", "c1", rel, &first_hash(&root, rel));
+            let n = store
+                .get_node(&synthetic_symbol(TEAM_RECORD, &id))
+                .unwrap()
+                .unwrap();
+            let dump = serde_json::to_string(&n).unwrap();
+            assert!(
+                !dump.contains("hunter2") && !dump.contains("sec-9"),
+                "{rel}: {dump}"
+            );
+        }
+        let shaped = format!("boom ghp_{}", "a1B2".repeat(9));
+        assert!(
+            !scrub_message(&shaped).contains("a1B2a1B2"),
+            "{}",
+            scrub_message(&shaped)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Windows listing helper (shared with the Unix test run): unreadable entries are reported, an over-long listing is cut and says so.
+    #[test]
+    fn a_directory_listing_reports_unreadable_entries_and_a_cut() {
+        let items: Vec<std::io::Result<u32>> = vec![
+            Ok(1),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            Ok(2),
+            Ok(3),
+        ];
+        let mut errs = Vec::new();
+        let (got, cut) = take_dir_entries(items.into_iter(), 2, |k| errs.push(k));
+        assert_eq!((got, cut), (vec![1, 2], true));
+        assert_eq!(errs, [std::io::ErrorKind::PermissionDenied]);
+        let (all, cut) = take_dir_entries((1..=3).map(Ok::<u32, std::io::Error>), 3, |_| {});
+        assert_eq!((all.len(), cut), (3, false));
     }
 
     /// Against a real Postgres (`TEST_POSTGRES_URL`): the same tree lands on a team schema once, a second run
