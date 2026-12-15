@@ -2389,6 +2389,7 @@ pub(crate) fn delivery_rule_check(
         raw: text.into_bytes(),
         tree: None,
         stack_facts: None,
+        stack_by_change: false,
     };
     let (seats, no_seat) = rule_judge_seats(
         &ctx.creators,

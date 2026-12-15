@@ -4869,3 +4869,40 @@ fn the_stack_facts_are_read_from_the_base_tree_not_the_change() {
     let c = crate::rule_check::worktree_diff(&bare, None, &bare_base).expect("read");
     assert!(c.stack_facts.is_none(), "{:?}", c.stack_facts);
 }
+
+/// A greenfield build: the base holds no manifest (the `fixture` base is one source file), the
+/// creator adds one. Through the real writer with the pinned git dir its facts are read from the
+/// engine's snapshot and flagged as the change's own; with no pinned git dir nothing is read; a base
+/// that has a manifest never reads the change's.
+#[test]
+fn a_greenfield_base_reads_the_manifest_the_change_adds_and_says_so() {
+    let (repo, base, _db) = fixture("greenfield");
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"type":"module","dependencies":{"left-pad":"1"},"engines":{"node":">=22"}}"#,
+    )
+    .unwrap();
+    let change =
+        crate::rule_check::worktree_diff(&repo, Some(&repo.join(".git")), &base).expect("read");
+    let facts = change.stack_facts.expect("the change's manifest");
+    assert!(change.stack_by_change, "flagged as the change's own claim");
+    assert!(facts.contains("dependencies: left-pad"), "{facts}");
+    assert!(facts.contains("engines node >=22"), "{facts}");
+    let unpinned = crate::rule_check::worktree_diff(&repo, None, &base).expect("read");
+    assert!(unpinned.stack_facts.is_none() && !unpinned.stack_by_change);
+
+    // The base has a manifest: the change's edit of it is never counted, and it is not flagged.
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "manifest"]);
+    let base2 = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"left-pad":"1","fake-excuse":"1"}}"#,
+    )
+    .unwrap();
+    let c =
+        crate::rule_check::worktree_diff(&repo, Some(&repo.join(".git")), &base2).expect("read");
+    let f = c.stack_facts.expect("base facts");
+    assert!(f.contains("left-pad") && !f.contains("fake-excuse"), "{f}");
+    assert!(!c.stack_by_change);
+}
