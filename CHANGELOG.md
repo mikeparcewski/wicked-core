@@ -14,6 +14,11 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.0-rc.5** — 2026-12-15. Fifth release candidate for 0.19.0, published on the npm dist-tag `next`; `latest` stays at 0.18.11.
+
+  It carries every [Unreleased] entry below (rc.4's entries plus core#2262, the greenfield POL-2101 fallback), built against wicked-estate 0.40.0-rc.3 (unchanged: the `[patch.crates-io]` revs point at the estate `v0.40.0-rc.3` tag commit). Install it with `npm install wicked-core-ts@next` or the exact version. The final 0.19.0 follows once the candidate passes certification. Refs [wicked-crew#1130](https://github.com/mikeparcewski/wicked-crew/issues/1130).
+
+- **POL-2101's substance judge also gets a stack on a greenfield build (Refs core#2212).** When the run's base tree has none of the manifests the engine reads (package.json, Cargo.toml, pyproject.toml at the root or in the changed directories), the dependency names and engines of the manifests the change itself adds are shown to the judge in the same fenced data block, labelled as the change's own unchecked claim; a base with any manifest behaves as before and the change's edits to it are never counted. Code that rebuilds what the standard library or a declared dependency provides is still BROKEN, and a rebuild the diff cannot show is still UNKNOWN. No rule, skip or waiver changes.
 - **core-ts 0.19.0-rc.4** — 2026-12-14. Fourth release candidate for 0.19.0, published on the npm dist-tag `next`; `latest` stays at 0.18.11.
 
   It carries every [Unreleased] entry below (rc.3's entries plus core#2260), built against wicked-estate 0.40.0-rc.3 (unchanged: the `[patch.crates-io]` revs point at the estate `v0.40.0-rc.3` tag commit). Install it with `npm install wicked-core-ts@next` or the exact version. The final 0.19.0 follows once the candidate passes certification. Refs [wicked-crew#1130](https://github.com/mikeparcewski/wicked-crew/issues/1130).
