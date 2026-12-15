@@ -4906,3 +4906,19 @@ fn a_greenfield_base_reads_the_manifest_the_change_adds_and_says_so() {
     assert!(f.contains("left-pad") && !f.contains("fake-excuse"), "{f}");
     assert!(!c.stack_by_change);
 }
+
+/// A manifest that is a symlink (git stores its target text) yields nothing, never the target's file.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_manifest_yields_no_stack_facts() {
+    let (repo, base, _db) = fixture("symlink-manifest");
+    std::fs::write(
+        repo.join("real.json"),
+        r#"{"dependencies":{"via-link":"1"}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real.json", repo.join("package.json")).unwrap();
+    let c = crate::rule_check::worktree_diff(&repo, Some(&repo.join(".git")), &base).expect("read");
+    assert!(c.stack_facts.is_none(), "{:?}", c.stack_facts);
+    assert!(!c.stack_by_change);
+}
