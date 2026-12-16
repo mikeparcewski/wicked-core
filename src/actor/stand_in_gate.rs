@@ -215,13 +215,21 @@ pub(crate) fn answer(
             },
         );
     }
-    // A hold whose seat already ran (a missing judge) re-routes nothing: only its judge runs again,
-    // on the reviewed attempt (the caller arms the re-judge). Completed work is never re-seated.
+    // A hold whose seat already ran (a missing judge) re-seats nothing of its own: only its judge runs
+    // again, on the reviewed attempt (the caller arms the re-judge). Completed work is never re-seated.
     let cursor_ran = crate::domain::session_units(store, run_id)?
         .get(session.unit_ix)
         .is_some_and(|u| u.last_attempt.is_some());
     let routed = if cursor_ran {
-        Ok(())
+        // (crew#2230) The held check re-runs without re-seating its own unit, but a grant covers every
+        // role of the job: the units after it that have not run are re-seated now, so one planned on a
+        // seat this run benched while the check ran moves to a real helper or the consented stand-in
+        // instead of dispatching on the benched seat. A later unit still short stays short: it holds at
+        // its own gate when it comes up, exactly as before.
+        match reroute(store, events, session) {
+            Err(e) if e.downcast_ref::<StandInNeeded>().is_some() => Ok(()),
+            other => other,
+        }
     } else {
         reroute(store, events, session)
     };

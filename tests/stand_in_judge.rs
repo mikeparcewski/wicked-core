@@ -67,7 +67,11 @@ impl StepRunner for Seat {
             if let (Some(wd), "polish") = (&input.workdir, phase.as_str()) {
                 std::fs::write(wd.join("src/app.ts"), "fixed and polished\n").unwrap();
             }
-            format!("did: {phase}")
+            if phase == "review" {
+                "checked\nVERDICT: PASS".to_string()
+            } else {
+                format!("did: {phase}")
+            }
         };
         StepOutput {
             run_id: input.run_id.clone(),
@@ -615,5 +619,72 @@ fn core_1953_every_judge_stand_in_stays_on_the_run_record() {
     assert!(
         session.assurance.stand_in_label.is_some(),
         "the run's record keeps the stand-in label the folds recorded"
+    );
+}
+
+/// core#2230 (crew#2230): a grant answered at a held JUDGE (the build already ran) covers every
+/// role of the job. The roster is claude plus `pal` (agy in the field), a seat that reads usable until its first
+/// refused turn. The build runs on claude; its default judge is pal, which refuses (signed out)
+/// and is benched; the hold opens; the grant seats a stand-in judge. The later review unit was
+/// planned on pal at launch and must be re-seated on a stand-in too, never dispatched on the
+/// benched seat (on main the grant re-routed nothing and the review failed `agent_signed_out`).
+#[test]
+fn crew_2230_a_grant_at_a_held_judge_re_seats_a_later_unit_planned_on_the_benched_seat() {
+    let name = "grant-reseat";
+    let rig = rig(name, "PASS", false);
+    let def = format!(
+        r#"{{"id":"{name}-two","phases":[
+        {{"id":"fix","kind":"build","gate_type":"execution","gate":"auto","executes_code":false,
+          "verified_evidence":false,"required_deliverables":[],"depends_on":[],"role":"creator",
+          "skill_ref":null,"allowed_skills":[],"validator_pin":null,"executor":{{"type":"agent"}}}},
+        {{"id":"review","kind":"test","gate_type":"value","gate":"auto","executes_code":false,
+          "verified_evidence":false,"required_deliverables":[],"depends_on":["fix"],"role":"evaluator",
+          "skill_ref":null,"allowed_skills":[],"validator_pin":null,"executor":{{"type":"agent"}}}}]}}"#
+    );
+    rig.core.register_workflow(def).expect("the def registers");
+    let sid = "standin-judge-grant-reseat";
+    let ev = rig.core.subscribe();
+    let mut s = spec(sid, &rig.repo_ref, &format!("{name}-two"), None);
+    s.clis = vec![cli("claude"), cli("pal")];
+    rig.core.launch_run(s).expect("an aware launch is admitted");
+    let evs = collect_until(&ev, ends(sid));
+    let held = escalations(&evs, sid);
+    assert_eq!(
+        held.last().map(|(c, _)| c.as_str()),
+        Some("stand_in_needed"),
+        "the missing judge holds: {held:?}"
+    );
+    let gate = rig.core.gate_actions(sid).unwrap().expect("a gate is open");
+    while ev.try_recv().is_ok() {}
+    rig.core
+        .grant_stand_ins(
+            sid,
+            "job",
+            Some("operator".into()),
+            gate.gate_seq.expect("seq"),
+            None,
+        )
+        .expect("the grant is taken");
+    let evs = collect_until(&ev, ends(sid));
+    // (The run may stop later at the rules check this rig does not stock a judge for: the seating is the proof.)
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, CoreEvent::SessionFailed { session, .. } if session == sid)),
+        "the run does not fail after one grant"
+    );
+    let launches = rig.launches.lock().unwrap().clone();
+    let on_agy: Vec<_> = launches
+        .iter()
+        .filter(|(s, k)| s != "validator" && k == "pal")
+        .collect();
+    assert!(
+        on_agy.is_empty(),
+        "no unit was dispatched on the benched seat: {launches:?}"
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|(s, k)| s != "validator" && k.starts_with("claude~")),
+        "the review was re-seated on a stand-in: {launches:?}"
     );
 }

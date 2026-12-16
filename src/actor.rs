@@ -12200,6 +12200,12 @@ fn distinct_evaluator_seat(
         return None;
     }
     let seat = unit.assigned_cli.as_ref()?;
+    // (crew#2230) A stand-in is seated for a review exactly because no real seat could take it, on its own
+    // fresh session: it is never moved onto a real seat (one a launcher or the run benched, a seat nobody
+    // verified) for sharing the builder's identity, which is the point of a stand-in.
+    if session.assurance.stand_ins.iter().any(|b| &b.key == seat) {
+        return None;
+    }
     let authors = crate::pipeline::work_authors(units, unit.ord);
     let providers = crate::pipeline::work_author_providers(units, unit.ord);
     // (core#1719) …or a seat this unit's gate already found calling an author's provider: on the
