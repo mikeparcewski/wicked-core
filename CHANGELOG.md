@@ -14,6 +14,10 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.1-rc.2** — 2026-12-16. Second release candidate for 0.19.1, published on the npm dist-tag `next`; `latest` stays at 0.19.0.
+
+  It carries everything in rc.1 (the stand-in grant at a held judge covers every role, core#2265) plus the apps-turn review preset change (core#2267: the review checks the files and the check's own tree, not a contact sheet). Built against wicked-estate 0.40.0 from crates.io. Install it with `npm install wicked-core-ts@next` or the exact version. Refs [wicked-crew#2230](https://github.com/mikeparcewski/wicked-crew/issues/2230).
+
 - **core-ts 0.19.1-rc.1** — 2026-12-16. First release candidate for 0.19.1, published on the npm dist-tag `next`; `latest` stays at 0.19.0.
 
   A patch on 0.19.0 for the crew#2230 fix: a stand-in grant at a held judge covers every role (core#2265). Built against wicked-estate 0.40.0 from crates.io, as 0.19.0 is. Install it with `npm install wicked-core-ts@next` or the exact version. Refs [wicked-crew#2230](https://github.com/mikeparcewski/wicked-crew/issues/2230).

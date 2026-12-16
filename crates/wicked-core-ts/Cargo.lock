@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "wicked-core-ts"
-version = "0.19.1-rc.1"
+version = "0.19.1-rc.2"
 dependencies = [
  "anyhow",
  "napi",
