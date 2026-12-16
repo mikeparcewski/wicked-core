@@ -27,6 +27,19 @@ fn arm_hermetic_emit_spool() {
     wicked_apps_core::emit::hermetic_test_spool();
     // Every test in this binary reads the run's own seats only: no registry fallback judge.
     std::env::set_var("WICKED_JUDGE_FALLBACK", "off");
+    // (crew#2230) A second seat the registry knows (`pal`), so the regression's judge really tries it
+    // and the engine really benches it. No other test here names it in a run's roster.
+    let home = std::env::temp_dir().join(format!(
+        "wicked-core-standin-judge-home-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(home.join(".config/wicked-council"));
+    std::fs::write(
+        home.join(".config/wicked-council/clis.toml"),
+        "[[cli]]\nkey = \"pal\"\ndisplay_name = \"Pal\"\nbinary = \"unused\"\nheadless_invocation = \"pal-bin -p {PROMPT}\"\n",
+    )
+    .unwrap();
+    std::env::set_var("HOME", &home);
 }
 
 struct NoBallots;
@@ -655,6 +668,24 @@ fn crew_2230_a_grant_at_a_held_judge_re_seats_a_later_unit_planned_on_the_benche
         "the missing judge holds: {held:?}"
     );
     let gate = rig.core.gate_actions(sid).unwrap().expect("a gate is open");
+    assert!(
+        evs.iter().any(
+            |e| matches!(e, CoreEvent::SeatBenched { session, cli, source, .. }
+            if session == sid && cli == "pal" && source == "judge")
+        ),
+        "the judge really tried `pal` and the engine benched it: {:?}",
+        evs.iter()
+            .map(|e| format!("{e:?}").chars().take(100).collect::<String>())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        rig.launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, k)| s == "validator" && k == "pal"),
+        "its judge launch is on the record"
+    );
     while ev.try_recv().is_ok() {}
     rig.core
         .grant_stand_ins(

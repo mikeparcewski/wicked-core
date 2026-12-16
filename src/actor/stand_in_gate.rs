@@ -224,12 +224,17 @@ pub(crate) fn answer(
         // (crew#2230) The held check re-runs without re-seating its own unit, but a grant covers every
         // role of the job: the units after it that have not run are re-seated now, so one planned on a
         // seat this run benched while the check ran moves to a real helper or the consented stand-in
-        // instead of dispatching on the benched seat. A later unit still short stays short: it holds at
-        // its own gate when it comes up, exactly as before.
-        match reroute(store, events, session) {
-            Err(e) if e.downcast_ref::<StandInNeeded>().is_some() => Ok(()),
-            other => other,
+        // instead of dispatching on the benched seat.
+        // Best effort: whatever keeps a later unit from being re-seated now (still short, no seat its
+        // skills admit, a launch instance the registry does not carry) must not block the grant the held
+        // check is waiting on; that unit meets its own gate when it comes up.
+        if let Err(e) = reroute(store, events, session) {
+            eprintln!(
+                "wicked-core: run {run_id}: the later units were not re-seated at the grant ({e:#}); \
+                 each keeps its seat until its own gate"
+            );
         }
+        Ok(())
     } else {
         reroute(store, events, session)
     };
