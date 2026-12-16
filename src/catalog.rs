@@ -1537,6 +1537,31 @@ fn entry(
 mod tests {
     use super::*;
 
+    /// (crew#2236) The apps-turn review asks for what crew's turn check produces: the checked files in the
+    /// worktree and the tree id its output names. The turn check renders no page, so no step may promise a
+    /// contact sheet or fixture renders, and the judged tree is never `HEAD^{tree}` (the run's base).
+    #[test]
+    fn apps_turn_review_asks_only_for_what_the_turn_check_produces() {
+        let steps = builtin_preset("apps-turn").unwrap();
+        let text = |id: &str| {
+            steps
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("apps-turn has a `{id}` step"))
+                .instructions
+                .clone()
+                .unwrap_or_default()
+        };
+        let (check, review) = (text("check"), text("review"));
+        for t in [&check, &review] {
+            assert!(!t.contains("fixture contact sheet"), "{t}");
+            assert!(!t.contains("rendered on fixture rows"), "{t}");
+        }
+        assert!(review.contains("no contact sheet"), "{review}");
+        assert!(review.contains("apps_check: ok tree=<id>"), "{review}");
+        assert!(!review.contains("git rev-parse HEAD^{tree}"), "{review}");
+    }
+
     #[test]
     fn app_presets_keep_one_authored_security_review_at_the_top_band() {
         use crate::plan::{floor_fill, AddedBy, FloorInput, PlanSteps};
