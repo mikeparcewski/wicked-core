@@ -89,6 +89,28 @@ mod tests {
             .collect()
     }
 
+    /// The build-matrix targets in `napi-release.yml`. The matrix is DATA: the `select` job writes the
+    /// legs as a JSON document (`{"target": "...", "runner": "..."}`) so it can drop the macOS legs when
+    /// the Mac mini built them, and `build` reads it with `fromJSON`. A matrix still written as YAML
+    /// `- target:` lines is read too, so either spelling is checked; a workflow that names no target in
+    /// either form yields an empty set and fails the comparison below, never a silent pass.
+    fn workflow_matrix_targets(text: &str) -> BTreeSet<String> {
+        let mut out = yaml_list_values(text, "target");
+        let needle = "\"target\":";
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            let mut rest = line;
+            while let Some(i) = rest.find(needle) {
+                rest = &rest[i + needle.len()..];
+                if let Some(v) = rest.trim_start().strip_prefix('"') {
+                    if let Some(end) = v.find('"') {
+                        out.insert(v[..end].to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The `version` of the `[package]` section of a Cargo manifest.
     ///
     /// Scoped to `[package]` on purpose — `version` also appears under `[dependencies]`, and the
@@ -325,7 +347,7 @@ mod tests {
             .collect();
         assert!(!triples.is_empty(), "napi.triples.additional is empty");
 
-        let matrix = yaml_list_values(&read(".github/workflows/napi-release.yml"), "target");
+        let matrix = workflow_matrix_targets(&read(".github/workflows/napi-release.yml"));
         assert_eq!(
             triples,
             matrix,
@@ -442,5 +464,19 @@ mod tests {
             "cargo refused core-ts in a run worktree nested in the clone: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The matrix reader sees both spellings and ignores comments, and the shipped workflow names all five.
+    #[test]
+    fn the_matrix_reader_sees_yaml_and_json_legs() {
+        let yaml = "        include:\n          - target: a-apple-darwin  # c\n          # - target: commented\n";
+        let json = "{\"include\": [{\"target\": \"b-linux\", \"runner\": \"x\"}, {\"target\":\"c-win\"}]}\n";
+        let got = workflow_matrix_targets(&format!("{yaml}{json}"));
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["a-apple-darwin", "b-linux", "c-win"]
+        );
+        let real = workflow_matrix_targets(&read(".github/workflows/napi-release.yml"));
+        assert_eq!(real.len(), 5, "napi-release.yml legs: {real:?}");
     }
 }
