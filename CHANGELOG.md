@@ -14,6 +14,16 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.1-rc.2** — 2026-12-16. Second release candidate for 0.19.1, published on the npm dist-tag `next`; `latest` stays at 0.19.0.
+
+  It carries everything in rc.1 (the stand-in grant at a held judge covers every role, core#2265) plus the apps-turn review preset change (core#2267: the review checks the files and the check's own tree, not a contact sheet). Built against wicked-estate 0.40.0 from crates.io. Install it with `npm install wicked-core-ts@next` or the exact version. Refs [wicked-crew#2230](https://github.com/mikeparcewski/wicked-crew/issues/2230).
+
+- **core-ts 0.19.1-rc.1** — 2026-12-16. First release candidate for 0.19.1, published on the npm dist-tag `next`; `latest` stays at 0.19.0.
+
+  A patch on 0.19.0 for the crew#2230 fix: a stand-in grant at a held judge covers every role (core#2265). Built against wicked-estate 0.40.0 from crates.io, as 0.19.0 is. Install it with `npm install wicked-core-ts@next` or the exact version. Refs [wicked-crew#2230](https://github.com/mikeparcewski/wicked-crew/issues/2230).
+
+- The Apps build-turn review is no longer told to read a fixture contact sheet the turn check never renders, and is told to judge the checked files in its worktree and to name the tree the check's output gives, not `HEAD^{tree}` (the run's base). (Refs wicked-crew#2236)
+- A stand-in grant answered at a held judge now re-seats the later units that were planned on a seat the run benched, and a stand-in seated review is never moved onto a real seat, so one grant covers every role of the job. (Refs wicked-crew#2230)
 - **core-ts 0.19.0** — 2026-12-15. Team mode on a shared Postgres store, and the seat and governance work that came with it. Install it with `npm install wicked-core-ts` (npm `latest`). It is built against wicked-estate 0.40.0 from crates.io, and wicked-crew 0.28.0 depends on it exactly.
 
   It carries every entry below, which was first published in the release candidates 0.19.0-rc.1 to rc.5 (npm dist-tag `next`): the team-store pieces (records on the team Postgres store, one daemon per store, audit, decision and broker read-back), the POL-2101 judge's stack facts (including a greenfield build), seat fixes (a Copilot creator can edit on the container floor, a judge whose tooling is denied is replaced), local-model seats, and the strict SCOPE parse.
