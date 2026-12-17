@@ -31,7 +31,8 @@ def zipped():
     res = dict(st["result"]); res.setdefault("nonce", st["nonce"])
     files = st.get("members") or {"result.json": json.dumps(res)}
     b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
-    for n, d in files.items(): z.writestr(n, d)
+    # Fixed timestamp: the digest (artifacts list) and the body (zip route) are built by separate gh calls and must match.
+    for n, d in files.items(): z.writestr(zipfile.ZipInfo(n, date_time=(2020, 1, 1, 0, 0, 0)), d, zipfile.ZIP_DEFLATED)
     z.close(); return b.getvalue()
 def run():
     r = dict(st["run"]); r["display_title"] = "crew-macos-test " + (st.get("title_nonce") or st["nonce"]); return r
