@@ -78,12 +78,28 @@ fn resolve_any(cli: &AgenticCli) -> Option<PathBuf> {
     which(&cli.binary).or_else(|| cli.alt_binaries.iter().find_map(|b| which(b)))
 }
 
+/// True when `code` appears as a standalone number, not inside a longer number or a dotted
+/// version (`10.0.26100.4013`, `1.4.401`). A Windows `ver` build number can contain `401`/`403`;
+/// matching it as a substring misread a healthy `cmd` as an auth failure.
+fn has_status_code(hay: &str, code: &str) -> bool {
+    let b = hay.as_bytes();
+    hay.match_indices(code).any(|(i, _)| {
+        let end = i + code.len();
+        let dot_digit_before = i >= 2 && b[i - 1] == b'.' && b[i - 2].is_ascii_digit();
+        let dot_digit_after = end + 1 < b.len() && b[end] == b'.' && b[end + 1].is_ascii_digit();
+        !(i > 0 && b[i - 1].is_ascii_digit())
+            && !(end < b.len() && b[end].is_ascii_digit())
+            && !dot_digit_before
+            && !dot_digit_after
+    })
+}
+
 /// Classify combined process output into an [`UnusableReason`], in priority order.
 /// Returns `None` when the output shows no failure signature (i.e. looks usable).
 pub fn classify(exit_ok: bool, combined_lower: &str) -> Option<UnusableReason> {
     // Ordered signatures. Most-specific auth/provider first.
-    if combined_lower.contains("401")
-        || combined_lower.contains("403")
+    if has_status_code(combined_lower, "401")
+        || has_status_code(combined_lower, "403")
         || combined_lower.contains("not logged in")
         || combined_lower.contains("invalid api key")
         || combined_lower.contains("re-authenticate")
@@ -107,9 +123,9 @@ pub fn classify(exit_ok: bool, combined_lower: &str) -> Option<UnusableReason> {
         return Some(UnusableReason::DaemonDown);
     }
     if combined_lower.contains("rate limit")
-        || combined_lower.contains("429")
+        || has_status_code(combined_lower, "429")
         || combined_lower.contains("insufficient credits")
-        || combined_lower.contains("402")
+        || has_status_code(combined_lower, "402")
         || combined_lower.contains("quota")
     {
         return Some(UnusableReason::Quota);
@@ -159,7 +175,11 @@ impl Prober for RealProber {
             Ok((exit_ok, combined)) => {
                 let lower = combined.to_lowercase();
                 let reason = classify(exit_ok, &lower);
-                let version = combined.lines().next().map(|l| l.trim().to_string());
+                let version = combined
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string);
                 ProbeOutcome {
                     cli: cli.key.clone(),
                     usable: reason.is_none(),
@@ -340,6 +360,20 @@ mod tests {
             Some(UnusableReason::Quota)
         );
         assert_eq!(classify(true, "v1.2.3"), None);
+        // Windows `ver` build numbers contain 401/403/429; they are versions, not HTTP codes.
+        for v in [
+            "microsoft windows [version 10.0.26100.401]",
+            "10.0.20348.4013",
+            "version 1.403.2",
+            "build 4290",
+        ] {
+            assert_eq!(classify(true, v), None, "{v}");
+        }
+        assert_eq!(classify(false, "http 401"), Some(UnusableReason::Auth));
+        assert_eq!(
+            classify(false, "error 403: forbidden"),
+            Some(UnusableReason::Auth)
+        );
         assert_eq!(classify(false, "boom"), Some(UnusableReason::Error));
     }
 }
