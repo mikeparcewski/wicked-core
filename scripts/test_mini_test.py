@@ -30,7 +30,7 @@ if "-X" in a:
 def zipped():
     res = dict(st["result"]); res.setdefault("nonce", st["nonce"])
     files = st.get("members") or {"result.json": json.dumps(res)}
-    b = io.BytesIO(); z = zipfile.ZipFile(b, "w")
+    b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
     for n, d in files.items(): z.writestr(n, d)
     z.close(); return b.getvalue()
 def run():
@@ -39,7 +39,8 @@ if "/workflows/" in route:
     print(json.dumps({"workflow_runs": [run()]}))
 elif "/artifacts?" in route:
     d = "sha256:" + hashlib.sha256(zipped()).hexdigest()
-    art = {"id": 7, "name": "mini-test-result", "expired": st.get("expired", False)}
+    art = {"id": 7, "name": "mini-test-result", "expired": st.get("expired", False),
+           "size_in_bytes": st.get("size", 500)}
     if st.get("digest") == "bad": d = "sha256:" + "0" * 64
     if st.get("digest") != "none": art["digest"] = d
     arts = [art] + ([{"id": 8, "name": "extra"}] if st.get("extra") else [])
@@ -86,23 +87,20 @@ class T(unittest.TestCase):
         self.assertEqual(self.go(), mt.EXIT_OK)
         self.assertIn("| test | 0 |", self.summary())
         self.assertIn("NOT a required check", self.summary())
-    def test_a_failing_step_is_a_verified_failure_with_its_tail_fenced(self):
+    def test_a_failing_step_is_a_verified_failure_and_no_log_text_is_published(self):
         steps = [{"name": "install", "rc": 0, "seconds": 1}, {"name": "build", "rc": 0, "seconds": 1},
-                 {"name": "test", "rc": 1, "seconds": 9, "tail": "FAIL x ``` [link](http://e)"}]
+                 {"name": "test", "rc": 1, "seconds": 9, "tail": "FAIL x [link](http://e)"}]
         self.assertEqual(self.go(result={"steps": steps}), mt.EXIT_TESTS)
-        self.assertNotIn("```` ", self.summary())
-        self.assertIn("'''", self.summary())
+        self.assertNotIn("FAIL x", self.summary())
     def test_label_is_not_trusted(self):
         steps = [{"name": n, "rc": 2 if n == "build" else 0, "seconds": 1} for n in STEPS]
         self.assertEqual(self.go(result={"steps": steps, "overall": "pass"}), mt.EXIT_TESTS)
     def test_unavailable_cases(self):
-        self.assertEqual(self.go(fail_dispatch=404), mt.EXIT_UNAVAILABLE)
-        self.assertEqual(self.go(run={"conclusion": "failure"}), mt.EXIT_UNAVAILABLE)
-        self.assertEqual(self.go(run={"status": "queued", "conclusion": None}), mt.EXIT_UNAVAILABLE)
-        self.assertEqual(self.go(title_nonce="0" * 16), mt.EXIT_UNAVAILABLE)  # a stale or replayed run is never found
+        for kw in ({"fail_dispatch": 404}, {"run": {"conclusion": "failure"}}, {"title_nonce": "0" * 16},  # stale: never found
+                   {"run": {"status": "queued", "conclusion": None}}):
+            self.assertEqual(self.go(**kw), mt.EXIT_UNAVAILABLE, kw)
     def test_token_rejected_is_config_not_fallback(self):
-        self.assertEqual(self.go(fail_dispatch=401), mt.EXIT_CONFIG)
-        self.assertEqual(self.go(fail_dispatch=403), mt.EXIT_CONFIG)
+        self.assertEqual([self.go(fail_dispatch=c) for c in (401, 403)], [mt.EXIT_CONFIG] * 2)
         self.assertIn("Rotate", self.summary())
     def test_misconfiguration(self):
         for k in ("GH_TOKEN", "MINI_REPO"):
@@ -111,6 +109,9 @@ class T(unittest.TestCase):
             os.environ[k] = "x/y" if k == "MINI_REPO" else "t"
         os.environ["MINI_WORKFLOW_SHA"] = "main"
         self.assertEqual(self.go(), mt.EXIT_CONFIG)
+    def test_size_cap(self):
+        self.assertEqual(self.go(members={"result.json": " " * (2 << 20)}), mt.EXIT_INTEGRITY)
+        self.assertIn("expands beyond the cap", self.summary())
     def test_integrity_cases(self):
         bad_runs = [{"head_sha": "c" * 40}, {"path": ".github/workflows/other.yml"}, {"event": "push"},
                     {"head_branch": "evil"}, {"run_attempt": 2}, {"repository": {"full_name": "o/other"}}]
@@ -121,7 +122,8 @@ class T(unittest.TestCase):
                        {"steps": [{"name": n, "rc": "0", "seconds": 1} for n in STEPS]}]
         for r in bad_results:
             self.assertEqual(self.go(result=r), mt.EXIT_INTEGRITY, r)
-        for st in ({"digest": "bad"}, {"digest": "none"}, {"extra": True}, {"expired": True},
+        for st in ({"digest": "bad"}, {"digest": "none"}, {"extra": True}, {"expired": True}, {"size": 2 << 20},
+
                    {"members": {"result.json": "{}", "x": "y"}}, {"members": {"../result.json": "{}"}},
                    {"members": {"result.json": "not json"}}):
             self.assertEqual(self.go(**st), mt.EXIT_INTEGRITY, st)

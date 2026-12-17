@@ -1,12 +1,15 @@
 # OPT-IN, NOT REQUIRED: run core's macOS cargo test leg on the private Mac mini after a merge to main.
-# The hosted "macOS · build · test" check in ci.yml stays the required PR check and the fallback; this adds a
-# separate non-required result. Triggers: push to main and manual dispatch only (no pull_request,
-# pull_request_target or workflow_run: a fork or PR never reaches the mini). Off unless the repository variable
-# MINI_MACOS_TESTS is 'true'. The mini serves a PRIVATE repo, not this one: `dispatch` (hosted) starts the pinned
+# The hosted "fmt · clippy · build · test (macos-latest)" check stays the required PR check and the fallback; this adds a separate
+# non-required result. Triggers: push to main and dispatch only (no pull_request, pull_request_target or
+# workflow_run: a fork or PR never reaches the mini). Off unless the repository variable
+# MINI_MACOS_TESTS is 'true', and only when the actor is the repository owner (a push also needs MINI_MACOS_ON_PUSH
+# 'true': dispatch-only until the owner turns that on). The mini serves a PRIVATE repo, not this one: `dispatch` (hosted) starts the pinned
 # private workflow for this exact commit and scripts/mini_test.py verifies the run (pinned workflow sha, nonce,
 # artifact digest, pass recomputed from step exit codes). The token is in the `mini-ci` environment (branch main
 # only); the guest never sees it. Mini unavailable: `result` is skipped, hosted is unaffected. A verified test
 # failure, an integrity problem or a bad token turns `dispatch` red; none is ever reported as a pass.
+# NEVER add `macOS on mini (not required)` or any macos-on-mini context to a ruleset: a commit status or a
+# branch workflow can post the same name, so it is evidence for a human, not a gate.
 name: macos-on-mini
 on:
   push:
@@ -21,7 +24,7 @@ concurrency:
 jobs:
   dispatch:
     name: mini dispatch (plumbing; the test result is the next check)
-    if: ${{ github.repository == 'mikeparcewski/wicked-core' && github.ref == 'refs/heads/main' && vars.MINI_MACOS_TESTS == 'true' }}
+    if: ${{ github.repository == 'mikeparcewski/wicked-core' && github.ref == 'refs/heads/main' && vars.MINI_MACOS_TESTS == 'true' && github.actor == github.repository_owner && (github.event_name == 'workflow_dispatch' || vars.MINI_MACOS_ON_PUSH == 'true') }}
     runs-on: ubuntu-latest
     environment: mini-ci
     timeout-minutes: 140
@@ -31,10 +34,8 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           persist-credentials: false
-
       - name: mini_test.py unit tests
         run: python3 -m unittest discover -s scripts -p 'test_mini_test.py'
-
       - name: Run core-macos-test on the mini and verify
         id: mini
         shell: bash
@@ -60,7 +61,7 @@ jobs:
             *)  echo "::error::mini result failed verification or is misconfigured (exit $rc)"; exit "$rc" ;;
           esac
 
-  # The visible result: a separate check, NEVER in a ruleset. Green only for a verified pass; skipped otherwise.
+  # Green only for a verified pass; skipped otherwise. Never a required check (see the header).
   result:
     name: macOS on mini (not required)
     needs: dispatch

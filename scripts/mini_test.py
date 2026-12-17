@@ -25,7 +25,7 @@ from pathlib import Path
 
 EXIT_OK, EXIT_UNAVAILABLE, EXIT_INTEGRITY, EXIT_CONFIG, EXIT_TESTS = 0, 10, 20, 30, 40
 RESULT_ART = "mini-test-result"
-TAIL_MAX = 2000
+MAX_BYTES = 1 << 20  # a result is a few KB; refuse anything larger before downloading or reading it
 
 class Integrity(Exception): pass  # noqa: E701
 
@@ -47,16 +47,12 @@ def gh(*args, binary=False):
     return p.stdout if binary else p.stdout.decode()
 
 def gh_json(route):
-    try:
-        return json.loads(gh("api", route))
-    except ValueError as e:
-        raise Unavailable(f"gh api {route}: not JSON ({e})")
+    try: return json.loads(gh("api", route))
+    except ValueError as e: raise Unavailable(f"gh api {route}: not JSON ({e})")
 
 def cancel(repo, run_id):
-    try:
-        gh("api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/cancel")
-    except Unavailable:
-        pass
+    try: gh("api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/cancel")
+    except Unavailable: pass
 
 def find_run(repo, wf, title, wait_s, sleep, now):
     deadline = now() + wait_s
@@ -96,16 +92,23 @@ def fetch_result(repo, run_id, work):
     if [a["name"] for a in arts] != [RESULT_ART]:
         raise Integrity(f"private run artifacts are {sorted(a['name'] for a in arts)}, expected [{RESULT_ART!r}]")
     a = arts[0]
+    if type(a.get("size_in_bytes")) is not int or a["size_in_bytes"] > MAX_BYTES:
+        raise Integrity(f"the result artifact size {a.get('size_in_bytes')!r} is not an integer up to {MAX_BYTES}")
     if a.get("expired"):
         raise Integrity("the result artifact expired")
     digest = a.get("digest") or ""
     if not digest.startswith("sha256:"):
         raise Integrity("the result artifact carries no GitHub-computed sha256 digest")
     zpath = work / (RESULT_ART + ".zip")
-    zpath.write_bytes(gh("api", f"repos/{repo}/actions/artifacts/{a['id']}/zip", binary=True))
+    body = gh("api", f"repos/{repo}/actions/artifacts/{a['id']}/zip", binary=True)
+    if len(body) > MAX_BYTES:
+        raise Integrity("the downloaded result is larger than the cap")
+    zpath.write_bytes(body)
     if "sha256:" + hashlib.sha256(zpath.read_bytes()).hexdigest() != digest:
         raise Integrity("the result zip does not match GitHub's recorded digest")
     with zipfile.ZipFile(zpath) as z:
+        if any(i.file_size > MAX_BYTES for i in z.infolist()):
+            raise Integrity("the result member expands beyond the cap")
         if z.namelist() != ["result.json"]:
             raise Integrity(f"result artifact members are {z.namelist()}, expected ['result.json']")
         return json.loads(z.read("result.json"))
@@ -123,21 +126,15 @@ def verify_result(res, wf, nonce, sha, ref, steps):
     return got
 
 def summary(text):
-    """Append to the job summary (best effort): a fallback or a failure is never silent."""
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a") as f:
             f.write(text + "\n")
 
 def render(run_url, wf_sha, steps):
-    rows = ["| step | rc | seconds |", "|---|---|---|"]
-    rows += [f"| {s['name']} | {s['rc']} | {s['seconds']:.0f} |" for s in steps]
-    out = [f"Mac mini result (NOT a required check; hosted macOS is the gate): {run_url} (workflow {wf_sha[:12]})", "", *rows]
-    for s in steps:
-        if s["rc"] != 0 and isinstance(s.get("tail"), str):
-            fence = s["tail"][-TAIL_MAX:].replace("```", "'''")
-            out += ["", f"`{s['name']}` tail:", "```", fence, "```"]
-    return "\n".join(out)
+    rows = ["| step | rc | seconds |", "|---|---|---|"] + [f"| {s['name']} | {s['rc']} | {s['seconds']:.0f} |" for s in steps]
+    # No log text goes into this public summary: the private run URL (owner-readable) holds the logs.
+    return "\n".join([f"Mac mini result (NOT a required check; hosted macOS is the gate): {run_url} (workflow {wf_sha[:12]})", "", *rows])
 
 def cmd_run(a, sleep=None, now=None):
     sleep, now = sleep or time.sleep, now or time.time
