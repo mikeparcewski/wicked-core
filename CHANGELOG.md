@@ -14,6 +14,19 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.1** — 2026-12-17. Patch release on 0.19.0; npm `latest`. Install it with `npm install wicked-core-ts` or the exact version. Built against wicked-estate 0.40.0 from crates.io, as 0.19.0 is; wicked-crew 0.28.1 depends on it exactly.
+
+  What changed (core halves of the 0.28.1 patch, from the release candidates 0.19.1-rc.1 and rc.2 on `next`):
+  - A stand-in grant answered at a held judge now re-seats the later units that were planned on a seat the run benched, and a stand-in seated review is never moved onto a real seat, so one grant covers every role of the job (core#2265, for crew#2230).
+  - The Apps build-turn review is no longer told to read a fixture contact sheet the turn check never renders; it judges the checked files in its worktree and names the tree the check's output belongs to (core#2267, for crew#2236).
+  - The seat probe no longer reads a version or build number such as `10.0.26100.401` as an HTTP 401/403/429, which marked a healthy Windows shell as an auth failure (core#2271).
+  - Release and CI only, no change for users: an opt-in (default hosted) path for the two macOS release build legs and an opt-in macOS test workflow on a private runner (core#2268, core#2269), and a clock-independent verifier test (core#2270).
+
+  Known limits and certification status are the 0.19.0 ones: not certified as unattended; see the 0.19.0 entry below and the wicked-crew 0.28.0 release notes. Refs [wicked-crew#2230](https://github.com/mikeparcewski/wicked-crew/issues/2230).
+
+- A stand-in grant answered at a held judge now re-seats the later units that were planned on a seat the run benched, and a stand-in seated review is never moved onto a real seat, so one grant covers every role of the job. (Refs wicked-crew#2230)
+- The Apps build-turn review is no longer told to read a fixture contact sheet the turn check never renders, and is told to judge the checked files in its worktree and to name the tree the check's output gives, not `HEAD^{tree}` (the run's base). (Refs wicked-crew#2236)
+- The seat probe no longer reads a version or build number such as `10.0.26100.401` as an HTTP 401/403/429, which marked a healthy Windows shell as an auth failure; it now takes the version from the first non-empty output line. (Refs main CI run 49982982346)
 - **core-ts 0.19.0** — 2026-12-15. Team mode on a shared Postgres store, and the seat and governance work that came with it. Install it with `npm install wicked-core-ts` (npm `latest`). It is built against wicked-estate 0.40.0 from crates.io, and wicked-crew 0.28.0 depends on it exactly.
 
   It carries every entry below, which was first published in the release candidates 0.19.0-rc.1 to rc.5 (npm dist-tag `next`): the team-store pieces (records on the team Postgres store, one daemon per store, audit, decision and broker read-back), the POL-2101 judge's stack facts (including a greenfield build), seat fixes (a Copilot creator can edit on the container floor, a judge whose tooling is denied is replaced), local-model seats, and the strict SCOPE parse.
