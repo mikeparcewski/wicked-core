@@ -1,0 +1,84 @@
+# ON-DEMAND, NOT AUTOMATIC: run the macOS tests for ONE reviewed same-repo PR head on the private Mac mini and post a
+# `mini-verified (macOS, mini)` check run on that exact commit. Dispatch only, and only from main (this file is the
+# main copy; a PR cannot change what runs). The hosted macOS check stays the default required check; the owner may swap it
+# for this one during a hosted outage (a pre-created disabled ruleset, flipped by the owner: no bypass).
+# Guards: owner-only actor; the PR must be open, same-repo (never a fork), into main, and its head must equal the
+# head_sha the maintainer named, checked before the mini run AND again before posting. PR code runs only inside the
+# credential-free guest, never in this job: this job checks out main, holds the dispatch token only in the mini step,
+# and posts with GITHUB_TOKEN (checks: write). Label: shared-owner identity, not a second person.
+name: mini-verify-pr
+run-name: mini-verify-pr #${{ inputs.pr_number }} ${{ inputs.head_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open same-repo pull request number'
+        required: true
+        type: string
+      head_sha:
+        description: 'The exact 40-hex head commit you reviewed'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: mini-verify-pr
+  cancel-in-progress: false
+jobs:
+  verify:
+    name: mini verify PR (plumbing; the check run is posted on the commit)
+    if: ${{ github.repository == 'mikeparcewski/wicked-core' && github.ref == 'refs/heads/main' && vars.MINI_MACOS_TESTS == 'true' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-latest
+    environment: mini-runner
+    timeout-minutes: 140
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_mini*.py'
+      - name: The PR must be open, same-repo, into main, at the named head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_PR: ${{ inputs.pr_number }}
+          IN_SHA: ${{ inputs.head_sha }}
+        run: python3 scripts/mini_verify_pr.py check --pr "$IN_PR" --sha "$IN_SHA"
+      - name: Run core-macos-test on the mini for that head and verify
+        id: mini
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MINI_DISPATCH_TOKEN }}
+          MINI_WORKFLOW_SHA: ${{ vars.MINI_WORKFLOW_SHA }}
+          MINI_REPO: ${{ vars.MINI_REPO }}
+          IN_PR: ${{ inputs.pr_number }}
+          IN_SHA: ${{ inputs.head_sha }}
+        run: |
+          set +e
+          python3 scripts/mini_test.py run --workflow core-macos-test.yml \
+            --step toolchain --step components --step fmt --step clippy --step build --step headless-shell \
+            --step test --step ts-crate --step dts --step tsc-contract --step postgres-build \
+            --total-timeout 7800 \
+            --sha "$IN_SHA" --ref "refs/pull/${IN_PR}/head"
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          case "$rc" in
+            0|40) exit 0 ;;
+            10) echo "::error::the Mac mini was unavailable; nothing was posted (use the hosted macOS check)"; exit 1 ;;
+            *) echo "::error::mini result failed verification or is misconfigured (exit $rc); nothing was posted"; exit "$rc" ;;
+          esac
+      - name: Re-check the head, then post the check run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_PR: ${{ inputs.pr_number }}
+          IN_SHA: ${{ inputs.head_sha }}
+          MINI_RC: ${{ steps.mini.outputs.rc }}
+        run: |
+          state=pass; [ "$MINI_RC" = 0 ] || state=fail
+          python3 scripts/mini_verify_pr.py post --pr "$IN_PR" --sha "$IN_SHA" --state "$state" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
