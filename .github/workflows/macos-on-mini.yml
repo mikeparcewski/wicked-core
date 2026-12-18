@@ -44,6 +44,7 @@ jobs:
           MINI_WORKFLOW_SHA: ${{ vars.MINI_WORKFLOW_SHA }}
           MINI_REPO: ${{ vars.MINI_REPO }}
         run: |
+          echo "::add-mask::$MINI_REPO"  # the private repo name must not appear in this public log
           set +e
           python3 scripts/mini_test.py run --workflow core-macos-test.yml \
             --step toolchain --step components --step fmt --step clippy --step build --step headless-shell \

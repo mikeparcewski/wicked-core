@@ -35,6 +35,10 @@ def refusal(repo, pr, sha):
         return "the PR does not target main"
     if d["head"].get("sha") != sha:
         return f"the PR head moved: it is {d['head'].get('sha')!r}, the dispatch named {sha!r}"
+    # The mini tests the head commit, not the merge result the hosted job tests: a head behind main is refused.
+    behind = json.loads(gh("api", f"repos/{repo}/compare/main...{sha}")).get("behind_by")
+    if behind != 0:
+        return f"the head is behind main by {behind!r} commit(s): update the branch so the mini tests what would merge"
     return None
 
 def main(argv=None):
@@ -57,6 +61,7 @@ def main(argv=None):
     ok = a.state == "pass"
     summary = (f"The macOS test steps for this exact head ran on the project's Mac mini (pinned private workflow, nonce, artifact digest verified): "
                f"{'all passed' if ok else 'a step FAILED'}. Dispatched by the repository owner identity (shared-owner identity: not a second person). "
+               f"The check covers the head commit only (the head is not behind main). Anyone with write access can post a check with this name from a branch workflow: it is advisory evidence, not an independent gate. "
                f"Details: {a.run_url}")
     gh("api", "-X", "POST", f"repos/{repo}/check-runs", "-f", f"name={CHECK_NAME}", "-f", f"head_sha={a.sha}", "-f", "status=completed",
        "-f", f"conclusion={'success' if ok else 'failure'}", "-f", f"details_url={a.run_url}",

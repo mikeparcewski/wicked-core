@@ -4,7 +4,8 @@
 # for this one during a hosted outage (a pre-created disabled ruleset, flipped by the owner: no bypass).
 # Guards: owner-only actor; the PR must be open, same-repo (never a fork), into main, and its head must equal the
 # head_sha the maintainer named, checked before the mini run AND again before posting. PR code runs only inside the
-# credential-free guest, never in this job: this job checks out main, holds the dispatch token only in the mini step,
+# credential-free guest, never in this job (the check covers the head commit only and a head behind main is refused). Advisory: any
+# write user can post a check with this name from a branch workflow, so it is not an independent gate until it comes from a dedicated App. This job checks out main, holds the dispatch token only in the mini step,
 # and posts with GITHUB_TOKEN (checks: write). Label: shared-owner identity, not a second person.
 name: mini-verify-pr
 run-name: 'mini-verify-pr #${{ inputs.pr_number }} ${{ inputs.head_sha }}'
@@ -59,6 +60,7 @@ jobs:
           IN_PR: ${{ inputs.pr_number }}
           IN_SHA: ${{ inputs.head_sha }}
         run: |
+          echo "::add-mask::$MINI_REPO"  # the private repo name must not appear in this public log
           set +e
           python3 scripts/mini_test.py run --workflow core-macos-test.yml \
             --step toolchain --step components --step fmt --step clippy --step build --step headless-shell \

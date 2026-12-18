@@ -88,6 +88,13 @@ class T(unittest.TestCase):
         self.assertEqual(self.go(), mt.EXIT_OK)
         self.assertIn("| test | 0 |", self.summary())
         self.assertIn("NOT a required check", self.summary())
+    def test_the_private_run_url_is_never_published(self):
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.go(), mt.EXIT_OK)
+        self.assertNotIn("x/run", out.getvalue() + self.summary())
+        self.assertIn("private run 5", self.summary())
     def test_a_failing_step_is_a_verified_failure_and_no_log_text_is_published(self):
         steps = [{"name": "install", "rc": 0, "seconds": 1}, {"name": "build", "rc": 0, "seconds": 1},
                  {"name": "test", "rc": 1, "seconds": 9, "tail": "FAIL x [link](http://e)"}]
