@@ -7,7 +7,7 @@
 # credential-free guest, never in this job: this job checks out main, holds the dispatch token only in the mini step,
 # and posts with GITHUB_TOKEN (checks: write). Label: shared-owner identity, not a second person.
 name: mini-verify-pr
-run-name: mini-verify-pr #${{ inputs.pr_number }} ${{ inputs.head_sha }}
+run-name: 'mini-verify-pr #${{ inputs.pr_number }} ${{ inputs.head_sha }}'
 on:
   workflow_dispatch:
     inputs:
@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: read
+# One pending run per group: a third dispatch replaces a pending second one. Dispatch one PR at a time; a replaced run posts nothing.
 concurrency:
   group: mini-verify-pr
   cancel-in-progress: false
