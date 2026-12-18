@@ -131,10 +131,10 @@ def summary(text):
         with open(path, "a") as f:
             f.write(text + "\n")
 
-def render(run_url, wf_sha, steps):
+def render(run_id, wf_sha, steps):
     rows = ["| step | rc | seconds |", "|---|---|---|"] + [f"| {s['name']} | {s['rc']} | {s['seconds']:.0f} |" for s in steps]
-    # No log text goes into this public summary: the private run URL (owner-readable) holds the logs.
-    return "\n".join([f"Mac mini result (NOT a required check; hosted macOS is the gate): {run_url} (workflow {wf_sha[:12]})", "", *rows])
+    # No log text and no private URL go into this public summary: the owner finds the private run by its id.
+    return "\n".join([f"Mac mini result (NOT a required check; hosted macOS is the gate): private run {run_id} (workflow {wf_sha[:12]}); the owner reads its logs", "", *rows])
 
 def cmd_run(a, sleep=None, now=None):
     sleep, now = sleep or time.sleep, now or time.time
@@ -151,7 +151,7 @@ def cmd_run(a, sleep=None, now=None):
         gh("api", "-X", "POST", f"repos/{repo}/actions/workflows/{a.workflow}/dispatches", "-f", f"ref=main",
            "-f", f"inputs[nonce]={nonce}", "-f", f"inputs[source_sha]={a.sha}", "-f", f"inputs[source_ref]={a.ref}")
         run = find_run(repo, a.workflow, f"{stem} {nonce}", 120, sleep, now)
-        print(f"mini: dispatched {run['html_url']}")
+        print(f"mini: dispatched private run {run['id']}")
         run = wait_run(repo, run, a.start_timeout, a.total_timeout, sleep, now)
         if run["conclusion"] != "success":
             raise Unavailable(f"private run concluded {run['conclusion']}")
@@ -171,8 +171,8 @@ def cmd_run(a, sleep=None, now=None):
         return EXIT_INTEGRITY
     # Pass is recomputed from the verified step codes, never read from a label the guest wrote.
     ok = all(s["rc"] == 0 for s in steps)
-    summary(render(run["html_url"], wf_sha, steps))
-    print(f"mini: verified {len(steps)} step(s), {'all passed' if ok else 'a step FAILED'}: {run['html_url']}")
+    summary(render(run["id"], wf_sha, steps))
+    print(f"mini: verified {len(steps)} step(s), {'all passed' if ok else 'a step FAILED'} (private run {run['id']})")
     return EXIT_OK if ok else EXIT_TESTS
 
 def main(argv=None):
