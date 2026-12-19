@@ -17242,7 +17242,7 @@ fn run_demo_tool(
         if let Some(r) = stop() {
             return Some(r);
         }
-        if started.elapsed() > take_deadline {
+        if dr::past_deadline(started.elapsed(), take_deadline) {
             over.set(Some("deadline_exceeded"));
             return Some("deadline_exceeded");
         }

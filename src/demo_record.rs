@@ -107,7 +107,12 @@ pub(crate) const TAKE_MINUTES_MIN: u64 = 20;
 pub(crate) const TAKE_MINUTES_MAX: u64 = 150;
 /// The deadline for this take: the approved storyline's integer `take_minutes` (a 30-120 minute run is filmed as a real run),
 /// else `TAKE_DEADLINE`. A value out of range, or not a whole number, is refused, never clamped or truncated. The
-/// recorder's own TTL still bounds the take from outside.
+/// The longest a take may run is therefore 150 minutes; there is no cost cap tied to the take length (the 2 GiB byte
+/// budget is unchanged), so the exposure window of one approved take grows from 20 to at most 150 minutes. Only a
+/// throwaway-copy target has a wall clock beyond this: crew's scratch daemon dies at its own TTL (crew
+/// `scratch-daemon.ts` `SCRATCH_DEFAULT_TTL_MS`, 2 h), so a take on such a target ends with the daemon if it runs longer.
+/// The person approves the plan at the plan gate, which shows the `storyline.json` snapshot this reads (`take_minutes`
+/// is a field in it, with no line of its own).
 pub(crate) fn take_deadline(approved: Option<&Path>) -> Result<std::time::Duration, String> {
     let Some(dir) = approved else {
         return Ok(TAKE_DEADLINE);
@@ -129,6 +134,10 @@ pub(crate) fn take_deadline(approved: Option<&Path>) -> Result<std::time::Durati
             )),
         },
     }
+}
+/// Whether a take that has run for `elapsed` has passed its `deadline` (the one comparison `run_demo_tool` makes).
+pub(crate) fn past_deadline(elapsed: std::time::Duration, deadline: std::time::Duration) -> bool {
+    elapsed > deadline
 }
 /// The most a take may write (its output dirs and its private temp dir), polled while it runs.
 pub(crate) const TAKE_BYTE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
@@ -1018,15 +1027,31 @@ mod tests {
         assert_eq!(secs(take_deadline(Some(&dir))), Ok(20 * 60));
         assert_eq!(secs(take_deadline(None)), Ok(20 * 60));
         // stated, in range (both ends)
-        for (m, want) in [(20u64, 1200u64), (90, 5400), (150, 9000)] {
+        for (m, want) in [
+            (20u64, 1200u64),
+            (21, 1260),
+            (90, 5400),
+            (149, 8940),
+            (150, 9000),
+        ] {
             write(&format!(r#"{{"take_minutes":{m}}}"#));
             assert_eq!(secs(take_deadline(Some(&dir))), Ok(want), "{m}");
         }
-        // out of range, fractional, negative, string, null: refused, never truncated
-        for bad in ["19", "151", "200", "90.5", "-5", "\"90\"", "null", "true"] {
+        // out of range, fractional, negative, string, null, float spellings of a whole number: refused, never truncated
+        for bad in [
+            "0", "19", "151", "200", "90.5", "-5", "\"90\"", "null", "true", "20.0", "1.5e2", "9e1",
+        ] {
             write(&format!(r#"{{"take_minutes":{bad}}}"#));
             assert!(take_deadline(Some(&dir)).is_err(), "{bad}");
         }
+        // an unreadable plan falls back to the default (the garden validator is the one that refuses a bad file)
+        write("{ not json");
+        assert_eq!(secs(take_deadline(Some(&dir))), Ok(20 * 60));
+        // the value the run loop compares against: a 90-minute take is not stopped at 21 minutes, a default one is
+        let min = |m: u64| std::time::Duration::from_secs(m * 60);
+        assert!(!past_deadline(min(21), min(90)));
+        assert!(past_deadline(min(91), min(90)));
+        assert!(past_deadline(min(21), TAKE_DEADLINE));
     }
 
     #[test]
