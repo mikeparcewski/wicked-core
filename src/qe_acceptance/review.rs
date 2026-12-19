@@ -664,6 +664,14 @@ pub(crate) fn stand_in_reviewer(
                 si::Fill::Seats { stand_ins, .. } => {
                     let mut b = stand_ins.into_iter().next()?;
                     b.display = Some(si::display_name(roster, &b.base));
+                    // (c-xmodel-review) A declared `review_models` base is refused when no other model is known.
+                    if let Some(rec) = roster.iter().find(|c| c.key == b.base) {
+                        match si::choose_model(rec) {
+                            Ok(Some(choice)) => si::note_model(&mut b, &choice),
+                            Ok(None) => {}
+                            Err(_) => return None,
+                        }
+                    }
                     b
                 }
                 si::Fill::NeedConsent(_) | si::Fill::NoUsableBase(..) => return None,
@@ -674,6 +682,11 @@ pub(crate) fn stand_in_reviewer(
     // a launch override included), else its record on the roster or registry.
     let invocation = seat_invocation(units, unit, &binding.base)
         .or_else(|| si::resolve(roster, registry, &binding.key))?;
+    // The seated invocation is the builder's; the recorded model replaces its pin (fail closed when it cannot).
+    let invocation = match binding.model.as_deref() {
+        Some(m) => si::with_model(&invocation, m)?,
+        None => invocation,
+    };
     Some((
         QeReviewerSeat {
             seat: binding.key.clone(),

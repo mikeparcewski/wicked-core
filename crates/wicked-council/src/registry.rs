@@ -61,6 +61,8 @@ struct TomlCli {
     #[serde(default)]
     free_tier: Option<String>,
     #[serde(default)]
+    review_models: Vec<String>,
+    #[serde(default)]
     acp: Option<TomlAcpConfig>,
 }
 
@@ -139,6 +141,7 @@ impl From<TomlCli> for AgenticCli {
             governance_class: None,
             credential: t.credential,
             free_tier: t.free_tier,
+            review_models: t.review_models,
             health: None,
         }
     }
@@ -196,6 +199,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Required),
             free_tier: None,
+            review_models: vec![],
             health: None,
         },
         AgenticCli {
@@ -254,6 +258,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Required),
             free_tier: None,
+            review_models: vec![],
             health: None,
         },
         AgenticCli {
@@ -357,6 +362,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Required),
             free_tier: None,
+            review_models: vec![],
             health: None,
         },
         AgenticCli {
@@ -422,6 +428,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Required),
             free_tier: None,
+            review_models: vec![],
             health: None,
         },
         AgenticCli {
@@ -481,6 +488,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Required),
             free_tier: None,
+            review_models: vec![],
             health: None,
         },
         AgenticCli {
@@ -574,6 +582,7 @@ pub fn builtin() -> Vec<AgenticCli> {
             governance_class: None,
             credential: Some(crate::types::CredentialRequirement::Optional),
             free_tier: Some("OpenCode Zen free models (no account needed)".into()),
+            review_models: vec![],
             health: None,
         },
     ]

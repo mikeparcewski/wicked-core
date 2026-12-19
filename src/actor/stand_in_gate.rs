@@ -437,6 +437,15 @@ pub(crate) fn reserve_team(
             continue;
         };
         record.key = b.key.clone();
+        // (c-xmodel-review) A declared `review_models` seat runs a model other than the builder's, or is not seated.
+        match si::choose_model(&record) {
+            Ok(Some(choice)) => {
+                record.headless_invocation = choice.invocation.clone();
+                si::note_model(&mut b, &choice);
+            }
+            Ok(None) => {}
+            Err(_) => continue,
+        }
         if role == si::Role::Council && !crate::container_floor::container_mode() {
             let Ok(fresh) = host_floor_ballot(&record) else {
                 continue;
@@ -670,6 +679,43 @@ mod reserve_team_tests {
             reserve_team(&mut store, &mut sink, &s.id, role, need, scope, &[], None).unwrap();
         let after = crate::domain::get_session(&store, &s.id).unwrap().unwrap();
         (seated, after, rx.try_iter().collect())
+    }
+
+    /// (c-xmodel-review) A team stand-in (monitor) on a launch-roster seat that declares `review_models` runs another
+    /// model than the builder's pin and records both; with the builder's model unknown it is not seated.
+    #[test]
+    fn a_team_stand_in_on_a_declared_models_seat_runs_another_model_or_is_not_seated() {
+        let seat = |invocation: &str| {
+            let mut c = wicked_council::registry::builtin()
+                .into_iter()
+                .find(|c| c.key == "claude")
+                .unwrap();
+            c.review_models = vec!["m1".into(), "m2".into()];
+            c.headless_invocation = invocation.into();
+            serde_json::to_value(c).unwrap()
+        };
+        let mut s = run(&["claude"], true);
+        s.team_plan = Some(crate::plan_gate::TeamPlanState {
+            roster: vec![seat("claude -p --model m1 {PROMPT}")],
+            ..Default::default()
+        });
+        let (seated, after, _) = reserve(&s, Role::Monitor, 1);
+        assert_eq!(seated.len(), 1);
+        let b = &seated[0].binding;
+        assert_eq!(
+            (b.model.as_deref(), b.builder_model.as_deref()),
+            (Some("m2"), Some("m1"))
+        );
+        assert_eq!(
+            seated[0].record.headless_invocation,
+            "claude -p --model m2 {PROMPT}"
+        );
+        assert_eq!(after.assurance.stand_ins[0].model.as_deref(), Some("m2"));
+        s.team_plan = Some(crate::plan_gate::TeamPlanState {
+            roster: vec![seat("claude -p {PROMPT}")],
+            ..Default::default()
+        });
+        assert!(reserve(&s, Role::Monitor, 1).0.is_empty());
     }
 
     /// core#1999: a reservation answered after its asker stopped waiting reserves nothing, so no

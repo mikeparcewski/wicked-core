@@ -1267,6 +1267,10 @@ fn rule_judge_stand_in(
     }
     let mut seat = base.clone();
     seat.key = b.key.clone();
+    // (c-xmodel-review) The offer already named its model (`judge_offer`); the seat runs it, never the builder's.
+    if let Some(m) = b.model.as_deref() {
+        seat.headless_invocation = crate::standin::with_model(&seat.headless_invocation, m)?;
+    }
     Some(seat)
 }
 
@@ -10176,6 +10180,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }
@@ -15737,6 +15742,7 @@ mod judge_routing_tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }
@@ -16474,6 +16480,7 @@ mod judge_fallback_tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }

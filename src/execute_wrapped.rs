@@ -5871,6 +5871,7 @@ pub(crate) fn seat_governance_class(cli_key: &str) -> wicked_council::Governance
         governance_class: None,
         credential: None,
         free_tier: None,
+        review_models: vec![],
         health: None,
     };
     wicked_council::governance_class(&unregistered)
@@ -9623,7 +9624,7 @@ impl Drop for PromptFeed {
 // ── argv building (ported from the proven UI logic — no shell, `--` guard) ──────────────────────
 
 /// Whitespace tokenizer that keeps double-quoted spans together and strips the quotes.
-fn tokenize(s: &str) -> Vec<String> {
+pub(crate) fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
@@ -12886,6 +12887,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         let carried = wicked_council::dispatch::RealDispatcher::default()
@@ -23283,6 +23285,7 @@ mod project_graph_end_to_end_tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }

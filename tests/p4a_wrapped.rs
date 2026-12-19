@@ -54,6 +54,7 @@ fn echo_cli() -> AgenticCli {
         governance_class: None,
         credential: None,
         free_tier: None,
+        review_models: vec![],
         health: None,
     }
 }

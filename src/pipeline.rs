@@ -5467,6 +5467,7 @@ mod resolve_tests {
                 governance_class: None,
                 credential: None,
                 free_tier: None,
+                review_models: vec![],
                 health: None,
             }
         }
@@ -5588,6 +5589,7 @@ mod resolve_tests {
             governance_class: class.map(str::to_string),
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         for seat in [mk("pi", None), mk("copilot", Some("os_sandbox"))] {
@@ -5691,6 +5693,7 @@ mod judge_bench_tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }

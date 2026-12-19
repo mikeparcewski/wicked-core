@@ -2347,6 +2347,40 @@ fn registry() -> Vec<crate::AgenticCli> {
     wicked_council::registry::builtin()
 }
 
+/// (c-xmodel-review) On a seat that declares `review_models` the QE stand-in runs ANOTHER model: the pin in the
+/// invocation the run seated (the builder's) is swapped for the picked one, and both are recorded on the binding.
+/// With the builder's model unknown (the record pins none) no reviewer is offered at all.
+#[test]
+fn a_qe_stand_in_on_a_declared_models_seat_swaps_the_seated_pin_or_is_refused() {
+    let ledger = Path::new("/l/.wicked-qe");
+    let mut reg = registry();
+    {
+        let claude = reg.iter_mut().find(|c| c.key == "claude").unwrap();
+        claude.review_models = vec!["m1".into(), "m2".into()];
+        claude.headless_invocation = "claude -p --model m1 {PROMPT}".into();
+    }
+    let mut units = vec![creator(2, "claude")];
+    units[0].assigned_invocation = Some("claude -p --model m1 {PROMPT}".into());
+    let u = qe_unit("claude", ledger);
+    let s = aware(session(&["claude"], false), true);
+    let (seat, b) = stand_in_reviewer(&s, &units, &u, 4, &reg, &reg).expect("a stand-in reviewer");
+    assert_eq!(
+        (b.model.as_deref(), b.builder_model.as_deref()),
+        (Some("m2"), Some("m1"))
+    );
+    assert_eq!(
+        seat.invocation.as_deref(),
+        Some("claude -p --model m2 {PROMPT}")
+    );
+    // Builder's model unknown: refused, never a reviewer on the builder's model.
+    reg.iter_mut()
+        .find(|c| c.key == "claude")
+        .unwrap()
+        .headless_invocation = "claude -p {PROMPT}".into();
+    units[0].assigned_invocation = None;
+    assert!(stand_in_reviewer(&s, &units, &u, 4, &reg, &reg).is_none());
+}
+
 /// T-R11 (DES-STANDIN-001 §3.2): on a one-seat run the QE reviewer has no real seat (the only seat
 /// built the work); with consent the reviewer is a stand-in on that seat's credential, a binding
 /// with the base's own invocation and basis `stand_in`. A real seat always wins: a second CLI is
