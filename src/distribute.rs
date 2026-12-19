@@ -804,6 +804,28 @@ pub(crate) fn distribute_seated(
                         .expect("one stand-in asked for");
                     b.display = Some(crate::standin::display_name(configured, &b.base));
                     d.assigned_invocation = invocation_of(clis, &b.base);
+                    // (c-xmodel-review) A base that declares `review_models` runs the stand-in on a model other
+                    // than the one its template pins (the builder's), or the unit is refused: never the builder's.
+                    if let Some(rec) = clis.iter().find(|c| c.key == b.base) {
+                        match crate::standin::choose_model(rec) {
+                            Ok(Some(choice)) => {
+                                crate::standin::note_model(&mut b, &choice);
+                                d.assigned_invocation = Some(choice.invocation);
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                return Err(crate::NoEligibleSeat {
+                                    run_id: session_id.to_string(),
+                                    benched: format!(
+                                        "a stand-in check on another model is not possible for unit {}: {why}",
+                                        u.ord
+                                    ),
+                                    benched_seats: benched.clone(),
+                                }
+                                .into());
+                            }
+                        }
+                    }
                     d.routing = RoutingInfo::StandIn {
                         winner: b.key.clone(),
                         base: b.base.clone(),
@@ -1585,6 +1607,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }
@@ -3983,6 +4006,30 @@ mod tests {
                 cli: "Claude Code".into()
             }
         );
+    }
+
+    /// (c-xmodel-review) A one-seat run whose seat declares `review_models` and pins the builder's model: the review
+    /// stand-in runs ANOTHER model (recorded on its binding, template rewritten); with the builder's model unknown (no
+    /// pin) the unit is refused with `NoEligibleSeat`, never seated on the builder's model.
+    #[test]
+    fn a_stand_in_on_a_declared_models_seat_runs_another_model_or_is_refused() {
+        let mut claude = seat_named("claude", "Claude Code");
+        claude.review_models = vec!["m1".into(), "m2".into()];
+        claude.headless_invocation = "run-claude --model m1 {PROMPT}".into();
+        let dists = distribute_seated(&build_and_review(), &[claude.clone()], "r1", None, &[], &aware(true, &[]))
+            .expect("filled by a stand-in on another model");
+        assert_eq!(dists[1].assigned_cli, "claude~1");
+        assert_eq!(dists[1].assigned_invocation.as_deref(), Some("run-claude --model m2 {PROMPT}"));
+        let b = dists[1].stand_in.as_ref().expect("the binding rides");
+        assert_eq!((b.model.as_deref(), b.builder_model.as_deref()), (Some("m2"), Some("m1")));
+        // The builder's own unit keeps its template.
+        assert_eq!(dists[0].assigned_cli, "claude");
+
+        claude.headless_invocation = "run-claude {PROMPT}".into();
+        let err = distribute_seated(&build_and_review(), &[claude], "r1", None, &[], &aware(true, &[]))
+            .expect_err("the builder's model is unknown");
+        let no = err.downcast_ref::<crate::NoEligibleSeat>().unwrap_or_else(|| panic!("NoEligibleSeat: {err:?}"));
+        assert!(no.benched.contains("another model is not possible for unit 2"), "{}", no.benched);
     }
 
     /// T-R4 (no consent): the same run is refused with the typed `StandInNeeded` naming the

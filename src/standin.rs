@@ -571,10 +571,18 @@ pub(crate) fn judge_offer(
         },
         taken: &run.stand_ins,
     }) {
-        Fill::Seats { stand_ins, .. } => stand_ins.into_iter().next().map(|mut b| {
+        Fill::Seats { stand_ins, .. } => {
+            let mut b = stand_ins.into_iter().next()?;
             b.display = Some(display_name(roster, &b.base));
-            b
-        }),
+            if let Some(rec) = roster.iter().find(|c| c.key == b.base) {
+                match choose_model(rec) {
+                    Ok(Some(choice)) => note_model(&mut b, &choice),
+                    Ok(None) => {}
+                    Err(_) => return None,
+                }
+            }
+            Some(b)
+        }
         Fill::NeedConsent(_) | Fill::NoUsableBase(..) => None,
     }
 }
@@ -643,6 +651,95 @@ pub(crate) fn judge_answered(
     Some(b)
 }
 
+/// (c-xmodel-review) The model a template pins: the value of `--model`, `--model=` or `-m` before any `--`.
+pub(crate) fn pinned_model(invocation: &str) -> Option<String> {
+    let toks = crate::execute_wrapped::tokenize(invocation);
+    let end = toks.iter().position(|t| t == "--").unwrap_or(toks.len());
+    let toks = &toks[..end];
+    toks.iter().enumerate().find_map(|(i, t)| {
+        if t == "--model" || t == "-m" {
+            toks.get(i + 1).filter(|v| !v.starts_with('-')).cloned()
+        } else {
+            t.strip_prefix("--model=").map(str::to_string)
+        }
+    })
+}
+
+/// `invocation` with its pinned model replaced by `model`; `None` when it pins none (never inserts a pin).
+pub(crate) fn with_model(invocation: &str, model: &str) -> Option<String> {
+    let mut toks = crate::execute_wrapped::tokenize(invocation);
+    let end = toks.iter().position(|t| t == "--").unwrap_or(toks.len());
+    let at = (0..end).find(|&i| {
+        toks[i] == "--model" || toks[i] == "-m" || toks[i].starts_with("--model=")
+    })?;
+    if toks[at].starts_with("--model=") {
+        toks[at] = format!("--model={model}");
+    } else {
+        *toks.get_mut(at + 1).filter(|_| at + 1 < end)? = model.to_string();
+    }
+    Some(
+        toks.iter()
+            .map(|t| {
+                if t.is_empty() || t.chars().any(char::is_whitespace) {
+                    format!("\"{t}\"")
+                } else {
+                    t.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// (c-xmodel-review) The model a stand-in on `base` runs: the first of the record's `review_models` that differs from
+/// the model its template pins (the builder's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelChoice {
+    pub model: String,
+    pub builder_model: String,
+    /// The base's template with the model replaced.
+    pub invocation: String,
+}
+
+/// `Ok(None)`: the record declares no `review_models`, the engine does not manage the stand-in's model (today's
+/// behaviour). `Ok(Some)`: the pick. `Err`: a record that DOES declare models and cannot be shown to run another one
+/// (the builder's model is not pinned, so unknown; or no model differs): the stand-in is refused, never run on the
+/// builder's model.
+pub(crate) fn choose_model(base: &crate::AgenticCli) -> Result<Option<ModelChoice>, String> {
+    if base.review_models.is_empty() {
+        return Ok(None);
+    }
+    let Some(builder) = pinned_model(&base.headless_invocation) else {
+        return Err(format!(
+            "which model {} built this work with is not known (its template pins none), so a check on another model cannot be shown to differ",
+            base.display_name
+        ));
+    };
+    let Some(model) = base
+        .review_models
+        .iter()
+        .find(|m| !m.eq_ignore_ascii_case(&builder))
+    else {
+        return Err(format!(
+            "{} built this work on {builder}, the only model declared for its check",
+            base.display_name
+        ));
+    };
+    let invocation = with_model(&base.headless_invocation, model)
+        .ok_or_else(|| "the template's model pin cannot be replaced".to_string())?;
+    Ok(Some(ModelChoice {
+        model: model.clone(),
+        builder_model: builder,
+        invocation,
+    }))
+}
+
+/// Records the choice on a binding about to be persisted: its `model` and `builderModel`.
+pub(crate) fn note_model(binding: &mut StandInBinding, choice: &ModelChoice) {
+    binding.model = Some(choice.model.clone());
+    binding.builder_model = Some(choice.builder_model.clone());
+}
+
 /// (§3.3, rev 3 N2, R7) The invocation a binding runs: its base's EXACT record on the run roster
 /// (the one the launch admitted), else the registry's exact record, else the family's. `None`
 /// (fail closed) when no record resolves. Only for a `~` key; real seats keep their own
@@ -652,7 +749,13 @@ pub(crate) fn resolve(
     registry: &[crate::AgenticCli],
     key: &str,
 ) -> Option<String> {
-    base_record(roster, registry, key).map(|c| c.headless_invocation.clone())
+    let base = base_record(roster, registry, key)?;
+    match choose_model(base) {
+        Ok(Some(choice)) => Some(choice.invocation),
+        Ok(None) => Some(base.headless_invocation.clone()),
+        // Fail closed: a base that cannot show a different model never runs as a stand-in.
+        Err(_) => None,
+    }
 }
 
 /// The base record a binding `key` runs on, resolved as [`resolve`] reads it. `None` for a key
@@ -1122,5 +1225,99 @@ mod tests {
         for r in [one, short, all] {
             assert!(!r.words().contains("signed in"), "{}", r.words());
         }
+    }
+
+    // ── (c-xmodel-review) a stand-in runs another model than the builder's, or is refused ──────────
+
+    fn consent_run() -> crate::assurance::RunAssurance {
+        LaunchStandIn {
+            aware: true,
+            consent: Some(consent()),
+            ..Default::default()
+        }
+        .apply(crate::assurance::RunAssurance::default())
+    }
+
+    fn judge_unit() -> crate::domain::WorkUnit {
+        let mut u = crate::domain::WorkUnit::pending("r:u1".to_string(), "r", 1, "build");
+        u.assigned_cli = Some("claude".into());
+        u
+    }
+
+    fn claude_pinned(models: &[&str], pin: Option<&str>) -> crate::AgenticCli {
+        let mut c = wicked_council::registry::builtin()
+            .into_iter()
+            .find(|c| c.key == "claude")
+            .expect("built-in claude");
+        c.review_models = models.iter().map(|m| m.to_string()).collect();
+        if let Some(p) = pin {
+            c.headless_invocation = format!("claude -p --model {p} \"{{PROMPT}}\"");
+        }
+        c
+    }
+
+    #[test]
+    fn the_pinned_model_is_read_and_replaced_without_touching_the_prompt() {
+        assert_eq!(pinned_model("claude -p --model m1 \"{PROMPT}\"").as_deref(), Some("m1"));
+        assert_eq!(pinned_model("claude --model=m1 -p {PROMPT}").as_deref(), Some("m1"));
+        assert_eq!(pinned_model("codex exec -m g1 {PROMPT}").as_deref(), Some("g1"));
+        // A flag after the `--` guard is prompt, not a pin; none pinned reads None.
+        assert_eq!(pinned_model("claude -p -- --model m1 {PROMPT}"), None);
+        assert_eq!(pinned_model("claude -p {PROMPT}"), None);
+        assert_eq!(
+            with_model("claude -p --model m1 \"{PROMPT}\"", "m2").as_deref(),
+            Some("claude -p --model m2 {PROMPT}")
+        );
+        assert_eq!(with_model("claude --model=m1 {PROMPT}", "m2").as_deref(), Some("claude --model=m2 {PROMPT}"));
+        // Never inserts a pin the template did not have.
+        assert_eq!(with_model("claude -p {PROMPT}", "m2"), None);
+    }
+
+    #[test]
+    fn a_record_with_review_models_runs_another_model_or_is_refused() {
+        // Unmanaged (today): no declared models, the template runs as written.
+        assert_eq!(choose_model(&claude_pinned(&[], Some("m1"))), Ok(None));
+        let pick = choose_model(&claude_pinned(&["m1", "m2"], Some("M1"))).unwrap().unwrap();
+        assert_eq!((pick.model.as_str(), pick.builder_model.as_str()), ("m2", "M1"));
+        assert_eq!(pinned_model(&pick.invocation).as_deref(), Some("m2"));
+        // The builder's model is not known (no pin): cannot show a different one, refused.
+        assert!(choose_model(&claude_pinned(&["m1", "m2"], None)).unwrap_err().contains("not known"));
+        // Only the builder's own model declared: refused, never the same model.
+        assert!(choose_model(&claude_pinned(&["m1"], Some("m1"))).unwrap_err().contains("only model declared"));
+    }
+
+    #[test]
+    fn the_stand_in_judge_offer_records_both_models_and_the_label_says_another_model() {
+        let c = consent_run();
+        let roster = vec![claude_pinned(&["m1", "m2"], Some("m1"))];
+        let unit = judge_unit();
+        let b = judge_offer(&c, &unit, 0, &roster, &["claude".to_string()], &[]).expect("an offer");
+        assert_eq!((b.model.as_deref(), b.builder_model.as_deref()), (Some("m2"), Some("m1")));
+        assert!(label(&b, "Claude Code").contains("using another model (m2)"), "{}", label(&b, "Claude Code"));
+        assert_eq!(resolve(&roster, &[], &b.key).map(|i| pinned_model(&i)), Some(Some("m2".to_string())));
+        // No pin, so the builder's model is unknown: NO offer (refused, not a same-model judge).
+        let unknown = vec![claude_pinned(&["m1", "m2"], None)];
+        assert!(judge_offer(&c, &unit, 0, &unknown, &["claude".to_string()], &[]).is_none());
+        assert_eq!(resolve(&unknown, &[], &binding_key("claude", 1)), None);
+        // A record that declares no models is exactly today's offer: default model, none recorded.
+        let today = vec![claude_pinned(&[], Some("m1"))];
+        let b = judge_offer(&c, &unit, 0, &today, &["claude".to_string()], &[]).expect("an offer");
+        assert_eq!((b.model, b.builder_model), (None, None));
+    }
+
+    /// A model-distinct stand-in is still a stand-in: its role record is `filled: stand_in`, so the decision is
+    /// never `independent` and an independent-only requirement stays unmet.
+    #[test]
+    fn a_model_distinct_stand_in_is_never_independent() {
+        let c = consent_run();
+        let roster = vec![claude_pinned(&["m1", "m2"], Some("m1"))];
+        let mut b = judge_offer(&c, &judge_unit(), 0, &roster, &["claude".to_string()], &[]).unwrap();
+        b.state = STATE_ANSWERED.to_string();
+        let rec = crate::assurance::RoleRecord::stand_in(&b, "Claude Code");
+        assert!(rec.is_stand_in());
+        assert_eq!(
+            crate::assurance::independence_of(&[rec]).as_deref(),
+            Some(crate::assurance::INDEPENDENCE_STAND_IN)
+        );
     }
 }

@@ -7699,6 +7699,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         }
     }
@@ -9522,6 +9523,7 @@ mod triage_parse_tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         let roster = vec![

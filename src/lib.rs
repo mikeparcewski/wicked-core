@@ -3210,6 +3210,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
 
@@ -3347,6 +3348,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         struct NoRun;
@@ -3438,6 +3440,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         struct NoRun;
@@ -3530,6 +3533,7 @@ mod tests {
             governance_class: None,
             credential: None,
             free_tier: None,
+            review_models: vec![],
             health: None,
         };
         /// The seat runner: records each unit and answers as a seat container would.

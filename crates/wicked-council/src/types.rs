@@ -403,6 +403,13 @@ pub struct AgenticCli {
     /// (`free_tier = "…"` on the record). Meaningful only with `optional`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_tier: Option<String>,
+    /// (c-xmodel-review) The models a STAND-IN on this seat may be pinned to, canonical ids, in preference order.
+    /// Declared by the launcher or the operator's record; empty (the default) = the engine does not manage the
+    /// stand-in's model and it runs the template as written. When set, a stand-in picks the first model that
+    /// differs from the model the template pins (the builder's), or is REFUSED when there is none or the builder's
+    /// model is not known: it never silently runs the builder's model. Additive: absent on the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_models: Vec<String>,
     /// (F-7R2-006, wave 6) The LAUNCHER's health verdict for this seat — the result of its
     /// sign-in / usability probe (wicked-crew's `GET /roster` `auth` + `council_eligible`), carried
     /// on the roster it hands the engine so routing can act on it. `Some(usable: false)` BENCHES

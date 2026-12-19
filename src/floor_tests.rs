@@ -6935,6 +6935,7 @@ fn fold_rework_after_red(
         governance_class: None,
         credential: None,
         free_tier: None,
+        review_models: vec![],
         health: None,
     };
     let wt = scratch(sid);

@@ -495,6 +495,7 @@ fn dead_seat(key: &str, reason: &str) -> AgenticCli {
         governance_class: None,
         credential: None,
         free_tier: None,
+        review_models: vec![],
         health: Some(SeatHealth::unusable(reason)),
     }
 }

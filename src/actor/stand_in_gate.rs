@@ -437,6 +437,15 @@ pub(crate) fn reserve_team(
             continue;
         };
         record.key = b.key.clone();
+        // (c-xmodel-review) A declared `review_models` seat runs a model other than the builder's, or is not seated.
+        match si::choose_model(&record) {
+            Ok(Some(choice)) => {
+                record.headless_invocation = choice.invocation.clone();
+                si::note_model(&mut b, &choice);
+            }
+            Ok(None) => {}
+            Err(_) => continue,
+        }
         if role == si::Role::Council && !crate::container_floor::container_mode() {
             let Ok(fresh) = host_floor_ballot(&record) else {
                 continue;
