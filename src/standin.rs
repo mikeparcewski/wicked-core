@@ -651,6 +651,17 @@ pub(crate) fn judge_answered(
     Some(b)
 }
 
+/// (c-xmodel-review) A model id the engine will put on a command line: `[A-Za-z0-9._:/@+-]`, at most 64 characters,
+/// never a leading dash (no flag injection), no quote, whitespace, brace or control character.
+pub(crate) fn valid_model_id(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 64
+        && !m.starts_with('-')
+        && m.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | '-')
+        })
+}
+
 /// (c-xmodel-review) The model a template pins: the value of `--model`, `--model=` or `-m` before any `--`.
 pub(crate) fn pinned_model(invocation: &str) -> Option<String> {
     let toks = crate::execute_wrapped::tokenize(invocation);
@@ -667,6 +678,11 @@ pub(crate) fn pinned_model(invocation: &str) -> Option<String> {
 
 /// `invocation` with its pinned model replaced by `model`; `None` when it pins none (never inserts a pin).
 pub(crate) fn with_model(invocation: &str, model: &str) -> Option<String> {
+    // A model id is data, never a flag or a placeholder: the conservative charset below has no quote, space, `{` or
+    // leading dash, so nothing it carries can become another argument or be expanded.
+    if !valid_model_id(model) {
+        return None;
+    }
     let mut toks = crate::execute_wrapped::tokenize(invocation);
     let end = toks.iter().position(|t| t == "--").unwrap_or(toks.len());
     let at = (0..end)
@@ -708,26 +724,52 @@ pub(crate) fn choose_model(base: &crate::AgenticCli) -> Result<Option<ModelChoic
     if base.review_models.is_empty() {
         return Ok(None);
     }
+    let name = &base.display_name;
+    // agy's carrier strips `--model`, so a pin would run the default model while the record said "another model".
+    let binary = base
+        .headless_invocation
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    if wicked_apps_core::spawn::seat_id::family(&base.key) == "agy"
+        || binary.rsplit('/').next() == Some("agy")
+    {
+        return Err(format!(
+            "{name} cannot be told which model to use, so a check on another model cannot be shown"
+        ));
+    }
+    // Models are compared as declared CANONICAL ids: an alias is not resolved here, so a builder pin that is not one of
+    // the declared ids is unknown, never assumed different (or the same).
+    let mut declared: Vec<&String> = Vec::new();
+    for m in base.review_models.iter().filter(|m| valid_model_id(m)) {
+        if !declared.iter().any(|d| d.eq_ignore_ascii_case(m)) {
+            declared.push(m);
+        }
+    }
+    if declared.is_empty() {
+        return Err(format!(
+            "none of the models declared for {name} is a valid model id"
+        ));
+    }
     let Some(builder) = pinned_model(&base.headless_invocation) else {
         return Err(format!(
-            "which model {} built this work with is not known (its template pins none), so a check on another model cannot be shown to differ",
-            base.display_name
+            "which model {name} built this work with is not known (its template pins none), so a check on another model cannot be shown to differ"
         ));
     };
-    let Some(model) = base
-        .review_models
-        .iter()
-        .find(|m| !m.eq_ignore_ascii_case(&builder))
-    else {
+    if !declared.iter().any(|d| d.eq_ignore_ascii_case(&builder)) {
         return Err(format!(
-            "{} built this work on {builder}, the only model declared for its check",
-            base.display_name
+            "{name} built this work on {builder}, which is not one of its declared canonical models, so a check on another model cannot be shown to differ"
+        ));
+    }
+    let Some(model) = declared.iter().find(|m| !m.eq_ignore_ascii_case(&builder)) else {
+        return Err(format!(
+            "{name} built this work on {builder}, the only model declared for its check"
         ));
     };
     let invocation = with_model(&base.headless_invocation, model)
         .ok_or_else(|| "the template's model pin cannot be replaced".to_string())?;
     Ok(Some(ModelChoice {
-        model: model.clone(),
+        model: (*model).clone(),
         builder_model: builder,
         invocation,
     }))
