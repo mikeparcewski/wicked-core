@@ -6020,6 +6020,23 @@ pub(crate) fn judge_refusal(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Whether the governed one-seat Apps turn drops the AGENT half of the unit's pinned validator: only for the exact built-in
+/// default evidence-floor pin (`builtin_floors::EVIDENCE_FLOOR_PIN`, criterion "the run left a worktree change") on the admitted
+/// solo turn, and never while the operator has asked for a re-judge. A custom pinned reviewer keeps its judge; the deterministic
+/// half of every pin, the rules and their evidence, and every other run are not decided here.
+pub(crate) fn solo_skips_agent_judge(
+    solo_apps_turn: bool,
+    rejudge_requested: bool,
+    validator: Option<&crate::validator::DeterministicValidator>,
+) -> bool {
+    solo_apps_turn
+        && !rejudge_requested
+        && validator.is_some_and(|v| {
+            v.approved
+                && crate::validator_vault::pin(v) == crate::builtin_floors::EVIDENCE_FLOOR_PIN
+        })
+}
+
 fn run_unit_and_judge_in<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     runner: &Arc<dyn StepRunner>,
@@ -6445,8 +6462,26 @@ fn run_unit_and_judge_in<'scope, 'env>(
         && input.unit.role == crate::workflow::PhaseRole::Evaluator
         && input.workdir.is_some()
         && !input.unit.validator.as_ref().is_some_and(|v| v.approved);
-    let default_judge_applies =
-        default_floor_applies || (bound_agent && rejudge.is_some()) || report_judge;
+    // The governed ONE-SEAT Apps turn (`apps-turn-solo`, admitted only on the person's explicit one-seat word, `apps::admit`) has
+    // no reviewer and no AGENT judge by design: its instruments are crew's own check and the person's acceptance. The engine would
+    // otherwise convene an agent judge on its author step twice over: the BASELINE judge below (a seat distinct from the author, when
+    // one exists) and the build entry's pinned evidence-floor validator (`catalog`: `build` carries `EVIDENCE_FLOOR_PIN`, whose agent
+    // half is a judge). On a solo turn the only seat that can work is the author, so the judge cannot be independent and rejects the
+    // author step as `judge_unavailable` (the one-seat daemon's live failure). Both agent judges are switched off for that preset
+    // ONLY, and only while the operator has not asked for one (`rejudge`): the deterministic FLOOR (`default_floor_applies`, the
+    // pinned floor's repository checks), the rules and their evidence, `apps-turn`, `apps-publish` and every other run are untouched.
+    let solo_apps_turn = input
+        .governance
+        .as_ref()
+        .is_some_and(|g| g.apps.as_deref() == Some(crate::apps::APPS_TURN_SOLO));
+    let solo_no_agent_judge = solo_skips_agent_judge(
+        solo_apps_turn,
+        rejudge.is_some(),
+        input.unit.validator.as_ref(),
+    );
+    let default_judge_applies = (!solo_apps_turn && default_floor_applies)
+        || (bound_agent && rejudge.is_some())
+        || report_judge;
     // An OPERATOR RETRY of this unit's escalation gate armed ONE re-run of its floor
     // (`RepoChecksReport::recheck`): the checks run on the tree as it stands even when this
     // attempt left it unchanged — the single exception to the core#544 carry-forward, so a flaky
@@ -6842,7 +6877,8 @@ fn run_unit_and_judge_in<'scope, 'env>(
     // same conditions as the `agent_verdict` block below — so ordinary units pay no git spawns.
     let will_judge = output.status == StepStatus::Ok
         && input.workdir.is_some()
-        && (input.unit.validator.as_ref().is_some_and(|v| v.approved) || default_judge_applies);
+        && ((input.unit.validator.as_ref().is_some_and(|v| v.approved) && !solo_no_agent_judge)
+            || default_judge_applies);
     let work_owned = match will_judge
         .then_some(input.workdir.as_deref())
         .flatten()
@@ -6929,6 +6965,10 @@ fn run_unit_and_judge_in<'scope, 'env>(
             let Some(v) = input.unit.validator.as_ref().filter(|v| v.approved) else {
                 break 'pinned None;
             };
+            // The solo Apps turn takes the pinned floor's deterministic half only (see `solo_no_agent_judge`): no agent judge.
+            if solo_no_agent_judge {
+                break 'pinned None;
+            }
             // (core#799) The judge is told the pinned floor decides the criterion's
             // deterministic half — it runs after the judge, so the judge never sees its result.
             let judge_criterion = crate::validator::pinned_judge_criterion(v);
@@ -17782,5 +17822,46 @@ mod verdict_completes_the_turn_tests {
         assert_eq!(made.status, StepStatus::Failed);
         let clean = with_credential_refusal(&eval, out(StepStatus::Ok, "VERDICT: FAIL"), None);
         assert_eq!(clean.output, "VERDICT: FAIL");
+    }
+}
+
+#[cfg(test)]
+mod solo_judge_tests {
+    use super::solo_skips_agent_judge;
+    use crate::validator::DeterministicValidator;
+
+    fn custom() -> DeterministicValidator {
+        DeterministicValidator {
+            criterion: "the seat wrote a changelog line".into(),
+            script: "grep -q changelog CHANGELOG.md".into(),
+            approved: true,
+        }
+    }
+
+    /// Only the exact built-in default evidence-floor pin loses its agent half, and only on the admitted solo turn with no re-judge.
+    #[test]
+    fn the_solo_turn_drops_only_the_builtin_floors_agent_judge() {
+        let floor = crate::builtin_floors::evidence_floor_validator();
+        let floor = DeterministicValidator {
+            approved: true,
+            ..floor
+        };
+        assert!(solo_skips_agent_judge(true, false, Some(&floor)));
+        // The operator's explicit re-judge keeps the judge.
+        assert!(!solo_skips_agent_judge(true, true, Some(&floor)));
+        // A custom pinned reviewer keeps its judge, as does a pin that is not approved.
+        assert!(!solo_skips_agent_judge(true, false, Some(&custom())));
+        assert!(!solo_skips_agent_judge(
+            true,
+            false,
+            Some(&DeterministicValidator {
+                approved: false,
+                ..crate::builtin_floors::evidence_floor_validator()
+            })
+        ));
+        // The ordinary turn, the publish and every other run: unchanged.
+        assert!(!solo_skips_agent_judge(false, false, Some(&floor)));
+        // No validator: nothing to drop.
+        assert!(!solo_skips_agent_judge(true, false, None));
     }
 }
