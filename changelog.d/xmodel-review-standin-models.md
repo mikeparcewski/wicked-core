@@ -1,0 +1,2 @@
+category: added
+A seat record may declare `review_models`: a stand-in on that seat then runs a model other than the one its template pins (the builder's), records both on the binding (`model`, `builderModel`), and is refused (never run on the builder's model) when the builder's model is unknown or no other is declared. Records without the field behave as before. A model-distinct stand-in stays a stand-in, never independent.
