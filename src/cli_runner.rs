@@ -6019,7 +6019,6 @@ pub(crate) fn judge_refusal(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Whether the governed one-seat Apps turn drops the AGENT half of the unit's pinned validator: only for the exact built-in
 /// default evidence-floor pin (`builtin_floors::EVIDENCE_FLOOR_PIN`, criterion "the run left a worktree change") on the admitted
 /// solo turn, and never while the operator has asked for a re-judge. A custom pinned reviewer keeps its judge; the deterministic
@@ -6037,6 +6036,7 @@ pub(crate) fn solo_skips_agent_judge(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_unit_and_judge_in<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     runner: &Arc<dyn StepRunner>,

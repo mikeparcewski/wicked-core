@@ -1006,7 +1006,10 @@ fn a_solo_turn_that_changed_nothing_still_fails_the_deterministic_floor() {
     let start = Instant::now();
     loop {
         let st = view(&core, "r-solo-nochange").session.status;
-        if !matches!(st, SessionStatus::Planning | SessionStatus::Distributing | SessionStatus::Executing) {
+        if !matches!(
+            st,
+            SessionStatus::Planning | SessionStatus::Distributing | SessionStatus::Executing
+        ) {
             assert_ne!(
                 st,
                 SessionStatus::Completed,
