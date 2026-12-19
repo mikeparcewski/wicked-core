@@ -187,6 +187,7 @@ pub fn builtin_presets() -> Vec<(&'static str, Vec<PlanStep>)> {
             crate::apps::APPS_TURN,
             apps_preset(include_str!("presets/apps-turn.json"), "apps-turn"),
         ),
+        (crate::apps::APPS_TURN_SOLO, apps_turn_solo_preset()),
         ("bug", bug_preset()),
         ("capture-learnings", capture_learnings_preset()),
         ("chat", chat_preset()),
@@ -345,6 +346,11 @@ pub fn builtin_preset_instruments(name: &str) -> Option<Vec<String>> {
     if name == crate::apps::APPS_TURN {
         return Some(vec![crate::assurance::DISTINCT_EVALUATOR.to_string()]);
     }
+    // The one-seat turn requires no instrument beyond crew's own check (its step): its floor is
+    // `checks_only`/`self_ok`, and it has no reviewer to name.
+    if name == crate::apps::APPS_TURN_SOLO {
+        return Some(Vec::new());
+    }
     // (§9.3) An Apps publish requires QE acceptance, which its launch forces.
     matches!(
         name,
@@ -404,6 +410,14 @@ pub fn builtin_preset_descriptor(name: &str) -> Option<PresetDescriptor> {
             &[
                 "publish an app from the Apps section",
                 "produce the app's site image or embed",
+            ],
+        ),
+        "apps-turn-solo" => (
+            "Change an app (one seat)",
+            "Change an app and check it; you accept it yourself, with no independent review.",
+            &[
+                "a chat message in the Apps builder",
+                "the one-seat launch you chose",
             ],
         ),
         "apps-turn" => (
@@ -1174,6 +1188,15 @@ fn catalog_preset(json: &str, name: &str) -> Vec<PlanStep> {
     let plan: crate::plan::PlanSteps = serde_json::from_str(json)
         .unwrap_or_else(|e| panic!("src/presets/{name}.json is a valid plan: {e}"));
     plan.steps
+}
+
+/// `apps-turn-solo`: the turn's own build and check steps, byte for byte, and no review step (the
+/// person accepts, crew records it). Derived from the turn's plan so the two cannot drift.
+fn apps_turn_solo_preset() -> Vec<PlanStep> {
+    apps_preset(include_str!("presets/apps-turn.json"), "apps-turn")
+        .into_iter()
+        .filter(|s| s.id != crate::apps::REVIEW_STEP)
+        .collect()
 }
 
 fn apps_preset(json: &str, name: &str) -> Vec<PlanStep> {
@@ -3124,7 +3147,7 @@ chmod +x node_modules/.bin/vitest
             assert!(rubrics(name).is_empty(), "{name}");
         }
         for (name, _) in builtin_presets() {
-            if name == crate::apps::APPS_PUBLISH || name == crate::apps::APPS_TURN {
+            if crate::apps::is_apps_preset(name) {
                 continue; // fixed plans, composed by `apps`
             }
             let def = composed(name);

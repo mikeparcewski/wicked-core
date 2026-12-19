@@ -40,6 +40,12 @@ use crate::domain::{AgentSession, BenchedSeat, WorkUnit};
 
 /// The turn preset: Build → Check → Review.
 pub const APPS_TURN: &str = "apps-turn";
+/// The one-seat turn preset: Build → Check, and NO review. A policy-permitted internal path with its
+/// own floor (`checks_only`/`self_ok`): it launches only on the person's explicit one-seat choice
+/// (the launch's `reduced_assurance` word) and its receipt names no reviewer, so no reader can take
+/// it for an independent review. The configured-independent refusal is crew's (the engine holds no
+/// requirement class yet). [`APPS_TURN`] is unchanged.
+pub const APPS_TURN_SOLO: &str = "apps-turn-solo";
 /// The publish preset: Check → QE (forced) → Produce (consent first).
 pub const APPS_PUBLISH: &str = "apps-publish";
 /// The garden skill every agent step of both presets runs.
@@ -76,20 +82,25 @@ pub(crate) fn is_publish_qe_phase(def_id: &str, phase: &str) -> bool {
     def_id == APPS_PUBLISH && phase == QE_STEP
 }
 
-/// Whether `name` is one of the two Apps presets.
+/// Whether `name` is one of the Apps presets.
 pub fn is_apps_preset(name: &str) -> bool {
-    name == APPS_TURN || name == APPS_PUBLISH
+    name == APPS_TURN || name == APPS_TURN_SOLO || name == APPS_PUBLISH
 }
 
 /// The Apps part of a run's contract ([`RunAssurance::apps`]): which preset the run is. Present
 /// exactly when the launch named an Apps preset and it resolved to the built-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppsContract {
-    /// [`APPS_TURN`] | [`APPS_PUBLISH`].
+    /// [`APPS_TURN`] | [`APPS_TURN_SOLO`] | [`APPS_PUBLISH`].
     pub preset: String,
 }
 
 impl AppsContract {
+    /// The one-seat turn: no review step, launched only on the person's explicit choice.
+    pub fn solo(&self) -> bool {
+        self.preset == APPS_TURN_SOLO
+    }
+
     pub fn publish(&self) -> bool {
         self.preset == APPS_PUBLISH
     }
@@ -280,7 +291,18 @@ pub(crate) fn admit(
                 .into(),
         ));
     }
-    if f.reduced_assurance {
+    // The one-seat turn runs ONLY on the person's explicit one-seat choice (the reduced-assurance
+    // launch word); every other Apps preset refuses that word, as before.
+    if name == APPS_TURN_SOLO {
+        if !f.reduced_assurance {
+            return Err(refuse(
+                "the one-seat turn has no review and runs only when the person chose the one-seat \
+                 launch (reduced assurance); without that choice a turn is reviewed by a seat \
+                 distinct from its builder"
+                    .into(),
+            ));
+        }
+    } else if f.reduced_assurance {
         return Err(refuse(
             "an Apps run cannot be launched in reduced-assurance mode: every turn is reviewed by \
              a seat distinct from its builder, and a publish needs QE acceptance"
@@ -343,6 +365,15 @@ pub(crate) fn admit(
     // (core#1974, DES-STANDIN-001 T-R17) With consent, a publish whose one seat built none of the
     // turns is reviewed on a stand-in of that seat (`review::stand_in_reviewer`), disclosed as one.
     if contract.publish() && eligible == 1 && f.stand_in {
+        return Ok(Some(contract));
+    }
+    // The one-seat turn needs one usable seat: it builds, crew checks, the person accepts.
+    if contract.solo() {
+        if eligible < 1 {
+            return Err(refuse(
+                "the one-seat turn needs one usable seat, and this roster has none".into(),
+            ));
+        }
         return Ok(Some(contract));
     }
     if eligible < 2 {
