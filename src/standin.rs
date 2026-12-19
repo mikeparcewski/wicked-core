@@ -669,9 +669,8 @@ pub(crate) fn pinned_model(invocation: &str) -> Option<String> {
 pub(crate) fn with_model(invocation: &str, model: &str) -> Option<String> {
     let mut toks = crate::execute_wrapped::tokenize(invocation);
     let end = toks.iter().position(|t| t == "--").unwrap_or(toks.len());
-    let at = (0..end).find(|&i| {
-        toks[i] == "--model" || toks[i] == "-m" || toks[i].starts_with("--model=")
-    })?;
+    let at = (0..end)
+        .find(|&i| toks[i] == "--model" || toks[i] == "-m" || toks[i].starts_with("--model="))?;
     if toks[at].starts_with("--model=") {
         toks[at] = format!("--model={model}");
     } else {
@@ -1258,9 +1257,18 @@ mod tests {
 
     #[test]
     fn the_pinned_model_is_read_and_replaced_without_touching_the_prompt() {
-        assert_eq!(pinned_model("claude -p --model m1 \"{PROMPT}\"").as_deref(), Some("m1"));
-        assert_eq!(pinned_model("claude --model=m1 -p {PROMPT}").as_deref(), Some("m1"));
-        assert_eq!(pinned_model("codex exec -m g1 {PROMPT}").as_deref(), Some("g1"));
+        assert_eq!(
+            pinned_model("claude -p --model m1 \"{PROMPT}\"").as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            pinned_model("claude --model=m1 -p {PROMPT}").as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            pinned_model("codex exec -m g1 {PROMPT}").as_deref(),
+            Some("g1")
+        );
         // A flag after the `--` guard is prompt, not a pin; none pinned reads None.
         assert_eq!(pinned_model("claude -p -- --model m1 {PROMPT}"), None);
         assert_eq!(pinned_model("claude -p {PROMPT}"), None);
@@ -1268,7 +1276,10 @@ mod tests {
             with_model("claude -p --model m1 \"{PROMPT}\"", "m2").as_deref(),
             Some("claude -p --model m2 {PROMPT}")
         );
-        assert_eq!(with_model("claude --model=m1 {PROMPT}", "m2").as_deref(), Some("claude --model=m2 {PROMPT}"));
+        assert_eq!(
+            with_model("claude --model=m1 {PROMPT}", "m2").as_deref(),
+            Some("claude --model=m2 {PROMPT}")
+        );
         // Never inserts a pin the template did not have.
         assert_eq!(with_model("claude -p {PROMPT}", "m2"), None);
     }
@@ -1277,13 +1288,22 @@ mod tests {
     fn a_record_with_review_models_runs_another_model_or_is_refused() {
         // Unmanaged (today): no declared models, the template runs as written.
         assert_eq!(choose_model(&claude_pinned(&[], Some("m1"))), Ok(None));
-        let pick = choose_model(&claude_pinned(&["m1", "m2"], Some("M1"))).unwrap().unwrap();
-        assert_eq!((pick.model.as_str(), pick.builder_model.as_str()), ("m2", "M1"));
+        let pick = choose_model(&claude_pinned(&["m1", "m2"], Some("M1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pick.model.as_str(), pick.builder_model.as_str()),
+            ("m2", "M1")
+        );
         assert_eq!(pinned_model(&pick.invocation).as_deref(), Some("m2"));
         // The builder's model is not known (no pin): cannot show a different one, refused.
-        assert!(choose_model(&claude_pinned(&["m1", "m2"], None)).unwrap_err().contains("not known"));
+        assert!(choose_model(&claude_pinned(&["m1", "m2"], None))
+            .unwrap_err()
+            .contains("not known"));
         // Only the builder's own model declared: refused, never the same model.
-        assert!(choose_model(&claude_pinned(&["m1"], Some("m1"))).unwrap_err().contains("only model declared"));
+        assert!(choose_model(&claude_pinned(&["m1"], Some("m1")))
+            .unwrap_err()
+            .contains("only model declared"));
     }
 
     #[test]
@@ -1292,9 +1312,19 @@ mod tests {
         let roster = vec![claude_pinned(&["m1", "m2"], Some("m1"))];
         let unit = judge_unit();
         let b = judge_offer(&c, &unit, 0, &roster, &["claude".to_string()], &[]).expect("an offer");
-        assert_eq!((b.model.as_deref(), b.builder_model.as_deref()), (Some("m2"), Some("m1")));
-        assert!(label(&b, "Claude Code").contains("using another model (m2)"), "{}", label(&b, "Claude Code"));
-        assert_eq!(resolve(&roster, &[], &b.key).map(|i| pinned_model(&i)), Some(Some("m2".to_string())));
+        assert_eq!(
+            (b.model.as_deref(), b.builder_model.as_deref()),
+            (Some("m2"), Some("m1"))
+        );
+        assert!(
+            label(&b, "Claude Code").contains("using another model (m2)"),
+            "{}",
+            label(&b, "Claude Code")
+        );
+        assert_eq!(
+            resolve(&roster, &[], &b.key).map(|i| pinned_model(&i)),
+            Some(Some("m2".to_string()))
+        );
         // No pin, so the builder's model is unknown: NO offer (refused, not a same-model judge).
         let unknown = vec![claude_pinned(&["m1", "m2"], None)];
         assert!(judge_offer(&c, &unit, 0, &unknown, &["claude".to_string()], &[]).is_none());
@@ -1311,7 +1341,8 @@ mod tests {
     fn a_model_distinct_stand_in_is_never_independent() {
         let c = consent_run();
         let roster = vec![claude_pinned(&["m1", "m2"], Some("m1"))];
-        let mut b = judge_offer(&c, &judge_unit(), 0, &roster, &["claude".to_string()], &[]).unwrap();
+        let mut b =
+            judge_offer(&c, &judge_unit(), 0, &roster, &["claude".to_string()], &[]).unwrap();
         b.state = STATE_ANSWERED.to_string();
         let rec = crate::assurance::RoleRecord::stand_in(&b, "Claude Code");
         assert!(rec.is_stand_in());

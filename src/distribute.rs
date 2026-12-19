@@ -4016,20 +4016,47 @@ mod tests {
         let mut claude = seat_named("claude", "Claude Code");
         claude.review_models = vec!["m1".into(), "m2".into()];
         claude.headless_invocation = "run-claude --model m1 {PROMPT}".into();
-        let dists = distribute_seated(&build_and_review(), &[claude.clone()], "r1", None, &[], &aware(true, &[]))
-            .expect("filled by a stand-in on another model");
+        let dists = distribute_seated(
+            &build_and_review(),
+            &[claude.clone()],
+            "r1",
+            None,
+            &[],
+            &aware(true, &[]),
+        )
+        .expect("filled by a stand-in on another model");
         assert_eq!(dists[1].assigned_cli, "claude~1");
-        assert_eq!(dists[1].assigned_invocation.as_deref(), Some("run-claude --model m2 {PROMPT}"));
+        assert_eq!(
+            dists[1].assigned_invocation.as_deref(),
+            Some("run-claude --model m2 {PROMPT}")
+        );
         let b = dists[1].stand_in.as_ref().expect("the binding rides");
-        assert_eq!((b.model.as_deref(), b.builder_model.as_deref()), (Some("m2"), Some("m1")));
+        assert_eq!(
+            (b.model.as_deref(), b.builder_model.as_deref()),
+            (Some("m2"), Some("m1"))
+        );
         // The builder's own unit keeps its template.
         assert_eq!(dists[0].assigned_cli, "claude");
 
         claude.headless_invocation = "run-claude {PROMPT}".into();
-        let err = distribute_seated(&build_and_review(), &[claude], "r1", None, &[], &aware(true, &[]))
-            .expect_err("the builder's model is unknown");
-        let no = err.downcast_ref::<crate::NoEligibleSeat>().unwrap_or_else(|| panic!("NoEligibleSeat: {err:?}"));
-        assert!(no.benched.contains("another model is not possible for unit 2"), "{}", no.benched);
+        let err = distribute_seated(
+            &build_and_review(),
+            &[claude],
+            "r1",
+            None,
+            &[],
+            &aware(true, &[]),
+        )
+        .expect_err("the builder's model is unknown");
+        let no = err
+            .downcast_ref::<crate::NoEligibleSeat>()
+            .unwrap_or_else(|| panic!("NoEligibleSeat: {err:?}"));
+        assert!(
+            no.benched
+                .contains("another model is not possible for unit 2"),
+            "{}",
+            no.benched
+        );
     }
 
     /// T-R4 (no consent): the same run is refused with the typed `StandInNeeded` naming the
