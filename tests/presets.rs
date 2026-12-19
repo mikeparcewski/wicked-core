@@ -621,11 +621,12 @@ fn f_presets_survive_a_restart() {
 /// The built-ins that are new workflows, not migrated consumers: no §11.2 row pins them.
 /// `domain-extraction` left the suite when J6 v3 replaced its migrated steps (C1b); its two host
 /// steps are pinned by `domain_extraction::tests`.
-const NO_MAPPING_ROW: [&str; 31] = [
+const NO_MAPPING_ROW: [&str; 32] = [
     "analyze",
     "analyze-codebase",
     "apps-publish",
     "apps-turn",
+    "apps-turn-solo",
     "compliance-review",
     "decide",
     "demo",
@@ -674,6 +675,7 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
             "analyze-codebase",
             "apps-publish",
             "apps-turn",
+            "apps-turn-solo",
             "bug",
             "capture-learnings",
             "chat",
