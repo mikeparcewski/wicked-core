@@ -2098,23 +2098,23 @@ fn the_solo_turn_is_admitted_on_one_seat_with_the_explicit_choice() {
     for bad in [
         LaunchFacts {
             floor: Some("host"),
-            ..f_clone(&f)
+            ..f.clone()
         },
         LaunchFacts {
             governed: false,
-            ..f_clone(&f)
+            ..f.clone()
         },
         LaunchFacts {
             repo: false,
-            ..f_clone(&f)
+            ..f.clone()
         },
         LaunchFacts {
             plan: true,
-            ..f_clone(&f)
+            ..f.clone()
         },
         LaunchFacts {
             power: true,
-            ..f_clone(&f)
+            ..f.clone()
         },
     ] {
         assert!(admit(&store, &bad).is_err());
@@ -2141,26 +2141,4 @@ fn the_turn_and_the_publish_still_refuse_the_one_seat_word_and_one_seat() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("distinct from its builder"), "{err}");
-}
-
-fn f_clone<'a>(f: &LaunchFacts<'a>) -> LaunchFacts<'a> {
-    LaunchFacts {
-        run_id: f.run_id,
-        workflow: f.workflow,
-        project_id: f.project_id,
-        repo: f.repo,
-        evidence_root: f.evidence_root,
-        governed: f.governed,
-        crew_url: f.crew_url,
-        plan: f.plan,
-        reduced_assurance: f.reduced_assurance,
-        power: f.power,
-        deliver_step: f.deliver_step,
-        qe: f.qe,
-        clis: f.clis,
-        exclude_seats: f.exclude_seats,
-        floor: f.floor,
-        stand_in_aware: f.stand_in_aware,
-        stand_in: f.stand_in,
-    }
 }

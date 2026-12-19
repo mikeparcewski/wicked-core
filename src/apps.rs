@@ -107,6 +107,7 @@ impl AppsContract {
 }
 
 /// The launch facts admission judges, as every launch route spells them.
+#[derive(Clone)]
 pub(crate) struct LaunchFacts<'a> {
     /// The launch's run id (named on a typed refusal).
     pub run_id: &'a str,
