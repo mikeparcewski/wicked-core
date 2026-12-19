@@ -102,6 +102,34 @@ pub(crate) const CURRENT_FILE: &str = "current.json";
 pub(crate) const PLAN_FILES: [&str; 2] = ["storyline.json", "chapters.json"];
 /// The longest a take may run before the engine kills it.
 pub(crate) const TAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+/// The shortest and longest `take_minutes` a plan may state (a plan that states none gets `TAKE_DEADLINE`).
+pub(crate) const TAKE_MINUTES_MIN: u64 = 20;
+pub(crate) const TAKE_MINUTES_MAX: u64 = 150;
+/// The deadline for this take: the approved storyline's integer `take_minutes` (a 30-120 minute run is filmed as a real run),
+/// else `TAKE_DEADLINE`. A value out of range, or not a whole number, is refused, never clamped or truncated. The
+/// recorder's own TTL still bounds the take from outside.
+pub(crate) fn take_deadline(approved: Option<&Path>) -> Result<std::time::Duration, String> {
+    let Some(dir) = approved else {
+        return Ok(TAKE_DEADLINE);
+    };
+    let Ok(bytes) = read_plan_file(dir, "storyline.json") else {
+        return Ok(TAKE_DEADLINE);
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(TAKE_DEADLINE);
+    };
+    match v.get("take_minutes") {
+        None => Ok(TAKE_DEADLINE),
+        Some(m) => match m.as_u64() {
+            Some(n) if (TAKE_MINUTES_MIN..=TAKE_MINUTES_MAX).contains(&n) => {
+                Ok(std::time::Duration::from_secs(n * 60))
+            }
+            _ => Err(format!(
+                "the plan's take_minutes must be a whole number from {TAKE_MINUTES_MIN} to {TAKE_MINUTES_MAX}; it was refused, not shortened"
+            )),
+        },
+    }
+}
 /// The most a take may write (its output dirs and its private temp dir), polled while it runs.
 pub(crate) const TAKE_BYTE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 /// The largest plan file the engine copies into the approved snapshot.
@@ -978,6 +1006,27 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_plan_may_state_its_take_minutes_within_20_to_150_and_nothing_else_is_clamped() {
+        let dir = tmp("take-minutes");
+        let write = |body: &str| std::fs::write(dir.join("storyline.json"), body).unwrap();
+        let secs = |r: Result<std::time::Duration, String>| r.map(|d| d.as_secs());
+        // none stated: the default; no approved plan at all: the default
+        write(r#"{"title":"t"}"#);
+        assert_eq!(secs(take_deadline(Some(&dir))), Ok(20 * 60));
+        assert_eq!(secs(take_deadline(None)), Ok(20 * 60));
+        // stated, in range (both ends)
+        for (m, want) in [(20u64, 1200u64), (90, 5400), (150, 9000)] {
+            write(&format!(r#"{{"take_minutes":{m}}}"#));
+            assert_eq!(secs(take_deadline(Some(&dir))), Ok(want), "{m}");
+        }
+        // out of range, fractional, negative, string, null: refused, never truncated
+        for bad in ["19", "151", "200", "90.5", "-5", "\"90\"", "null", "true"] {
+            write(&format!(r#"{{"take_minutes":{bad}}}"#));
+            assert!(take_deadline(Some(&dir)).is_err(), "{bad}");
+        }
     }
 
     #[test]

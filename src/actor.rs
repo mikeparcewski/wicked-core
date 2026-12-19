@@ -17101,6 +17101,11 @@ fn run_demo_tool(
         Some(Ok(dir)) => Some(dir.clone()),
         Some(Err(why)) => return refused("engine_refused", why.clone()),
     };
+    // The plan's stated take length (20-150 minutes, default 20): out of range is refused before anything is set aside.
+    let take_deadline = match dr::take_deadline(storyline.as_deref()) {
+        Ok(t) => t,
+        Err(why) => return refused("engine_refused", why),
+    };
     let garden_root = match garden {
         Ok(r) => r,
         Err(why) => {
@@ -17237,7 +17242,7 @@ fn run_demo_tool(
         if let Some(r) = stop() {
             return Some(r);
         }
-        if started.elapsed() > dr::TAKE_DEADLINE {
+        if started.elapsed() > take_deadline {
             over.set(Some("deadline_exceeded"));
             return Some("deadline_exceeded");
         }
@@ -17274,7 +17279,7 @@ fn run_demo_tool(
         let why = if cause == "deadline_exceeded" {
             format!(
                 "the take ran past {} minutes and was stopped",
-                dr::TAKE_DEADLINE.as_secs() / 60
+                take_deadline.as_secs() / 60
             )
         } else {
             format!(
