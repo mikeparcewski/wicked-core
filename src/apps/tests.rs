@@ -2142,3 +2142,39 @@ fn the_turn_and_the_publish_still_refuse_the_one_seat_word_and_one_seat() {
         .to_string();
     assert!(err.contains("distinct from its builder"), "{err}");
 }
+
+/// The campaign launch path does not pass through crew's launcher: a campaign node's `RunSpec` builds its `LaunchSpec` with
+/// `reduced_assurance: false` always and has no field to set it, so a node naming `apps-turn-solo` is refused at admission
+/// (the one-seat choice is missing), with one seat or two.
+#[test]
+fn a_campaign_node_naming_the_solo_turn_is_refused() {
+    let node = crate::campaign::RunSpec {
+        problem: "change the app".into(),
+        clis: vec![],
+        entity_mode: crate::scope::EntityMode::Shared,
+        human_confirm: HumanConfirm::None,
+        repo_ref: Some("app-repo".into()),
+        workflow_id: Some(APPS_TURN_SOLO.into()),
+        skip_qe_acceptance_reason: None,
+        force_qe_acceptance: false,
+    };
+    let ls = node
+        .to_launch_spec("run-campaign".into(), &Default::default())
+        .unwrap();
+    assert_eq!(ls.workflow.as_deref(), Some(APPS_TURN_SOLO));
+    assert!(
+        !ls.reduced_assurance,
+        "a campaign node cannot carry the one-seat word"
+    );
+    let store = seeded();
+    let qe = QeOverride::Auto;
+    for roster in [vec![cli("claude")], vec![cli("claude"), cli("codex")]] {
+        let f = LaunchFacts {
+            reduced_assurance: ls.reduced_assurance,
+            workflow: ls.workflow.as_deref(),
+            ..facts(APPS_TURN_SOLO, &roster, &qe)
+        };
+        let err = admit(&store, &f).unwrap_err().to_string();
+        assert!(err.contains("chose the one-seat launch"), "{err}");
+    }
+}
