@@ -652,11 +652,11 @@ pub(crate) fn judge_answered(
 }
 
 /// (c-xmodel-review) A model id the engine will put on a command line: `[A-Za-z0-9._:/@+-]`, at most 64 characters,
-/// never a leading dash (no flag injection), no quote, whitespace, brace or control character.
+/// never a leading dash, `@` or `+` (no flag or option-file injection), no quote, whitespace, brace or control character.
 pub(crate) fn valid_model_id(m: &str) -> bool {
     !m.is_empty()
         && m.len() <= 64
-        && !m.starts_with('-')
+        && !m.starts_with(['-', '@', '+'])
         && m.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | '-')
         })
@@ -706,6 +706,19 @@ pub(crate) fn with_model(invocation: &str, model: &str) -> Option<String> {
     )
 }
 
+/// Whether a template's executable is agy: the basename after splitting on both separators, without an extension
+/// (`agy`, `/opt/bin/agy`, `C:\\tools\\agy.exe`).
+fn binary_is_agy(invocation: &str) -> bool {
+    let first = crate::execute_wrapped::tokenize(invocation)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let base = first.rsplit(['/', '\\']).next().unwrap_or("");
+    base.split('.')
+        .next()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+}
+
 /// (c-xmodel-review) The model a stand-in on `base` runs: the first of the record's `review_models` that differs from
 /// the model its template pins (the builder's).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,13 +739,8 @@ pub(crate) fn choose_model(base: &crate::AgenticCli) -> Result<Option<ModelChoic
     }
     let name = &base.display_name;
     // agy's carrier strips `--model`, so a pin would run the default model while the record said "another model".
-    let binary = base
-        .headless_invocation
-        .split_whitespace()
-        .next()
-        .unwrap_or("");
     if wicked_apps_core::spawn::seat_id::family(&base.key) == "agy"
-        || binary.rsplit('/').next() == Some("agy")
+        || binary_is_agy(&base.headless_invocation)
     {
         return Err(format!(
             "{name} cannot be told which model to use, so a check on another model cannot be shown"
@@ -1392,5 +1400,113 @@ mod tests {
             crate::assurance::independence_of(&[rec]).as_deref(),
             Some(crate::assurance::INDEPENDENCE_STAND_IN)
         );
+    }
+
+    /// Table-driven: every string that could be read as a flag, option file, placeholder, extra argument or
+    /// non-ASCII text is refused as a model id and never written into a template.
+    #[test]
+    fn model_ids_are_an_allow_list_and_never_reach_a_template_otherwise() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "-x",
+            "--model",
+            "@file",
+            "+x",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            "m\"2",
+            "m'2",
+            "m;2",
+            "m$(x)",
+            "m`x`",
+            "{PROMPT}",
+            "m{PROMPT}",
+            "m\\2",
+            "mod\u{e9}l",
+            "\u{202e}m",
+            long.as_str(),
+        ] {
+            assert!(!valid_model_id(bad), "{bad:?} must be refused");
+            assert_eq!(
+                with_model("claude --model m1 {PROMPT}", bad),
+                None,
+                "{bad:?}"
+            );
+        }
+        let longest = "a".repeat(64);
+        for ok in [
+            "m1",
+            "claude-opus-5-5",
+            "openai/gpt-5.6:high",
+            "a@b",
+            "x+y",
+            longest.as_str(),
+        ] {
+            assert!(valid_model_id(ok), "{ok:?}");
+        }
+    }
+
+    /// An alias is not a canonical id: a builder pin the declared list does not name is unknown (refused), and
+    /// `sonnet` against `claude-sonnet-5-5` is never "different".
+    #[test]
+    fn an_alias_builder_pin_is_unknown_not_different() {
+        let aliased = claude_pinned(&["claude-sonnet-5-5", "claude-opus-5-5"], Some("sonnet"));
+        let why = choose_model(&aliased).unwrap_err();
+        assert!(
+            why.contains("not one of its declared canonical models"),
+            "{why}"
+        );
+        let canonical = claude_pinned(
+            &["claude-sonnet-5-5", "claude-opus-5-5"],
+            Some("claude-sonnet-5-5"),
+        );
+        assert_eq!(
+            choose_model(&canonical).unwrap().unwrap().model,
+            "claude-opus-5-5"
+        );
+        let upper = claude_pinned(&["m1", "m2"], Some("M1"));
+        assert_eq!(choose_model(&upper).unwrap().unwrap().model, "m2");
+        assert_eq!(
+            choose_model(&claude_pinned(&["-x", "m1", "m2"], Some("m1")))
+                .unwrap()
+                .unwrap()
+                .model,
+            "m2"
+        );
+        let none = choose_model(&claude_pinned(&["-x", "a b"], Some("m1"))).unwrap_err();
+        assert!(none.contains("valid model id"), "{none}");
+    }
+
+    /// agy's carrier strips `--model`: refused by key or by executable, whatever its spelling.
+    #[test]
+    fn agy_is_refused_by_key_and_by_every_spelling_of_its_executable() {
+        for (key, template) in [
+            ("agy", "agy --model m1 -p {PROMPT}"),
+            ("agy#2", "agy --model m1 -p {PROMPT}"),
+            ("custom", "agy --model m1 -p {PROMPT}"),
+            ("custom", "/opt/bin/agy --model m1 -p {PROMPT}"),
+            ("custom", "agy.exe --model m1 -p {PROMPT}"),
+            ("custom", "C:\\tools\\agy.exe --model m1 -p {PROMPT}"),
+            (
+                "custom",
+                "\"C:\\Program Files\\agy\\AGY.EXE\" --model m1 -p {PROMPT}",
+            ),
+        ] {
+            let mut c = claude_pinned(&["m1", "m2"], Some("m1"));
+            c.key = key.into();
+            c.headless_invocation = template.into();
+            let why = choose_model(&c).unwrap_err();
+            assert!(
+                why.contains("cannot be told which model"),
+                "{key} {template}: {why}"
+            );
+        }
+        // A seat that merely mentions agy is not agy.
+        let mut other = claude_pinned(&["m1", "m2"], Some("m1"));
+        other.headless_invocation = "claude -p --model m1 --note agy {PROMPT}".into();
+        assert!(choose_model(&other).unwrap().is_some());
     }
 }
