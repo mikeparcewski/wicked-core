@@ -14,6 +14,17 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.19.2** — 2026-12-20. Patch release on 0.19.1; npm `latest`. Install it with `npm install wicked-core-ts` or the exact version. Built against wicked-estate 0.40.0 from crates.io, as 0.19.1 is.
+
+  What changed:
+  - A demo plan can state `take_minutes` (20 to 150, default 20), so a real 30 to 120 minute run can be recorded (core#2278, for crew#2292).
+  - A seat record may declare `review_models`: a stand-in on that seat runs a model other than the builder's, or is refused (core#2280).
+  - A built-in `apps-turn-solo` preset for an app change on one seat (build and check, no review step). It is only launched on the explicit one-seat path, so no existing launch changes (core#2279).
+  - Release and CI only, no change for users: the mini-verify-pr workflow and the napi release workflow fix (core#2275, core#2273).
+
+- A built-in `apps-turn-solo` preset for an app change on one seat: the turn's build and check steps and no review step, launched only on the person's explicit one-seat choice (the reduced-assurance word) and never as an independent review; `apps-turn` and `apps-publish` are unchanged and still refuse that word. (Refs wicked-crew#2313)
+- A demo plan can state `take_minutes` (20 to 150, default 20) so a real 30 to 120 minute run can be recorded; a value out of range is refused, not shortened. (Refs crew#2292)
+- A seat record may declare `review_models`: a stand-in on that seat then runs a model other than the one its template pins (the builder's), records both on the binding (`model`, `builderModel`), and is refused (never run on the builder's model) when the builder's model is unknown or no other is declared. Records without the field behave as before. A model-distinct stand-in stays a stand-in, never independent.
 - **core-ts 0.19.1** — 2026-12-17. Patch release on 0.19.0; npm `latest`. Install it with `npm install wicked-core-ts` or the exact version. Built against wicked-estate 0.40.0 from crates.io, as 0.19.0 is; wicked-crew 0.28.1 depends on it exactly.
 
   What changed (core halves of the 0.28.1 patch, from the release candidates 0.19.1-rc.1 and rc.2 on `next`):
