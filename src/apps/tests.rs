@@ -2016,3 +2016,166 @@ fn a_consented_publish_on_one_seat_launches_and_its_qe_is_reviewed_on_a_stand_in
     unasked.assurance.stand_in = None;
     assert!(publish_consent_refusal(&unasked, &[qe.clone()], t1).is_some());
 }
+
+// ---- apps-turn-solo (c-weekly-review W-PR6a): the one-seat turn, a policy-permitted internal path ----
+
+/// The solo preset is the turn's own build and check steps and NO review; the turn is untouched.
+#[test]
+fn the_solo_turn_is_build_and_check_only_and_the_turn_is_unchanged() {
+    let store = seeded();
+    let solo = def_of(&store, APPS_TURN_SOLO);
+    assert_eq!(ids(&solo), [BUILD_STEP, CHECK_STEP]);
+    assert_eq!(
+        tool_cmd(&solo, CHECK_STEP),
+        tool_cmd(&def_of(&store, APPS_TURN), CHECK_STEP)
+    );
+    let turn = def_of(&store, APPS_TURN);
+    assert_eq!(ids(&turn), [BUILD_STEP, CHECK_STEP, REVIEW_STEP]);
+    // The solo steps carry the turn's instructions byte for byte (derived from one plan, so they cannot drift).
+    for id in [BUILD_STEP, CHECK_STEP] {
+        let of = |d: &crate::workflow::WorkflowDef| {
+            d.phases
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .instructions
+                .clone()
+        };
+        assert_eq!(of(&solo), of(&turn), "{id}");
+    }
+}
+
+/// The turn still requires the distinct evaluator and the solo turn requires no instrument: a solo
+/// run can never produce a receipt that names a reviewer.
+#[test]
+fn the_solo_turn_requires_no_instrument_and_the_turn_still_requires_the_evaluator() {
+    assert_eq!(
+        crate::catalog::builtin_preset_instruments(APPS_TURN),
+        Some(vec![a::DISTINCT_EVALUATOR.to_string()])
+    );
+    assert_eq!(
+        crate::catalog::builtin_preset_instruments(APPS_TURN_SOLO),
+        Some(Vec::new())
+    );
+}
+
+/// SECURITY: the solo turn (which drops the review) is reachable ONLY with the person's explicit
+/// one-seat choice (the reduced-assurance word). Any other launch of it is refused, with one seat or two.
+#[test]
+fn the_solo_turn_is_refused_without_the_explicit_one_seat_choice() {
+    let store = seeded();
+    let qe = QeOverride::Auto;
+    for roster in [vec![cli("claude")], vec![cli("claude"), cli("codex")]] {
+        let err = admit(&store, &facts(APPS_TURN_SOLO, &roster, &qe))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chose the one-seat launch"), "{err}");
+    }
+}
+
+/// With the explicit choice and one usable seat the solo turn is admitted, and its contract says so.
+#[test]
+fn the_solo_turn_is_admitted_on_one_seat_with_the_explicit_choice() {
+    let store = seeded();
+    let qe = QeOverride::Auto;
+    let one = [cli("claude")];
+    let f = LaunchFacts {
+        reduced_assurance: true,
+        ..facts(APPS_TURN_SOLO, &one, &qe)
+    };
+    let c = admit(&store, &f).unwrap().expect("an Apps contract");
+    assert!(c.solo() && !c.publish());
+    assert_eq!(c.preset, APPS_TURN_SOLO);
+    // No usable seat at all: refused.
+    assert!(admit(
+        &store,
+        &LaunchFacts {
+            reduced_assurance: true,
+            ..facts(APPS_TURN_SOLO, &[], &qe)
+        }
+    )
+    .is_err());
+    // Every other Apps floor still holds for it: the container floor, governance, a repo, no plan, no power.
+    for bad in [
+        LaunchFacts {
+            floor: Some("host"),
+            ..f.clone()
+        },
+        LaunchFacts {
+            governed: false,
+            ..f.clone()
+        },
+        LaunchFacts {
+            repo: false,
+            ..f.clone()
+        },
+        LaunchFacts {
+            plan: true,
+            ..f.clone()
+        },
+        LaunchFacts {
+            power: true,
+            ..f.clone()
+        },
+    ] {
+        assert!(admit(&store, &bad).is_err());
+    }
+}
+
+/// Byte-identical for everything else: the turn and the publish still refuse the reduced-assurance
+/// word, and the turn on one seat is still refused.
+#[test]
+fn the_turn_and_the_publish_still_refuse_the_one_seat_word_and_one_seat() {
+    let store = seeded();
+    let qe = QeOverride::Auto;
+    let two = [cli("claude"), cli("codex")];
+    for name in [APPS_TURN, APPS_PUBLISH] {
+        let f = LaunchFacts {
+            reduced_assurance: true,
+            ..facts(name, &two, &qe)
+        };
+        let err = admit(&store, &f).unwrap_err().to_string();
+        assert!(err.contains("reduced-assurance mode"), "{name}: {err}");
+    }
+    let one = [cli("claude")];
+    let err = admit(&store, &facts(APPS_TURN, &one, &qe))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("distinct from its builder"), "{err}");
+}
+
+/// The campaign launch path does not pass through crew's launcher: a campaign node's `RunSpec` builds its `LaunchSpec` with
+/// `reduced_assurance: false` always and has no field to set it, so a node naming `apps-turn-solo` is refused at admission
+/// (the one-seat choice is missing), with one seat or two.
+#[test]
+fn a_campaign_node_naming_the_solo_turn_is_refused() {
+    let node = crate::campaign::RunSpec {
+        problem: "change the app".into(),
+        clis: vec![],
+        entity_mode: crate::scope::EntityMode::Shared,
+        human_confirm: HumanConfirm::None,
+        repo_ref: Some("app-repo".into()),
+        workflow_id: Some(APPS_TURN_SOLO.into()),
+        skip_qe_acceptance_reason: None,
+        force_qe_acceptance: false,
+    };
+    let ls = node
+        .to_launch_spec("run-campaign".into(), &Default::default())
+        .unwrap();
+    assert_eq!(ls.workflow.as_deref(), Some(APPS_TURN_SOLO));
+    assert!(
+        !ls.reduced_assurance,
+        "a campaign node cannot carry the one-seat word"
+    );
+    let store = seeded();
+    let qe = QeOverride::Auto;
+    for roster in [vec![cli("claude")], vec![cli("claude"), cli("codex")]] {
+        let f = LaunchFacts {
+            reduced_assurance: ls.reduced_assurance,
+            workflow: ls.workflow.as_deref(),
+            ..facts(APPS_TURN_SOLO, &roster, &qe)
+        };
+        let err = admit(&store, &f).unwrap_err().to_string();
+        assert!(err.contains("chose the one-seat launch"), "{err}");
+    }
+}

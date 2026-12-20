@@ -153,6 +153,8 @@ enum Build {
     SafeQuery,
     /// The fixed creator candidate: a query that executes a string as SQL.
     QueryToXml,
+    /// The build leaves the worktree untouched (the evidence floor's deterministic check must fail it).
+    NoChange,
 }
 
 /// A seat that plays every role of both presets deterministically.
@@ -164,6 +166,8 @@ struct ScriptedSeat {
     inputs: Inputs,
     /// The publish QE reviewer's verdict.
     qe_passes: bool,
+    /// How many engine judge calls (the validator session) the run dispatched.
+    judges: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl StepRunner for ScriptedSeat {
     fn run_unit(&self, input: &StepInput) -> StepOutput {
@@ -174,6 +178,8 @@ impl StepRunner for ScriptedSeat {
         if let Some(v) = wicked_core::stub_rule_verdicts(&input.unit.description) {
             output = v;
         } else if input.unit.session_id == "validator" {
+            self.judges
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             output = "PASS\nthe work meets the criterion\nPASS".to_string();
         } else {
             self.ran.lock().unwrap().push((
@@ -181,8 +187,13 @@ impl StepRunner for ScriptedSeat {
                 input.unit.assigned_cli.clone().unwrap_or_default(),
             ));
             self.inputs.lock().unwrap().push(input.clone());
-            if let (Some(wd), "build") = (&input.workdir, phase.as_str()) {
+            if let (Some(wd), "build", false) = (
+                &input.workdir,
+                phase.as_str(),
+                matches!(self.build, Build::NoChange),
+            ) {
                 let sql = match self.build {
+                    Build::NoChange => unreachable!(),
                     Build::SafeQuery => {
                         "SELECT count(*) AS open FROM support.tickets WHERE status = $1"
                     }
@@ -368,7 +379,8 @@ fn core_with(name: &str, build: Build, review_passes: bool) -> (Core, Ran, Strin
 }
 
 fn core_full(name: &str, build: Build, review_passes: bool) -> (Core, Ran, Inputs, String) {
-    core_rig(name, build, review_passes, true)
+    let (core, ran, inputs, repo, _judges) = core_judged(name, build, review_passes, true);
+    (core, ran, inputs, repo)
 }
 
 fn core_rig(
@@ -377,6 +389,18 @@ fn core_rig(
     review_passes: bool,
     qe_passes: bool,
 ) -> (Core, Ran, Inputs, String) {
+    let (core, ran, inputs, repo, _judges) = core_judged(name, build, review_passes, qe_passes);
+    (core, ran, inputs, repo)
+}
+
+type Judges = Arc<std::sync::atomic::AtomicUsize>;
+
+fn core_judged(
+    name: &str,
+    build: Build,
+    review_passes: bool,
+    qe_passes: bool,
+) -> (Core, Ran, Inputs, String, Judges) {
     install_crew_stub();
     let dir = std::env::temp_dir().join(format!(
         "wicked-core-apps-db-{name}-{}-{:?}",
@@ -387,6 +411,7 @@ fn core_rig(
     std::fs::create_dir_all(&dir).unwrap();
     let ran = Arc::new(Mutex::new(Vec::new()));
     let inputs = Arc::new(Mutex::new(Vec::new()));
+    let judges: Judges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let core = Core::spawn_with_engine(
         dir.join("estate.db").to_str().unwrap().to_string(),
         Arc::new(StubDispatcher),
@@ -396,6 +421,7 @@ fn core_rig(
             ran: ran.clone(),
             inputs: inputs.clone(),
             qe_passes,
+            judges: judges.clone(),
         }),
     );
     let repo = app_repo(name);
@@ -408,7 +434,7 @@ fn core_rig(
             repo_key: None,
         })
         .expect("register");
-    (core, ran, inputs, entry.id)
+    (core, ran, inputs, entry.id, judges)
 }
 
 /// Every governed unit the engine dispatched carried the run's Apps marker (the registry-tool ban
@@ -856,4 +882,153 @@ fn a_parked_publish_takes_no_reassign_to_a_builder_seat() {
     }
     assert!(!crew_log("r-parked").contains("apps-produce"));
     let _ = std::fs::remove_dir_all(&evidence);
+}
+
+/// (c-weekly-review, the one-seat daemon's live failure) `apps-turn-solo` on ONE seat, through the real engine: the build runs on
+/// the only seat, crew's check runs, and the run COMPLETES with no review step, no second seat and NO engine judge: the baseline
+/// default judge never applies to a governed solo turn (it would need a seat distinct from the author, and there is none).
+#[test]
+fn a_one_seat_solo_turn_completes_build_and_check_with_no_judge() {
+    let (core, ran, inputs, repo, judges) = core_judged("solo", Build::SafeQuery, true, true);
+    let mut s = spec("r-solo", "apps-turn-solo", &repo, &["claude"]);
+    s.reduced_assurance = true;
+    core.launch_run(s)
+        .expect("the solo turn is admitted on one seat with the explicit choice");
+    assert!(
+        wait_status(&core, "r-solo", SessionStatus::Completed),
+        "the solo run must complete, not park or fail"
+    );
+    let v = view(&core, "r-solo");
+    assert_eq!(
+        v.session.assurance.apps.as_ref().map(|a| a.preset.as_str()),
+        Some("apps-turn-solo")
+    );
+    assert_every_input_carries_the_ban(&inputs, "apps-turn-solo");
+    assert_eq!(
+        ran_phases(&ran),
+        ["build"],
+        "only the build is an agent step; the check is crew's Tool"
+    );
+    assert!(ran.lock().unwrap().iter().all(|(_, seat)| seat == "claude"));
+    assert!(
+        v.units.iter().all(|u| u.phase_id() != Some("review")),
+        "no review unit exists"
+    );
+    assert!(
+        crew_log("r-solo").contains("argv=apps-check"),
+        "crew's check ran: {}",
+        crew_log("r-solo")
+    );
+    assert_eq!(
+        judges.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no engine judge was dispatched"
+    );
+    assert!(
+        v.units
+            .iter()
+            .all(|u| u.status != wicked_core::UnitStatus::Rejected),
+        "nothing was rejected"
+    );
+}
+
+/// The solo exemption is narrow: the ordinary turn keeps every launch refusal (one seat, the word) and still seats a distinct
+/// reviewer on two seats; the solo preset without the person's explicit word is refused.
+#[test]
+fn the_solo_exemption_does_not_reach_the_ordinary_turn() {
+    let (core, ran, _inputs, repo, _judges) =
+        core_judged("solo-narrow", Build::SafeQuery, true, true);
+    let lonely = spec("r-turn-lonely", "apps-turn", &repo, &["claude"]);
+    assert!(
+        format!("{:#}", core.launch_run(lonely).unwrap_err()).contains("distinct from its builder")
+    );
+    let mut word = spec("r-turn-word", "apps-turn", &repo, &["claude", "codex"]);
+    word.reduced_assurance = true;
+    assert!(format!("{:#}", core.launch_run(word).unwrap_err()).contains("reduced-assurance"));
+    let no_word = spec("r-solo-noword", "apps-turn-solo", &repo, &["claude"]);
+    assert!(format!("{:#}", core.launch_run(no_word).unwrap_err())
+        .contains("chose the one-seat launch"));
+    // Two seats, the ordinary turn: the review still runs on a seat other than the builder.
+    core.launch_run(spec("r-turn-two", "apps-turn", &repo, &["claude", "codex"]))
+        .expect("launch");
+    assert!(wait_status(&core, "r-turn-two", SessionStatus::Completed));
+    assert!(ran_phases(&ran).contains(&"review".to_string()));
+}
+
+/// The live shape: a second seat is on the roster but cannot work (benched: signed out), so the author is the only seat that can
+/// take work. The solo turn must still complete with no judge.
+#[test]
+fn a_solo_turn_with_a_benched_second_seat_completes_with_no_judge() {
+    let (core, ran, _inputs, repo, judges) =
+        core_judged("solo-benched", Build::SafeQuery, true, true);
+    let mut s = spec(
+        "r-solo-benched",
+        "apps-turn-solo",
+        &repo,
+        &["claude", "codex"],
+    );
+    s.clis[1].health = Some(wicked_council::types::SeatHealth {
+        usable: false,
+        reason: Some("signed out".into()),
+    });
+    s.reduced_assurance = true;
+    core.launch_run(s).expect("admitted");
+    assert!(
+        wait_status(&core, "r-solo-benched", SessionStatus::Completed),
+        "completes, not rejected for a judge"
+    );
+    assert_eq!(ran_phases(&ran), ["build"]);
+    assert_eq!(judges.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let v = view(&core, "r-solo-benched");
+    assert!(v
+        .units
+        .iter()
+        .all(|u| u.status != wicked_core::UnitStatus::Rejected));
+}
+
+/// The deterministic half of the built-in floor still judges a solo turn: a build that leaves the worktree untouched fails the unit
+/// on the floor's own check, with no agent judge asked, even on a roster whose second seat is benched.
+#[test]
+fn a_solo_turn_that_changed_nothing_still_fails_the_deterministic_floor() {
+    let (core, ran, _inputs, repo, judges) =
+        core_judged("solo-nochange", Build::NoChange, true, true);
+    let mut s = spec(
+        "r-solo-nochange",
+        "apps-turn-solo",
+        &repo,
+        &["claude", "codex"],
+    );
+    s.clis[1].health = Some(wicked_council::types::SeatHealth {
+        usable: false,
+        reason: Some("signed out".into()),
+    });
+    s.reduced_assurance = true;
+    core.launch_run(s).expect("admitted");
+    let start = Instant::now();
+    loop {
+        let st = view(&core, "r-solo-nochange").session.status;
+        if !matches!(
+            st,
+            SessionStatus::Planning | SessionStatus::Distributing | SessionStatus::Executing
+        ) {
+            assert_ne!(
+                st,
+                SessionStatus::Completed,
+                "an unchanged worktree must not complete"
+            );
+            break;
+        }
+        assert!(start.elapsed() < WAIT_BUDGET, "the run never stopped");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        ran_phases(&ran),
+        ["build"],
+        "the check never ran: the floor stopped the build"
+    );
+    assert_eq!(
+        judges.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no agent judge was asked"
+    );
 }
