@@ -1298,6 +1298,21 @@ fn test_and_data_files_count_only_the_destructive_commands_a_change_adds() {
                 r#""prune": "git branch -D old""#,
             ),
         ),
+        // The target's own pipe does not end the command.
+        (
+            "package.json",
+            script(
+                r#""clean": "rm -rf $(ls | grep tmp)""#,
+                r#""clean": "rm -rf $(ls | grep .)""#,
+            ),
+        ),
+        (
+            "package.json",
+            script(
+                r#""clean": "rm -rf `ls | grep tmp`""#,
+                r#""clean": "rm -rf `ls | grep .`""#,
+            ),
+        ),
         // The removed command goes on past a context line.
         (
             "tasks.toml",
@@ -1328,6 +1343,12 @@ fn test_and_data_files_count_only_the_destructive_commands_a_change_adds() {
         ("test/cleanup.sh", own.to_string()),
         ("scripts/test.sh", guard.to_string()),
         ("infra/test/deploy.sh", own.to_string()),
+        ("test/cleanup.ps1", own.to_string()),
+        ("test/cleanup.bat", own.to_string()),
+        (
+            "scripts/test.cmd",
+            "@@ -1 +1,2 @@\n @echo off\n+rmdir /s /q %DIR%\n".to_string(),
+        ),
         ("test/cleanup", shebang("#!/bin/sh -e")),
         ("test/cleanup", shebang("#!/usr/bin/env bash")),
         (

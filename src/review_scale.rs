@@ -280,7 +280,7 @@ pub(crate) struct Thresholds {
     /// destructive path.
     pub destructive_line_markers: &'static [&'static str],
     /// Markers of a file or folder removal. Destructive like the markers above, but not in a test
-    /// file: a test clears its own temp folder.
+    /// file that is not shell or YAML: a test clears its own temp folder.
     pub file_removal_markers: &'static [&'static str],
     /// Path-token prefixes that make a whole file destructive.
     pub destructive_path_markers: &'static [&'static str],
@@ -1331,8 +1331,10 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
         .extend(pub_added.difference(&pub_removed).cloned());
 }
 
-/// Shells, as a file extension and as a `#!` line's program.
-const SHELL_NAMES: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "fish", "bats"];
+/// Shells and command scripts, as a file extension and as a `#!` line's program.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "ksh", "dash", "fish", "bats", "ps1", "cmd", "bat",
+];
 
 /// `#!/bin/sh -e`, `#!/usr/bin/env bash`.
 fn is_shell_shebang(line: &str) -> bool {
@@ -1344,10 +1346,15 @@ fn is_shell_shebang(line: &str) -> bool {
 
 /// The destructive commands on one line, each as the line's text from its start to the command's end
 /// (`&`, `|`, `;` or the end of the line). What runs before a command (a script's name, a guard) is
-/// part of it; what follows it is not, nor are a closing quote and comma.
+/// part of it; what follows it is not, nor are a closing quote and comma. On a line with a command
+/// substitution the command runs to the end of the line: a `|` there may sit inside its target.
 fn destructive_commands(line: &str, markers: &[&str]) -> Vec<String> {
     let lower = line.to_ascii_lowercase();
-    let ends = line.match_indices(['&', '|', ';']).map(|(i, _)| i);
+    let substitutes = line.contains("$(") || line.contains('`');
+    let ends = line
+        .match_indices(['&', '|', ';'])
+        .map(|(i, _)| i)
+        .filter(|_| !substitutes);
     let mut start = 0;
     let mut found = Vec::new();
     for end in ends.chain([line.len()]) {
