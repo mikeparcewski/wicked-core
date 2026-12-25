@@ -20569,10 +20569,12 @@ fn start_send_back(
         })?;
     let lead = team_gate::pa_seat(&session);
     let base = lead.split('#').next().unwrap_or(&lead).to_string();
-    let invocation = launch_roster(&session)?
-        .into_iter()
-        .find(|c| c.key == lead || c.key == base)
-        .map(|c| c.headless_invocation)
+    let roster = launch_roster(&session)?;
+    let invocation = roster
+        .iter()
+        .find(|c| c.key == lead)
+        .or_else(|| roster.iter().find(|c| c.key == base))
+        .map(|c| c.headless_invocation.clone())
         .or_else(|| {
             crate::registry_roster()
                 .into_iter()
@@ -53965,6 +53967,7 @@ mod council_ballot_tests {
             ..bound_run()
         };
         run.assurance = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             parties: Vec::new(),
             consent: Some(crate::standin::StandInConsent {

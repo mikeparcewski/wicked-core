@@ -900,6 +900,8 @@ pub struct LaunchOptions {
     /// `{"scope":"job"|"always","by":"<actor>","at":<ms>,"via":"launch"|…}`. `by`/`at` are the
     /// launcher server's, never a request body's. Only with `standInAware`.
     pub stand_in_json: Option<String>,
+    /// Server-read model catalogs for the exact credential instances in this run.
+    pub stand_in_models_json: Option<String>,
     /// (program DES-POWER-MODE) Run in POWER MODE: an intake QE plan sizes the rigor, the `build`
     /// step runs as one multi-turn orchestrator session, and a hand-off NOT-PASS goes back to that
     /// session on its own. Only for a plan or preset launch. Omit (or `false`) for a phased run.
@@ -993,6 +995,13 @@ fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
         .map_err(|e| err(format!("clisJson is not a valid AgenticCli array: {e}")))?;
     let stand_in = wicked_core::LaunchStandIn {
         aware: o.stand_in_aware.unwrap_or(false),
+        review_models: o
+            .stand_in_models_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| err(format!("invalid stand-in model catalogs: {e}")))?
+            .unwrap_or_default(),
         parties: o.parties.unwrap_or_default(),
         consent: o
             .stand_in_json

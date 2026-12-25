@@ -606,8 +606,8 @@ pub use scope::{resolve_scope, EntityMode};
 pub use session_runner::PersistentStepRunner;
 pub use sources::{add_node_note, add_source, base_dir, enrich_source, index_docs, ReconDoc};
 pub use standin::{
-    refuse_forged_stand_ins, LaunchStandIn, Reason as StandInReason, Role as StandInRole,
-    StandInBinding, StandInConsent,
+    refuse_forged_stand_ins, LaunchStandIn, Reason as StandInReason,
+    ReviewModels as StandInReviewModels, Role as StandInRole, StandInBinding, StandInConsent,
 };
 pub use state_home::{
     preflight_state_home, StateHomeConfigError, StateHomePreflight, UnregisteredEntry,

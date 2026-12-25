@@ -125,6 +125,7 @@ fn fold_on(
             .unwrap()
             .expect("session");
         s.assurance = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
@@ -616,6 +617,7 @@ fn a_rule_check_stand_in_after_a_send_back_keeps_its_verdict_2044() {
         .unwrap()
         .expect("session");
     s.assurance = crate::standin::LaunchStandIn {
+        review_models: Default::default(),
         aware: true,
         consent: Some(crate::standin::StandInConsent {
             scope: crate::standin::SCOPE_JOB.into(),
