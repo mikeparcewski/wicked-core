@@ -366,6 +366,67 @@
     "gateKind": "escalation",
     "ord": 4
   },
+  "g19-three": {
+    "actions": [
+      {
+        "action": "approve",
+        "intent": "retry",
+        "note": "optional"
+      },
+      {
+        "action": "amend_intent",
+        "intent": "amend_intent",
+        "note": "required"
+      },
+      {
+        "action": "request_changes",
+        "intent": "send_back",
+        "note": "optional"
+      },
+      {
+        "action": "reassign",
+        "intent": "reseat_and_retry",
+        "note": "optional",
+        "seats": [
+          "codex",
+          "pi"
+        ]
+      },
+      {
+        "action": "reject",
+        "intent": "stop",
+        "note": "none"
+      }
+    ],
+    "gateKind": "escalation",
+    "ord": 3
+  },
+  "g19-two": {
+    "actions": [
+      {
+        "action": "approve",
+        "intent": "retry",
+        "note": "optional"
+      },
+      {
+        "action": "amend_intent",
+        "intent": "amend_intent",
+        "note": "required"
+      },
+      {
+        "action": "request_changes",
+        "intent": "send_back",
+        "note": "optional"
+      },
+      {
+        "action": "reject",
+        "intent": "stop",
+        "note": "none"
+      }
+    ],
+    "gateKind": "escalation",
+    "ord": 3
+  },
   "no-judge": {
     "actions": [
       {

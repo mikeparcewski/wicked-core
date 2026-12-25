@@ -164,9 +164,10 @@ fn listed_actions(store: &dyn GraphStore, run_id: &str) -> anyhow::Result<Option
     // A plan gate answers only through its own arm ([`super::confirm_gate_expecting`]): its open
     // row, or a held plan whose row a crash left answered (re-opened there) — unless a team fact
     // is still pending, which the team handler answers.
-    let team_fact_pending = session.team.as_ref().is_some_and(|t| t.pending.is_some());
     let held = session.team_plan.as_ref().and_then(|t| t.pending.as_ref());
-    if kind_open(crate::plan_gate::GATE_KIND) || (held.is_some() && !team_fact_pending) {
+    if kind_open(crate::plan_gate::GATE_KIND)
+        || super::recoverable_plan_gate(&session, &open).is_some()
+    {
         let plan_ord = open
             .iter()
             .find(|r| r.gate_kind.as_deref() == Some(crate::plan_gate::GATE_KIND))

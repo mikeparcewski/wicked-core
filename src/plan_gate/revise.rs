@@ -627,6 +627,10 @@ pub(crate) fn revise_with_ran(
     {
         return refuse(events, "the proposal adds no step".to_string());
     }
+    let merged = match super::with_helper_gates(&merged, &prior.helper_gate_seats) {
+        Ok(plan) => plan,
+        Err(why) => return refuse(events, why),
+    };
     let deliver = deliver_cmd(prior.deliver_step.as_ref());
     let mut filled = match crate::plan::floor_fill(
         crate::catalog::catalog(),
@@ -1403,6 +1407,10 @@ pub(crate) fn send_back(
     let plan = match super::with_deliverables(plan, &prior.deliverables) {
         Ok(p) => p,
         Err(e) => return refuse(events, format!("{e:#}")),
+    };
+    let plan = match super::with_helper_gates(&plan, &prior.helper_gate_seats) {
+        Ok(plan) => plan,
+        Err(why) => return refuse(events, why),
     };
     let deliver = deliver_cmd(super::delivered(&plan, prior.deliver_step.as_ref()));
     let filled = match crate::plan::floor_fill(

@@ -1,0 +1,2 @@
+category: changed
+Core now applies assigned reviewers and minimum rigor. A review step that writes code counts as an author. If that leaves no eligible reviewer, a custom plan can stop before approval. Repository work such as a bug fix, a feature, tests or a sourced report may also need a judge separate from the writer and reviewer. With two helpers, you may be asked to add a third or allow a stand-in.
