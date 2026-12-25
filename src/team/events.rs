@@ -653,6 +653,9 @@ pub struct PlanStep {
     /// only that an answer exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_only: Option<bool>,
+    /// A prompt-only chat turn keeps the normal substance and turn gates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_only: Option<bool>,
     /// (core#2145) The review after the step grades its own output: its FAIL reworks this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework_on_review_fail: Option<bool>,

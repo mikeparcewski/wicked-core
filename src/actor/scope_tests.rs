@@ -649,6 +649,48 @@ fn x1_d_a_repo_less_client_facing_rating_raises_the_band_and_cannot_be_lowered()
     release_all(&w);
 }
 
+#[test]
+fn a_short_governed_risk_answer_still_opens_the_high_risk_plan_gate() {
+    let w = Worker::scripted(|input, _| {
+        if !input.unit.id.ends_with(":pa-scope") {
+            return turn("The test must pause before this step.", None);
+        }
+        use std::io::Write;
+        let log = crate::gate_hook::decisions_path_for_input(input);
+        let phase = crate::scope::unit_phase(input.unit.ord);
+        crate::gate_hook::write_armed_marker_for(
+            &log,
+            &phase,
+            Some(crate::gate_hook::CARRIER_WRAPPED_CLI),
+        )
+        .unwrap();
+        let mut hook = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        writeln!(hook, "{}", json!({"_wicked_hook_fired": phase})).unwrap();
+        Turn {
+            governed: true,
+            ..turn(
+                r#"RISK {"score":80,"reasons":["Requires a human decision"]}"#,
+                None,
+            )
+        }
+    });
+    let mut e = engine("short-governed-scope", w);
+    let run = format!("short-risk-{}", std::process::id());
+    put(
+        &e,
+        "short-governed-draft",
+        json!([{"catalog": "produce", "id": "draft"}]),
+    );
+    launch_preset(&e, &run, "short-governed-draft", None, HumanConfirm::None);
+    e.wait_awaiting(&run, crate::plan_gate::GATE_KIND, 1);
+    let gate = plan_gate_opened(&e, &run);
+    assert_eq!(gate["reason"], "high_risk");
+    assert_eq!(gate["ord"], 2);
+    let scored = settled(&e, &run, tev::PATH_SCORED, 1);
+    assert_eq!(scored[0]["score"], 80);
+    assert_eq!(e.worker.calls().len(), 1, "only the scope step ran");
+}
+
 /// (X1 e) T4's diff re-score still ratchets after a small declared scope: the PA declares a
 /// docs-only scope (0-19, accepted with no pause), then the creator's settled diff touches `src/`
 /// (a behavioural diff with no graph fails closed at 100) — `path.scored{basis:"diff"}`, then

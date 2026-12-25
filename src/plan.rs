@@ -257,9 +257,12 @@ pub fn plan_from_def(def: &WorkflowDef, intent: &str, session_id: &str) -> Vec<W
             // (crew#1311) The phase's `answer_only` declaration rides the unit for the same reason:
             // the substance floor that reads it has no route back to the def.
             unit.answer_only = phase.answer_only;
+            unit.prompt_only = phase.prompt_only;
             // (core#2145) …and its `rework_on_review_fail`: the escalation that sends a review's
             // FAIL back reads it off the unit.
             unit.rework_on_review_fail = phase.rework_on_review_fail;
+            unit.auto_rework_on_fail = phase.auto_rework_on_fail;
+            unit.reviewer_seat.clone_from(&phase.reviewer_seat);
             // Carry the tool command for Tool-executor phases so the actor can run it directly.
             if let crate::workflow::PhaseExecutor::Tool { cmd } = &phase.executor {
                 unit.tool_cmd = Some(cmd.clone());
@@ -731,12 +734,21 @@ pub struct PlanStep {
     /// that floor fill extends past it is refused as `invalid_def`, never silently exempted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_only: Option<bool>,
+    /// A prompt-only chat turn keeps the normal substance and turn gates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_only: Option<bool>,
     /// (core#2145) The review after this step grades this step's OWN output, so that review's own
     /// explicit FAIL is repaired by running this step again with the findings
     /// ([`crate::workflow::PhaseDef::rework_on_review_fail`]). A declaration no catalog entry
     /// makes: accepted only on a neutral agent step a review follows (`WorkflowDef::validate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework_on_review_fail: Option<bool>,
+    /// Return a reviewer's explicit FAIL to the producer, up to the engine's rework cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rework_on_fail: Option<bool>,
+    /// Restrict the review to this signed-in CLI. A different CLI cannot satisfy the review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_seat: Option<String>,
     /// (ASK-K1b) The step's wall budget in seconds: may only LOWER the entry's (an entry with no
     /// budget takes any; the carrier's ceiling still applies above it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -835,6 +847,8 @@ pub enum PlanRefusal {
     WritesNothingOnCode { step: String, catalog: String },
     /// The step sets `requires_capture_report: false` on an entry that sets it.
     CaptureReportLowered { step: String, catalog: String },
+    /// A step cannot enable tools on a catalog entry that forbids them.
+    PromptOnlyLowered { step: String, catalog: String },
     /// The step sets a `kind` other than its entry's on an entry other than `run`.
     KindNotAllowed { step: String, catalog: String },
     /// (domain-graph-3) The step sets `repeat_from` on an entry other than `run`.
@@ -928,6 +942,7 @@ impl PlanRefusal {
             PlanRefusal::VerifiedEvidenceLowered { .. } => "verified_evidence_lowered",
             PlanRefusal::WritesNothingOnCode { .. } => "writes_nothing_on_code",
             PlanRefusal::CaptureReportLowered { .. } => "capture_report_lowered",
+            PlanRefusal::PromptOnlyLowered { .. } => "prompt_only_lowered",
             PlanRefusal::KindNotAllowed { .. } => "kind_not_allowed",
             PlanRefusal::RepeatNotAllowed { .. } => "repeat_not_allowed",
             PlanRefusal::ExecutorNotAllowed { .. } => "executor_not_allowed",
@@ -1010,6 +1025,10 @@ impl std::fmt::Display for PlanRefusal {
                 f,
                 "{r}: step {step} says it writes nothing, but {catalog} executes code — only a \
                  step whose phase executes no code may declare writes_nothing"
+            ),
+            PlanRefusal::PromptOnlyLowered { step, catalog } => write!(
+                f,
+                "step {step} cannot enable tools because catalog entry {catalog} requires prompt_only"
             ),
             PlanRefusal::CaptureReportLowered { step, catalog } => write!(
                 f,
@@ -1203,7 +1222,10 @@ pub const STEP_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("verified_evidence", FieldRule::TightenOnly),
     ("requires_capture_report", FieldRule::TightenOnly),
     ("answer_only", FieldRule::OutputDeclaration),
+    ("prompt_only", FieldRule::TightenOnly),
     ("rework_on_review_fail", FieldRule::OutputDeclaration),
+    ("auto_rework_on_fail", FieldRule::OutputDeclaration),
+    ("reviewer_seat", FieldRule::OutputDeclaration),
     ("budget_secs", FieldRule::TightenOnly),
     ("pool", FieldRule::TightenOnly),
     ("required_deliverables", FieldRule::TightenOnly),
@@ -1412,6 +1434,13 @@ fn apply_step(
         }
         phase.requires_capture_report = report;
     }
+    // Tool restrictions never relax an existing catalog restriction.
+    if let Some(prompt_only) = step.prompt_only {
+        if !prompt_only && entry.prompt_only {
+            return refuse(|step, catalog| PlanRefusal::PromptOnlyLowered { step, catalog });
+        }
+        phase.prompt_only = prompt_only;
+    }
     // answer_only (crew#1311) — an output declaration: lands on the phase; the composed def's
     // validation refuses it on a code phase or a phase with anything behind it.
     if let Some(answer) = step.answer_only {
@@ -1421,6 +1450,12 @@ fn apply_step(
     // refuses it anywhere but a neutral agent step a review follows.
     if let Some(rework) = step.rework_on_review_fail {
         phase.rework_on_review_fail = rework;
+    }
+    if let Some(rework) = step.auto_rework_on_fail {
+        phase.auto_rework_on_fail = rework;
+    }
+    if step.reviewer_seat.is_some() {
+        phase.reviewer_seat.clone_from(&step.reviewer_seat);
     }
     // budget_secs — TightenOnly: lower the entry's wall budget, never raise it (ASK-K1b).
     if let Some(budget) = step.budget_secs {
@@ -4573,6 +4608,70 @@ mod tests {
                 &plan(json!({"steps": [{"catalog": "produce", "writes_nothing": true}]})),
             )
             .is_ok());
+        }
+
+        #[test]
+        fn helper_rework_is_carried_only_on_a_review_with_a_producer() {
+            let composed =
+                |steps: serde_json::Value| compose(crate::catalog::catalog(), &plan(steps));
+            let def = composed(json!({"steps": [
+                {"catalog": "produce", "id": "produce"},
+                {"catalog": "critique", "id": "critique", "auto_rework_on_fail": true}
+            ]}))
+            .unwrap();
+            let units = plan_from_def(&def, "ask", "r");
+            assert!(!units[0].auto_rework_on_fail);
+            assert!(units[1].auto_rework_on_fail);
+            for steps in [
+                json!({"steps": [{"catalog": "critique", "id": "critique", "auto_rework_on_fail": true}]}),
+                json!({"steps": [{"catalog": "produce", "id": "produce", "auto_rework_on_fail": true}]}),
+            ] {
+                assert!(composed(steps)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("auto_rework_on_fail"));
+            }
+        }
+
+        #[test]
+        fn prompt_only_chat_turn_keeps_its_boundary_after_another_turn_is_appended() {
+            let step = |id: &str| {
+                json!({
+                    "catalog": "understand", "id": id,
+                    "gate": {"human_confirm": {"unconditional":true}}
+                })
+            };
+            let mut draft = step("answer-1");
+            draft["prompt_only"] = json!(true);
+            let later = step("answer-2");
+            let composed =
+                |steps: serde_json::Value| compose(crate::catalog::catalog(), &plan(steps));
+            let def = composed(json!({"steps": [draft, later]})).unwrap();
+            let units = plan_from_def(&def, "ask", "r");
+            assert!(units[0].prompt_only && !units[0].answer_only);
+            assert!(crate::write_posture::WritePosture::prompt_only_answer(
+                &units[0]
+            ));
+            assert!(!crate::write_posture::WritePosture::prompt_only_answer(
+                &units[1]
+            ));
+            assert!(!units[1].answer_only);
+            assert!(serde_json::to_value(&units[1])
+                .unwrap()
+                .get("prompt_only")
+                .is_none());
+            let end = composed(json!({"steps": [later, draft]})).unwrap();
+            assert!(end.phases[1].prompt_only);
+            let mut terminal = draft.clone();
+            terminal["answer_only"] = json!(true);
+            assert!(composed(json!({"steps":[terminal,later]})).is_err());
+            for invalid in [
+                json!({"catalog":"understand","id":"ask","prompt_only":true}),
+                json!({"catalog":"build","id":"write","prompt_only":true}),
+                json!({"catalog":"critique","id":"review","prompt_only":true}),
+            ] {
+                assert!(composed(json!({"steps":[invalid]})).is_err());
+            }
         }
 
         /// (crew#1311) `answer_only` lands on the plan's last step when it executes no code, and

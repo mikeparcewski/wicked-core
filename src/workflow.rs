@@ -1205,6 +1205,10 @@ pub struct PhaseDef {
     /// declares nothing serializes byte-identically to before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
+    /// Forbid tools on a read-only chat turn without declaring the answer final.
+    /// Every later turn still needs its own instructions, posture and confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_only: bool,
     /// (core#2145) The review after this phase grades this phase's OWN output (analyze-codebase's
     /// map, map-requirements' trace): that review's explicit FAIL, with nothing else denying, goes
     /// back to this phase with the findings, on a power run on its own (the hand-off's rounds) and
@@ -1212,6 +1216,13 @@ pub struct PhaseDef {
     /// follows. Skip-if-false: a phase that declares nothing serializes as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rework_on_review_fail: bool,
+    /// Let this evaluator return an explicit FAIL to its producer before asking the operator.
+    /// The review's regular rework cap and every other gate instrument still apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_rework_on_fail: bool,
+    /// An explicit reviewer CLI for this review. Routing holds the review if this seat cannot take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_seat: Option<String>,
     /// Whether the phase verdict requires re-verified evidence (re-run the pinned verifier).
     ///
     /// ENFORCED AT REGISTRATION (FINDING-055). The only mechanism that re-verifies anything is a
@@ -1304,7 +1315,10 @@ impl PhaseDef {
             pool: None,
             requires_capture_report: false,
             answer_only: false,
+            prompt_only: false,
             rework_on_review_fail: false,
+            auto_rework_on_fail: false,
+            reviewer_seat: None,
             verified_evidence: false,
             required_deliverables: Vec::new(),
             depends_on: Vec::new(),
@@ -1520,12 +1534,16 @@ pub enum WorkflowDefError {
         phase: String,
         why: String,
     },
+    /// A prompt-only turn must remain a human-confirmed, read-only answer.
+    PromptOnlyMisplaced(String),
     /// (core#2145) A phase declares [`PhaseDef::rework_on_review_fail`] where no review's FAIL can
     /// be repaired by running it again: it is not a neutral agent phase, or no review follows it.
     ReworkMarkerMisplaced {
         phase: String,
         why: String,
     },
+    AutoReworkMisplaced(String),
+    ReviewerSeatMisplaced(String),
     /// (DES-CATALOG-002 §5.2) A phase names a rubric no data file defines, or one whose
     /// instructions its own instructions do not carry (a claimed check that asks for nothing).
     RubricNotExpanded {
@@ -1594,10 +1612,22 @@ impl std::fmt::Display for WorkflowDefError {
                  {why} \u{2014} declare it only on the last phase: an agent step the PA owns that \
                  executes no code and carries no validator pin"
             ),
+            WorkflowDefError::PromptOnlyMisplaced(phase) => write!(
+                f,
+                "prompt_only on {phase} requires a read-only understand step with an unconditional human turn gate and no skill or validator"
+            ),
             WorkflowDefError::ReworkMarkerMisplaced { phase, why } => write!(
                 f,
                 "rework_on_review_fail on {phase} would send a review's findings where they repair \
                  nothing: {why} \u{2014} declare it only on a neutral agent step a review follows"
+            ),
+            WorkflowDefError::AutoReworkMisplaced(phase) => write!(
+                f,
+                "auto_rework_on_fail on {phase} requires an agent evaluator that follows work it can send back"
+            ),
+            WorkflowDefError::ReviewerSeatMisplaced(phase) => write!(
+                f,
+                "reviewer_seat on {phase} requires a non-empty real CLI key on an agent review or test phase"
             ),
             WorkflowDefError::RubricNotExpanded { phase, rubric } => write!(
                 f,
@@ -1638,6 +1668,27 @@ impl WorkflowDef {
                         rubric: id.to_string(),
                     });
                 }
+            }
+            // Workflow drafting runs without tools inside an ongoing chat. Restrict
+            // this posture to the same human checkpoint as an ordinary answer.
+            if p.prompt_only
+                && (p.catalog.as_deref() != Some("understand")
+                    || p.executes_code
+                    || p.role != PhaseRole::Neutral
+                    || p.owner != StepOwner::Pa
+                    || p.pool_size() > 1
+                    || p.validator_pin.is_some()
+                    || p.skill_ref.is_some()
+                    || !p.allowed_skills.is_empty()
+                    || !matches!(p.executor, PhaseExecutor::Agent)
+                    || !matches!(
+                        p.gate,
+                        GateSpec::HumanConfirm {
+                            unconditional: true
+                        }
+                    ))
+            {
+                return Err(WorkflowDefError::PromptOnlyMisplaced(p.id.clone()));
             }
             // (crew#1311) An answer-only phase is read by its CALLER, so nothing in the run may build
             // on it or review it: no code (the code-evidence floor's ground), nothing behind it, no
@@ -1701,6 +1752,35 @@ impl WorkflowDef {
                         why: why.to_string(),
                     });
                 }
+            }
+            if p.auto_rework_on_fail {
+                let before = &self.phases[..i];
+                let producer = before.iter().any(|q| q.role == PhaseRole::Creator)
+                    || before
+                        .iter()
+                        .rev()
+                        .find(|q| {
+                            q.role == PhaseRole::Neutral
+                                && matches!(q.executor, PhaseExecutor::Agent)
+                        })
+                        .is_some_and(|q| q.rework_on_review_fail);
+                if p.role != PhaseRole::Evaluator
+                    || !matches!(p.executor, PhaseExecutor::Agent)
+                    || !producer
+                {
+                    return Err(WorkflowDefError::AutoReworkMisplaced(p.id.clone()));
+                }
+            }
+            if p.reviewer_seat.as_ref().is_some_and(|seat| {
+                seat.is_empty()
+                    || seat.trim() != seat
+                    || wicked_apps_core::spawn::seat_id::is_stand_in(seat)
+                    || p.role != PhaseRole::Evaluator
+                    || p.owner == StepOwner::Team
+                    || !matches!(p.kind, StageKind::Review | StageKind::Test)
+                    || !matches!(p.executor, PhaseExecutor::Agent)
+            }) {
+                return Err(WorkflowDefError::ReviewerSeatMisplaced(p.id.clone()));
             }
             // (core#810) One creator plus at most MAX_MONITORS monitors; a Tool phase has no seat.
             if let Some(pool) = p.pool {
