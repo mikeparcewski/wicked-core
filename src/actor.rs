@@ -16009,6 +16009,21 @@ fn dispatch_unit_with(
     // Spawn the command off-thread (same actor-safety rule as the agent path), capture
     // stdout+stderr as the transcript, post ApplyStepResult when done.
     if let Some(cmd) = unit.tool_cmd.clone() {
+        // (core#2185) The persisted command passed the store's secret redaction, which masks a
+        // long team role name in the graph handle. Restored HERE, once, from the shipped step's
+        // own template and the repo's current handle, so the event, the password hand-over
+        // (`handed`), the graph lock and every runner below see the same resolved command.
+        let cmd = crate::plan::resolve_tool_cmd(
+            cmd,
+            session.team_plan.as_ref().and_then(|p| p.preset.as_deref()),
+            unit.phase_id(),
+            || {
+                session
+                    .repo_ref
+                    .as_deref()
+                    .and_then(|id| crate::repo::get_repo(&*store, id).ok().flatten())
+            },
+        );
         // (EVT-011) ToolExecutorDispatched — fires just before the tool command spawns so the
         // studio can distinguish a tool-path unit from an agent-path unit in the event stream
         // (both emit UnitExecuting, but only this event carries the actual command). A plan-wide

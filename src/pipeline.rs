@@ -704,6 +704,11 @@ pub(crate) fn planned_units(
     // repo's database under three different names (FINDING-075, wicked-crew#196).
     if let Some(repo_id) = repo_ref {
         if let Some(repo) = crate::repo::get_repo(store, repo_id)? {
+            // (core#2185) A team-mode repo with no graph handle is refused here, before anything is
+            // persisted, with its own finding: binding would dispatch `--db ""`.
+            if let Some(why) = plan::team_handle_refusal(&units, &repo) {
+                anyhow::bail!("{why}");
+            }
             plan::bind_repo_paths(&mut units, &repo);
         }
     }
