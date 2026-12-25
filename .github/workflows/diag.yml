@@ -1,0 +1,55 @@
+name: TEST ONLY plan gate diagnosis
+on:
+  pull_request:
+permissions:
+  contents: read
+env:
+  WICKED_MEMORY_EMBEDDER: hash
+jobs:
+  diag:
+    name: ${{ matrix.pr }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, pr: "2297", ref: 006d79748587d8bcd8f4083c6b08b98541bdc9ce }
+          - { os: windows-latest, pr: "2301", ref: 224f3e38e9a83cb89baa4e079094cd2fc9249159 }
+          - { os: windows-latest, pr: "2304", ref: d87a7d2484bff1020124cb7a37fa53e4462ca814 }
+          - { os: windows-latest, pr: "2305", ref: 2d2b39a5de6b455a0bb50af81a235050771b3ff1 }
+          - { os: ubuntu-latest, pr: "2305", ref: 2d2b39a5de6b455a0bb50af81a235050771b3ff1 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ matrix.ref }}
+          path: core
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add the diagnostic message
+        working-directory: core
+        run: python3 ../tool/diag.py || python ../tool/diag.py
+      - name: Build
+        working-directory: core
+        run: cargo test -p wicked-core --lib --no-run
+      - name: The test alone, 10 times
+        if: ${{ !cancelled() }}
+        working-directory: core
+        run: |
+          bad=0
+          for i in $(seq 10); do cargo test -q -p wicked-core --lib -- an_auto_plan_whose_review_step > out.txt 2>&1 || { bad=$((bad+1)); grep -E "DIAG|panicked" out.txt; }; done
+          echo "RESULT alone: $bad of 10 failed"; [ "$bad" = 0 ]
+      - name: The whole library suite, twice
+        if: ${{ !cancelled() }}
+        working-directory: core
+        run: |
+          bad=0
+          for i in 1 2; do cargo test -p wicked-core --lib > out.txt 2>&1 || true; grep -E "DIAG|^test result|^test .* FAILED" out.txt; if grep -q "DIAG" out.txt; then bad=$((bad+1)); fi; done
+          echo "RESULT in the suite: $bad of 2 failed"; [ "$bad" = 0 ]
