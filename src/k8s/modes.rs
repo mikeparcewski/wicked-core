@@ -805,7 +805,7 @@ fn credential_host(kube: &Kube, own: &Path) -> Option<String> {
 }
 
 /// Read-only inspection of the cluster `kube` names for the daemon whose home is `home`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn inspect(kube: &Kube, home: &Path) -> Result<Inspection, Fail> {
     inspect_for(kube, home, false)
 }

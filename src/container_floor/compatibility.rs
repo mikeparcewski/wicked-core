@@ -254,6 +254,7 @@ pub(super) fn current(cli: &str) -> Option<Release> {
     selected(cli).map(|s| s.release)
 }
 
+#[cfg(unix)]
 pub(crate) fn active_version(cli: &str) -> Option<String> {
     current(cli).map(|r| r.version)
 }
@@ -893,7 +894,7 @@ pub(super) fn main(rt: &Runtime, mode: &str, clis: &[String]) -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn record_test_image(cli: &str, id: &str) {
     let proof = Proof {
         cli: cli.into(),
@@ -1073,5 +1074,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// Every admission fixture drives a shell script through test_env::install_stub.
+#[cfg(all(test, unix))]
 mod admission_tests;
