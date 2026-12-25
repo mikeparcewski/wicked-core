@@ -1047,7 +1047,7 @@ enum Kind {
 /// as code, and destructive markers are read from a code hunk's context lines as well as its
 /// `+`/`-` lines (a guard change around an existing destructive call). In a test file or a data
 /// file (`package.json`) only a destructive command the change ADDS counts (core#2225), and a test
-/// file may remove files. Only `+`/`-` lines count toward `lines_added`/`lines_removed`.
+/// file may remove files; a shell or YAML file is read as code wherever it is. Only `+`/`-` lines count toward `lines_added`/`lines_removed`.
 pub(crate) fn signals_from_diff(diff: &str) -> ChangeSignals {
     let mut s = ChangeSignals::default();
     // Split into per-file blocks. Lines before the first header form a headerless block.
@@ -1196,13 +1196,25 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
         });
     }
     // (core#2225) A test or data file counts only the destructive commands its `+` lines add. Both
-    // sides of a rename must be of that kind; a script in a dot folder is code here.
-    let both = |f: &dyn Fn(&str) -> bool| named && sides.iter().all(|p| p.is_empty() || f(p));
+    // sides of a rename must be of that kind. Shell and YAML (workflows) run commands under guards,
+    // variables and folders set on other lines, so they keep the code rule, also under a test path.
+    let ext = |p: &str| {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        name.rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
+    };
+    let runs_commands = sides.iter().any(|p| {
+        let ext = ext(p);
+        SHELL_NAMES.contains(&ext.as_str()) || matches!(ext.as_str(), "yml" | "yaml")
+    }) || lines[hunks..]
+        .iter()
+        .any(|l| is_shell_shebang(l.get(1..).unwrap_or("")));
+    let both = |f: &dyn Fn(&str) -> bool| {
+        named && !runs_commands && sides.iter().all(|p| p.is_empty() || f(p))
+    };
     let test_file = both(&|p| classify(p) == Kind::Test);
-    let data_file = both(&|p| {
-        let ext = p.rsplit_once('.').map_or("", |(_, e)| e);
-        classify(p) == Kind::Config && t.config_exts.contains(&ext.to_ascii_lowercase().as_str())
-    });
+    let data_file =
+        both(&|p| classify(p) == Kind::Config && t.config_exts.contains(&ext(p).as_str()));
     let added_only = test_file || data_file;
     let markers = if test_file {
         t.destructive_line_markers.to_vec()
@@ -1317,6 +1329,17 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
         .extend(deps_added.difference(&deps_removed).cloned());
     s.new_public_symbols
         .extend(pub_added.difference(&pub_removed).cloned());
+}
+
+/// Shells, as a file extension and as a `#!` line's program.
+const SHELL_NAMES: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "fish", "bats"];
+
+/// `#!/bin/sh -e`, `#!/usr/bin/env bash`.
+fn is_shell_shebang(line: &str) -> bool {
+    line.strip_prefix("#!").is_some_and(|r| {
+        r.split(|c: char| c == '/' || c.is_whitespace())
+            .any(|w| SHELL_NAMES.contains(&w))
+    })
 }
 
 /// The destructive commands on one line, each as the line's text from its start to the command's end

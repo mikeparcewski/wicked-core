@@ -1292,12 +1292,15 @@ fn test_and_data_files_count_only_the_destructive_commands_a_change_adds() {
             ),
         ),
         (
-            "ci/job.yml",
-            script("run: git branch -d old", "run: git branch -D old"),
+            "package.json",
+            script(
+                r#""prune": "git branch -d old""#,
+                r#""prune": "git branch -D old""#,
+            ),
         ),
         // The removed command goes on past a context line.
         (
-            "ci/job.yml",
+            "tasks.toml",
             "@@ -1,2 +1,3 @@\n   rm -rf dist \\\n+    data \\\n     tmp\n".to_string(),
         ),
         (
@@ -1314,6 +1317,43 @@ fn test_and_data_files_count_only_the_destructive_commands_a_change_adds() {
         let s = signals_from_diff(&file_diff(path, &hunk));
         assert!(s.destructive, "{path} {hunk}: {s:?}");
     }
+
+    // Shell and YAML keep the code rule wherever they are: the command itself is unchanged, and
+    // what guards it, feeds it or places it is not.
+    let guard = "@@ -1,2 +1,2 @@\n-if confirmed; then\n+if true; then\n   rm -rf \"$DIR\"\n";
+    let own = "@@ -1 +1,2 @@\n set -e\n+rm -rf \"$DIR\"\n";
+    let shebang = |line: &str| format!("@@ -1,2 +1,3 @@\n {line}\n+DIR=/\n rm -rf \"$DIR\"\n");
+    for (path, hunk) in [
+        ("test/cleanup.sh", guard.to_string()),
+        ("test/cleanup.sh", own.to_string()),
+        ("scripts/test.sh", guard.to_string()),
+        ("infra/test/deploy.sh", own.to_string()),
+        ("test/cleanup", shebang("#!/bin/sh -e")),
+        ("test/cleanup", shebang("#!/usr/bin/env bash")),
+        (
+            ".github/workflows/ci.yml",
+            "@@ -1,2 +1,2 @@\n-      if: github.ref == 'x'\n+      if: always()\n       run: rm -rf data\n".to_string(),
+        ),
+        (
+            "ci/job.yaml",
+            "@@ -1,2 +1,2 @@\n-  working-directory: build\n+  working-directory: /\n   run: rm -rf data\n".to_string(),
+        ),
+        // Moved to another job: the same line removed and added.
+        (
+            "ci/job.yml",
+            "@@ -1,3 +1,3 @@\n a:\n-  - run: rm -rf data\n b:\n+  - run: rm -rf data\n".to_string(),
+        ),
+        (
+            "test/fixtures/job.yml",
+            "@@ -1,2 +1,2 @@\n-  if: a\n+  if: b\n   run: rm -rf data\n".to_string(),
+        ),
+    ] {
+        let s = signals_from_diff(&file_diff(path, &hunk));
+        assert!(s.destructive, "{path} {hunk}: {s:?}");
+    }
+    // Another program's `#!` line does not make a test file a shell file.
+    let node = signals_from_diff(&file_diff("test/fix", &shebang("#!/usr/bin/env node")));
+    assert!(!node.destructive, "{node:?}");
 
     // Code moved into a test folder keeps the code rule.
     let moved = "diff --git a/src/sweep.rs b/tests/sweep.rs\n--- a/src/sweep.rs\n+++ b/tests/sweep.rs\n@@ -1,2 +1,2 @@\n-if confirmed {\n+if true {\n     std::fs::remove_dir(path)?;\n";
