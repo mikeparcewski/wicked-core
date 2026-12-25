@@ -697,6 +697,13 @@ impl StepRunner for Scripted {
             // (core#1162) The 115fabdb reviewer: it ends on its verdict and records none itself.
             "pass-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: PASS".to_string()),
             "fail-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: FAIL".to_string()),
+            // The reviewer brief's own contract: findings in the reply, the ledger left to core.
+            "findings-unrecorded" => (
+                StepStatus::Ok,
+                "STEP-2: the endpoint returns 500 on an empty body.\n\
+                 It logs /home/alice/private/file\n\n**VERDICT: FAIL**"
+                    .to_string(),
+            ),
             // (xreview codex P2) A reply whose only verdict is one it quotes from the evidence.
             "quoted-unrecorded" => (
                 StepStatus::Ok,
@@ -1106,6 +1113,18 @@ fn an_inconclusive_reply_names_what_could_not_run() {
             "reason: inconclusive — reviewer not isolated\nVERDICT: FAIL",
             "inconclusive — reviewer not isolated",
         ),
+        (
+            "**QE-INCONCLUSIVE: no browser on this host**\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
+        (
+            "- **QE-INCONCLUSIVE:** no browser on this host\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
+        (
+            "`QE-INCONCLUSIVE: no browser on this host`\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
     ] {
         assert_eq!(parse_inconclusive(reply).as_deref(), Some(want), "{reply}");
     }
@@ -1117,6 +1136,8 @@ fn an_inconclusive_reply_names_what_could_not_run() {
         "I recorded FAIL on the checklist bugs and did not emit a QE-INCONCLUSIVE: line.\nVERDICT: FAIL",
         "The example shows `QE-INCONCLUSIVE: case c1 defective` as syntax.\nVERDICT: FAIL",
         "QE-INCONCLUSIVE:\nVERDICT: FAIL",
+        "**QE-INCONCLUSIVE:**\nVERDICT: FAIL",
+        "> QE-INCONCLUSIVE: the executor's own words\nVERDICT: FAIL",
     ] {
         assert_eq!(parse_inconclusive(reply), None, "{reply}");
     }
@@ -1770,6 +1791,44 @@ fn a_reused_qe_run_refuses_on_a_fail_after_an_earlier_pass() {
             Some(got.attempts[0].session.as_str())
         );
     }
+}
+
+/// A reviewer that leaves the ledger to core still tells the builder what failed: its reply's
+/// findings, redacted, are in the ledger record and in the denial the rework starts from.
+#[test]
+fn a_reply_only_fail_carries_its_findings_to_the_ledger_and_the_builder() {
+    let (got, l, id) = resumed_review("PASS", "2026-10-28T02:26:40.485Z", "findings-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+    let found = "STEP-2: the endpoint returns 500 on an empty body.";
+    let record = newest(&l, &id);
+    assert_eq!(field(&record, "recorded_by"), Some("wicked-core"));
+    let denied = denial(&got).unwrap();
+    for text in [field(&record, "reason").unwrap(), denied.reason.as_str()] {
+        assert!(text.contains(found), "{text}");
+        assert!(!text.contains("/home/alice"), "{text}");
+        assert!(!text.contains("VERDICT: FAIL"), "{text}");
+    }
+    assert!(
+        got.reason
+            .ends_with("(the engine recorded the reviewer's reply)"),
+        "{}",
+        got.reason
+    );
+}
+
+/// A long reply keeps the end, where the reviewer states its judgment; a verdict alone has none.
+#[test]
+fn reply_findings_are_one_redacted_line_that_keeps_the_end() {
+    let long = format!(
+        "narration {}\ntoken=sk-{}\nSTEP-9 fails\nVERDICT: FAIL",
+        "界".repeat(2100),
+        "a".repeat(40)
+    );
+    let got = reply_findings(&long);
+    assert_eq!(got.chars().count(), QE_REASON_MAX);
+    assert!(got.starts_with('…') && got.ends_with("STEP-9 fails"));
+    assert!(!got.contains(&"a".repeat(40)));
+    assert_eq!(reply_findings("\n**VERDICT: FAIL**\n"), "");
 }
 
 /// (core#1162) An earlier attempt's verdict never outranks the latest attempt's: not one stamped

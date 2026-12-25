@@ -855,10 +855,16 @@ pub(crate) fn parse_inconclusive(output: &str) -> Option<String> {
     })
 }
 
-/// Only a standalone marker line declares a blocker. Review prose may quote the syntax.
+/// Only a standalone marker line declares a blocker, with the list, heading, emphasis or code marks a
+/// seat puts around it tolerated. Review prose may quote the syntax, so a marker inside a sentence or
+/// on a `>` quoted line never counts.
 fn inconclusive_marker(output: &str) -> Option<&str> {
+    let marks = |c: char| c.is_whitespace() || "*_`".contains(c);
     output.lines().rev().find_map(|line| {
-        let reason = line.trim_start().strip_prefix(INCONCLUSIVE_MARKER)?.trim();
+        let reason = line
+            .trim_start_matches(|c: char| marks(c) || "-#".contains(c))
+            .strip_prefix(INCONCLUSIVE_MARKER)?
+            .trim_matches(marks);
         (!reason.is_empty()).then_some(reason)
     })
 }
@@ -1134,6 +1140,25 @@ fn ledger_reason(reason: &str) -> String {
     let mut capped: String = line.chars().take(QE_REASON_MAX - 1).collect();
     capped.push('…');
     capped
+}
+
+/// What an isolated reviewer's reply found: its text without the verdict lines, redacted, on one
+/// line. The reviewer leaves the ledger to core, so its reply is where the findings are. A reply can
+/// open with narration and ends on its judgment, so a long one keeps its END.
+fn reply_findings(output: &str) -> String {
+    let redacted = crate::deliver_lift::redact_log_text(output);
+    let line = redacted
+        .lines()
+        .filter(|l| crate::validator::parse_evaluator_verdict(l).token.is_none())
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = line.chars().count();
+    if count <= QE_REASON_MAX {
+        return line;
+    }
+    let tail: String = line.chars().skip(count - (QE_REASON_MAX - 1)).collect();
+    format!("…{tail}")
 }
 
 /// The verdict values wicked-ledger's index accepts (its migration 002 `CHECK`).
@@ -1800,8 +1825,14 @@ pub(crate) fn run(
         let inconclusive_what = (token != "PASS")
             .then(|| parse_inconclusive(&out.output))
             .flatten();
+        let findings = if token == "PASS" {
+            String::new()
+        } else {
+            reply_findings(&out.output)
+        };
         let reply_reason = match &inconclusive_what {
             Some(what) => format!("inconclusive — {what}"),
+            None if !findings.is_empty() => findings.clone(),
             None => format!(
                 "recorded by wicked-core from the isolated reviewer's reply on `{}`: it ended \
                  VERDICT {token} and recorded no verdict itself",
@@ -1835,7 +1866,7 @@ pub(crate) fn run(
         if recorded_by_engine {
             emit(&format!(
                 "QE reviewer: the engine recorded `{}`'s VERDICT {token} on QE run {id} (session \
-                 {nonce}): the reviewer's own record was missing or outranked by an earlier one",
+                 {nonce}) from its reply",
                 c.seat
             ));
         }
@@ -1873,22 +1904,23 @@ pub(crate) fn run(
                         c.seat, c.basis
                     ),
                 };
-                // The engine's own record of a reply carries the engine's words, not findings.
-                if v != "PASS" && inconclusive.is_none() && !recorded_by_engine {
-                    if let Some(reason) = reason
-                        .as_deref()
-                        .map(ledger_reason)
-                        .filter(|r| !r.is_empty())
-                    {
+                // The builder reworks from this text: the reviewer's own ledger record names what
+                // failed, or its reply does when the engine recorded the verdict.
+                if v != "PASS" && inconclusive.is_none() {
+                    let found = if recorded_by_engine {
+                        findings
+                    } else {
+                        reason.as_deref().map(ledger_reason).unwrap_or_default()
+                    };
+                    if !found.is_empty() {
                         review.reason.push_str(": ");
-                        review.reason.push_str(&reason);
+                        review.reason.push_str(&found);
                     }
                 }
                 if recorded_by_engine {
-                    review.reason.push_str(
-                        " (the engine recorded the reviewer's reply: its own record was missing or \
-                         outranked)",
-                    );
+                    review
+                        .reason
+                        .push_str(" (the engine recorded the reviewer's reply)");
                 }
                 // (core#2109, DES §4) The engine's acceptance record rules over the bound verdict:
                 // `verdict` keeps what the reviewer recorded, the outcome is what the record allows.
