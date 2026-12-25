@@ -499,7 +499,7 @@ pub fn default_login_invocation(key: &str) -> Option<String> {
         // inside it. The derived command therefore signs in the SEAT's home, not the operator's —
         // the same F-010 mismatch a plain `agy` here would re-introduce, now that an agy seat no
         // longer reads the operator's `~/.gemini/antigravity-cli/antigravity-oauth-token`.
-        "agy" => (SeatCli::Agy, "agy"),
+        "agy" => (SeatCli::Agy, "agy login --no-browser"),
         _ => return None,
     };
     in_seat_root(cli, key, login)
@@ -2076,7 +2076,10 @@ mod login_tests {
         // sign-in writes `~/.gemini/antigravity-cli/antigravity-oauth-token` INSIDE the seat root.
         assert_eq!(
             expect("agy"),
-            Some(format!("HOME={} agy", q(base.join("agy"))))
+            Some(format!(
+                "HOME={} agy login --no-browser",
+                q(base.join("agy"))
+            ))
         );
         // Copilot, #426: the directories the sign-in command will write credentials into are
         // prepared (private) by the roster read itself — opencode's app dirs included.
