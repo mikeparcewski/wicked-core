@@ -49,6 +49,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::conformance::{ConfSeverity, ConformanceRule};
+use crate::domain::Effect;
 
 /// The three statuses (wire: snake_case).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -149,6 +150,11 @@ pub struct MatchRule {
     /// The wire's own `provenance` (crew sends whole rules): its `ref` stands in for `source_ref`.
     #[serde(default, skip_serializing)]
     pub provenance: Option<MatchProvenance>,
+    /// The rule's effect (`deny`, `allow`, ...), when it enforces something. Its file scopes stay inert here: the
+    /// gate cannot evaluate them, authoring refuses them (INV-S5), and a rule stored before that refusal must not
+    /// start to select work it never selected.
+    #[serde(default, skip_serializing)]
+    pub effect: Option<Effect>,
 }
 
 /// A rule's `provenance`, as far as the match reads it.
@@ -194,6 +200,7 @@ impl Default for MatchRule {
             statement: String::new(),
             source_ref: None,
             provenance: None,
+            effect: None,
         }
     }
 }
@@ -223,6 +230,7 @@ impl From<&ConformanceRule> for MatchRule {
                 .clone()
                 .filter(|x| !x.trim().is_empty()),
             provenance: None,
+            effect: r.effect,
         }
     }
 }
@@ -471,6 +479,11 @@ enum FileScope {
 }
 
 fn file_scope(rule: &MatchRule, job: &JobFacts) -> FileScope {
+    // Only an advisory rule is selected by files. The token stays in `applies_to`, so the rule keeps its own
+    // step scope: dropping it could empty the list, and an empty list applies everywhere.
+    if rule.effect.is_some() {
+        return FileScope::NoGlobs;
+    }
     let globs: Vec<&str> = rule
         .applies_to
         .iter()
@@ -1410,6 +1423,48 @@ mod tests {
             scope_status(&glob_rule(&["tests/**"]), &with_files),
             MatchStatus::MayApply
         );
+    }
+
+    /// A rule stored before authoring refused a file scope beside an effect: its glob never selected anything, and
+    /// must not start to. Its step scope still decides, and a glob-only rule never becomes a rule for everything.
+    #[test]
+    fn a_stored_effect_rule_is_never_selected_by_its_file_glob() {
+        let touched = glob_review(Some(&["tests/a.rs"]));
+        for applies in [&["deploy", "tests/**"][..], &["tests/**"][..]] {
+            assert_eq!(
+                scope_status(&glob_rule(applies), &touched),
+                MatchStatus::Applies,
+                "advisory {applies:?}"
+            );
+            for effect in [Effect::Deny, Effect::Allow] {
+                let stored = MatchRule {
+                    effect: Some(effect),
+                    ..glob_rule(applies)
+                };
+                for paths in [Some(&["tests/a.rs"][..]), Some(&[][..]), None] {
+                    assert_eq!(
+                        scope_status(&stored, &glob_review(paths)),
+                        MatchStatus::NotApplicable,
+                        "{applies:?} {paths:?}"
+                    );
+                }
+            }
+        }
+        let by_step = MatchRule {
+            effect: Some(Effect::Deny),
+            ..glob_rule(&["test", "docs/**"])
+        };
+        assert_eq!(scope_status(&by_step, &touched), MatchStatus::Applies);
+        // The wire carries the whole rule: the effect is read there too.
+        let out = match_rules_json(
+            &serde_json::json!({
+                "rules": [{"id": "R", "applies_to": ["deploy", "tests/**"], "effect": "deny"}],
+                "job": {"steps": [{"tokens": ["build"]}], "paths": ["tests/a.rs"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(out.contains("not_applicable"), "{out}");
     }
 
     #[test]

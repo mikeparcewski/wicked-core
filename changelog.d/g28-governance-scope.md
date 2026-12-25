@@ -1,2 +1,2 @@
 category: fixed
-File-pattern scopes on rules you author now select the rule by the files the change touched, and a deny or allow rule with a file pattern is refused when you write it, instead of the rule being silently dropped at review.
+Advisory rules can match the files a change touches. Core rejects recognized file patterns such as `tests/**` and `./package.json` when writing or loading allow and deny rules. In previously stored rules the file pattern stays inactive, while other selectors can still match. A judge’s “kept” verdict on a built-in process rule becomes “waived” only with an exact quote from the user and a named conflict.
