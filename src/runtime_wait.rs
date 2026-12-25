@@ -79,6 +79,25 @@ pub(crate) fn is_floor_repository_refusal(output: &str) -> bool {
         ))
 }
 
+/// The container floor could not start the pod, so the helper itself never ran.
+pub(crate) fn is_floor_admission_refusal(output: &str) -> bool {
+    let Some((_, reason)) = output
+        .trim_start()
+        .lines()
+        .next()
+        .and_then(|first| first.strip_prefix("(seat '"))
+        .and_then(|first| {
+            first
+                .split_once("' could not run this governed unit: its seat container did not arm — ")
+        })
+    else {
+        return false;
+    };
+    reason.split_once(": ").is_some_and(|(kind, _)| {
+        kind == crate::worker_sandbox::FloorUnarmed::AdmissionPending.as_str()
+    })
+}
+
 /// How a floor network refusal labels the runtime's own error it carries (core#1356).
 const NETWORK_CAUSE_LABEL: &str = " — runtime error: ";
 /// The most of that error the refusal and the gate carry.
@@ -635,6 +654,20 @@ mod tests {
             "a",
             FloorUnarmed::CopyInRefused,
         )));
+    }
+
+    #[test]
+    fn pod_admission_refusal_requires_the_floors_first_line() {
+        use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
+
+        let text = floor_refusal_text("codex", FloorUnarmed::AdmissionPending);
+        assert!(is_floor_admission_refusal(&text));
+        assert!(!is_floor_admission_refusal(&format!(
+            "worker transcript\n{text}"
+        )));
+        assert!(!is_floor_admission_refusal(
+            &text.replace("admission_pending:", "admission_pending_elsewhere:")
+        ));
     }
 
     /// core#1356: a seat network the answering runtime could not create is the host's fault

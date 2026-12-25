@@ -401,6 +401,99 @@ fn a_seat_network_out_of_address_pools_pauses_as_infrastructure_naming_the_netwo
     assert_eq!(seats, vec!["a".to_string()], "no failover");
 }
 
+const ADMISSION_REFUSAL: &str =
+    "(seat 'a' could not run this governed unit: its seat container did not arm — \
+        admission_pending: the seat's pod could not start yet — runtime error: FailedScheduling: \
+        0/1 nodes are available: 1 Insufficient memory.)";
+
+#[test]
+fn a_pod_admission_timeout_pauses_without_benching_the_helper() {
+    let (prompt, seats, benched) = network_gate("runtime-admission-pending", ADMISSION_REFUSAL);
+    assert!(prompt.contains("Kubernetes reported insufficient memory to schedule the worker pod"));
+    assert!(prompt.contains("approve to retry on the same seat"));
+    assert!(!benched);
+    assert_eq!(seats, vec!["a".to_string()]);
+}
+
+#[test]
+fn a_pod_admission_timeout_preserves_an_authored_gate_without_routine_confirmations() {
+    for (id, gate, expects_retry) in [
+        (
+            "admission-review",
+            r#"{"human_confirm_if":"verdict_not_pass"}"#,
+            true,
+        ),
+        ("admission-autonomous", r#""auto""#, false),
+    ] {
+        let runner = Arc::new(RuntimeDown {
+            fail_first: 1,
+            calls: AtomicU32::new(0),
+            seats: Mutex::new(Vec::new()),
+            text: ADMISSION_REFUSAL,
+        });
+        let core = Core::spawn_with_engine(
+            ":memory:".to_string(),
+            Arc::new(NumericDispatcher),
+            runner.clone(),
+        );
+        core.register_workflow(format!(
+            r#"{{"id":"{id}","phases":[{{"id":"check","kind":"build","gate":{gate}}}]}}"#
+        ))
+        .expect("register workflow");
+        let events = core.subscribe();
+        core.launch_run(LaunchSpec {
+            workflow: Some(id.into()),
+            ..spec(id, vec![cli("a"), cli("b")])
+        })
+        .expect("launch without run-level confirmations");
+        let first = drain(&events, id, true);
+        assert!(
+            first.iter().any(|event| matches!(
+                event,
+                CoreEvent::StepFailed {
+                    failure_kind: wicked_core::StepFailureKind::EnvironmentRefused,
+                    ..
+                }
+            )),
+            "{first:?}"
+        );
+        assert!(!first
+            .iter()
+            .any(|event| matches!(event, CoreEvent::SeatBenched { .. })));
+        if expects_retry {
+            assert!(first.iter().any(|event| matches!(
+                event,
+                CoreEvent::AwaitingHuman { gate_kind, prompt, .. }
+                    if gate_kind == "failure" && prompt.contains("approve to retry on the same seat")
+            )), "{first:?}");
+            core.confirm_gate(
+                id,
+                HumanDecision::Approve {
+                    amend: None,
+                    amend_scope: Default::default(),
+                },
+            )
+            .expect("retry");
+            let after = drain(&events, id, false);
+            assert!(
+                after
+                    .iter()
+                    .any(|event| matches!(event, CoreEvent::SessionCompleted { .. })),
+                "{after:?}"
+            );
+            assert_eq!(*runner.seats.lock().unwrap(), ["a", "a"]);
+        } else {
+            assert!(
+                first
+                    .iter()
+                    .any(|event| matches!(event, CoreEvent::SessionFailed { .. })),
+                "{first:?}"
+            );
+            assert_eq!(*runner.seats.lock().unwrap(), ["a"]);
+        }
+    }
+}
+
 #[test]
 fn another_seat_network_error_names_its_cause_and_no_pool_remedy() {
     let (prompt, seats, benched) = network_gate("runtime-network-other", NETWORK_REFUSAL);
