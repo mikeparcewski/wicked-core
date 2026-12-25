@@ -10060,8 +10060,10 @@ mod tests {
     // ---- W18: two-pass allocation of the CITED SOURCE section -------------------------------
 
     /// A scratch worktree for a cite test: files are written under it, the directory is removed on drop.
+    #[cfg(unix)]
     struct CiteTree(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl CiteTree {
         fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("core-w18-{tag}-{}", uuid::Uuid::new_v4()));
@@ -10087,6 +10089,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for CiteTree {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -10094,6 +10097,7 @@ mod tests {
     }
 
     /// The marker the section ends with (the wording the tests pin).
+    #[cfg(unix)]
     fn marker_text(dropped: usize, partial: usize) -> String {
         if partial == 0 {
             format!("… [further cited lines elided by the harness] ({dropped} cites not shown)\n")
@@ -10106,6 +10110,7 @@ mod tests {
     }
 
     /// How many times `path:n:` heads a row of the section.
+    #[cfg(unix)]
     fn cite_rows(shown: &str, path: &str, n: usize) -> usize {
         shown.matches(&format!("\n{path}:{n}: ")).count()
     }
