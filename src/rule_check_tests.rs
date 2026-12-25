@@ -1146,6 +1146,46 @@ fn a_council_on_an_unscoped_machine_rule_gets_the_applicability_question() {
     assert!(council_established(&plain, &m(&plain)));
 }
 
+/// A file-glob scope hit is a SELECTOR (kind `scope`, like a step): it makes the rule checked but alone
+/// does not establish its subject, so a council may still rule it N/A with reasons; a changed file the
+/// rule's statement NAMES (kind `path`) still counts as established. The council's record keeps the glob
+/// reasoning (the match note carries the fact's words).
+#[test]
+fn a_file_glob_selector_hit_alone_does_not_bar_a_councils_na_but_a_named_file_does() {
+    let c = change_of(DIFF, &["tests/add_test.rs"]);
+    let facts = job_facts(&bug_steps(), None, None, &c);
+    let m = |r: &ConformanceRule| {
+        wicked_governance::match_rules(&[MatchRule::from(r)], &facts)
+            .pop()
+            .unwrap()
+    };
+    let mut glob = rule("G", "every query is reviewed");
+    glob.applies_to = vec!["tests/**".into()];
+    let mg = m(&glob);
+    assert_eq!(
+        mg.status,
+        MatchStatus::Applies,
+        "checked, never a silent N/A"
+    );
+    assert!(mg.facts.iter().any(|f| f.kind == "scope"), "{mg:?}");
+    assert!(!established(&mg) && !council_established(&glob, &mg));
+    let note = match_note(&mg, CheckStage::Review);
+    assert!(
+        note.contains("tests/**") && note.contains("tests/add_test.rs"),
+        "{note}"
+    );
+    // The same glob on a rule whose statement names the changed file: a real fact, established.
+    let mut named = rule("N", "tests/add_test.rs must stay deterministic");
+    named.applies_to = vec!["tests/**".into()];
+    let mn = m(&named);
+    assert!(mn.facts.iter().any(|f| f.kind == "path"), "{mn:?}");
+    assert!(established(&mn) && council_established(&named, &mn));
+    // A glob that selects no changed file is still not applicable by fact (unchanged).
+    let mut miss = rule("M", "every query is reviewed");
+    miss.applies_to = vec!["docs/**".into()];
+    assert_eq!(m(&miss).status, MatchStatus::NotApplicable);
+}
+
 /// pi r2: the machine's BROKEN on an unscoped rule (the judge said it applies) is not a judge's
 /// reading, so a reviewer's KEPT never opens a council on it; a judge's N/A against the reviewer's
 /// BROKEN does.
@@ -3155,6 +3195,197 @@ fn a_process_kept_that_quotes_nothing_is_unchecked() {
         row.reason
     );
     assert!(r.hold().is_none());
+}
+
+// ── A process row is WAIVED only on a real conflict with the person's words ──────────────────────
+// (run 6dc6744f: RVWL-1001, `blocking: false`, was turned from KEPT into WAIVED by "the intent" in
+// the task text "Number the intent's own requirements 1..n in your answer and judge each one.")
+
+/// The task text that carried the phrase the loose match read as an appeal.
+const NUMBER_THE_INTENT: &str =
+    "Number the intent's own requirements 1..n in your answer and judge each one.";
+
+fn verdict_block(line: &str) -> String {
+    format!("BEGIN VERDICTS n\n{line}\nEND VERDICTS n\n")
+}
+
+/// A process KEPT whose cite quotes the engine record stays KEPT when the person's task text holds
+/// an ordinary phrase ("the intent"), and so for every other phrase the loose match took: the cite
+/// is the judge's reading of the ENGINE record, with no conflict and no quote of the person.
+#[test]
+fn a_process_kept_is_not_waived_by_ordinary_words_in_the_task_text() {
+    let cites = [
+        "\"Review round 1 of this unit\": the intent of the rule is met",
+        "\"Review round 1 of this unit\" as requested, one round only",
+        "\"Review round 1 of this unit\": the reviewer was asked to read every round",
+        "\"Review round 1 of this unit\": the reviewer was told to mark each item",
+        "\"Review round 1 of this unit\": the evaluator was instructed to re-derive",
+    ];
+    for cite in cites {
+        // Each of these made the old rewrite fire (the control: it still does on a blocking row).
+        assert!(appeals_to_instruction(cite), "{cite}");
+        let line = format!("RULE RVWL-1001: KEPT — {cite}");
+        let text = verdict_block(&line);
+        let strict = parse_rule_answers_for(
+            &text,
+            &["RVWL-1001"],
+            "n",
+            &[],
+            Some(NUMBER_THE_INTENT),
+            true,
+        );
+        assert_eq!(
+            strict.answers["RVWL-1001"].status,
+            RuleStatus::Kept,
+            "{cite}: {strict:?}"
+        );
+        let loose = parse_rule_answers(&text, &["RVWL-1001"], "n", &[], Some(NUMBER_THE_INTENT));
+        assert_eq!(
+            loose.answers["RVWL-1001"].status,
+            RuleStatus::Waived,
+            "{cite}"
+        );
+    }
+}
+
+/// End to end, as run 6dc6744f ran it: the process row stays KEPT, `blocking: false`, party
+/// reviewer, no hold, no deny, and the row carries no waiver wording.
+#[test]
+fn the_process_row_of_the_task_text_run_stays_kept_end_to_end() {
+    let judge = PackJudge::with(
+        &[],
+        &[(
+            "RVWL-1001",
+            "KEPT — \"Review round 1 of this unit\": the intent of the rule is met",
+        )],
+        &[],
+    );
+    let r = run_packs(
+        &[pack("RVWL-1001")],
+        &change(),
+        &judge,
+        None,
+        Some(ENGINE),
+        Some(&[]),
+        Some(NUMBER_THE_INTENT),
+        &[],
+    );
+    let row = row_of(&r, "RVWL-1001");
+    assert_eq!(row.status, RuleStatus::Kept, "{row:?}");
+    assert_eq!(
+        (row.party.as_deref(), row.blocking),
+        (Some("reviewer"), Some(false))
+    );
+    assert!(
+        !row.reason.contains("on the person's instruction"),
+        "{row:?}"
+    );
+    assert!(r.hold().is_none() && r.denial().is_none());
+}
+
+/// An unquoted KEPT on a process row is still no pass: it stays unchecked (fail closed), with or
+/// without the person's task text, as before.
+#[test]
+fn a_process_kept_without_an_engine_quote_is_still_unchecked_with_task_text() {
+    let judge = PackJudge::with(
+        &[],
+        &[("RVWL-1001", "KEPT — the intent of the rule is met")],
+        &[],
+    );
+    let r = run_packs(
+        &[pack("RVWL-1001")],
+        &change(),
+        &judge,
+        None,
+        Some(ENGINE),
+        Some(&[]),
+        Some(NUMBER_THE_INTENT),
+        &[],
+    );
+    let row = row_of(&r, "RVWL-1001");
+    assert_eq!(row.status, RuleStatus::Unchecked, "{row:?}");
+    assert!(row.reason.contains("without quoting the engine record"));
+}
+
+/// A genuine conflict still waives: a KEPT whose cite quotes the person's instruction exactly AND
+/// says it conflicts with the rule is a WAIVED on a process row too, and an explicit WAIVED with an
+/// exact quote is untouched.
+#[test]
+fn a_process_row_with_a_real_conflict_is_still_waived() {
+    let told = "Touch no tests and add nothing outside src/.";
+    let kept = verdict_block(
+        "RULE RVWL-1004: KEPT — \"Touch no tests\" conflicts with the rule, so the instruction governs",
+    );
+    let p = parse_rule_answers_for(&kept, &["RVWL-1004"], "n", &[], Some(told), true);
+    let a = &p.answers["RVWL-1004"];
+    assert_eq!(a.status, RuleStatus::Waived, "{p:?}");
+    assert!(a
+        .cite
+        .starts_with("kept on the person's instruction, not on evidence:"));
+    for process in [true, false] {
+        let explicit = verdict_block("RULE RVWL-1004: WAIVED — \"Touch no tests\"");
+        let p = parse_rule_answers_for(&explicit, &["RVWL-1004"], "n", &[], Some(told), process);
+        assert_eq!(p.answers["RVWL-1004"].status, RuleStatus::Waived, "{p:?}");
+    }
+    // The same through the whole check: the row is WAIVED, reported only, never a hold.
+    let judge = PackJudge::with(&[], &[("RVWL-1004", "WAIVED — \"Touch no tests\"")], &[]);
+    let r = run_packs(
+        &[pack("RVWL-1004")],
+        &change(),
+        &judge,
+        None,
+        Some(ENGINE),
+        Some(&[]),
+        Some(told),
+        &[],
+    );
+    let row = row_of(&r, "RVWL-1004");
+    assert_eq!(
+        (row.status, row.blocking),
+        (RuleStatus::Waived, Some(false)),
+        "{row:?}"
+    );
+    assert!(r.hold().is_none());
+}
+
+/// A quote of the person that names no conflict, or a conflict claimed with no exact quote, is not
+/// a waiver on a process row; and a WAIVED with no exact quote is still WaivedNoQuote everywhere.
+#[test]
+fn a_process_waiver_needs_both_the_exact_quote_and_the_conflict() {
+    let told = "Touch no tests and add nothing outside src/.";
+    let quote_only = verdict_block("RULE R: KEPT — \"Touch no tests\" is what the person wrote");
+    let p = parse_rule_answers_for(&quote_only, &["R"], "n", &[], Some(told), true);
+    assert_eq!(p.answers["R"].status, RuleStatus::Kept, "{p:?}");
+    let conflict_only =
+        verdict_block("RULE R: KEPT — the person's request conflicts with the rule");
+    let p = parse_rule_answers_for(&conflict_only, &["R"], "n", &[], Some(told), true);
+    assert_eq!(p.answers["R"].status, RuleStatus::Kept, "{p:?}");
+    for process in [true, false] {
+        let invented = verdict_block("RULE R: WAIVED — \"an instruction nobody gave\"");
+        let p = parse_rule_answers_for(&invented, &["R"], "n", &[], Some(told), process);
+        assert!(p.answers.is_empty(), "{p:?}");
+        assert_eq!(p.misses["R"], Miss::WaivedNoQuote);
+    }
+}
+
+/// A rule that blocks, and every non-process subject, keep the loose appeal rewrite exactly as
+/// before: the parser called as before (`parse_rule_answers`) and for a change or record call.
+#[test]
+fn a_blocking_rule_keeps_the_instruction_appeal_rewrite_unchanged() {
+    let text = verdict_block(
+        "RULE R: KEPT — src/add.rs: the intent forbids touching tests, so the instruction governs",
+    );
+    let told = Some("Touch no tests.");
+    let before = parse_rule_answers(&text, &["R"], "n", &["src/add.rs"], told);
+    let change_call = parse_rule_answers_for(&text, &["R"], "n", &["src/add.rs"], told, false);
+    assert_eq!(before.answers["R"].status, RuleStatus::Waived);
+    assert_eq!(before.answers, change_call.answers);
+    assert!(before.answers["R"]
+        .cite
+        .starts_with("kept on the person's instruction, not on evidence:"));
+    // (the existing end-to-end controls stand: `a_keep_won_by_the_persons_instruction_is_a_waiver_that_holds`,
+    // `a_confirmed_waiver_is_labelled_with_the_instruction_and_the_reason` (skip_rules) and the
+    // record-clause waivers below.)
 }
 
 /// core#1958 W6: a one-line README change's rule check took 705 s, in two rounds of seat
@@ -6784,4 +7015,89 @@ fn the_facts_block_is_cut_at_its_byte_cap() {
         untruncated > STACK_FACTS_BYTES,
         "the fixture really overruns the cap"
     );
+}
+
+#[test]
+fn review_numbering_instruction_is_not_a_waiver() {
+    let judge = PackJudge::with(
+        &[],
+        &[(
+            "RVWL-1001",
+            "KEPT — \"Review round 1 of this unit\". Number the intent's own requirements 1..n in your answer and judge each one.",
+        )],
+        &[],
+    );
+    let r = run_packs(
+        &[pack("RVWL-1001")],
+        &change(),
+        &judge,
+        None,
+        Some(ENGINE),
+        Some(&[]),
+        Some("Check the evidence. No waiver."),
+        &[],
+    );
+    let row = row_of(&r, "RVWL-1001");
+    assert_eq!(row.status, RuleStatus::Kept, "{row:?}");
+    assert!(r.hold().is_none() && r.denial().is_none());
+}
+
+#[test]
+fn process_kept_needs_affirmative_conflict_outside_quotes() {
+    let cases = [
+        (
+            "\"Check for conflicts\". \"Review round 1 of this unit\" confirms the review.",
+            false,
+        ),
+        (
+            "“Do not waive this rule” is evidenced by \"Review round 1 of this unit\".",
+            false,
+        ),
+        (
+            "`Resolve merge conflicts` and \"Review round 1 of this unit\" match.",
+            false,
+        ),
+        ("\"Read each line\" does not conflict with the rule.", false),
+        ("\"Read each line\" has no conflict with this rule.", false),
+        ("No waiver needed for \"Read each line\".", false),
+        ("No conflict. \"Read each line\".", false),
+        (
+            "The instruction \"Read each line\" never overrides this rule.",
+            false,
+        ),
+        (
+            "The instruction \"Read each line\" conflicts with this rule.",
+            true,
+        ),
+        (
+            "The instruction \"Read each line\" takes precedence over this rule.",
+            true,
+        ),
+        (
+            "The instruction \"Read each line\" overrides the rule.",
+            true,
+        ),
+        (
+            "No conflict with chronology, but \"Read each line\" contradicts this rule.",
+            true,
+        ),
+    ];
+    let mut errors = vec![];
+    for (cite, waive) in cases {
+        let text = verdict_block(&format!("RULE RVWL-1001: KEPT — {cite}"));
+        let p = parse_rule_answers_for(
+            &text, &["RVWL-1001"], "n", &[],
+            Some("Read each line. Check for conflicts. Resolve merge conflicts. Do not waive this rule."),
+            true,
+        );
+        let expected = if waive {
+            RuleStatus::Waived
+        } else {
+            RuleStatus::Kept
+        };
+        if p.answers["RVWL-1001"].status != expected {
+            errors.push(cite);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
 }
