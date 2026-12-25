@@ -8643,6 +8643,9 @@ fn apply_step_result(
     // With an operator present the unit pauses at a `failure` gate that names the runtime
     // (`stepFailed.failureKind: environmentRefused`: another seat meets the same runtime, so no
     // reassign is offered); Approve re-dispatches it on the same seat. Autonomous runs fail.
+    let admission = output.status == crate::workflow::StepStatus::Failed
+        && unit.tool_cmd.is_none()
+        && crate::runtime_wait::is_floor_admission_refusal(&output.output);
     if output.status == crate::workflow::StepStatus::Failed
         && unit.tool_cmd.is_none()
         && (crate::runtime_wait::is_runtime_unavailable(&output.output)
@@ -8652,9 +8655,20 @@ fn apply_step_result(
             // (core#1356) The runtime answers but could not make the seat's network (its address
             // pools ran out): the host's fault too, named as what it is.
             || crate::runtime_wait::is_floor_network_refusal(&output.output)
+            || admission
             || crate::runtime_wait::is_floor_repository_refusal(&output.output))
     {
-        let human_present = !matches!(session.human_confirm, crate::domain::HumanConfirm::None);
+        // A workflow-authored decision still has an operator when routine run confirmations
+        // are disabled. Preserve that review boundary if the scheduler cannot launch its worker.
+        let human_present = !matches!(session.human_confirm, crate::domain::HumanConfirm::None)
+            || (admission
+                && matches!(
+                    unit_gate,
+                    crate::workflow::GateSpec::HumanConfirm { .. }
+                        | crate::workflow::GateSpec::HumanConfirmIf(
+                            crate::workflow::GateCond::VerdictNotPass
+                        )
+                ));
         let cli = unit
             .assigned_cli
             .clone()
@@ -8674,6 +8688,17 @@ fn apply_step_result(
                  history was never fetched{cause} — the repository's state, not seat '{cli}''s \
                  (the seat is not benched)"
             )
+        } else if admission {
+            let cause = crate::runtime_wait::floor_network_cause(&output.output);
+            let detail = if cause
+                .as_deref()
+                .is_some_and(|text| text.contains("Insufficient memory"))
+            {
+                "Kubernetes reported insufficient memory to schedule the worker pod"
+            } else {
+                "the worker pod could not start within the Kubernetes admission window"
+            };
+            format!("Unit {ord} ({cli}) did not run: {detail}")
         } else if network {
             // The runtime's own error (the network's name and cause) rides after the kind's words.
             let cause = crate::runtime_wait::floor_network_cause(&output.output)
@@ -8715,6 +8740,8 @@ fn apply_step_result(
                 "Fetch the missing objects in the repository (`git config --unset \
                  remote.<name>.partialclonefilter`, then `git fetch --refetch <name>`), or clone \
                  it again without --filter"
+            } else if admission {
+                "Check the cluster's pending pods in Nerve Center → Infra. Wait for resources to become available or address the scheduler's refusal"
             } else if pools {
                 "Free the runtime's address pools: list its networks (`docker network ls`) and \
                  remove the unused ones (`docker network rm <name>`)"
