@@ -645,11 +645,16 @@ pub fn is_creator_step(catalog: &[crate::workflow::PhaseDef], step: &PlanStep) -
     let Some(entry) = catalog.iter().find(|e| e.id == step.catalog) else {
         return false;
     };
-    if entry.role == crate::workflow::PhaseRole::Creator {
-        return true;
-    }
     let executes_code = step.executes_code.unwrap_or(entry.executes_code);
-    executes_code && !crate::catalog::is_tool_entry(entry)
+    agent_is_creator(
+        entry.role,
+        executes_code && !crate::catalog::is_tool_entry(entry),
+    )
+}
+
+/// An evaluator may write the tree it checks. Its seat then authored work for later gates.
+pub(crate) fn agent_is_creator(role: crate::workflow::PhaseRole, executes_code: bool) -> bool {
+    role == crate::workflow::PhaseRole::Creator || executes_code
 }
 
 /// A floor override (§8.5): the floor phase types the plan runs without, and why. Recorded on

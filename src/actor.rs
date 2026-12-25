@@ -15400,7 +15400,7 @@ fn dispatch_unit_with(
     }
     // DES-TEAMING-002 §8.8 (T6): a member's step records the member seat it belongs to.
     team_changed |= team_gate::stamp_member_step(&session, &mut unit);
-    // (crew#972) AUTHORS. A Build/Recon agent unit records every seat it is dispatched on, so a
+    // (crew#972) AUTHORS. A writing agent records every seat it is dispatched on, so a
     // reassigned or failed-over creator stays one of the work's authors — but not a member's
     // read step, which authors nothing (`pipeline::authors_by_dispatch`).
     let builds = crate::pipeline::authors_by_dispatch(&unit);
@@ -28614,6 +28614,31 @@ mod substance_gate_tests {
             "the standard failure path emits StepFailed carrying the substance denial, \
              kinded SubstanceRejected (a core veto, not a worker failure)"
         );
+    }
+
+    #[test]
+    fn selected_reviewer_hold_checks_writers_even_after_reassignment() {
+        use crate::domain::StageKind;
+        for stage in [StageKind::Test, StageKind::Review] {
+            let mut writer = WorkUnit::pending("check", "pick", 1, "Write tests");
+            writer.stage = stage;
+            writer.role = PhaseRole::Evaluator;
+            writer.assigned_cli = Some("codex".into());
+            let mut gate = WorkUnit::pending("helper-gate-1", "pick", 2, "Review");
+            gate.stage = StageKind::Review;
+            gate.role = PhaseRole::Evaluator;
+            gate.reviewer_seat = Some("codex".into());
+            gate.assigned_cli = gate.reviewer_seat.clone();
+            let held =
+                |w: &WorkUnit| selected_reviewer_hold(&[w.clone(), gate.clone()], &gate).is_some();
+            assert!(!held(&writer));
+            writer.executes_code = true;
+            assert!(held(&writer));
+            writer.assigned_cli = Some("pi".into());
+            assert!(!held(&writer));
+            writer.authored_by.push("codex".into());
+            assert!(held(&writer));
+        }
     }
 
     #[test]
