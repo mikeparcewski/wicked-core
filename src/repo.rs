@@ -3031,6 +3031,7 @@ pub fn create_worktree_based(
                     wt.display()
                 );
             }
+            require_pinned_commit(repo_root, run_id, base_ref, &wt.to_string_lossy(), "HEAD")?;
             return Ok((wt, None)); // genuine resume — reuse it
         }
         // Not a worktree. Recoverable only while it holds nothing: an empty shell can be cleared and
@@ -3093,6 +3094,7 @@ pub fn create_worktree_based(
     if !ok {
         // A stale branch from a prior run can block re-add; retry without -b (reuse the branch —
         // and ITS history, so no base is reported for it).
+        require_pinned_commit(repo_root, run_id, base_ref, repo_root, &branch)?;
         let (ok2, _, err2) = git(repo_root, &["worktree", "add", &wt_str, &branch])?;
         if !ok2 {
             anyhow::bail!("git worktree add failed: {err}{err2}");
@@ -3104,6 +3106,41 @@ pub fn create_worktree_based(
     stamp_worktree_owner(&wt, run_id);
     claim_fresh_mint(&wt, run_id)?;
     Ok((wt, Some(base)))
+}
+
+/// A `commit:<id>` base promises the run reads exactly that commit, so a tree or branch kept from an
+/// earlier run under the same id is reused only while `rev` (looked up in `dir`) is that commit. It is
+/// refused otherwise and left as it is: the earlier run's work is never moved or dropped. Any other base
+/// keeps the resume rule.
+fn require_pinned_commit(
+    repo_root: &str,
+    run_id: &str,
+    base_ref: Option<&str>,
+    dir: &str,
+    rev: &str,
+) -> anyhow::Result<()> {
+    if !base_ref.is_some_and(|base| base.trim().starts_with("commit:")) {
+        return Ok(());
+    }
+    let wanted = resolve_run_base(repo_root, base_ref, run_id)?.commit;
+    let (ok, kept, _) = git(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )?;
+    if ok && kept == wanted {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "run {run_id} already has a working copy of another commit ({}), and this review names {}; \
+         start the review under a new run id. The earlier copy is unchanged",
+        if ok { &kept[..kept.len().min(10)] } else { "unknown" },
+        &wanted[..wanted.len().min(10)],
+    )
 }
 
 /// (core#1860) `create_dir_all(dir)`, then proof that this computer's user can create an entry
@@ -6054,6 +6091,27 @@ mod tests {
         assert_eq!(git(worktree, &["rev-parse", "HEAD"]).unwrap().1, target);
         assert_eq!(git(worktree, &["rev-parse", "HEAD^"]).unwrap().1, baseline);
         assert_eq!(git(path, &["rev-parse", "HEAD"]).unwrap().1, baseline);
+
+        // The same id and commit is a resume. Another commit is refused, from the kept tree and from the kept
+        // branch once the tree is reaped, and the first review's copy stays where it was.
+        let other = format!("commit:{baseline}");
+        assert!(create_worktree_based(path, "review-pin", Some(&requested)).is_ok());
+        let err = create_worktree_based(path, "review-pin", Some(&other)).unwrap_err();
+        assert!(err.to_string().contains("new run id"), "{err}");
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]).unwrap().1, target);
+        assert!(
+            git(path, &["worktree", "remove", "--force", worktree])
+                .unwrap()
+                .0
+        );
+        let err = create_worktree_based(path, "review-pin", Some(&other)).unwrap_err();
+        assert!(err.to_string().contains("new run id"), "{err}");
+        let (_, kept, _) = git(path, &["rev-parse", &worktree_branch("review-pin")]).unwrap();
+        assert_eq!(kept, target);
+        let (again, _) = create_worktree_based(path, "review-pin", Some(&requested)).unwrap();
+        let again = again.to_str().unwrap();
+        assert_eq!(git(again, &["rev-parse", "HEAD"]).unwrap().1, target);
+
         assert!(resolve_run_base(path, Some("commit:0000000"), "missing").is_err());
         assert!(resolve_run_base(path, Some("commit:HEAD"), "invalid").is_err());
         rm_repo(&root);
