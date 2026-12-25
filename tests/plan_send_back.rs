@@ -355,6 +355,8 @@ fn launch_with(rig: &mut Rig, run: &str, declared: bool) {
             evidence_root: None,
             primary: Some("a".into()),
             reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
             stand_in: Default::default(),
             power: false,
             voice: None,

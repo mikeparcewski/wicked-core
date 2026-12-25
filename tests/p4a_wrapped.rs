@@ -144,6 +144,8 @@ fn real_cli_runs_in_the_worktree_and_output_is_governed_and_persisted() {
         evidence_root: None,
         primary: None,
         reduced_assurance: true, // (core#850) one-seat roster: creator-seat review by explicit opt-in
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

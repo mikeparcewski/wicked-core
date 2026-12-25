@@ -168,6 +168,9 @@ export interface LaunchOptions {
    * whose required judge was skipped holds (`judge_unavailable`).
    */
   reducedAssurance?: boolean
+  helperGateSeats?: Array<string>
+  /** auto | low | medium | high. Applies to the governed plan's initial rigor. */
+  rigorProfile?: string
   /**
    * (DES-STANDIN-001 §3.8, §8) The launcher implements the stand-in choice. Omit (or `false`)
    * and the run behaves exactly as before, reduced assurance included; `true` with
