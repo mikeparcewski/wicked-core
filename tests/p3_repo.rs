@@ -350,7 +350,7 @@ fn a_commit_review_launch_uses_the_pin_and_holds_before_review() {
         .launch_run(review)
         .unwrap_err()
         .to_string()
-        .contains("read-only"));
+        .contains("no delivery"));
 
     let mut review = spec(run, Some(entry.id));
     review.base_ref = Some(pin);
