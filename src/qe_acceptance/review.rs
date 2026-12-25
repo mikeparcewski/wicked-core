@@ -800,10 +800,12 @@ pub(crate) fn parse_marker(output: &str) -> Option<String> {
 /// reviewer brief), else garden's convention (the acceptance reviewer's `reason: inconclusive — …`):
 /// the last line whose first word, past decoration, a `reason:` label, a `FAIL` token, `[tag]`s and
 /// separators, is `inconclusive`. `None` for every other reply — a reply that only MENTIONS the word
-/// mid-sentence never counts. Capped at [`INCONCLUSIVE_WHAT_MAX`] chars.
+/// mid-sentence never counts. Redacted, then capped at [`INCONCLUSIVE_WHAT_MAX`] chars.
 pub(crate) fn parse_inconclusive(output: &str) -> Option<String> {
+    // The text goes to the ledger, the stream and the denial: redacted whole, then cut.
     let cap = |t: &str| -> String {
-        let t = t.trim();
+        let redacted = crate::deliver_lift::redact_log_text(t);
+        let t = redacted.trim();
         if t.chars().count() <= INCONCLUSIVE_WHAT_MAX {
             t.to_string()
         } else {

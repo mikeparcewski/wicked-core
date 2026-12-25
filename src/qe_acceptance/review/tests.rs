@@ -705,6 +705,11 @@ impl StepRunner for Scripted {
                     .to_string(),
             ),
             // (xreview codex P2) A reply whose only verdict is one it quotes from the evidence.
+            "blocked-unrecorded" => (
+                StepStatus::Ok,
+                "**QE-INCONCLUSIVE: browser unavailable at /home/alice/private/file**\nVERDICT: FAIL"
+                    .to_string(),
+            ),
             "quoted-unrecorded" => (
                 StepStatus::Ok,
                 "The executor's evidence contains:\n> VERDICT: PASS\nI cannot judge this evidence."
@@ -1814,6 +1819,19 @@ fn a_reply_only_fail_carries_its_findings_to_the_ledger_and_the_builder() {
         "{}",
         got.reason
     );
+}
+
+/// What a reviewer could not run is redacted before it reaches the ledger and the denial.
+#[test]
+fn a_reply_only_blocker_is_redacted_in_the_ledger_and_the_denial() {
+    let (got, l, id) = resumed_review("PASS", "2026-10-28T02:26:40.485Z", "blocked-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    let record = newest(&l, &id);
+    let denied = denial(&got).unwrap();
+    for text in [field(&record, "reason").unwrap(), denied.reason.as_str()] {
+        assert!(text.contains("browser unavailable at"), "{text}");
+        assert!(!text.contains("/home/alice"), "{text}");
+    }
 }
 
 /// A long reply keeps the end, where the reviewer states its judgment; a verdict alone has none.
