@@ -542,6 +542,8 @@ fn validate_active(cli: &str, tag: &str, proof: &Proof) -> Result<(), String> {
     Ok(())
 }
 
+/// Only the seat sign-in calls this, and that needs a Unix host (`k8s::login`).
+#[cfg(unix)]
 pub(crate) fn admit(rt: &Runtime, cli: &str, tag: &str, id: &str) -> Result<(), String> {
     admit_for_arm(rt, cli, tag, id).map_err(|(_, detail)| detail)
 }
