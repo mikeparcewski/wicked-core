@@ -1595,13 +1595,18 @@ fn wire_step(s: &PlanStep) -> Value {
     if let Some(Some(pin)) = &s.validator_pin {
         o.insert("validator_pin".into(), json!(pin));
     }
+    if let Some(seat) = &s.reviewer_seat {
+        o.insert("reviewer_seat".into(), json!(seat));
+    }
     for (key, set) in [
         ("executes_code", s.executes_code),
         ("writes_nothing", s.writes_nothing),
         ("verified_evidence", s.verified_evidence),
         ("requires_capture_report", s.requires_capture_report),
         ("answer_only", s.answer_only),
+        ("prompt_only", s.prompt_only),
         ("rework_on_review_fail", s.rework_on_review_fail),
+        ("auto_rework_on_fail", s.auto_rework_on_fail),
     ] {
         if let Some(b) = set {
             o.insert(key.into(), json!(b));

@@ -9891,6 +9891,7 @@ fn apply_step_result(
             prose_chars == 0
         } else {
             prose_chars < MIN_SUBSTANCE_CHARS
+                && !team_gate::has_pa_scope_answer(&session, unit, &output)
         };
     let code_without_diff = unit.role == crate::workflow::PhaseRole::Creator
         && unit.executes_code
@@ -29391,6 +29392,43 @@ mod substance_gate_tests {
             Some(NO_SUBSTANCE),
             "200 trimmed chars of prose must clear the substance gate"
         );
+    }
+
+    #[test]
+    fn a_short_scope_rating_counts_only_if_it_is_valid_and_from_the_pa() {
+        let rating = r#"RISK {"score":45,"reasons":["Shared outside the project"]}"#;
+        let malformed = r#"RISK {"score":45,"reasons":[]}"#;
+        for (index, seat, output, rejected) in [
+            (0, "codex", rating, false),
+            (1, "codex", malformed, true),
+            (2, "claude", rating, true),
+        ] {
+            let run_id = format!("substance-scope-rating-{index}");
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_with(&mut store, &run_id, PhaseRole::Neutral, |unit| {
+                unit.id = format!("{run_id}:{}", crate::plan_gate::SCOPE_STEP_ID);
+                unit.assigned_cli = Some(seat.into());
+            });
+            let mut session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            session.clis = vec!["codex".into(), "claude".into()];
+            session.team_plan = Some(crate::plan_gate::TeamPlanState {
+                scope: Some(crate::plan_gate::ScopeHold {
+                    plan: Default::default(),
+                    unbound: true,
+                    answer: None,
+                }),
+                ..Default::default()
+            });
+            put_node(&mut store, session.to_node()).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            let (_, _, unit) = fold(&mut store, &mut subs, &run_id, output, true);
+            assert_eq!(
+                unit.denial_reason.as_deref() == Some(NO_SUBSTANCE),
+                rejected
+            );
+        }
     }
 
     /// core#653, through the REAL fold: a governed wrapped unit whose gate-hook never ran (armed

@@ -1382,12 +1382,20 @@ pub struct WorkUnit {
     /// Skip-if-false: every other unit serializes byte-identical to before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
+    /// Forbid tools on a read-only chat turn without declaring the answer final.
+    /// Every later turn still needs its own instructions, posture and confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_only: bool,
     /// (core#2145) Whether this unit's backing phase declared
     /// [`rework_on_review_fail`](crate::workflow::PhaseDef::rework_on_review_fail), carried at plan
     /// time: the review after it sends its explicit FAIL back here
     /// ([`crate::pipeline::send_back_target`]). Skip-if-false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rework_on_review_fail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_rework_on_fail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_seat: Option<String>,
     /// (BC-80, core#535) The counts the capture phase REPORTED, read from its output marker by the
     /// gate fold. `None` on every unit that declares no capture report, and on one whose marker
     /// was missing (that case denies — the denial is the record). Evidence on the persisted unit,
@@ -2108,7 +2116,10 @@ impl WorkUnit {
             executes_code: false,
             requires_capture_report: false,
             answer_only: false,
+            prompt_only: false,
             rework_on_review_fail: false,
+            auto_rework_on_fail: false,
+            reviewer_seat: None,
             capture_report: None,
             tool_cmd: None,
             worker_failed_clis: Vec::new(),
@@ -2193,6 +2204,19 @@ impl WorkUnit {
             .strip_prefix(&self.session_id)?
             .strip_prefix(':')
             .filter(|suffix| !suffix.is_empty())
+    }
+
+    /// The generated preflight for a run without a repository scores audience and content
+    /// from the brief alone. A repository scope step still needs its code graph, and an
+    /// ordinary Understand turn may need to ask the user a question.
+    pub(crate) fn rates_unbound_risk(&self, bound: bool) -> bool {
+        !bound
+            && self.phase_id() == Some(crate::plan_gate::SCOPE_STEP_ID)
+            && self.catalog.as_deref() == Some("understand")
+            && self.role == crate::workflow::PhaseRole::Neutral
+            && self.tool_cmd.is_none()
+            && self.structured_description
+            && self.instructions.is_some()
     }
 
     /// Whether this unit's current attempt is the PA's review of a member's step
