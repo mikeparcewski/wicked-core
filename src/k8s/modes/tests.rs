@@ -550,12 +550,13 @@ fn k8s_modes_a_setup_that_left_things_behind_is_exit_1_not_a_refusal() {
 
 #[test]
 fn k8s_modes_downloads_are_an_explicit_setup_option() {
+    let home = std::env::temp_dir().join("worker home");
     let mut args = s(&[
         "setup",
         "--admin-context",
         "d",
         "--home",
-        "/tmp/test",
+        &home.to_string_lossy(),
         "--mode",
         "existing",
     ]);
@@ -567,7 +568,7 @@ fn k8s_modes_downloads_are_an_explicit_setup_option() {
         "--admin-context",
         "d",
         "--home",
-        "/tmp/test",
+        &home.to_string_lossy(),
         "--prepare-image"
     ]))
     .is_err());
@@ -1787,27 +1788,47 @@ mod with_kubectl {
 
 #[test]
 fn studio_review_flags_require_a_named_config_and_a_reviewable_namespace() {
-    use crate::k8s::cli::parse;
-    let args = |cmd: &str| {
-        cmd.split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    let home = std::env::temp_dir().join("worker home");
+    let config = home.join("admin config");
+    let mut inspect = s(&[
+        "inspect",
+        "--home",
+        &home.to_string_lossy(),
+        "--admin-context",
+        "local",
+        "--desktop",
+    ]);
+    assert!(parse(&inspect).is_err());
+    inspect.extend(s(&["--admin-kubeconfig", &config.to_string_lossy()]));
+    assert!(parse(&inspect).unwrap().desktop);
+
+    let setup = |state: &str| {
+        s(&[
+            "setup",
+            "--mode",
+            "existing",
+            "--home",
+            &home.to_string_lossy(),
+            "--admin-context",
+            "local",
+            "--admin-kubeconfig",
+            &config.to_string_lossy(),
+            "--desktop-namespace",
+            state,
+        ])
     };
-    let a = "inspect --home /data --admin-context local --desktop";
-    assert!(parse(&args(a)).is_err());
-    assert!(
-        parse(&args(&format!("{a} --admin-kubeconfig /config")))
-            .unwrap()
-            .desktop
-    );
-    let b="setup --mode existing --home /data --admin-context local --admin-kubeconfig /config --desktop-namespace";
-    for state in ["foreign", "unknown", "absent --desktop-namespace owned"] {
-        assert!(parse(&args(&format!("{b} {state}"))).is_err());
+    for state in ["foreign", "unknown"] {
+        assert!(parse(&setup(state)).is_err());
     }
+    let mut duplicate = setup("absent");
+    duplicate.extend(s(&["--desktop-namespace", "owned"]));
+    assert!(parse(&duplicate).is_err());
     assert_eq!(
-        parse(&args(&format!("{b} owned")))
-            .unwrap()
-            .desktop_namespace,
+        parse(&setup("absent")).unwrap().desktop_namespace,
+        Some(Namespace::Absent)
+    );
+    assert_eq!(
+        parse(&setup("owned")).unwrap().desktop_namespace,
         Some(Namespace::Owned)
     );
 }
