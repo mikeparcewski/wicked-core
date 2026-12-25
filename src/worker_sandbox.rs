@@ -382,6 +382,8 @@ pub(crate) enum FloorUnarmed {
     SeatNetworkUnavailable,
     /// Container floor: the seat's image is not defined for this CLI or could not be built.
     NoSeatImage,
+    /// A managed worker no longer matches the image or version proved by its saved selection.
+    SeatImageUpdateRequired,
     /// Container floor: the operator's seat base image (`WICKED_SEAT_BASE_IMAGE`) is not on the
     /// container runtime and no recipe rebuilt it, so the seat image is refused before its build
     /// (which would pull the base from a registry), core#1053.
@@ -497,6 +499,9 @@ impl FloorUnarmed {
             FloorUnarmed::NoSeatImage => {
                 "no_seat_image: the seat's container image is not defined for this CLI or could not \
                  be built (`wicked-core seat-image build <cli>` shows why)"
+            }
+            FloorUnarmed::SeatImageUpdateRequired => {
+                "seat_image_update_required: the managed worker needs an online update"
             }
             FloorUnarmed::SeatBaseMissing => {
                 "seat_base_missing: the container runtime says the operator's seat base image \
@@ -618,6 +623,7 @@ impl FloorUnarmed {
             | FloorUnarmed::PidsUnlimited
             | FloorUnarmed::CopyInRefused
             | FloorUnarmed::PartialClone
+            | FloorUnarmed::SeatImageUpdateRequired
             | FloorUnarmed::SeatBaseMissing => true,
             FloorUnarmed::NotAWorktree
             | FloorUnarmed::SeatArmsItsOwn
@@ -652,6 +658,7 @@ impl FloorUnarmed {
             FloorUnarmed::AddressPoolsExhausted => "address_pools_exhausted",
             FloorUnarmed::SeatNetworkUnavailable => "seat_network_unavailable",
             FloorUnarmed::NoSeatImage => "no_seat_image",
+            FloorUnarmed::SeatImageUpdateRequired => "seat_image_update_required",
             FloorUnarmed::SeatBaseMissing => "seat_base_missing",
             FloorUnarmed::ContainerUnsupportedHost => "container_unsupported_host",
             FloorUnarmed::GateHookUnreachable => "gate_hook_unreachable",
@@ -1972,6 +1979,7 @@ esac
             FloorUnarmed::PartialClone,
             FloorUnarmed::AddressPoolsExhausted,
             FloorUnarmed::SeatNetworkUnavailable,
+            FloorUnarmed::SeatImageUpdateRequired,
             FloorUnarmed::SeatBaseMissing,
         ] {
             assert!(why.keeps_arm_detail(), "{why:?}");

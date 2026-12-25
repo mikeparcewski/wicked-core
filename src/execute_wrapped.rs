@@ -10473,6 +10473,18 @@ mod stdin_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn selection_mismatch_keeps_the_update_command_on_the_unit() {
+        use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
+        let why = FloorUnarmed::SeatImageUpdateRequired;
+        let detail = "The managed worker image changed. Run `wicked-core seat-image update claude` while online, then retry.";
+        let text = refusal_with_detail(floor_refusal_text("claude#2", why), why, detail);
+        assert_eq!(why.as_str(), "seat_image_update_required");
+        assert!(text.contains("could not run"), "{text}");
+        assert!(text.contains(detail), "{text}");
+        assert!(!text.contains("seat-image build"), "{text}");
+    }
+
+    #[test]
     fn arm_refusal_output_keeps_diagnoses_and_the_existing_network_budget() {
         use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
 

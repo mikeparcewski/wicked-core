@@ -3824,8 +3824,7 @@ pub(crate) fn arm_noting(
     check_seat_image(&facts, &dests).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     // A managed tag that moved under a saved selection admits the selection's own proven image,
     // by id, when it is still here and still passes every check; never anything else.
-    let facts = compatibility::admit_resolving(&rt, cli, &image, facts, &dests)
-        .map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
+    let facts = compatibility::admit_resolving(&rt, cli, &image, facts, &dests)?;
     let seat_pin =
         pin_seat_image(&rt, &image, &facts.id).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     let image = seat_pin.tag().to_string();
