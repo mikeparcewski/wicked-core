@@ -1,0 +1,33 @@
+name: TEST ONLY writer stamp control
+on:
+  pull_request:
+permissions:
+  contents: read
+env:
+  WICKED_MEMORY_EMBEDDER: hash
+jobs:
+  control:
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: "old order, must fail", ref: c446c05555494415dfa94f1c51ea634d83105b08, want: fail }
+          - { what: "fixed order, must pass", ref: b4f9141fd4836c09b3f0a61a4e00cc51a6523eaa, want: pass }
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo test -p wicked-core --lib --no-run
+      - name: The two new tests
+        shell: bash --noprofile --norc {0}
+        run: |
+          cargo test -p wicked-core --lib -- a_rerouted_writer > out.txt 2>&1; code=$?
+          grep -E "^test |panicked|assertion|left:|right:|test result" out.txt
+          echo "RESULT exit=$code want=${{ matrix.want }}"
+          if [ "${{ matrix.want }}" = pass ]; then [ $code = 0 ] && grep -q "2 passed" out.txt; else [ $code != 0 ] && grep -q "FAILED" out.txt; fi
