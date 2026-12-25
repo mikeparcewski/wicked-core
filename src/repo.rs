@@ -2641,6 +2641,36 @@ pub(crate) fn resolve_run_base(
     if !ok || head.is_empty() {
         anyhow::bail!("{repo_root}: cannot resolve HEAD: {err}");
     }
+    if let Some(object_id) = explicit.and_then(|base| base.strip_prefix("commit:")) {
+        if !(7..=40).contains(&object_id.len())
+            || !object_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            anyhow::bail!("the review must name a hexadecimal Git commit ID");
+        }
+        let (ok, commit, _) = git(
+            repo_root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{object_id}^{{commit}}"),
+            ],
+        )?;
+        if !ok || commit.len() != 40 || !commit.starts_with(&object_id.to_ascii_lowercase()) {
+            anyhow::bail!(
+                "the review commit {object_id} is unavailable in the registered checkout"
+            );
+        }
+        return Ok(RunBase {
+            base_ref: Some(format!("commit:{commit}")),
+            commit,
+            ..RunBase::from_head(
+                &head,
+                false,
+                "pinned review commit from the registered checkout",
+            )
+        });
+    }
     if let Some(name) = explicit {
         // A ref NAME, not a revision expression: no whitespace, no `..`, no leading `-` (git would
         // read it as an option), non-empty. `origin/` is prefixed below, so `HEAD`/`@` cannot
@@ -5991,6 +6021,41 @@ mod tests {
             "precondition: rev-parse resolves here, which is the trap"
         );
         assert!(!is_live_worktree(&empty));
+        rm_repo(&root);
+    }
+
+    #[test]
+    fn a_commit_review_worktree_starts_at_the_pinned_commit() {
+        let root = git_repo("review-commit");
+        let path = root.to_str().unwrap();
+        let (_, baseline, _) = git(path, &["rev-parse", "HEAD"]).unwrap();
+        assert!(git(path, &["switch", "-qc", "review-target"]).unwrap().0);
+        std::fs::write(root.join("README.md"), "reviewed change\n").unwrap();
+        assert!(
+            git(path, &["commit", "-qam", "change to review"])
+                .unwrap()
+                .0
+        );
+        let (_, target, _) = git(path, &["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            git(path, &["switch", "-q", "--detach", &baseline])
+                .unwrap()
+                .0
+        );
+
+        let requested = format!("commit:{}", &target[..12]);
+        let (worktree, base) = create_worktree_based(path, "review-pin", Some(&requested)).unwrap();
+        let base = base.expect("a new worktree records its base");
+        assert_eq!(base.commit, target);
+        assert_eq!(base.local_head, baseline);
+        assert_eq!(base.base_ref, Some(format!("commit:{target}")));
+        assert!(!base.fetched && !base.lifted);
+        let worktree = worktree.to_str().unwrap();
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]).unwrap().1, target);
+        assert_eq!(git(worktree, &["rev-parse", "HEAD^"]).unwrap().1, baseline);
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).unwrap().1, baseline);
+        assert!(resolve_run_base(path, Some("commit:0000000"), "missing").is_err());
+        assert!(resolve_run_base(path, Some("commit:HEAD"), "invalid").is_err());
         rm_repo(&root);
     }
 
