@@ -7,6 +7,7 @@ use super::{
     seat_tag_for, seat_tag_on, ImageFacts, Runtime, SeatBase, SeatPackage, PROBE_TIMEOUT,
 };
 use crate::seat_refresh::MutationLock;
+use crate::worker_sandbox::FloorUnarmed;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -542,9 +543,24 @@ fn validate_active(cli: &str, tag: &str, proof: &Proof) -> Result<(), String> {
 }
 
 pub(crate) fn admit(rt: &Runtime, cli: &str, tag: &str, id: &str) -> Result<(), String> {
+    admit_for_arm(rt, cli, tag, id).map_err(|(_, detail)| detail)
+}
+
+fn admit_for_arm(
+    rt: &Runtime,
+    cli: &str,
+    tag: &str,
+    id: &str,
+) -> Result<(), (FloorUnarmed, String)> {
     if package_name(cli).is_some() {
-        let proof = verify(rt, cli, id, false)?;
-        validate_active(cli, tag, &proof)?;
+        let proof = verify(rt, cli, id, false).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
+        // Only a selection mismatch needs an update. A rebuild cannot change the saved selection.
+        validate_active(cli, tag, &proof).map_err(|e| {
+            (
+                FloorUnarmed::SeatImageUpdateRequired,
+                format!("{e} Run `wicked-core seat-image update {cli}` while online, then retry."),
+            )
+        })?;
     }
     Ok(())
 }
@@ -568,7 +584,7 @@ pub(crate) fn admit_resolving(
     tag: &str,
     facts: ImageFacts,
     dests: &[PathBuf],
-) -> Result<ImageFacts, String> {
+) -> Result<ImageFacts, (FloorUnarmed, String)> {
     if package_name(cli).is_some() && image_override(cli).is_none() {
         if let Some(selection) = selected(cli) {
             if selection.tag == tag && !same_image(&selection.proof.image_id, &facts.id) {
@@ -578,7 +594,7 @@ pub(crate) fn admit_resolving(
             }
         }
     }
-    admit(rt, cli, tag, &facts.id).map(|()| facts)
+    admit_for_arm(rt, cli, tag, &facts.id).map(|()| facts)
 }
 
 fn resolve_proven(

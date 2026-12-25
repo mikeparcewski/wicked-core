@@ -314,7 +314,7 @@ impl Rig {
         (result, out)
     }
 
-    fn arm(&self, tag: &str) -> Result<ImageFacts, String> {
+    fn arm(&self, tag: &str) -> Result<ImageFacts, (FloorUnarmed, String)> {
         let facts = inspect_seat_image(&self.rt, tag).unwrap();
         check_seat_image(&facts, &[]).unwrap();
         admit_resolving(&self.rt, CLI, tag, facts, &[])
@@ -442,7 +442,13 @@ fn a_moved_tag_with_the_selected_image_deleted_is_refused() {
     rig.seed(&r, &tag, '1', 60);
     rig.set_tag(&tag, '2');
     rig.delete_image('1');
-    let refused = rig.arm(&tag).unwrap_err();
+    let (reason, refused) = rig.arm(&tag).unwrap_err();
+    assert_eq!(reason, FloorUnarmed::SeatImageUpdateRequired);
+    assert!(
+        refused.contains("wicked-core seat-image update claude"),
+        "{refused}"
+    );
+    assert!(!refused.contains("seat-image build"), "{refused}");
     assert!(
         refused.contains("The managed worker image changed"),
         "{refused}"
@@ -471,7 +477,8 @@ fn an_expired_receipt_or_a_mismatched_version_or_contract_is_refused() {
             save(&receipt_path(CLI, &id('1')).unwrap(), &p).unwrap();
         }
         rig.set_tag(&tag, '2');
-        let refused = rig.arm(&tag).unwrap_err();
+        let (reason, refused) = rig.arm(&tag).unwrap_err();
+        assert_eq!(reason, FloorUnarmed::SeatImageUpdateRequired);
         assert!(
             refused.contains("The managed worker image changed"),
             "{case}: {refused}"
