@@ -57,8 +57,8 @@ pub trait OutputAdapter: Send {
     }
 }
 
-/// A stream with no tool events of its own (copilot's `-p` text, opencode, agy): its lines as
-/// `inner` reads them, plus the attempt's heartbeat so the page still shows the seat working.
+/// A stream with no native live tool frames (copilot's `-p` text, opencode, agy). Relay any
+/// usage its adapter reports during the turn, alongside the attempt's heartbeat.
 pub(crate) struct QuietSeat {
     pub(crate) inner: Box<dyn OutputAdapter>,
     pub(crate) activity: Option<crate::tool_activity::ToolActivitySink>,
@@ -66,10 +66,18 @@ pub(crate) struct QuietSeat {
 
 impl OutputAdapter for QuietSeat {
     fn on_line(&mut self, line: &str) -> AdapterOut {
-        self.inner.on_line(line)
+        let out = self.inner.on_line(line);
+        if let (Some(activity), Some(usage)) = (self.activity.as_mut(), out.usage.as_ref()) {
+            activity.usage(usage.input_tokens, usage.output_tokens, usage.cost_usd);
+        }
+        out
     }
     fn finish(&mut self) -> AdapterOut {
-        self.inner.finish()
+        let out = self.inner.finish();
+        if let Some(activity) = self.activity.as_mut() {
+            activity.close();
+        }
+        out
     }
     fn heartbeat(&self) -> Option<crate::tool_activity::Heartbeat> {
         self.activity.as_ref().map(|a| a.heartbeat())
@@ -19502,6 +19510,48 @@ mod tests {
                 cost_usd: Some(0.0),
             })
         );
+    }
+
+    #[test]
+    fn the_opencode_adapter_relays_usage_before_the_turn_returns() {
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let mut adapter = QuietSeat {
+            inner: Box::new(OpencodeJson::default()),
+            activity: Some(crate::tool_activity::ToolActivitySink::new(
+                "opencode-live-usage",
+                6,
+                4,
+                std::path::Path::new("/work"),
+                Box::new(move |event| recorded.lock().unwrap().push(event)),
+            )),
+        };
+        let step = include_str!("../tests/fixtures/headless/opencode-resume-t1.ndjson")
+            .lines()
+            .nth(2)
+            .unwrap();
+        let first = adapter.on_line(step);
+        assert!(first.text.is_empty());
+        assert!(matches!(
+            events.lock().unwrap().first(),
+            Some(crate::event::CoreEvent::UsageProgress { session, ord: 6, attempt: 4,
+                input_tokens: 1, output_tokens: 1, .. }) if session == "opencode-live-usage"
+        ));
+
+        let second = adapter.on_line(step);
+        assert_eq!(second.usage.as_ref().unwrap().input_tokens, 2);
+        adapter.finish();
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(crate::event::CoreEvent::UsageProgress {
+                input_tokens: 2,
+                output_tokens: 2,
+                ..
+            })
+        ));
+        assert_eq!(events.lock().unwrap().len(), 2);
     }
 
     /// The resumed text-only capture has no step usage; neither text nor `finish` invents a total.
