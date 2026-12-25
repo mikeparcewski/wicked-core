@@ -1160,7 +1160,8 @@ export declare class Core {
    * steering types reject the batch) and landed under scope `evals:<name>`, one chunk per
    * sample, id-keyed (re-import upserts in place) WITH embeddings via the same
    * `KnowledgeEngine` path the rules fan-out uses. `knowledgeDb` defaults to the operator's
-   * `~/.wicked-estate/knowledge.db`; tests must always pass a temp path.
+   * `~/.wicked-estate/knowledge.db`, and that path is refused while a Postgres team store is set
+   * (`WICKED_STORE_URL` or `WICKED_KNOWLEDGE_DB`); tests must always pass a temp path.
    *
    * Resolves to the `ImportReceipt` JSON `{ imported, scope: "evals:<name>", embedded }` —
    * `embedded` is VERIFIED against the durable store after the write handle drops, not

@@ -731,7 +731,7 @@ pub fn import_corpus(
         anyhow::bail!(
             "a team store (Postgres) is set, so the corpus is not imported into the local default \
              {knowledge_db_shown:?}; the eval corpus store is a SQLite file, name another one with \
-             --knowledge-db / knowledgeDb"
+             --knowledge-db or knowledgeDb (for a wicked-crew daemon: WICKED_CREW_KNOWLEDGE_DB)"
         );
     }
     let scope = format!("{EVAL_SCOPE_PREFIX}{name}");

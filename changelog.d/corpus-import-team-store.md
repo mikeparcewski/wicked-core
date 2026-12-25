@@ -1,2 +1,2 @@
 category: fixed
-Importing an eval corpus with a team store set no longer creates a local `~/.wicked-estate/knowledge.db`: without a named knowledge db the import is refused and says why. (Fixes #2219)
+Importing an eval corpus with a Postgres team store set no longer creates the default `~/.wicked-estate/knowledge.db`. The import into that path is refused and says how to name another file. (Fixes #2219)
