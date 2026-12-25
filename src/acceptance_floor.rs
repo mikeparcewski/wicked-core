@@ -69,6 +69,8 @@ const SELF_CHECK_LIMIT: Duration = Duration::from_secs(60);
 const CASES_CWD: &str = "/tmp";
 /// How much of a case's stdout is kept: its TAP summary is at the end.
 const OUT_KEEP: usize = 64 * 1024;
+/// How much of a case's TAP is kept for its test list: its output without the lines its tests print.
+const LIST_KEEP: usize = 1024 * 1024;
 /// How much of any stderr, or of the server's output, is kept.
 const ERR_KEEP: usize = 4 * 1024;
 /// The tails a record carries (DES v3 §3.4).
@@ -496,8 +498,10 @@ fn tap_tests(out: &str, tests: u32) -> Option<Tests> {
 }
 
 /// (core#2143, R-B #2155) After both stand-ins: `None` when every test that passed against one
-/// stand-in failed against the other. A test matched by its name path (once in each run) that passed
-/// against both makes the case defective, named. When what passed cannot be matched that way (a list
+/// stand-in failed against the other. Tests are matched by place when both runs list the same name
+/// paths in the same order (node lists tests as the file registers them), so a duplicate name is no
+/// obstacle (core#2156); otherwise by a name path that is there once in each run. A matched test that
+/// passed against both makes the case defective, named. When what passed cannot be matched (a list
 /// not read whole, an exit 0 with no passing test, a duplicate name, a name in only one run) nothing
 /// is proven either way: `not_run` (infra), which makes a reviewer's PASS inconclusive
 /// (`cases::fold`), never defective and never a pass (coord 2026-12-09T04:20Z). `why`: the second
@@ -522,10 +526,14 @@ fn passed_both(
     };
     let count = |l: &Tests, p: &[String]| l.iter().filter(|(q, _)| q == p).count();
     let matched = |p: &[String]| count(a, p) == 1 && count(b, p) == 1;
-    if let Some((p, _)) = a
-        .iter()
-        .find(|(p, ok)| *ok && matched(p) && b.iter().any(|(q, ok)| *ok && q == p))
-    {
+    let same_list = a.iter().map(|(p, _)| p).eq(b.iter().map(|(p, _)| p));
+    let both = if same_list {
+        a.iter().zip(b).find(|(x, y)| x.1 && y.1).map(|(x, _)| x)
+    } else {
+        a.iter()
+            .find(|(p, ok)| *ok && matched(p) && b.iter().any(|(q, ok)| *ok && q == p))
+    };
+    if let Some((p, _)) = both {
         // The verdict first, the name after it and at most NAME_MAX bytes: the record keeps 300
         // chars of a reason (R-A #2155).
         const NAME_MAX: usize = 100;
@@ -543,6 +551,9 @@ fn passed_both(
     }
     if !a.iter().any(|(_, ok)| *ok) || !b.iter().any(|(_, ok)| *ok) {
         return unproven("an exit 0 with no passing test");
+    }
+    if same_list {
+        return None;
     }
     let blind: Vec<&Vec<String>> = a
         .iter()
@@ -562,12 +573,15 @@ fn passed_both(
 /// The most bytes of one output line [`Points`] looks at: a test point's lead is short.
 const LINE_KEEP: usize = 4096;
 
-/// Counts a case's registered test points as its stdout streams, so output past the kept tail
-/// (a long diagnostic after the last test) cannot hide them.
+/// Counts a case's registered test points and keeps its test list as its stdout streams, so output
+/// past the kept tail (a long diagnostic after the last test) cannot hide them.
 struct Points {
     file: String,
     line: Vec<u8>,
     n: usize,
+    /// The output without its `#` lines (node prints a test's own output as those), which
+    /// [`tap_tests`] reads; `None` once it is past [`LIST_KEEP`].
+    list: Option<String>,
 }
 
 impl Points {
@@ -582,8 +596,16 @@ impl Points {
     }
 
     fn end_line(&mut self) {
-        if registered_point(&String::from_utf8_lossy(&self.line), &self.file) {
+        let line = String::from_utf8_lossy(&self.line);
+        if registered_point(&line, &self.file) {
             self.n += 1;
+        }
+        if !line.starts_with('#') {
+            self.list = self
+                .list
+                .take()
+                .filter(|l| l.len() + line.len() < LIST_KEEP)
+                .map(|l| l + &line + "\n");
         }
         self.line.clear();
     }
@@ -900,8 +922,8 @@ fn steps(
 /// `cases`, then each case that passed runs once more with the same argv and `ACCEPT_URL`. A case
 /// a test of which still passed (or that exited 0) runs again against a second stand-in (`500`,
 /// started and proven the same way after the first is stopped): it keeps the pass when no test
-/// passed against both ([`passed_both`]), is defective when a test matched by name did, and is
-/// unproven (`not_run`, infra) when what passed cannot be matched by name. Each control starts on an emptied
+/// passed against both ([`passed_both`]), is defective when a matched test did, and is
+/// unproven (`not_run`, infra) when what passed cannot be matched. Each control starts on an emptied
 /// HOME and tmp. A control that shows neither makes its case `not_run`, never `fail`. Returns the
 /// server's exit as of the stop, when the engine stopped it.
 #[allow(clippy::too_many_arguments)]
@@ -1395,7 +1417,7 @@ fn control(
             &[("ACCEPT_URL".to_string(), url.to_string())],
             &argv,
         )
-        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop, None));
+        .and_then(|cmd| run_cmd(cmd, bound.min(left), stop, Some(&argv[4])));
     let ran = match ran {
         Ok(r) => r,
         Err(e) => return infra(e),
@@ -1428,12 +1450,7 @@ fn control(
     let Some(t) = tap_summary(&out) else {
         return defective("its output had no complete TAP summary".into());
     };
-    // Only output kept whole lists every test.
-    let tests = || {
-        (ran.out.len() < OUT_KEEP)
-            .then(|| tap_tests(&out, t.tests))
-            .flatten()
-    };
+    let tests = || ran.list.as_ref().and_then(|l| tap_tests(l, t.tests));
     let got = if t.skipped > 0 || t.todo > 0 || t.cancelled > 0 {
         defective("a test was skipped, todo or cancelled".into())
     } else if t.pass > 0 {
@@ -1478,15 +1495,16 @@ struct Ran {
     complete: bool,
     /// The registered test points counted on the whole of stdout (a case only).
     registered: usize,
+    /// The TAP that lists its tests, when it was kept whole (a case only).
+    list: Option<String>,
     ms: u64,
 }
 
 /// A pipe drained on its own thread, keeping its last bytes only.
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
-    /// Sends whether the pipe was read to its end with no error, and the registered test points
-    /// counted on it.
-    done: mpsc::Receiver<(bool, usize)>,
+    /// Sends whether the pipe was read to its end with no error, and the test points read on it.
+    done: mpsc::Receiver<(bool, Option<Points>)>,
     keep: usize,
 }
 
@@ -1500,6 +1518,7 @@ fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize, points_of: Option<Stri
             file,
             line: Vec::new(),
             n: 0,
+            list: Some(String::new()),
         });
         if let Some(mut p) = pipe {
             let mut chunk = [0u8; 8192];
@@ -1525,20 +1544,19 @@ fn drain(pipe: Option<Box<dyn Read + Send>>, keep: usize, points_of: Option<Stri
                 }
             }
         }
-        let n = points.map_or(0, |mut p| {
+        if let Some(p) = points.as_mut() {
             p.end_line();
-            p.n
-        });
-        let _ = tx.send((clean_end, n));
+        }
+        let _ = tx.send((clean_end, points));
     });
     Drain { buf, done, keep }
 }
 
 impl Drain {
     /// What was read, waiting at most `wait` for the end of the stream, whether the stream was
-    /// read to its end with no error, and the registered test points counted on it.
-    fn take(&self, wait: Duration) -> (Vec<u8>, bool, usize) {
-        let (complete, points) = self.done.recv_timeout(wait).unwrap_or((false, 0));
+    /// read to its end with no error, and the test points read on it.
+    fn take(&self, wait: Duration) -> (Vec<u8>, bool, Option<Points>) {
+        let (complete, points) = self.done.recv_timeout(wait).unwrap_or((false, None));
         let g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         (
             g[g.len().saturating_sub(self.keep)..].to_vec(),
@@ -1630,7 +1648,7 @@ fn run_cmd(
         std::thread::sleep(Duration::from_millis(100));
     };
     let grace = Duration::from_secs(5);
-    let (out, out_done, registered) = out.take(grace);
+    let (out, out_done, points) = out.take(grace);
     let (err, err_done, _) = err.take(grace);
     Ok(Ran {
         code,
@@ -1639,7 +1657,8 @@ fn run_cmd(
         out,
         err,
         complete: out_done && err_done,
-        registered,
+        registered: points.as_ref().map_or(0, |p| p.n),
+        list: points.and_then(|p| p.list),
         ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -1969,9 +1988,10 @@ mod tests {
     }
 
     /// (core#2143, R-B #2155) The verdict after both stand-ins: a test that passed against both is
-    /// named; a 200 test beside a 500 test keeps the pass; a passing test that cannot be matched
-    /// one-to-one (a duplicate name, a name in one run only, no list, no passing test) falls back
-    /// to the case-level rule, and the reason says so.
+    /// named; a 200 test beside a 500 test keeps the pass, of one name too when both runs list the
+    /// same tests (core#2156); a passing test that cannot be matched one-to-one (a duplicate name in
+    /// lists that differ, a name in one run only, no list, no passing test) falls back to the
+    /// case-level rule, and the reason says so.
     #[test]
     fn a_test_that_passed_against_both_stand_ins_is_named_2143() {
         let list = |l: &[(&str, bool)]| -> Tests {
@@ -2020,6 +2040,18 @@ mod tests {
             (
                 list(&[("same", true), ("same", false)]),
                 list(&[("same", false), ("same", true)]),
+                None,
+            ),
+            // core#2156: the second of the two passed against both.
+            (
+                list(&[("same", false), ("same", true)]),
+                list(&[("same", true), ("same", true)]),
+                defective("same"),
+            ),
+            // Not the same list in both runs: a duplicate name has no place to be matched by.
+            (
+                list(&[("same", true), ("same", false), ("x", false)]),
+                list(&[("same", false), ("x", false), ("same", true)]),
                 unproven("a duplicate test name"),
             ),
             // A matched test passed against both even beside a duplicate: named.
@@ -2298,7 +2330,7 @@ mod tests {
     /// content check). A case with a test that still passes runs again against a second stand-in
     /// (`500`, its own fixed text): it keeps the pass when no test (by its name path) passed
     /// against both (a status-200 scenario, a 200 test beside a 500 one); a test that passed
-    /// against both, or tests that cannot be matched one-to-one by name, make it `not_run`
+    /// against both, or tests that cannot be matched one-to-one, make it `not_run`
     /// (defective), never `pass`. Each control starts on an emptied HOME and tmp, so a fixed path
     /// the real run made cannot fail it (R-B #2155). A failing case gets no control. The TAP is
     /// node's own for each case file against each server.
@@ -2364,7 +2396,7 @@ mod tests {
             steer(name, "ct2", &node_tap(&format!("{name}-standin500")));
         }
         // twostatus with a test that logs past what the engine keeps of a control's output (node
-        // prints a test's own output as `# ` lines): its list against the second is not whole.
+        // prints a test's own output as `# ` lines): its list is read whole (core#2156).
         steer("bigout", "", &node_tap("twostatus-served"));
         steer("bigout", "ctl", &node_tap("twostatus-standin"));
         steer(
@@ -2411,6 +2443,9 @@ mod tests {
             "jsontop",
             "jsondesc",
             "twostatus",
+            // core#2156: a 200 check and a 500 check of one name; twostatus past the kept output.
+            "dupname",
+            "bigout",
         ] {
             assert_eq!(by(id).outcome, CaseOutcome::Pass, "{:?}", by(id));
         }
@@ -2440,6 +2475,11 @@ mod tests {
                 "mkdirweak",
                 "a test passed against both: \"the server answers\"",
             ),
+            // Two tests of one name, the second weak (core#2156).
+            (
+                "dupweak",
+                "a test passed against both: \"the endpoint answers\"",
+            ),
         ] {
             let c = by(id);
             let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
@@ -2455,29 +2495,6 @@ mod tests {
             // The passing run's own evidence stays on the record.
             assert_eq!(c.exit, Some(0), "{c:?}");
             assert!(c.tap.is_some_and(|t| t.pass == t.tests), "{c:?}");
-        }
-        // What passed cannot be matched to one test of the same name in each run: unproven, so
-        // `not_run` (infra, which makes a reviewer's PASS inconclusive), neither defective nor a
-        // pass (coord 2026-12-09T04:20Z): a correct case (dupname: a 200 check and a 500 check of
-        // one name; bigout: twostatus past the kept output) and a weak one (dupweak) alike.
-        for (id, cause) in [
-            ("dupname", "a duplicate test name"),
-            ("dupweak", "a duplicate test name"),
-            ("bigout", "a test list not read whole"),
-        ] {
-            let c = by(id);
-            let (class, reason) = not_run(&c.outcome).unwrap_or_else(|| panic!("{c:?}"));
-            assert_eq!(class, NotRunClass::Infra, "{c:?}");
-            assert_eq!(
-                reason,
-                format!(
-                    "its negative control: unproven ({cause}): a test passed against each of the \
-                     engine's two stand-ins (200, then 500), and what passed could not be matched \
-                     to one test of the same name in each run; 1 of its 2 tests still passed"
-                ),
-                "{id}"
-            );
-            assert!(reason.chars().count() <= 300, "{reason}");
         }
         assert_eq!(by("fail").outcome, CaseOutcome::Fail);
         // The record shows the server as the cases saw it (running), not the engine's stop.
@@ -2647,7 +2664,7 @@ mod tests {
                  against each of the engine's two stand-ins (200, then 500), and what passed could \
                  not be matched to one test of the same name in each run; it still exited 0",
             ),
-            // Output past what the engine keeps: its list is not whole, so unproven (R-A #2155,
+            // TAP past what the engine keeps for the list: it is not whole, so unproven (R-A #2155,
             // coord 2026-12-09T04:20Z).
             (
                 vec![
@@ -2657,7 +2674,7 @@ mod tests {
                         "ct2tap-a.mjs",
                         tap(1, 1, 0, 0).replacen(
                             "1..1\n",
-                            &format!("1..1\n{}", "# pad\n".repeat(OUT_KEEP / 6 + 1)),
+                            &format!("1..1\n{}", "pad\n".repeat(LIST_KEEP / 4 + 1)),
                             1,
                         ),
                     ),
