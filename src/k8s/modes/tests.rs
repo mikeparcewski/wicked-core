@@ -2,8 +2,6 @@
 //! JSON shape, and (unix) a fake `kubectl` that records every argv, in the style of the other
 //! k8s tests. No cluster is contacted.
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 
 use super::*;
@@ -614,6 +612,7 @@ fn k8s_modes_an_existing_credential_or_link_is_never_overwritten() {
 mod with_kubectl {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     /// A fake `kubectl`: logs every argv, answers by substring of ` $* `.
     /// A body of `!FAIL` exits 1; `@STDIN` appends stdin to a file; anything else is printed.
