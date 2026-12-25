@@ -3793,6 +3793,7 @@ fn a_refused_edit_reopens_only_after_its_gate_decided_lands() {
 fn try_launch_plan(
     e: &Engine,
     run: &str,
+    clis: Vec<AgenticCli>,
     body: serde_json::Value,
     human_confirm: HumanConfirm,
     deliver_step: Option<crate::PlanStep>,
@@ -3803,7 +3804,7 @@ fn try_launch_plan(
         base_ref: None,
         project_id: None,
         problem: "add SSO login".into(),
-        clis: vec![cli("a"), cli("b")],
+        clis,
         entity_mode: crate::EntityMode::Shared,
         session_id: run.into(),
         human_confirm,
@@ -3855,6 +3856,9 @@ fn an_auto_plan_whose_review_step_executes_code_pauses_for_approval() {
     try_launch_plan(
         &e,
         "r10c",
+        // The high-risk floor adds a build before this code-writing review. Its later
+        // security review needs a seat distinct from both authors.
+        vec![cli("a"), cli("b"), cli("c")],
         serde_json::json!({"steps": [{"catalog": "review", "id": "check", "executes_code": true}]}),
         HumanConfirm::None,
         None,
@@ -3916,6 +3920,7 @@ fn a_reassign_while_the_plan_is_held_dispatches_nothing() {
     try_launch_plan(
         &e,
         "r10r",
+        vec![cli("a"), cli("b")],
         serde_json::json!({"steps": [{"catalog": "build", "id": "build"}], "touch": ["src/sso.rs"]}),
         HumanConfirm::None,
         None,
@@ -3947,6 +3952,7 @@ fn a_released_deliver_unit_still_stops_at_its_deliver_gate() {
     try_launch_plan(
         &e,
         "r10d",
+        vec![cli("a"), cli("b")],
         serde_json::json!({"steps": [{
             "catalog": "deliver", "id": "deliver", "instructions": "push and open the PR",
             "executor": {"type": "tool", "cmd": ["true"]}
