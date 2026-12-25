@@ -3560,15 +3560,14 @@ fn evaluator_relation(
     })
 }
 
-/// Whether DISPATCHING `u` makes its seat an author of the work a later review or test checks: an
-/// agent (not Tool) unit of a Build or Recon stage — except a team member's READ step
-/// ([`is_member_read_step`]). Read by the evaluator fence (`distribute`) and the dispatch author
-/// stamp (`actor`).
+/// A creator or code-writing agent is an author at every stage, just as in
+/// [`crate::plan::is_creator_step`]. Also keep the Build/Recon rule for older workflows.
+/// Assignment, dispatch history, and later gates must agree about who wrote the work.
 pub(crate) fn authors_by_dispatch(u: &crate::domain::WorkUnit) -> bool {
     use crate::domain::StageKind;
     u.tool_cmd.is_none()
-        && matches!(u.stage, StageKind::Build | StageKind::Recon)
-        && !is_read_step(u)
+        && (crate::plan::agent_is_creator(u.role, u.executes_code)
+            || (matches!(u.stage, StageKind::Build | StageKind::Recon) && !is_read_step(u)))
 }
 
 /// A step whose own seat authors nothing a later review or test checks: a team member's read step
@@ -3623,7 +3622,7 @@ pub(crate) fn is_member_read_step(u: &crate::domain::WorkUnit) -> bool {
         && !u.executes_code
 }
 
-/// (crew#972) Every seat that authored the work a unit at `ord` checks: each earlier Build/Recon
+/// (crew#972) Every seat that authored the work a unit at `ord` checks: each earlier authoring
 /// agent unit's current seat AND every seat it was ever dispatched on
 /// ([`crate::domain::WorkUnit::authored_by`] — reassigned and failed-over creators included).
 ///

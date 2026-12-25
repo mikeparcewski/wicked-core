@@ -978,12 +978,16 @@ pub(crate) fn distribute_seated_bound(
         parties,
     );
     if units.iter().any(|u| u.reviewer_seat.is_some()) {
-        let authors: Vec<String> = units
+        let mut authors: Vec<String> = units
             .iter()
             .zip(&dists)
             .filter(|(u, _)| crate::pipeline::authors_by_dispatch(u))
             .map(|(_, d)| d.assigned_cli.clone())
             .collect();
+        // A reassignment cannot clear the earlier writer's conflict.
+        for unit in units.iter().filter(|u| crate::pipeline::authors_work(u)) {
+            authors.extend(unit.authored_by.iter().cloned());
+        }
         for (unit, dist) in units.iter().zip(&dists) {
             if let Some(key) = unit.reviewer_seat.as_deref() {
                 if dist.assigned_cli != key
@@ -1573,13 +1577,18 @@ fn enforce_evaluator_distinct(
         .zip(dists.iter())
         // A TOOL unit is no creator seat: its `assigned_cli` is its own program token
         // (`tool_distribution`), which may spell a seat key (`claude --version`) — D1 review.
-        .filter(|(u, _)| crate::pipeline::authors_by_dispatch(u))
+        // Review and Test may themselves write. Their initial picks are provisional.
+        // Count their final seats only as authors for subsequent checks.
+        .filter(|(u, _)| {
+            !matches!(u.stage, StageKind::Review | StageKind::Test)
+                && crate::pipeline::authors_by_dispatch(u)
+        })
         .map(|(_, d)| d.assigned_cli.clone())
         .collect();
     // The MODELS behind those seats — `{claude}` for builders on `claude#1` and `claude#2` alike.
     let builder_models: std::collections::HashSet<&str> =
         builder_clis.iter().map(|k| model_of(k)).collect();
-    // (core#1366) Report authors follow each earlier report's final seating.
+    // Authors and report gatherers follow each earlier step's final seating.
     let mut seated_units: Vec<WorkUnit> = units
         .iter()
         .zip(dists.iter())
@@ -1617,7 +1626,7 @@ fn enforce_evaluator_distinct(
         if u.tool_cmd.is_some() {
             continue; // Tool phases have no CLI to distinct
         }
-        let gathered = crate::pipeline::report_gatherer_seats(&seated_units, u);
+        let gathered = crate::pipeline::work_authors(&seated_units, u.ord);
         let forbidden = |k: &String| {
             !evaluator_seat_admitted(k, &|b| builder_clis.contains(b), parties, clis)
                 || gathered.contains(k)
@@ -1672,7 +1681,7 @@ fn enforce_evaluator_distinct(
         .zip(
             units
                 .iter()
-                .map(|u| crate::pipeline::report_gatherer_seats(&seated_units, u)),
+                .map(|u| crate::pipeline::work_authors(&seated_units, u.ord)),
         )
         .filter(|((u, d), gathered)| {
             let model = model_of(&d.assigned_cli);
@@ -1908,6 +1917,79 @@ mod tests {
         let mut u = WorkUnit::pending(format!("u{ord}"), "s1", ord, format!("Unit {ord}"));
         u.skill_ref = Some(skill_ref.to_string());
         u
+    }
+
+    fn selected_review_plan(step: &str, writes: bool) -> Vec<WorkUnit> {
+        let plan: crate::plan::PlanSteps = serde_json::from_value(serde_json::json!({"steps": [
+            {"catalog":"build", "id":"build"},
+            {"catalog":step, "id":"check", "executes_code":writes},
+            {"catalog":"critique", "id":"helper-gate-1", "reviewer_seat":"codex",
+             "auto_rework_on_fail":true, "depends_on":["build", "check"]}
+        ]}))
+        .unwrap();
+        let catalog = crate::catalog::catalog();
+        assert_eq!(
+            crate::plan::is_creator_step(catalog, &plan.steps[1]),
+            writes
+        );
+        let def = crate::plan::compose(catalog, &plan).unwrap();
+        let mut units = crate::plan::plan_from_def(&def, "implement", "pick");
+        for u in &mut units {
+            u.team_run = true;
+        }
+        units
+    }
+
+    fn selected_review_roster() -> [AgenticCli; 3] {
+        [
+            seat_running("claude", "claude"),
+            seat_running("codex", "codex"),
+            seat_running("pi", "pi"),
+        ]
+    }
+
+    #[test]
+    fn selected_reviewer_stays_off_a_writing_check_with_three_seats() {
+        let roster = selected_review_roster();
+        let assurance = crate::assurance::RunAssurance::new(None, false);
+        for step in ["test", "review"] {
+            let mut units = selected_review_plan(step, true);
+            let route = |units: &[WorkUnit]| {
+                distribute_seated(units, &roster, "pick", None, &[], &assurance)
+            };
+            let plan = route(&units).unwrap();
+            assert_eq!(seats_of(&plan), ["claude", "pi", "codex"], "{step}");
+            units[1].authored_by.push("codex".into());
+            let conflict = route(&units).unwrap_err();
+            assert!(conflict.to_string().contains("distinct from the helpers"));
+        }
+    }
+
+    #[test]
+    fn selected_reviewer_refuses_two_seats_when_the_check_must_write() {
+        let roster = selected_review_roster();
+        let assurance = crate::assurance::RunAssurance::new(None, false);
+        for step in ["test", "review"] {
+            let units = selected_review_plan(step, true);
+            let route = |pool: &[AgenticCli]| {
+                distribute_seated(&units, pool, "pick", None, &[], &assurance)
+            };
+            let two = route(&roster[..2]).unwrap_err();
+            assert!(two.downcast_ref::<crate::NoEligibleSeat>().is_some());
+            let only_reviewer = route(&roster[1..2]).unwrap_err();
+            assert!(only_reviewer.to_string().contains("no eligible author"));
+        }
+    }
+
+    #[test]
+    fn selected_reviewer_can_still_run_a_read_only_check() {
+        let roster = selected_review_roster();
+        for step in ["test", "review"] {
+            let units = selected_review_plan(step, false);
+            let plan = distribute_units_against(&units, &roster[..2], "pick", None).unwrap();
+            assert_eq!(seats_of(&plan), ["claude", "codex", "codex"], "{step}");
+            assert!(!crate::pipeline::authors_by_dispatch(&units[1]));
+        }
     }
 
     #[test]
