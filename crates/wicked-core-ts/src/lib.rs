@@ -1270,6 +1270,16 @@ impl Core {
         true
     }
 
+    #[napi]
+    pub fn supports_helper_gates() -> bool {
+        true
+    }
+
+    #[napi]
+    pub fn supports_rigor_profiles() -> bool {
+        true
+    }
+
     /// (J6 C1b) Whether this addon carries a domain-extraction run's scope (`LaunchOptions.scopeJson`).
     /// An older addon drops the field (napi ignores an undeclared one), and its engine runs the old
     /// loop, so the launcher keys on this first.
@@ -2262,6 +2272,7 @@ impl Core {
                 arr.push(serde_json::json!({
                     "session": serde_json::to_value(&v.session).map_err(err)?,
                     "units": serde_json::to_value(&v.units).map_err(err)?,
+                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
                 }));
             }
             serde_json::to_string(&arr).map_err(err)
@@ -2279,6 +2290,7 @@ impl Core {
                 Some(v) => serde_json::json!({
                     "session": serde_json::to_value(&v.session).map_err(err)?,
                     "units": serde_json::to_value(&v.units).map_err(err)?,
+                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
                 }),
                 None => serde_json::Value::Null,
             };

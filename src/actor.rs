@@ -2181,6 +2181,7 @@ pub(crate) fn run(
                         spec.project_id.as_deref(),
                         &spec.deliverables,
                     )?;
+                    validate_helper_gate_launch(&spec, launch_plan.as_ref().map(|(p, _)| p))?;
                     if launch_plan.is_none() && spec.deliver_step.is_some() {
                         anyhow::bail!(
                             "a deliver step rides a plan or a preset launch — this launch names \
@@ -2627,12 +2628,15 @@ pub(crate) fn run(
                             let sid = pre.session_id.clone();
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::distribute::distribute_units_on_benched(
+                                    crate::distribute::distribute_units_on_benched_bound(
                                         &pre.units,
                                         &pre.clis,
                                         &sid,
                                         &pre.session.benched_seats,
                                         &pre.session.assurance,
+                                        // (judge starvation) A repo-bound launch's report check takes a
+                                        // judge; distribution reserves one seat for it at plan time.
+                                        pre.session.repo_ref.is_some(),
                                     )
                                 }));
                             match result {
@@ -2828,6 +2832,7 @@ pub(crate) fn run(
                 // state record it, so the stub carried forward names the pick on `path.started`
                 // and every PA step lands on it. A key not on the roster fails the launch here.
                 let team_workflow = team_workflow.and_then(|workflow| {
+                    pick_nonreviewer_primary(&mut spec);
                     let primary = team_gate::pick_primary(&mut spec, team_registry.is_some())?;
                     if let Some(p) = primary {
                         if let Some(mut s) = crate::domain::get_session(&store, &run_id)? {
@@ -2900,12 +2905,15 @@ pub(crate) fn run(
                             let sid = pre.session_id.clone();
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::distribute::distribute_units_on_benched(
+                                    crate::distribute::distribute_units_on_benched_bound(
                                         &pre.units,
                                         &pre.clis,
                                         &sid,
                                         &pre.session.benched_seats,
                                         &pre.session.assurance,
+                                        // (judge starvation) A repo-bound launch's report check takes a
+                                        // judge; distribution reserves one seat for it at plan time.
+                                        pre.session.repo_ref.is_some(),
                                     )
                                 }));
                             match result {
@@ -6450,6 +6458,56 @@ fn launch_plan_assurance(
 /// the launch stub (the interactive path); the campaign path persists it once its session exists.
 /// A refused plan is an `Err` (with `plan.refused` published).
 #[allow(clippy::type_complexity)]
+fn validate_helper_gate_launch(
+    spec: &LaunchSpec,
+    plan: Option<&crate::plan::PlanSteps>,
+) -> anyhow::Result<()> {
+    if spec.helper_gate_seats.is_empty() {
+        return Ok(());
+    }
+    if spec.power
+        || !plan.is_some_and(crate::plan::PlanSteps::has_creator)
+        || spec.reduced_assurance
+    {
+        anyhow::bail!(
+            "Helpers as gates needs a workflow that produces work with independent review"
+        );
+    }
+    if spec.helper_gate_seats.len() > 8 {
+        anyhow::bail!("Choose at most eight reviewer CLIs");
+    }
+    let eligible = crate::distribute::eligible_seats(&spec.clis, &[]);
+    let mut parties = spec.primary.iter().cloned().collect::<Vec<_>>();
+    for key in &spec.helper_gate_seats {
+        if !eligible.iter().any(|seat| seat.key == *key) {
+            anyhow::bail!("Selected reviewer CLI '{key}' is unavailable");
+        }
+        if crate::distribute::is_party(key, &parties, &spec.clis) {
+            anyhow::bail!(
+                "Selected reviewer CLI '{key}' must be independent of the lead and other reviewers"
+            );
+        }
+        parties.push(key.clone());
+    }
+    if eligible
+        .iter()
+        .all(|seat| crate::distribute::is_party(&seat.key, &spec.helper_gate_seats, &spec.clis))
+    {
+        anyhow::bail!("Keep at least one CLI available to do the work");
+    }
+    Ok(())
+}
+
+fn pick_nonreviewer_primary(spec: &mut LaunchSpec) {
+    if spec.helper_gate_seats.is_empty() || spec.primary.is_some() {
+        return;
+    }
+    spec.primary = crate::distribute::eligible_seats(&spec.clis, &[])
+        .into_iter()
+        .find(|seat| !crate::distribute::is_party(&seat.key, &spec.helper_gate_seats, &spec.clis))
+        .map(|seat| seat.key.clone());
+}
+
 fn team_plan_at_launch(
     store: &mut dyn GraphStore,
     registry: &crate::workflow::WorkflowRegistry,
@@ -6465,14 +6523,22 @@ fn team_plan_at_launch(
     )>,
 > {
     let run_id = spec.session_id.as_str();
-    let Some((plan, preset)) = crate::plan_gate::launch_plan(
+    let launch_plan = crate::plan_gate::launch_plan(
         &*store,
         spec.plan.as_ref(),
         spec.workflow.as_deref(),
         spec.project_id.as_deref(),
         &spec.deliverables,
-    )?
-    else {
+    )?;
+    validate_helper_gate_launch(spec, launch_plan.as_ref().map(|(p, _)| p))?;
+    if spec.rigor_profile.is_some()
+        && !launch_plan
+            .as_ref()
+            .is_some_and(|(plan, _)| plan.has_creator())
+    {
+        anyhow::bail!("a rigor profile requires a governed plan with a creator step");
+    }
+    let Some((plan, preset)) = launch_plan else {
         if spec.deliver_step.is_some() {
             anyhow::bail!(
                 "a deliver step rides a plan or a preset launch — this launch names neither, so \
@@ -6638,6 +6704,16 @@ fn register_launch_plan(
             // (core#1216) The person's voice for the orchestrator, kept on the run so a rework
             // round or a restarted session hears it too.
             p.voice = crate::power::launch_voice(spec.voice.as_deref());
+            if let Some(rigor) = spec
+                .rigor_profile
+                .and_then(crate::power::RigorProfile::minimum)
+            {
+                p.floors.push(crate::power::RigorFloor {
+                    rigor,
+                    by: "operator".into(),
+                    why: "Starting rigor selected for this run".into(),
+                });
+            }
             s.power = Some(p);
         }
         put_node(store, s.to_node())?;
@@ -6806,6 +6882,7 @@ pub(crate) fn launch_run_inner(
     // (DES-ASK-TEAM-CHAT-001 §4.1; T2 §8.1) The PA: the launcher's choice, or — on a team run — a
     // uniform random draw. The roster (and the plan state's copy of it) is re-ordered with the
     // pick first BEFORE anything is planned or distributed, so `clis.first()` is the PA everywhere.
+    pick_nonreviewer_primary(&mut spec);
     let primary = team_gate::pick_primary(&mut spec, team.is_some())?;
     if let (Some(p), Some((state, _, _))) = (&primary, team.as_mut()) {
         team_gate::rotate_roster_values(&mut state.roster, &p.cli);
@@ -7261,7 +7338,8 @@ pub(crate) fn resume_run_inner(
                         .as_deref()
                         .is_some_and(|r| r.contains(WORKER_FAILURE_MARKER)) =>
             {
-                Some(next_failover_seat(
+                Some(next_failover_seat_reserving(
+                    &session,
                     &units,
                     session.unit_ix,
                     &eligible_roster_keys(&session),
@@ -7793,6 +7871,7 @@ fn environment_refusal(output: &str) -> Option<EnvironmentRefusal> {
 /// `None` ⇒ every eligible seat has been tried; the caller falls through to the terminal
 /// failure contract. `assigned_cli: None` means the DEFAULT seat everywhere else in this file —
 /// a depends_on creator on the default must be excluded too, not dropped (Copilot).
+#[cfg(test)]
 fn next_failover_seat(
     units: &[crate::domain::WorkUnit],
     unit_ix: usize,
@@ -7801,6 +7880,117 @@ fn next_failover_seat(
     reassign_candidates(units, unit_ix, roster)
         .into_iter()
         .next()
+}
+
+/// (G19) [`reassign_candidates`], minus every seat that would leave a later review with no
+/// independent evaluator, on a run whose contract enforces a distinct evaluator. Reduced assurance
+/// and every unit that authors nothing are unchanged. A failover moves only the creator; it never
+/// weakens independence, so when every candidate is withheld the ladder is exhausted and the
+/// existing dead-seat gate (or the terminal failure of an autonomous run) takes over.
+fn failover_candidates(
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+    unit_ix: usize,
+    roster: &[String],
+) -> Vec<String> {
+    let candidates = reassign_candidates(units, unit_ix, roster);
+    if !session
+        .assurance
+        .enforces(crate::assurance::DISTINCT_EVALUATOR)
+    {
+        return candidates;
+    }
+    let parties = party_records(session);
+    candidates
+        .into_iter()
+        .filter(|c| orphaned_review(session, units, unit_ix, c, &parties).is_none())
+        .collect()
+}
+
+/// (G19) [`failover_candidates`]' first seat: the ladder's next seat under the evaluator reservation.
+fn next_failover_seat_reserving(
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+    unit_ix: usize,
+    roster: &[String],
+) -> Option<String> {
+    failover_candidates(session, units, unit_ix, roster)
+        .into_iter()
+        .next()
+}
+
+/// (G19) The words that say a failover seat was withheld to keep a later review's independent
+/// evaluator; empty when none was.
+fn reservation_note(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return String::new();
+    }
+    let seats = withheld
+        .iter()
+        .map(|c| format!("'{c}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        " — not handed to {seats}: that would leave a later review no independent evaluator \
+         (distinct_evaluator)"
+    )
+}
+
+/// (G19) The registry records a party is matched by; no registry read on a run with no parties.
+fn party_records(session: &crate::domain::AgentSession) -> Vec<crate::AgenticCli> {
+    if session.assurance.parties.is_empty() {
+        Vec::new()
+    } else {
+        crate::registry_roster()
+    }
+}
+
+/// (G19) The ord of the first later, unfinished Review/Test agent unit that would have NO
+/// independent evaluator if the author unit `unit_ix` were handed to `seat`, or `None` when every
+/// one keeps at least one (the failed seat stays an author when its dispatch stamped it, as
+/// `work_authors` reads it). An evaluator is a seat of the run's eligible roster that is
+/// independent by the one rule the gate and the dispatch re-seat use
+/// ([`crate::pipeline::not_distinct_reviewer`]: seat key / family, a provider the unit's record or
+/// THIS process's last-seen map ties to an author), admitted by the unit's skills, not a party, and
+/// not already a worker-failure of that unit. The last-seen map is process-local, so after a restart
+/// the guard reads the key and the unit's record only; it only ever withholds MORE than the key
+/// rule, never less. A unit that authors nothing, and a review seated on one of the run's own
+/// stand-ins, reserve nothing.
+fn orphaned_review(
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+    unit_ix: usize,
+    seat: &str,
+    party_records: &[crate::AgenticCli],
+) -> Option<u32> {
+    let unit = units.get(unit_ix)?;
+    if !crate::pipeline::authors_by_dispatch(unit) {
+        return None;
+    }
+    let mut after = units.to_vec();
+    after[unit_ix].assigned_cli = Some(seat.to_string());
+    let pool = eligible_roster_keys(session);
+    after
+        .iter()
+        .filter(|ev| {
+            ev.ord > unit.ord
+                && ev.status != crate::domain::UnitStatus::Done
+                && seats_off_authors(ev)
+                && !session
+                    .assurance
+                    .stand_ins
+                    .iter()
+                    .any(|b| ev.assigned_cli.as_ref() == Some(&b.key))
+        })
+        .find(|ev| {
+            !pool.iter().any(|k| {
+                crate::pipeline::not_distinct_reviewer(&after, ev, k).is_none()
+                    && !ev.worker_failed_clis.contains(k)
+                    && crate::distribute::seat_admits_unit(ev, k, None)
+                    && !crate::distribute::is_party(k, &session.assurance.parties, party_records)
+            })
+        })
+        .map(|ev| ev.ord)
 }
 
 /// (core#718) Every seat of `roster`, in order, that may take unit `unit_ix` over: not one that
@@ -7838,7 +8028,8 @@ fn reassign_candidates(
     roster
         .iter()
         .filter(|c| {
-            !unit.worker_failed_clis.contains(c)
+            unit.reviewer_seat.as_ref().is_none_or(|seat| seat == *c)
+                && !unit.worker_failed_clis.contains(c)
                 && !creator_seats.contains(*c)
                 && !authors.contains(c)
         })
@@ -9407,7 +9598,8 @@ fn apply_step_result(
                     },
                 );
                 let prompt = if seat_specific {
-                    let others = reassign_candidates(
+                    let others = failover_candidates(
+                        &session,
                         &units,
                         output.unit_ix,
                         &eligible_roster_keys(&session),
@@ -9596,6 +9788,8 @@ fn apply_step_result(
         // (F-7R2-006) An authentication refusal is a SEAT failure too — the seat is benched
         // above, and the ladder walks the ELIGIBLE roster (configured minus benched), so the work
         // moves to a seat that can take it instead of parking at a human gate per unit.
+        // (G19) Seats the ladder withheld to keep a later review's independent evaluator.
+        let mut withheld: Vec<String> = Vec::new();
         if unit.tool_cmd.is_none()
             && (crate::acp_runner::is_worker_originated_failure(&output.output)
                 || seat_refusal.is_some()
@@ -9620,7 +9814,12 @@ fn apply_step_result(
             let seats_tried = unit.worker_failed_clis.len();
             let unit_ix = output.unit_ix;
             // Immutable selection ends the `unit` borrow; the branch re-borrows before mutating.
-            let next_seat = next_failover_seat(&units, unit_ix, &eligible_roster_keys(&session));
+            let roster = eligible_roster_keys(&session);
+            let next_seat = next_failover_seat_reserving(&session, &units, unit_ix, &roster);
+            // (G19) A seat the ladder would take, withheld only to keep an independent evaluator.
+            if next_seat.is_none() {
+                withheld = reassign_candidates(&units, unit_ix, &roster);
+            }
             if let Some(next) = next_seat {
                 if content_refused {
                     // Keep the refused attempt before a re-pick changes its seat or attempt.
@@ -9733,14 +9932,23 @@ fn apply_step_result(
                 let why = match seat_refusal {
                     _ if content_refused => format!(
                         "dead seat: '{failed_cli}' refused this unit's content (refused_content) \
-                         on unit {ord} and no eligible seat remains (tried: {}) — {bench}",
-                        unit.worker_failed_clis.join(", ")
+                         on unit {ord} and no eligible seat remains (tried: {}) — {bench}{}",
+                        unit.worker_failed_clis.join(", "),
+                        reservation_note(&withheld)
                     ),
                     Some(reason) => format!(
                         "dead seat: '{failed_cli}' {} on unit {ord} ({}) and no eligible seat \
-                         remains — {bench}",
+                         remains — {bench}{}",
                         reason.verb(),
-                        reason.as_str()
+                        reason.as_str(),
+                        reservation_note(&withheld)
+                    ),
+                    None if !withheld.is_empty() => format!(
+                        "dead seat: '{failed_cli}' failed unit {ord} (worker error) and the other \
+                         seat(s) ({}) would leave a later review no independent evaluator \
+                         (tried: {}) — {bench}",
+                        withheld.join(", "),
+                        unit.worker_failed_clis.join(", ")
                     ),
                     None => format!(
                         "dead seat: '{failed_cli}' failed unit {ord} (worker error) and every \
@@ -9800,10 +10008,13 @@ fn apply_step_result(
         // refusal would otherwise surface as 400 chars of warnings with the actual reason cut).
         let raw = output.output.trim();
         let raw_snippet: String = bounded_excerpt(raw, FAILURE_EXCERPT_HEAD, FAILURE_EXCERPT_TAIL);
+        // (G19) A seat withheld only to keep a later review's independent evaluator is said so, on
+        // the denial and the event, not left as the worker's bare words.
+        let withheld_note = reservation_note(&withheld);
         unit.denial_reason = Some(if raw.is_empty() {
-            format!("Worker FAILED on unit {ord} (no output)")
+            format!("Worker FAILED on unit {ord} (no output){withheld_note}")
         } else {
-            format!("Worker FAILED on unit {ord}: {raw_snippet}")
+            format!("Worker FAILED on unit {ord}: {raw_snippet}{withheld_note}")
         });
         unit.denial = unit
             .denial_reason
@@ -9822,7 +10033,7 @@ fn apply_step_result(
                 session: run_id.clone(),
                 ord,
                 attempt: output.attempt,
-                detail: raw_snippet,
+                detail: format!("{raw_snippet}{withheld_note}"),
                 failure_kind: crate::event::StepFailureKind::WorkerError,
             },
         );
@@ -11512,6 +11723,9 @@ fn escalate_denied_unit(
     // `MAX_REVIEW_SENDBACKS` times, its next NOT-PASS opens `review_adjudication` — land with
     // carried items / one more round / stop — instead of offering another send-back.
     let mut adjudication: Option<String> = None;
+    let units = crate::domain::session_units(store, &session.id)?;
+    let back = send_back(&units, Some(unit), session.unit_ix);
+    let mut helper_rework = None;
     // (program DES-POWER-MODE §6) A power run's hand-off has its own round budget: until its last
     // round, a NOT-PASS goes back to the orchestrator (below) instead of opening the review's
     // adjudication; the last round's NOT-PASS opens it, as on a phased run.
@@ -11525,16 +11739,46 @@ fn escalate_denied_unit(
         && !power_gate::qe_binding_miss(unit)
     {
         let rounds = record_review_round(store, &session.id, &unit.id, attempt, &reason)?;
-        if !power_rounds_left
-            && crate::review_context::sent_back_count(&rounds)
-                >= crate::review_context::MAX_REVIEW_SENDBACKS
+        let mut sent_back = crate::review_context::sent_back_count(&rounds);
+        let helper_target = match back {
+            SendBack::Producer(ord) if unit.auto_rework_on_fail => Some(ord),
+            SendBack::Creator if unit.auto_rework_on_fail => {
+                pipeline::most_recent_prior_creator(&units, unit.ord).map(|u| u.ord)
+            }
+            _ => None,
+        };
+        if let Some(target) = helper_target.filter(|_| unit.reviewer_seat.is_some()) {
+            // The same producer has one rework budget. Item numbers belong to individual
+            // reviews, so peer send-backs count toward the cap without entering this tally.
+            sent_back += units
+                .iter()
+                .filter(|peer| {
+                    peer.id != unit.id
+                        && peer.auto_rework_on_fail
+                        && peer.reviewer_seat.is_some()
+                        && pipeline::send_back_target(&units, peer)
+                            .is_some_and(|producer| producer.ord == target)
+                })
+                .map(|peer| crate::review_context::sent_back_count(&peer.review_rounds))
+                .sum::<usize>();
+        }
+        if helper_target.is_some()
+            && !session.power.as_ref().is_some_and(|p| p.on)
+            && sent_back < crate::review_context::MAX_REVIEW_SENDBACKS
+            && power_gate::explicit_lone_fail(unit, hook_denied)
+            && floor_not_run(unit).is_none()
         {
-            let units = crate::domain::session_units(store, &session.id)?;
-            if let Some(creator) = pipeline::most_recent_prior_creator(&units, unit.ord) {
+            helper_rework = Some(reason.clone());
+        }
+        if !power_rounds_left && sent_back >= crate::review_context::MAX_REVIEW_SENDBACKS {
+            let target = helper_target
+                .or_else(|| pipeline::most_recent_prior_creator(&units, unit.ord).map(|u| u.ord));
+            if let Some(producer_ord) = target {
                 adjudication = Some(crate::review_context::adjudication_prompt(
                     unit.ord,
-                    creator.ord,
+                    producer_ord,
                     &rounds,
+                    sent_back,
                     attempt,
                     &reason,
                     note,
@@ -11575,8 +11819,6 @@ fn escalate_denied_unit(
     // hand-off re-runs the QE step instead (the gate's own `RetryQe` checks still decide).
     // (core#2145) Where this gate's request changes sends the work: the prompt offers it only
     // there, and the hand-off takes a producer the review grades only for an explicit, lone FAIL.
-    let units = crate::domain::session_units(store, &session.id)?;
-    let back = send_back(&units, Some(unit), session.unit_ix);
     let producer = match back {
         SendBack::Producer(p) if power_gate::explicit_lone_fail(unit, hook_denied) => Some(p),
         _ => None,
@@ -11610,19 +11852,44 @@ fn escalate_denied_unit(
         prompt,
     );
     if paused.is_ok() {
+        let helper = helper_rework.is_some();
         let decision = if redo_qe {
             Some(crate::workflow::HumanDecision::RetryQe)
         } else {
-            send_back
+            helper_rework
+                .or(send_back)
                 .map(|note| crate::workflow::HumanDecision::RequestChanges { note: Some(note) })
         };
         if let Some(decision) = decision {
+            let (actor, expectation) = if helper {
+                let Some(row) = crate::interaction::list_interactions(
+                    store,
+                    Some(&session.id),
+                    Some(crate::interaction::InteractionStatus::Open),
+                )?
+                .into_iter()
+                .find(|row| {
+                    row.ord == Some(ord) && row.kind == crate::interaction::InteractionKind::Gate
+                }) else {
+                    return paused;
+                };
+                (
+                    "helper review",
+                    Some(crate::workflow::GateExpect {
+                        ord: Some(ord),
+                        gate_seq: Some(row.gate_seq),
+                        ..Default::default()
+                    }),
+                )
+            } else {
+                (crate::power::HANDOFF_ACTOR, None)
+            };
             let (reply, _rx) = std::sync::mpsc::channel();
             let _ = self_tx.send(Command::ConfirmGate {
                 run_id: session.id.clone(),
                 decision,
-                actor: Some(crate::power::HANDOFF_ACTOR.to_string()),
-                expect: None,
+                actor: Some(actor.to_string()),
+                expect: expectation,
                 reply,
             });
         }
@@ -12250,7 +12517,8 @@ fn distinct_evaluator_seat(
     // (core#933, codex r1) Only under a contract that enforces a distinct evaluator: a reduced-
     // assurance run may put a review where the operator reassigned it, and this re-seat must not
     // silently override that (`refuse_author_reassign` admits it on such a run).
-    if !seats_off_authors(unit)
+    if unit.reviewer_seat.is_some()
+        || !seats_off_authors(unit)
         || !session
             .assurance
             .enforces(crate::assurance::DISTINCT_EVALUATOR)
@@ -12299,6 +12567,29 @@ fn distinct_evaluator_seat(
     })
 }
 
+fn selected_reviewer_hold(
+    units: &[crate::domain::WorkUnit],
+    unit: &crate::domain::WorkUnit,
+) -> Option<String> {
+    let reviewer = unit.reviewer_seat.as_deref()?;
+    if unit.assigned_cli.as_deref() != Some(reviewer) {
+        return Some(format!(
+            "this review requires '{reviewer}', but its assignment changed"
+        ));
+    }
+    let authors = crate::pipeline::work_authors(units, unit.ord);
+    let providers = crate::pipeline::work_author_providers(units, unit.ord);
+    let registry = crate::registry_records();
+    if crate::distribute::is_party(reviewer, &authors, &registry)
+        || crate::observed_provider::shares_identity(reviewer, None, &authors, &providers).is_some()
+    {
+        return Some(format!(
+            "selected reviewer '{reviewer}' is no longer independent of this work"
+        ));
+    }
+    None
+}
+
 /// (core#1719) Why a retry of the gated `unit` cannot succeed, or `None`: a denied Review/Test
 /// unit on a distinct-evaluator run whose seat is on its record as calling a provider of the
 /// work's authors, with no other seat of the run able to review it
@@ -12337,6 +12628,34 @@ fn refuse_author_reassign(
     let Some(unit) = units.get(unit_ix) else {
         return Ok(());
     };
+    if let Some(reviewer) = unit
+        .reviewer_seat
+        .as_deref()
+        .filter(|reviewer| *reviewer != cli)
+    {
+        anyhow::bail!(
+            "unit {} must be reviewed by the selected CLI '{reviewer}'",
+            unit.ord
+        );
+    }
+    // (G19) The same reservation the failover ladder keeps: an AUTHOR unit is never reassigned onto
+    // a seat that would leave a later review no independent evaluator (the structured reassign
+    // action is built from this refusal, so it never offers a seat the ladder withheld).
+    if session
+        .assurance
+        .enforces(crate::assurance::DISTINCT_EVALUATOR)
+        && unit.assigned_cli.as_deref() != Some(cli)
+    {
+        if let Some(review) = orphaned_review(session, units, unit_ix, cli, &party_records(session))
+        {
+            anyhow::bail!(
+                "cannot reassign unit {} to '{cli}': it would leave unit {review}'s review no \
+                 independent evaluator, and this run requires a distinct evaluator; reassign it \
+                 to a seat that leaves one, or relaunch with another helper or in reduced assurance",
+                unit.ord
+            );
+        }
+    }
     if !seats_off_authors(unit)
         || !session
             .assurance
@@ -12382,6 +12701,35 @@ fn refuse_author_reassign(
             format!("reassign it to one of: {}", open.join(", "))
         }
     )
+}
+
+impl crate::SessionView {
+    /// Seats that the engine would refuse for a distinct review on the executing cursor.
+    /// The watchdog can read this before attempting a reassignment, including report authors
+    /// whose earlier units were not Creator-role steps.
+    pub fn cursor_review_excluded_seats(&self) -> Option<Vec<String>> {
+        let session = &self.session;
+        let unit = self.units.get(session.unit_ix)?;
+        if session.status != SessionStatus::Executing
+            || !seats_off_authors(unit)
+            || !session
+                .assurance
+                .enforces(crate::assurance::DISTINCT_EVALUATOR)
+        {
+            return None;
+        }
+        Some(crate::skills_snapshot::routing_resolved_once(|| {
+            session
+                .clis
+                .iter()
+                .filter(|seat| unit.assigned_cli.as_ref() != Some(*seat))
+                .filter(|seat| {
+                    refuse_author_reassign(session, &self.units, session.unit_ix, seat).is_err()
+                })
+                .cloned()
+                .collect()
+        }))
+    }
 }
 
 /// (F-7R2-006) The run's roster keys a failover may move work to: the configured `clis` minus
@@ -13399,15 +13747,18 @@ fn reseat_off_benched_seat(
         .into_iter()
         .filter(|k| crate::distribute::seat_admits_unit(unit, k, invocation_on(k.as_str())))
         .collect();
-    let Some(next) = next_failover_seat(units, unit_ix, &admitted) else {
+    let Some(next) = next_failover_seat_reserving(session, units, unit_ix, &admitted) else {
         let bench_summary =
             crate::domain::benched_summary(&session.benched_seats, session.clis.len())
                 .unwrap_or_default();
+        let withheld = reassign_candidates(units, unit_ix, &admitted);
         return Ok(Reseat::NoSeat(format!(
             "it was planned on '{seat}', which this run benched ({} — {}), and no other eligible \
              seat may take it (a seat that built the work it checks, or one its skills refuse, is \
-             excluded) — {bench_summary}",
-            bench.reason, bench.source
+             excluded) — {bench_summary}{}",
+            bench.reason,
+            bench.source,
+            reservation_note(&withheld)
         )));
     };
     let mut moved = unit.clone();
@@ -13655,6 +14006,10 @@ fn advance_or_pause_with(
     if let Reseat::NoSeat(why) =
         reseat_off_benched_seat(store, subscribers, &session, &units, unit_ix)?
     {
+        park_unseatable_unit(store, subscribers, self_tx, &mut session, unit, why)?;
+        return Ok(Progress::Paused);
+    }
+    if let Some(why) = selected_reviewer_hold(&units, unit) {
         park_unseatable_unit(store, subscribers, self_tx, &mut session, unit, why)?;
         return Ok(Progress::Paused);
     }
@@ -14929,6 +15284,17 @@ fn dispatch_unit_with(
     let Some(mut unit) = units.get(unit_ix).cloned() else {
         return Ok(false);
     };
+    if let Some(why) = selected_reviewer_hold(&units, &unit) {
+        park_unseatable_unit(
+            store,
+            subscribers,
+            self_tx,
+            &mut session,
+            &unit,
+            why.clone(),
+        )?;
+        return Err(team_gate::DispatchHeld(why).into());
+    }
     // (core#1436) Every dispatch into the run's persisted worktree (a boot redrive, a gate
     // continue, the run's next unit) marks it as this daemon's when no daemon has: a tree minted
     // before core#1373 stops being unmarked once its run moves again. Another daemon's marker is
@@ -20908,7 +21274,31 @@ fn units_are(
                 && u.rubric == p.rubric
                 // (core#2145) A revision that only turns the rework marker on or off is a new plan.
                 && u.rework_on_review_fail == p.rework_on_review_fail
+                && u.auto_rework_on_fail == p.auto_rework_on_fail
+                && u.reviewer_seat == p.reviewer_seat
         }))
+}
+
+/// Recover a plan gate only after it opened and when no other gate is awaiting an answer.
+fn recoverable_plan_gate<'a>(
+    session: &'a AgentSession,
+    open: &[crate::interaction::InteractionRequest],
+) -> Option<&'a crate::plan_gate::PendingPlan> {
+    if open
+        .iter()
+        .any(|r| r.kind == crate::interaction::InteractionKind::Gate)
+        || session
+            .team
+            .as_ref()
+            .is_some_and(|team| team.pending.is_some())
+    {
+        return None;
+    }
+    session
+        .team_plan
+        .as_ref()
+        .and_then(|plan| plan.pending.as_ref())
+        .filter(|held| held.gate_id.is_some())
 }
 
 /// The row of `held`'s gate, re-opened in memory for its answer (the plan arm resolves it). A
@@ -21143,12 +21533,19 @@ fn check_def_runs(
         session.repo_ref.as_deref(),
     )?;
     let roster = launch_roster(session)?;
-    crate::distribute::distribute_units_on_benched(
+    let reserve = session.repo_ref.is_some()
+        && session.unit_ix == 0
+        && crate::distribute::may_reserve_on_edit(
+            session.unit_ix,
+            &crate::domain::session_units(&*store, &session.id)?,
+        );
+    crate::distribute::distribute_units_on_benched_bound(
         &units,
         &roster,
         &session.id,
         &session.benched_seats,
         &session.assurance,
+        reserve,
     )?;
     Ok(())
 }
@@ -21233,12 +21630,13 @@ fn replan_for_accepted_edit(
         // A re-plan keeps the run's contract (carried forward from the stub), decision included.
         &crate::assurance::QeOverride::Auto,
     )?;
-    let distributions = crate::distribute::distribute_units_on_benched(
+    let distributions = crate::distribute::distribute_units_on_benched_bound(
         &pre.units,
         &pre.clis,
         run_id,
         &pre.session.benched_seats,
         &pre.session.assurance,
+        session.repo_ref.is_some() && crate::distribute::may_reserve_on_edit(session.unit_ix, &old),
     )?;
     pipeline::apply_distributions(store, &mut pre, distributions, &mut |ev| {
         emit(subscribers, ev)
@@ -21676,24 +22074,19 @@ pub(crate) fn confirm_gate_expecting(
     team_gate::refuse_answer(&session, &decision)?;
     // (DES-TEAMING-002 §8.6, T3) DES-001 §6.7's rule: read the OPEN row's `gate_kind` BEFORE it is
     // resolved. A plan_approval gate has its own arm; an edited plan answers no other gate.
-    let open_plan_gate = crate::interaction::list_interactions(
+    let open = crate::interaction::list_interactions(
         &*store,
         Some(run_id),
         Some(crate::interaction::InteractionStatus::Open),
-    )?
-    .into_iter()
-    .find(|r| r.gate_kind.as_deref() == Some(crate::plan_gate::GATE_KIND));
-    // (T3 round 10) A run holding a plan answers ONLY through the plan arm — never the generic
-    // arm (which would dispatch the cursor unit with no accepted rev). With no open plan row (a
-    // crash after the row was answered and before the staged answer was written; before round 10
-    // those were two writes), its gate's own row is re-opened and answered here.
-    // A team fact still pending (the plan gate's own `gate.decided`, or a `team_transport` pause
-    // over it) is the team handler's below, never a re-opened plan row.
-    let team_fact_pending = session.team.as_ref().is_some_and(|t| t.pending.is_some());
+    )?;
+    let open_plan_gate = open
+        .iter()
+        .find(|r| r.gate_kind.as_deref() == Some(crate::plan_gate::GATE_KIND));
+    // A prior plan gate can be recovered after an interrupted answer. A plan that has
+    // never opened can still be waiting on seating or another gate before it can be reviewed.
     let open_plan_gate = match open_plan_gate {
-        Some(row) => Some(row),
-        None if team_fact_pending => None,
-        None => match session.team_plan.as_ref().and_then(|t| t.pending.as_ref()) {
+        Some(row) => Some(row.clone()),
+        None => match recoverable_plan_gate(&session, &open) {
             Some(held) => Some(reopen_plan_row(&*store, run_id, held).map_err(|e| {
                 // An answer naming its gate learns the gate is not there to answer.
                 if expect.is_some() {
@@ -22140,6 +22533,7 @@ pub(crate) fn confirm_gate_expecting(
     // (DES-STANDIN-001 §3.10) THE STAND-IN GATE: a grant puts the consent on the contract; a grant
     // or a retry re-routes the units that have not run (real helpers first, a stand-in only with
     // consent) and the cursor then runs as a plain approve — or, still short, the gate re-opens.
+    let mut stand_in_routed = false;
     let decision = match decision {
         crate::workflow::HumanDecision::UseStandIns { .. }
         | crate::workflow::HumanDecision::Approve { amend: None, .. }
@@ -22147,6 +22541,7 @@ pub(crate) fn confirm_gate_expecting(
                 crate::domain::session_units(store, run_id)?.get(session.unit_ix),
             ) =>
         {
+            stand_in_routed = true;
             let grant = match &decision {
                 crate::workflow::HumanDecision::UseStandIns { scope } => Some(scope.as_str()),
                 _ => None,
@@ -22694,11 +23089,30 @@ pub(crate) fn confirm_gate_expecting(
             }
             let session = crate::domain::get_session(store, run_id)?
                 .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
-            if session
+            if let Some(held) = session
                 .team_plan
                 .as_ref()
-                .is_some_and(|t| t.pending.is_some())
+                .and_then(|plan| plan.pending.as_ref())
             {
+                if stand_in_routed && held.gate_id.is_none() {
+                    // Seating is settled. Advance to the still-required plan approval.
+                    return match advance_or_pause(
+                        store,
+                        subscribers,
+                        runner,
+                        self_tx,
+                        run_id,
+                        session.unit_ix,
+                        lifecycle_maps,
+                        actor_maps,
+                        process_gen,
+                        is_acp,
+                    )? {
+                        Progress::Paused => Ok(SessionStatus::AwaitingHuman),
+                        Progress::Deferred => Ok(SessionStatus::Executing),
+                        _ => anyhow::bail!("run {run_id} advanced without its held plan gate"),
+                    };
+                }
                 return Ok(SessionStatus::AwaitingHuman);
             }
             // A revision was accepted here: its `plan.accepted` is a P1 REQUIRED transition that
@@ -30955,6 +31369,18 @@ mod request_changes_tests {
         sent_back: u32,
         verdict: &str,
     ) -> StepApplied {
+        fold_verify_with_helper_rework(store, subs, run_id, sent_back, verdict, None, 0)
+    }
+
+    fn fold_verify_with_helper_rework(
+        store: &mut dyn GraphStore,
+        subs: &mut crate::event_log::EventSink,
+        run_id: &str,
+        sent_back: u32,
+        verdict: &str,
+        helper_commands: Option<Sender<Command>>,
+        peer_send_backs: u32,
+    ) -> StepApplied {
         seed_bug(store, run_id, true);
         let attempt = sent_back;
         let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
@@ -30967,6 +31393,7 @@ mod request_changes_tests {
         v.denial = None;
         v.denial_reason = None;
         v.worktree_baseline = None;
+        v.auto_rework_on_fail = helper_commands.is_some();
         v.last_attempt = Some(attempt);
         v.review_rounds = (0..sent_back)
             .map(|a| crate::domain::ReviewRound {
@@ -30975,6 +31402,24 @@ mod request_changes_tests {
                 outcome: Some(crate::domain::REVIEW_SENT_BACK.into()),
             })
             .collect();
+        if peer_send_backs > 0 {
+            v.reviewer_seat = Some("codex".into());
+            v.assigned_cli = v.reviewer_seat.clone();
+            let mut peer = v.clone();
+            peer.id = format!("{run_id}:peer-review");
+            peer.ord += 1;
+            peer.reviewer_seat = Some("pi".into());
+            peer.assigned_cli = peer.reviewer_seat.clone();
+            peer.status = UnitStatus::Pending;
+            peer.review_rounds = (0..peer_send_backs)
+                .map(|attempt| crate::domain::ReviewRound {
+                    attempt,
+                    findings: THIRD_FAIL.into(),
+                    outcome: Some(crate::domain::REVIEW_SENT_BACK.into()),
+                })
+                .collect();
+            put_node(store, peer.to_node()).unwrap();
+        }
         put_node(store, v.to_node()).unwrap();
         // The orchestration workflow the fold ticks (as `pre_distribute` registers it).
         let phases: Vec<(String, &str)> = ["triage", "reproduce", "fix", "verify"]
@@ -30985,6 +31430,7 @@ mod request_changes_tests {
         wicked_orchestration::register_workflow(store, format!("wf-{run_id}"), "p", &phases)
             .unwrap();
         let (tx, _rx) = channel::<Command>();
+        let tx = helper_commands.unwrap_or(tx);
         let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
         apply_step_result(
             store,
@@ -31024,9 +31470,169 @@ mod request_changes_tests {
         .find_map(|r| r.gate_kind)
     }
 
+    /// The idle sync pod is parked at `review_adjudication` as it already is at `deliver`,
+    /// `escalation` and `terminal`; no other gate kind changes.
+    #[test]
+    fn review_adjudication_parks_the_idle_sync_pod_and_other_gates_are_unchanged() {
+        for kind in [
+            "deliver",
+            "escalation",
+            "terminal",
+            crate::review_context::REVIEW_ADJUDICATION_GATE,
+        ] {
+            assert!(parks_idle_sync(kind), "{kind} parks");
+        }
+        for kind in [
+            "run_level",
+            "def",
+            "failure",
+            "triage",
+            "plan_approval",
+            CONSENT_GATE_KIND,
+            team_gate::TEAM_DISPUTE_GATE,
+            team_gate::TEAM_TRANSPORT_GATE,
+            crate::repeat::GATE_KIND,
+            "",
+        ] {
+            assert!(!parks_idle_sync(kind), "{kind} must not park");
+        }
+    }
+
+    /// The pause the third FAIL opens is the gate that parks, and parking touches no store state:
+    /// the run stays awaiting the person, the decision row stays open, and the units keep their
+    /// history. (No cluster is configured in a unit test, so the park itself is a no-op here;
+    /// `k8s_a_review_or_delivery_pause_releases_only_its_idle_sync_pod` in `k8s/tests.rs` covers
+    /// the pod side: only the `sync` pod is deleted, nothing else is called.)
+    #[test]
+    fn the_third_fail_pause_parks_and_keeps_the_held_decision_and_history() {
+        let mut subs = crate::event_log::EventSink::default();
+        let run_id = format!("adj-park-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let before = fold_verify_after_send_backs(&mut store, &mut subs, &run_id, 2, THIRD_FAIL);
+        assert!(matches!(before, StepApplied::Paused));
+        let kind = open_gate_kind(&store, &run_id).expect("the decision is held open");
+        assert_eq!(kind, crate::review_context::REVIEW_ADJUDICATION_GATE);
+        assert!(parks_idle_sync(&kind));
+        let session = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.status, SessionStatus::AwaitingHuman);
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert!(units.len() >= 4, "the plan and its history are intact");
+    }
+
     const THIRD_FAIL: &str = "Reviewed.\nITEM 1: FAIL — still no regression test\nITEM 2: FAIL \
                               — the prompt drops a verb\nITEM 3: RULED — step card kept (gate \
                               6)\nVERDICT: FAIL";
+
+    #[test]
+    fn helper_rework_sends_feedback_twice_then_requires_operator_adjudication() {
+        for round in 0..=2 {
+            let mut subs = crate::event_log::EventSink::default();
+            let mut store = open_store(Some(":memory:")).unwrap();
+            let (tx, rx) = channel();
+            let run_id = format!("helper-rework-{round}");
+            let applied = fold_verify_with_helper_rework(
+                &mut store,
+                &mut subs,
+                &run_id,
+                round,
+                THIRD_FAIL,
+                Some(tx),
+                0,
+            );
+            assert!(matches!(applied, StepApplied::Paused));
+            let decision = rx
+                .try_iter()
+                .find(|command| matches!(command, Command::ConfirmGate { .. }));
+            if round == 2 {
+                assert!(decision.is_none());
+                assert_eq!(
+                    open_gate_kind(&store, &run_id).as_deref(),
+                    Some("review_adjudication")
+                );
+            } else {
+                let Some(Command::ConfirmGate {
+                    decision,
+                    actor,
+                    expect,
+                    ..
+                }) = decision
+                else {
+                    panic!("expected an automatic send-back for round {round}");
+                };
+                assert!(
+                    matches!(decision, HumanDecision::RequestChanges { note: Some(note) } if note.contains("still no regression test"))
+                );
+                assert_eq!(actor.as_deref(), Some("helper review"));
+                assert!(matches!(
+                    expect,
+                    Some(crate::workflow::GateExpect {
+                        ord: Some(4),
+                        gate_seq: Some(_),
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn helper_reviewers_share_the_rework_cap() {
+        let mut subs = crate::event_log::EventSink::default();
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let (tx, rx) = channel();
+        let (events_tx, events_rx) = channel();
+        subs.push(events_tx);
+        let run = "helper-rework-shared-cap";
+        let verdict = "ITEM 2: FAIL — input handling is unclear\nVERDICT: FAIL";
+        let applied =
+            fold_verify_with_helper_rework(&mut store, &mut subs, run, 0, verdict, Some(tx), 2);
+        assert!(matches!(applied, StepApplied::Paused));
+        assert!(!rx
+            .try_iter()
+            .any(|command| matches!(command, Command::ConfirmGate { .. })));
+        assert_eq!(
+            open_gate_kind(&store, run).as_deref(),
+            Some("review_adjudication")
+        );
+        let prompt = drain(&events_rx)
+            .into_iter()
+            .find_map(|event| match event {
+                CoreEvent::AwaitingHuman {
+                    gate_kind, prompt, ..
+                } if gate_kind == "review_adjudication" => Some(prompt),
+                _ => None,
+            })
+            .expect("the shared third failure opens an operator decision");
+        assert!(prompt.contains("round 3, after 2 send-backs"), "{prompt}");
+        assert!(
+            prompt.contains("new (1): ITEM 2: FAIL — input handling is unclear"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn helper_rework_waits_when_a_reviewer_gives_no_verdict() {
+        let mut subs = crate::event_log::EventSink::default();
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let (tx, rx) = channel();
+        let run = "helper-rework-no-verdict";
+        let applied = fold_verify_with_helper_rework(
+            &mut store,
+            &mut subs,
+            run,
+            0,
+            "I couldn't complete this review.",
+            Some(tx),
+            0,
+        );
+        assert!(matches!(applied, StepApplied::Paused));
+        assert!(!rx
+            .try_iter()
+            .any(|command| matches!(command, Command::ConfirmGate { .. })));
+        assert!(open_gate_kind(&store, run).is_some());
+    }
 
     /// (core#761) Under the cap a FAIL opens the plain `escalation` gate (retry / send back /
     /// reject); the third FAIL — after `MAX_REVIEW_SENDBACKS` send-backs — opens
@@ -32692,6 +33298,34 @@ mod request_changes_tests {
         );
         let fresh = WorkUnit::pending("s:c", "s", 3, "c");
         assert_eq!(redrive_attempt(true, 5, Some(&fresh)), 0);
+    }
+
+    #[test]
+    fn executing_cursor_excludes_earlier_report_seats_from_reassignment() {
+        let mut session = super::sessions_detail_fold_tests::session("review-report-stall");
+        session.status = SessionStatus::Executing;
+        session.unit_ix = 2;
+        session.clis = vec!["claude".into(), "codex".into(), "opencode".into()];
+        session.assurance = crate::assurance::RunAssurance::new(None, false);
+        let mut gather = crate::domain::WorkUnit::pending("gather", &session.id, 1, "gather");
+        gather.stage = crate::domain::StageKind::Recon;
+        gather.assigned_cli = Some("claude".into());
+        let mut report = crate::domain::WorkUnit::pending("report", &session.id, 2, "report");
+        report.stage = crate::domain::StageKind::Review;
+        report.role = crate::workflow::PhaseRole::Evaluator;
+        report.rubric = Some("cited-findings".into());
+        report.assigned_cli = Some("codex".into());
+        let mut semantic = report.clone();
+        semantic.ord = 3;
+        semantic.assigned_cli = Some("opencode".into());
+        let view = crate::SessionView {
+            session,
+            units: vec![gather, report, semantic],
+        };
+        assert_eq!(
+            view.cursor_review_excluded_seats(),
+            Some(vec!["claude".into(), "codex".into()])
+        );
     }
 
     /// (operator ruling 2026-10-11, run b9ada134) A judge that could not rule — no eligible seat,
@@ -39461,6 +40095,53 @@ mod request_changes_tests {
         assert_eq!(action(&listed, "approve").unwrap().intent, "retry");
     }
 
+    /// (G19) The creator unit's dead-seat gate lists no reassign seat that would leave a later review
+    /// no independent evaluator (the list and the engine agree: `listed_is_accepted` re-seats every
+    /// listed seat and refuses every other one); with a third seat the action is listed.
+    #[test]
+    fn gate_actions_dead_seat_on_a_creator_never_lists_the_seat_that_orphans_the_review() {
+        fn seed_creator(store: &mut dyn GraphStore, run_id: &str, clis: &[&str]) {
+            seed_bug_with_deliver(store, run_id);
+            let mut s = crate::domain::get_session(store, run_id).unwrap().unwrap();
+            s.unit_ix = 2;
+            s.clis = clis.iter().map(|c| c.to_string()).collect();
+            s.assurance = crate::assurance::RunAssurance::new(None, false);
+            put_node(store, s.to_node()).unwrap();
+            let mut units = crate::domain::session_units(store, run_id).unwrap();
+            units[2].stage = crate::domain::StageKind::Build;
+            units[2].assigned_cli = Some("claude".into());
+            units[2].authored_by = vec!["claude".into()];
+            units[2].worker_failed_clis = vec!["claude".into()];
+            units[2].status = UnitStatus::Rejected;
+            let why = "dead seat: 'claude' failed unit 3 (worker error)";
+            units[2].denial = Some(UnitDenial::new(crate::domain::DENIAL_SOURCE_DEAD_SEAT, why));
+            units[2].denial_reason = Some(why.into());
+            put_node(store, units[2].to_node()).unwrap();
+            units[3].stage = crate::domain::StageKind::Review;
+            units[3].assigned_cli = Some("codex".into());
+            // The seed's cursor sits past every unit, so unit 4 starts Done: a review that already ran
+            // reserves nothing. This one has not run yet.
+            units[3].status = UnitStatus::Pending;
+            put_node(store, units[3].to_node()).unwrap();
+            open_row(store, run_id, 3, "escalation");
+        }
+        let two = |store: &mut dyn GraphStore, run_id: &str| {
+            seed_creator(store, run_id, &["claude", "codex"]);
+        };
+        let listed = listed_is_accepted("g19-two", &two);
+        assert_eq!(action(&listed, "approve").unwrap().intent, "retry");
+        assert!(
+            action(&listed, "reassign").is_none(),
+            "codex would be the creator and the only reviewer"
+        );
+        let three = |store: &mut dyn GraphStore, run_id: &str| {
+            seed_creator(store, run_id, &["claude", "codex", "pi"]);
+        };
+        let listed = listed_is_accepted("g19-three", &three);
+        let reassign = action(&listed, "reassign").expect("pi leaves an evaluator");
+        assert!(reassign.seats.iter().any(|k| k == "pi"));
+    }
+
     /// No judge seat could rule: approve IS the operator's judgment; no re-seat (it would record a
     /// seat on work it never did).
     #[test]
@@ -42831,6 +43512,105 @@ mod seat_failover_tests {
         );
     }
 
+    /// G19: a build on claude (stamped as its author) and the review that checks it on codex.
+    fn seed_g19(store: &mut dyn GraphStore, run_id: &str, roster: &[&str], human: bool) {
+        seed_session(store, run_id, roster, SessionStatus::Executing, 0);
+        let mut session = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        if human {
+            session.human_confirm = HumanConfirm::All;
+            session.attempt = 1;
+        }
+        put_node(store, session.to_node()).unwrap();
+        seed_unit(
+            store,
+            run_id,
+            1,
+            "build",
+            "claude",
+            PhaseRole::Creator,
+            &[],
+            UnitStatus::Distributed,
+        );
+        seed_unit(
+            store,
+            run_id,
+            2,
+            "adversarial-review",
+            "codex",
+            PhaseRole::Evaluator,
+            &["build"],
+            UnitStatus::Pending,
+        );
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        units[0].authored_by = vec!["claude".into()];
+        units[1].stage = crate::domain::StageKind::Review;
+        for u in &units {
+            put_node(store, u.to_node()).unwrap();
+        }
+    }
+
+    /// G19, autonomous run: claude fails the build, the only other seat (codex) would leave the
+    /// review no independent evaluator, so the ladder is exhausted and the run FAILS (the existing
+    /// terminal contract): the build is never handed to codex, and nothing is downgraded.
+    #[test]
+    fn g19_an_autonomous_creator_failover_that_would_orphan_the_evaluator_fails_the_run() {
+        let run_id = format!("failover-g19-auto-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_g19(&mut store, &run_id, &["codex", "claude"], false);
+        let (applied, session, units) =
+            fold_failed(&mut store, &run_id, "(cli `claude` exited 1) boom");
+        assert!(matches!(applied, StepApplied::Finished));
+        assert_eq!(session.status, SessionStatus::Failed);
+        assert_eq!(units[0].status, UnitStatus::Rejected);
+        assert_eq!(units[0].assigned_cli.as_deref(), Some("claude"));
+        assert_eq!(units[0].worker_failed_clis, vec!["claude".to_string()]);
+        assert_eq!(units[1].assigned_cli.as_deref(), Some("codex"));
+        assert!(!session.assurance.reduced(), "no silent downgrade");
+        let reason = units[0].denial_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("'codex'") && reason.contains("no independent evaluator"),
+            "the terminal denial names the reservation: {reason}"
+        );
+    }
+
+    /// G19, operator present: the same exhaustion parks at the existing dead-seat gate, on the
+    /// build unit, naming why codex was not taken; the build stays on its seat.
+    #[test]
+    fn g19_a_creator_failover_that_would_orphan_the_evaluator_parks_at_the_dead_seat_gate() {
+        let run_id = format!("failover-g19-human-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_g19(&mut store, &run_id, &["codex", "claude"], true);
+        let (applied, session, units) =
+            fold_failed(&mut store, &run_id, "(cli `claude` exited 1) boom");
+        assert!(matches!(applied, StepApplied::Paused));
+        assert_eq!(session.status, SessionStatus::AwaitingHuman);
+        assert_eq!(units[0].status, UnitStatus::Rejected);
+        assert_eq!(units[0].assigned_cli.as_deref(), Some("claude"));
+        let denial = units[0].denial.as_ref().expect("the dead-seat denial");
+        assert_eq!(denial.source, crate::domain::DENIAL_SOURCE_DEAD_SEAT);
+        assert!(
+            denial.reason.contains("no independent evaluator") && denial.reason.contains("codex"),
+            "{}",
+            denial.reason
+        );
+        assert!(!session.assurance.reduced(), "no silent downgrade");
+    }
+
+    /// G19: with a third family the failover proceeds exactly as before (no behavior change when
+    /// an independent evaluator remains).
+    #[test]
+    fn g19_a_creator_failover_proceeds_when_an_independent_evaluator_remains() {
+        let run_id = format!("failover-g19-three-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_g19(&mut store, &run_id, &["codex", "claude", "pi"], false);
+        let (applied, session, units) =
+            fold_failed(&mut store, &run_id, "(cli `claude` exited 1) boom");
+        assert!(matches!(applied, StepApplied::Continuing));
+        assert_eq!(session.status, SessionStatus::Executing);
+        assert_eq!(units[0].assigned_cli.as_deref(), Some("codex"));
+        assert_eq!(units[0].worker_failed_clis, vec!["claude".to_string()]);
+    }
+
     /// The observed core#282 shape: a TIMEOUT is a worker error and must enter the ladder —
     /// before the fix it matched no transient signature and killed the run at the first seat.
     #[test]
@@ -45019,6 +45799,56 @@ mod seat_failover_tests {
             Some("claude"),
             "with every seat failed there is no better pick — the walk restarts from here"
         );
+    }
+
+    /// G19, resume path: a FAILED run whose creator worker-failed on claude is not handed to codex
+    /// when that would leave the review no independent evaluator: the ladder is exhausted, so the
+    /// resume grants the fresh budget on the current seat instead.
+    #[test]
+    fn g19_a_resume_does_not_hand_the_creator_to_the_only_evaluator() {
+        let run_id = format!("resume-g19-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_session(
+            &mut store,
+            &run_id,
+            &["codex", "claude"],
+            SessionStatus::Failed,
+            0,
+        );
+        let mut build = WorkUnit::pending(format!("{run_id}:build"), &run_id, 1, "work");
+        build.assigned_cli = Some("claude".to_string());
+        build.authored_by = vec!["claude".into()];
+        build.worker_failed_clis = vec!["claude".to_string()];
+        build.denial_reason = Some("Worker FAILED on unit 1: (cli `claude` exited 1)".into());
+        build.status = UnitStatus::Rejected;
+        put_node(&mut store, build.to_node()).unwrap();
+        let mut review = WorkUnit::pending(format!("{run_id}:review"), &run_id, 2, "review");
+        review.assigned_cli = Some("codex".to_string());
+        review.stage = crate::domain::StageKind::Review;
+        review.depends_on = vec!["build".into()];
+        put_node(&mut store, review.to_node()).unwrap();
+
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let mut subs = crate::event_log::EventSink::default();
+        let mut in_flight = HashSet::new();
+        resume_run_inner(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut in_flight,
+            &run_id,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap();
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        assert_eq!(units[0].assigned_cli.as_deref(), Some("claude"));
+        assert!(units[0].worker_failed_clis.is_empty(), "a fresh budget");
+        assert_eq!(units[1].assigned_cli.as_deref(), Some("codex"));
     }
 
     /// Pure selection: roster order, the tried-ledger, and the creator exclusion — including a
@@ -52568,6 +53398,118 @@ mod plan_gate_confirm_tests {
     }
 
     #[test]
+    fn stand_in_gate_precedes_an_unopened_plan_gate() {
+        use crate::domain::StageKind;
+        use crate::workflow::{GateExpect, HumanDecision};
+
+        let mut store = open_store(Some(":memory:")).unwrap();
+        fixture(&mut store, UnitStatus::Pending);
+        crate::interaction::resolve_open_for_session(
+            &mut store,
+            "r",
+            crate::interaction::InteractionStatus::Cancelled,
+            None,
+            crate::interaction::now_millis(),
+        )
+        .unwrap();
+        let mut session = crate::domain::get_session(&store, "r").unwrap().unwrap();
+        session.unit_ix = 0;
+        let plan = session
+            .team_plan
+            .as_mut()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap();
+        plan.gate_id = None;
+        plan.reviewing_ord = None;
+        session.assurance.stand_in_aware = true;
+        session.assurance.review_models.insert(
+            "claude".into(),
+            crate::standin::ReviewModels {
+                default_model: "catalog-default".into(),
+                models: vec!["catalog-default".into(), "catalog-review".into()],
+            },
+        );
+        session.assurance.required = vec![crate::assurance::DISTINCT_EVALUATOR.into()];
+        put_node(&mut store, session.to_node()).unwrap();
+        let mut units = crate::domain::session_units(&store, "r").unwrap();
+        units[0].status = UnitStatus::Pending;
+        units[0].stage = StageKind::Build;
+        units[1].stage = StageKind::Review;
+        for unit in units {
+            put_node(&mut store, unit.to_node()).unwrap();
+        }
+
+        let mut subs = crate::event_log::EventSink::default();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        let need = crate::distribute::StandInNeeded {
+            run_id: "r".into(),
+            ords: vec![2],
+            role: crate::standin::Role::Evaluator,
+            reason: crate::standin::Reason::OnlyOneHelper {
+                cli: "Claude".into(),
+            },
+            benched_seats: Vec::new(),
+        };
+        assert!(stand_in_gate::park(&mut store, &mut subs, &tx, "r", &need).unwrap());
+
+        let listed = gate_actions::gate_actions(&store, "r").unwrap().unwrap();
+        assert_eq!(listed.gate_kind, "escalation");
+        assert_eq!(listed.plan_rev, None);
+        assert_eq!(
+            listed
+                .actions
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>(),
+            ["approve", "use_stand_ins", "reject"]
+        );
+        let result = confirm_gate_expecting(
+            &mut store,
+            &mut subs,
+            &runner,
+            &tx,
+            &mut HashSet::new(),
+            "r",
+            HumanDecision::UseStandIns {
+                scope: crate::standin::SCOPE_JOB.into(),
+            },
+            Some("fixture-operator".into()),
+            Some(GateExpect {
+                ord: Some(1),
+                plan_rev: None,
+                gate_seq: listed.gate_seq,
+            }),
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        );
+        assert_eq!(result.unwrap(), SessionStatus::AwaitingHuman);
+        let next = gate_actions::gate_actions(&store, "r").unwrap().unwrap();
+        assert_eq!(next.gate_kind, "plan_approval");
+        assert_eq!(next.plan_rev, Some(1));
+        assert_ne!(next.gate_seq, listed.gate_seq);
+        let session = crate::domain::get_session(&store, "r").unwrap().unwrap();
+        assert!(session.assurance.stand_in.is_some());
+        assert_eq!(session.assurance.stand_ins.len(), 1);
+        let binding = &session.assurance.stand_ins[0];
+        assert_eq!(binding.model.as_deref(), Some("catalog-review"));
+        assert_eq!(binding.builder_model.as_deref(), Some("catalog-default"));
+        let reviewer = crate::domain::session_units(&store, "r").unwrap().remove(1);
+        assert!(reviewer
+            .assigned_invocation
+            .as_deref()
+            .is_some_and(|command| command.contains(" --model=catalog-review ")));
+        assert!(crate::domain::session_units(&store, "r")
+            .unwrap()
+            .iter()
+            .all(|unit| unit.last_attempt.is_none()));
+    }
+
+    #[test]
     fn plan_gate_approve_dispatches_the_pending_cursor_once_after_a_done_predecessor() {
         let mut store = open_store(Some(":memory:")).unwrap();
         fixture(&mut store, UnitStatus::Distributed);
@@ -53310,6 +54252,7 @@ mod ballot_only_reassign_tests {
 mod work_author_tests {
     use super::*;
     use crate::domain::{AgentSession, BenchedSeat, StageKind, WorkUnit};
+    use wicked_apps_core::open_store;
 
     fn session(clis: &[&str], benched: &[&str]) -> AgentSession {
         AgentSession {
@@ -53722,6 +54665,238 @@ mod work_author_tests {
         );
         // A creator unit is never refused here: it has no work to be distinct from.
         assert!(refuse_author_reassign(&s, &units, 0, "codex").is_ok());
+    }
+
+    /// G19: a build that failed on `failed` (stamped as an author) and a later review seated on
+    /// `review_seat`; the build's failover ladder is the thing under test.
+    fn g19_units(failed: &str, review_seat: &str) -> Vec<WorkUnit> {
+        let mut build = unit(1, StageKind::Build, failed, &[failed]);
+        build.worker_failed_clis = vec![failed.to_string()];
+        let mut review = unit(2, StageKind::Review, review_seat, &[]);
+        review.depends_on = vec!["1".into()];
+        vec![build, review]
+    }
+
+    fn leaves(s: &AgentSession, units: &[WorkUnit], unit_ix: usize, seat: &str) -> bool {
+        orphaned_review(s, units, unit_ix, seat, &party_records(s)).is_none()
+    }
+
+    /// G19 (c78, c82): roster [codex, claude], full assurance. Claude (the creator) failed, the
+    /// only other seat is codex, which is the review's seat: taking the build would make both seats
+    /// authors and leave the review no independent evaluator. The ladder withholds it, so it is
+    /// exhausted (the dead-seat gate, or the terminal failure of an autonomous run, takes over).
+    #[test]
+    fn g19_the_ladder_withholds_a_creator_replacement_that_would_orphan_the_evaluator() {
+        let s = session(&["codex", "claude"], &[]);
+        let units = g19_units("claude", "codex");
+        let roster = eligible_roster_keys(&s);
+        assert_eq!(
+            next_failover_seat(&units, 0, &roster).as_deref(),
+            Some("codex"),
+            "the plain ladder still offers codex: the reservation is the only difference"
+        );
+        assert_eq!(next_failover_seat_reserving(&s, &units, 0, &roster), None);
+        assert!(failover_candidates(&s, &units, 0, &roster).is_empty());
+        assert!(!leaves(&s, &units, 0, "codex"));
+    }
+
+    /// G19: with a third family the replacement is allowed (it leaves an independent evaluator),
+    /// and the ladder's roster order is unchanged.
+    #[test]
+    fn g19_three_families_survive_one_creator_failover() {
+        let s = session(&["claude", "codex", "pi"], &[]);
+        let units = g19_units("claude", "codex");
+        let roster = eligible_roster_keys(&s);
+        assert!(leaves(&s, &units, 0, "codex"));
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &roster).as_deref(),
+            Some("codex"),
+            "pi stays free to review, so the first untried seat in roster order is still taken"
+        );
+        // …but a roster whose only other seat is the third family's author is judged the same way.
+        let s2 = session(&["claude", "pi"], &[]);
+        let units2 = g19_units("claude", "pi");
+        assert_eq!(
+            next_failover_seat_reserving(&s2, &units2, 0, &eligible_roster_keys(&s2)),
+            None
+        );
+    }
+
+    /// G19: another INSTANCE of an author's family is not an independent evaluator (it shares the
+    /// author's seat key), so `claude#2` does not rescue codex as the replacement. It is itself a
+    /// legal replacement creator, because codex still evaluates.
+    #[test]
+    fn g19_same_family_extra_seats_do_not_count_as_evaluators() {
+        let s = session(&["claude", "codex", "claude#2"], &[]);
+        let units = g19_units("claude", "codex");
+        let roster = eligible_roster_keys(&s);
+        assert!(!leaves(&s, &units, 0, "codex"));
+        assert!(leaves(&s, &units, 0, "claude#2"));
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &roster).as_deref(),
+            Some("claude#2")
+        );
+        // Without the extra seat, the same roster leaves nothing.
+        let s2 = session(&["claude", "codex"], &[]);
+        assert_eq!(
+            next_failover_seat_reserving(&s2, &units, 0, &eligible_roster_keys(&s2)),
+            None
+        );
+    }
+
+    /// G19: a reduced-assurance run does not enforce a distinct evaluator, so nothing is reserved
+    /// and the ladder is exactly the plain one.
+    #[test]
+    fn g19_reduced_assurance_keeps_the_plain_ladder() {
+        let mut s = session(&["codex", "claude"], &[]);
+        s.assurance = crate::assurance::RunAssurance::new(None, true);
+        let units = g19_units("claude", "codex");
+        let roster = eligible_roster_keys(&s);
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &roster),
+            next_failover_seat(&units, 0, &roster)
+        );
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &roster).as_deref(),
+            Some("codex")
+        );
+    }
+
+    /// G19: nothing is withheld that costs no evaluator: a creator whose failed attempt is not an
+    /// author (the J6 retraction already cleared its stamp), a review that already finished, and a
+    /// failing Review unit itself (the ladder for an evaluator is unchanged).
+    #[test]
+    fn g19_the_reservation_never_over_blocks() {
+        let s = session(&["codex", "claude", "pi"], &[]);
+        let roster = eligible_roster_keys(&s);
+        // J6: claude's stamp was retracted, so only the replacement (codex) authors; claude, no
+        // author, can still review.
+        let mut retracted = g19_units("claude", "codex");
+        retracted[0].authored_by.clear();
+        assert_eq!(
+            next_failover_seat_reserving(&s, &retracted, 0, &roster).as_deref(),
+            Some("codex")
+        );
+        // The review already ran: no later evaluator to protect.
+        let mut done = g19_units("claude", "codex");
+        done[1].status = crate::domain::UnitStatus::Done;
+        assert_eq!(
+            next_failover_seat_reserving(&s, &done, 0, &roster).as_deref(),
+            Some("codex")
+        );
+        // A failing evaluator is not an author: the plain ladder decides.
+        let mut eval = g19_units("claude", "codex");
+        eval[1].worker_failed_clis = vec!["codex".into()];
+        assert_eq!(
+            next_failover_seat_reserving(&s, &eval, 1, &roster),
+            next_failover_seat(&eval, 1, &roster)
+        );
+        assert_eq!(
+            next_failover_seat_reserving(&s, &eval, 1, &roster).as_deref(),
+            Some("pi")
+        );
+    }
+
+    /// G19: a review seated on one of the run's own stand-ins needs no real evaluator, so the
+    /// replacement creator is not withheld on its account.
+    #[test]
+    fn g19_a_review_on_a_stand_in_reserves_nothing() {
+        let mut s = session(&["codex", "claude"], &[]);
+        let units = g19_units("claude", "codex~1");
+        let roster = eligible_roster_keys(&s);
+        assert_eq!(next_failover_seat_reserving(&s, &units, 0, &roster), None);
+        s.assurance.stand_ins = vec![crate::standin::StandInBinding {
+            key: "codex~1".into(),
+            base: "codex".into(),
+            role: crate::standin::Role::Evaluator,
+            slot: 1,
+            model: None,
+            builder_model: None,
+            lens: None,
+            ord: None,
+            attempt: None,
+            subject: None,
+            evidence: None,
+            invocation: "g19-i1".into(),
+            reason: crate::standin::Reason::OnlyOneHelper {
+                cli: "claude".into(),
+            },
+            state: "seated".into(),
+            display: None,
+            abandoned: false,
+        }];
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &roster).as_deref(),
+            Some("codex")
+        );
+    }
+
+    /// G19: the structured reassign action of the creator unit is built from this refusal, so the
+    /// withheld seat is refused (naming the review) and a seat that leaves an evaluator is not;
+    /// reassigning to the unit's own seat, or on a reduced run, is not touched.
+    #[test]
+    fn g19_an_author_unit_reassign_that_would_orphan_the_evaluator_is_refused() {
+        let s = session(&["claude", "codex", "pi"], &[]);
+        let units = g19_units("claude", "pi");
+        assert!(refuse_author_reassign(&s, &units, 0, "codex").is_ok());
+        let two = session(&["claude", "codex"], &[]);
+        let units2 = g19_units("claude", "codex");
+        let msg = refuse_author_reassign(&two, &units2, 0, "codex")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("unit 2's review no independent evaluator"),
+            "{msg}"
+        );
+        assert!(refuse_author_reassign(&two, &units2, 0, "claude").is_ok());
+        let mut reduced = two.clone();
+        reduced.assurance = crate::assurance::RunAssurance::new(None, true);
+        assert!(refuse_author_reassign(&reduced, &units2, 0, "codex").is_ok());
+        // The parked-gate check the published action list reads says the same.
+        let mut parked = two.clone();
+        parked.unit_ix = 0;
+        let mut rejected = units2.clone();
+        rejected[0].status = crate::domain::UnitStatus::Rejected;
+        let why = parked_reseat_refusal(&parked, &rejected, 1, "codex")
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("no independent evaluator"), "{why}");
+    }
+
+    /// G19: a bench reseat whose only replacement would orphan the review finds no seat and says
+    /// why; with a third family it reseats exactly as before.
+    #[test]
+    fn g19_a_bench_reseat_withholds_the_seat_that_would_orphan_the_evaluator() {
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let mut subs = crate::event_log::EventSink::default();
+        let s = session(&["codex", "claude"], &["claude"]);
+        let units = g19_units("claude", "codex");
+        match reseat_off_benched_seat(&mut store, &mut subs, &s, &units, 0).unwrap() {
+            Reseat::NoSeat(why) => {
+                assert!(why.contains("no independent evaluator"), "{why}");
+            }
+            _ => panic!("the only replacement would leave the review no evaluator"),
+        }
+        let three = session(&["codex", "claude", "pi"], &["claude"]);
+        assert!(!matches!(
+            reseat_off_benched_seat(&mut store, &mut subs, &three, &units, 0).unwrap(),
+            Reseat::NoSeat(_)
+        ));
+    }
+
+    /// G19: a seat that already worker-failed the review does not count as an evaluator.
+    #[test]
+    fn g19_a_seat_that_failed_the_review_is_no_evaluator() {
+        let s = session(&["claude", "codex", "pi"], &[]);
+        let mut units = g19_units("claude", "codex");
+        // pi already failed the review: only codex could review, and codex is the replacement.
+        units[1].worker_failed_clis = vec!["pi".into()];
+        assert!(!leaves(&s, &units, 0, "codex"));
+        assert!(leaves(&s, &units, 0, "pi"));
+        assert_eq!(
+            next_failover_seat_reserving(&s, &units, 0, &eligible_roster_keys(&s)).as_deref(),
+            Some("pi")
+        );
     }
 }
 

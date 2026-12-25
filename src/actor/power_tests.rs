@@ -1274,6 +1274,55 @@ fn escalate_review(
     (answer, seen)
 }
 
+#[test]
+fn a_manual_report_review_returns_the_finding_to_its_author_only_on_request() {
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let run = "manual-report";
+    let output = "ITEM 1: FAIL — The last section continues across the blank lines.\nVERDICT: FAIL";
+    let (mut session, units) =
+        parked_on_review(&mut store, run, "sourced-report", output, vec![], false);
+    let (answer, _) = escalate_review(&mut store, &mut session, &units[2], false);
+    assert!(answer.is_none());
+    let gate = crate::actor::gate_actions::gate_actions(&store, run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gate.ord, 3);
+    assert!(gate
+        .actions
+        .iter()
+        .any(|a| a.action == "request_changes" && a.intent == "send_back"));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut sink = crate::event_log::EventSink::default();
+    let runner: Arc<dyn StepRunner> = Worker::scripted(|_, _| turn("revised report", None));
+    crate::actor::confirm_gate_as(
+        &mut store,
+        &mut sink,
+        &runner,
+        &tx,
+        &mut std::collections::HashSet::new(),
+        run,
+        HumanDecision::RequestChanges {
+            note: Some("Check the cited range.".into()),
+        },
+        None,
+        &None,
+        &None,
+        uuid::Uuid::nil(),
+        false,
+    )
+    .unwrap();
+    let saved = crate::domain::session_units(&store, run).unwrap();
+    assert_eq!(saved[0].status, crate::domain::UnitStatus::Done);
+    assert_eq!(saved[1].rework_of, Some(3));
+    let note = saved[1].rework_amendment.as_deref().unwrap();
+    assert!(note.contains("the blank lines"), "{note}");
+    assert!(note.contains("Check the cited range."), "{note}");
+    assert_eq!(saved[2].status, crate::domain::UnitStatus::Pending);
+    assert_eq!(saved[1].assigned_cli.as_deref(), Some("a"));
+    assert_eq!(saved[2].assigned_cli.as_deref(), Some("b"));
+    assert_eq!(saved[2].rubric.as_deref(), Some("fidelity-to-source"));
+}
+
 /// (core#2145) The run 773886a0 shape: analyze-codebase's neutral `map`, then its `check` whose
 /// evaluator says an explicit `VERDICT: FAIL` with a true finding, nothing else denying, power on
 /// with no build step. The hand-off sends the findings back to the map on its own, through the
