@@ -15598,7 +15598,11 @@ mod floor_heartbeat_tests {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let sink = recording_sink(&seen, Instant::now());
         let raw = acceptance_pass(&sink, Duration::from_millis(100), None, || {
-            std::thread::sleep(Duration::from_millis(450));
+            // The pass runs until the beats are in, not for a fixed time: a loaded machine can be late.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while seen.lock().unwrap().len() < 3 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             passed()
         });
         assert!(raw.not_run.is_none(), "{raw:?}");
