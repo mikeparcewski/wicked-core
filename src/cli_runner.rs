@@ -5149,7 +5149,20 @@ pub(crate) fn invocation_identity(invocation: &str) -> String {
 
 /// The fallback seat keys in force: [`JUDGE_FALLBACK_SEATS`], or `WICKED_JUDGE_FALLBACK`.
 pub(crate) fn judge_fallback_keys() -> Vec<String> {
-    judge_fallback_keys_from(std::env::var("WICKED_JUDGE_FALLBACK").ok().as_deref())
+    available_fallback_keys(
+        std::env::var("WICKED_JUDGE_FALLBACK").ok().as_deref(),
+        std::env::var("WICKED_AGY_PAUSED").as_deref() == Ok("1"),
+    )
+}
+
+// The fallback path reads the full registry, including providers hidden in
+// Studio. Honor the same provider pause even for an explicit fallback list.
+fn available_fallback_keys(env: Option<&str>, agy_paused: bool) -> Vec<String> {
+    let mut keys = judge_fallback_keys_from(env);
+    if agy_paused {
+        keys.retain(|key| key != "agy");
+    }
+    keys
 }
 
 fn judge_fallback_keys_from(env: Option<&str>) -> Vec<String> {
@@ -5298,7 +5311,12 @@ fn record_runs_its_key(c: &crate::AgenticCli) -> bool {
     let cli = wicked_apps_core::spawn::seat_cli_key(&c.key).to_ascii_lowercase();
     let adapter_ok = c.acp.as_ref().is_none_or(|a| {
         let b = crate::validator::normalize_identity(&a.binary);
-        b == format!("{cli}-acp") || b == format!("{cli}-agent-acp")
+        b == format!("{cli}-acp")
+            || b == format!("{cli}-agent-acp")
+            // The current built-in record uses the CLI's own ACP subcommand.
+            || (cli == "agy"
+                && a.binary == "agy"
+                && a.start_args == ["acp", "--sandbox"])
     });
     invocation_identity(&c.headless_invocation) == cli
         && crate::validator::normalize_identity(&c.binary) == cli
@@ -17481,6 +17499,9 @@ mod judge_fallback_tests {
     #[test]
     fn the_fallback_seats_and_the_off_switch() {
         assert_eq!(judge_fallback_keys_from(None), vec!["claude", "agy"]);
+        assert_eq!(available_fallback_keys(None, true), vec!["claude"]);
+        assert!(available_fallback_keys(Some("agy"), true).is_empty());
+        assert_eq!(available_fallback_keys(Some("agy"), false), vec!["agy"]);
         assert!(judge_fallback_keys_from(Some("")).is_empty());
         assert!(judge_fallback_keys_from(Some(" off ")).is_empty());
         assert_eq!(
