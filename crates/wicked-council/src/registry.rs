@@ -228,17 +228,11 @@ pub fn builtin() -> Vec<AgenticCli> {
             // launcher reading that says agy is signed in (`distribute::agy_unproven`).
             enabled_for_council: false,
             seat_eligible_for_work: true,
-            // Resolved by NAME off PATH — and two different programs now ship this bin name:
-            // wicked-crew's own bridge (`packages/agent-acp-bridges`, bin `agy-acp`) and a
-            // community `agy-acp` published on npm (0.5.2, Apache-2.0, "ACP v1 + experimental
-            // draft ACP v2", github.com/shindgew/agy-acp). The older note that "no ecosystem
-            // adapter exists for Antigravity yet" is no longer true. Neither program has been
-            // proven against this seat, the npm one is not wicked-maintained, and neither is
-            // installed here (`which agy-acp` → not found) — so which one a spawn would get
-            // is an unresolved PATH-order question, not a settled choice.
+            // Antigravity's own ACP server reads the native Google profile used by `agy login`.
+            // It can serve conversation turns, but that alone proves no per-tool governance.
             acp: Some(AcpConfig {
-                binary: "agy-acp".into(),
-                start_args: vec![],
+                binary: "agy".into(),
+                start_args: vec!["acp".into(), "--sandbox".into()],
                 transport: AcpTransport::Stdio,
                 auth_method: None,
                 // Unadmitted pending its ACP permission-round-trip proof.
@@ -829,6 +823,10 @@ headless_invocation = "plain {PROMPT}"
         // agy is an official WORK seat (core#1103), not a council/judge seat: no read-only lever.
         let agy = clis.iter().find(|c| c.key == "agy").unwrap();
         assert!(!agy.enabled_for_council && agy.seat_eligible_for_work);
+        let acp = agy.acp.as_ref().unwrap();
+        assert_eq!(acp.binary, agy.binary);
+        assert_eq!(acp.start_args, ["acp", "--sandbox"]);
+        assert!(!acp.acp_input_governance);
         // Built-ins ship Verified confidence.
         assert!(clis.iter().all(|c| c.confidence == Confidence::Verified));
     }
