@@ -12549,13 +12549,28 @@ fn distinct_evaluator_seat(
     // Only a seat whose skills admit the unit (the rule distribution used); with none, the unit
     // stays and the gate decides (codex r1 on #898).
     let mut candidates = eligible_roster_keys(session);
-    candidates.sort_by_key(|k| shares(k));
-    // A party is matched by its record's binary too; no registry read on a run with no parties.
-    let party_records = if session.assurance.parties.is_empty() {
+    // Among equally independent choices, keep a later named reviewer available. If the only
+    // eligible writer is that reviewer, stamp it and let the later gate require a replacement.
+    let reserved: Vec<String> = if crate::pipeline::authors_by_dispatch(unit) {
+        units
+            .iter()
+            .filter(|u| u.ord > unit.ord && u.status != crate::domain::UnitStatus::Done)
+            .filter_map(|u| u.reviewer_seat.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let party_records = if session.assurance.parties.is_empty() && reserved.is_empty() {
         Vec::new()
     } else {
         crate::registry_roster()
     };
+    candidates.sort_by_key(|k| {
+        (
+            shares(k),
+            crate::distribute::is_party(k, &reserved, &party_records),
+        )
+    });
     candidates.into_iter().find(|k| {
         crate::observed_provider::shares_identity(k, Some(&[]), &authors, &[]).is_none()
             && (key_author || !shares(k))
@@ -12565,6 +12580,48 @@ fn distinct_evaluator_seat(
             // (DES-STANDIN-001 §3.8) A party never reviews for real: empty on an unaware run.
             && !crate::distribute::is_party(k, &session.assurance.parties, &party_records)
     })
+}
+
+/// Record the seat that will actually run. A writing Review or Test can be moved off an earlier
+/// author. Its replacement must remain in the author history across retries and reassignments.
+/// The second result holds the new author's key and prior binaries for the unchanged-tree probe.
+fn seat_and_stamp_dispatch(
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+    unit: &mut crate::domain::WorkUnit,
+    previously_dispatched: bool,
+) -> (bool, Option<(String, Vec<String>)>) {
+    let mut changed = false;
+    if let Some(alt) = distinct_evaluator_seat(session, units, unit) {
+        eprintln!(
+            "wicked-core: unit {} of run {} was seated on `{}`, which authored the work it \
+             checks; dispatching it on `{alt}` instead (crew#972)",
+            unit.ord,
+            session.id,
+            unit.assigned_cli.as_deref().unwrap_or("")
+        );
+        unit.assigned_cli = Some(alt);
+        unit.assigned_invocation = None;
+        changed = true;
+    }
+    let Some(seat) = unit.assigned_cli.clone() else {
+        return (changed, None);
+    };
+    if crate::pipeline::authors_by_dispatch(unit) {
+        let binaries =
+            crate::cli_runner::launched_identities(&seat, unit.assigned_invocation.clone());
+        let before = (!unit.authored_by.contains(&seat))
+            .then(|| (seat.clone(), unit.authored_binaries.clone()));
+        changed |= crate::domain::stamp_author(unit, seat, binaries);
+        return (changed, before);
+    }
+    // Some creator roles contribute only binary identities to the fallback judge exclusion.
+    if unit.tool_cmd.is_none() && unit.role == crate::workflow::PhaseRole::Creator {
+        let binaries =
+            crate::cli_runner::launched_identities(&seat, unit.assigned_invocation.clone());
+        changed |= crate::domain::stamp_author_binaries(unit, previously_dispatched, binaries);
+    }
+    (changed, None)
 }
 
 fn selected_reviewer_hold(
@@ -15400,27 +15457,6 @@ fn dispatch_unit_with(
     }
     // DES-TEAMING-002 §8.8 (T6): a member's step records the member seat it belongs to.
     team_changed |= team_gate::stamp_member_step(&session, &mut unit);
-    // (crew#972) AUTHORS. A writing agent records every seat it is dispatched on, so a
-    // reassigned or failed-over creator stays one of the work's authors — but not a member's
-    // read step, which authors nothing (`pipeline::authors_by_dispatch`).
-    let builds = crate::pipeline::authors_by_dispatch(&unit);
-    // (PRODUCT-WORKS J6) A seat this dispatch makes a NEW author, with the binaries before it: the
-    // probe below records the tree the attempt starts on, so a worker failure that changes nothing
-    // takes the stamp back (`domain::retract_unproductive_author`).
-    let mut new_author: Option<(String, Vec<String>)> = None;
-    if builds {
-        if let Some(seat) = unit.assigned_cli.clone() {
-            // …and every binary that dispatch may run (the fallback judge never shares one).
-            let binaries =
-                crate::cli_runner::launched_identities(&seat, unit.assigned_invocation.clone());
-            let before = (!unit.authored_by.contains(&seat))
-                .then(|| (seat.clone(), unit.authored_binaries.clone()));
-            if crate::domain::stamp_author(&mut unit, seat, binaries) {
-                team_changed = true;
-            }
-            new_author = before;
-        }
-    }
     // (DES-CATALOG-002 §5.1) A report's gatherer records every seat it gathered on, read step or
     // not, so its cited-findings recheck keeps off all of them (`pipeline::report_gatherer_seats`).
     if crate::pipeline::is_report_gatherer(&unit) {
@@ -15436,34 +15472,9 @@ fn dispatch_unit_with(
         unit.author_probe = None;
         team_changed = true;
     }
-    // …and a Review/Test agent unit never dispatches onto an author's seat: it moves to the first
-    // run seat (unbenched, in roster order) that authored nothing. With none left it stays put and
-    // its gate denies `same_seat_evaluator` under a distinct-evaluator contract — the explicit
-    // escalation, never a silent reuse.
-    if let Some(alt) = distinct_evaluator_seat(&session, &units, &unit) {
-        eprintln!(
-            "wicked-core: unit {} of run {run_id} was seated on `{}`, which authored the work it \
-             checks; dispatching it on `{alt}` instead (crew#972)",
-            unit.ord,
-            unit.assigned_cli.as_deref().unwrap_or("")
-        );
-        unit.assigned_cli = Some(alt);
-        unit.assigned_invocation = None;
-        team_changed = true;
-    }
-    // (codex r5/r6) A Creator-role unit of another stage authors the artifact an evaluator's judge
-    // reads: the binaries of its FINAL seat for this dispatch (after the reseat above) are recorded
-    // for the fallback judge. Its seat is not added to `authored_by`, which evaluator seating reads
-    // for Build/Recon work only.
-    if !builds && unit.tool_cmd.is_none() && unit.role == crate::workflow::PhaseRole::Creator {
-        if let Some(seat) = unit.assigned_cli.clone() {
-            let binaries =
-                crate::cli_runner::launched_identities(&seat, unit.assigned_invocation.clone());
-            if crate::domain::stamp_author_binaries(&mut unit, previously_dispatched, binaries) {
-                team_changed = true;
-            }
-        }
-    }
+    let (seat_changed, new_author) =
+        seat_and_stamp_dispatch(&session, &units, &mut unit, previously_dispatched);
+    team_changed |= seat_changed;
     // (core#810) The worker pool is re-filled against the run's CURRENT seats at every dispatch:
     // a failover, a bench reseat or an operator reassign moves `assigned_cli` after distribution,
     // and a seat benched since then is no longer signed in. Re-derived through the one rule
@@ -54338,6 +54349,86 @@ mod work_author_tests {
         u.assigned_cli = Some(seat.to_string());
         u.authored_by = authored.iter().map(|s| s.to_string()).collect();
         u
+    }
+
+    #[test]
+    fn a_rerouted_writer_stays_an_author_after_reassignment() {
+        use crate::workflow::PhaseRole;
+        let seats = ["stamp-build", "stamp-real", "stamp-prior", "stamp-free"];
+        let s = session(&seats, &[]);
+        for stage in [StageKind::Review, StageKind::Test] {
+            let build = unit(1, StageKind::Build, "stamp-build", &["stamp-build"]);
+            let mut writer = unit(2, stage, "stamp-build", &["stamp-prior"]);
+            writer.role = PhaseRole::Evaluator;
+            writer.executes_code = true;
+            writer.assigned_invocation = Some("stale-cli {PROMPT}".into());
+            writer.authored_binaries = vec!["prior-cli".into()];
+            let mut review = unit(3, StageKind::Review, "stamp-real", &[]);
+            review.role = PhaseRole::Evaluator;
+            let mut units = [build, writer.clone(), review];
+
+            let (changed, probe) = seat_and_stamp_dispatch(&s, &units, &mut writer, true);
+            assert!(changed);
+            assert_eq!(writer.assigned_cli.as_deref(), Some("stamp-real"));
+            assert_eq!(writer.assigned_invocation, None);
+            assert_eq!(writer.authored_by, ["stamp-prior", "stamp-real"]);
+            assert_eq!(writer.authored_binaries, ["prior-cli", "stamp-real"]);
+            assert_eq!(probe, Some(("stamp-real".into(), vec!["prior-cli".into()])));
+
+            // Exercise the same probe fields consumed by the worker-failure path.
+            let (seat, binaries_before) = probe.unwrap();
+            writer.author_probe = Some(crate::domain::AuthorProbe {
+                seat,
+                attempt: 2,
+                tree: "start".into(),
+                git_dir: "fixture".into(),
+                binaries_before,
+            });
+            let mut unchanged = writer.clone();
+            let retract = crate::domain::retract_unproductive_author;
+            assert!(!retract(&mut unchanged, "stamp-build", 2, Some("start")));
+            assert!(retract(&mut unchanged, "stamp-real", 2, Some("start")));
+            assert_eq!(unchanged.authored_by, ["stamp-prior"]);
+            assert_eq!(unchanged.authored_binaries, ["prior-cli"]);
+            assert!(unchanged.author_probe.is_none());
+
+            assert!(retract(&mut writer, "stamp-real", 2, Some("changed")));
+            assert_eq!(writer.authored_by, ["stamp-prior", "stamp-real"]);
+            assert_eq!(writer.authored_binaries, ["prior-cli", "stamp-real"]);
+
+            // Once the assignment moves, only the dispatch record identifies the writer.
+            units[1] = writer;
+            refuse_author_reassign(&s, &units, 1, "stamp-prior").unwrap();
+            units[1].assigned_cli = Some("stamp-prior".into());
+            assert!(refuse_author_reassign(&s, &units, 2, "stamp-real").is_err());
+            assert!(refuse_author_reassign(&s, &units, 2, "stamp-free").is_ok());
+            units[2].reviewer_seat = Some("stamp-real".into());
+            assert!(selected_reviewer_hold(&units, &units[2]).is_some());
+        }
+    }
+
+    #[test]
+    fn a_rerouted_writer_spares_the_selected_reviewer_when_possible() {
+        let build = unit(1, StageKind::Build, "stamp-build", &["stamp-build"]);
+        let mut writer = unit(2, StageKind::Review, "stamp-build", &[]);
+        writer.role = crate::workflow::PhaseRole::Evaluator;
+        writer.executes_code = true;
+        let mut review = unit(3, StageKind::Review, "stamp-pick", &[]);
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        review.reviewer_seat = Some("stamp-pick".into());
+        let units = [build, writer, review];
+        let s = session(&["stamp-build", "stamp-pick", "stamp-free"], &[]);
+        let mut spare = units.clone();
+        let _ = seat_and_stamp_dispatch(&s, &units, &mut spare[1], false);
+        assert_eq!(spare[1].authored_by, ["stamp-free"]);
+        assert!(selected_reviewer_hold(&spare, &spare[2]).is_none());
+
+        // With only the selected seat left, its writing attempt must hold the review.
+        let s = session(&["stamp-build", "stamp-pick"], &[]);
+        let mut only = units.clone();
+        let _ = seat_and_stamp_dispatch(&s, &units, &mut only[1], false);
+        assert_eq!(only[1].authored_by, ["stamp-pick"]);
+        assert!(selected_reviewer_hold(&only, &only[2]).is_some());
     }
 
     /// The exact shape: build authored by codex then claude (reassigned), test seated on claude.
