@@ -272,7 +272,55 @@ struct Engine {
     worker: Arc<Worker>,
     events: Receiver<CoreEvent>,
     seen: Vec<CoreEvent>,
+    _dump: Dump,
     rig: Rig,
+}
+
+/// Temporary: writes every team row of the test's own bus, in bus order.
+struct Dump(String, Receiver<CoreEvent>);
+impl Drop for Dump {
+    fn drop(&mut self) {
+        let Ok(dir) = std::env::var("SEQ_OUT") else {
+            return;
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        if !std::path::Path::new(&self.0).exists() {
+            println!("SEQ skipped: the test removed its own bus");
+            return;
+        }
+        let prompts: Vec<Value> = self
+            .1
+            .try_iter()
+            .filter_map(|ev| match ev {
+                CoreEvent::AwaitingHuman {
+                    session,
+                    ord,
+                    gate_kind,
+                    prompt,
+                    ..
+                } => Some(json!({"run_id": session, "ord": ord, "kind": gate_kind, "prompt": prompt})),
+                _ => None,
+            })
+            .collect();
+        let rows: Vec<Value> = crate::bus::BusDb::shared(&self.0)
+            .unwrap()
+            .poll("wicked.team.**", 0, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|r| json!({"event_id": r.event_id, "event_type": r.event_type, "payload": r.payload}))
+            .collect();
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("x")
+            .replace("::", "-");
+        let name = std::env::var("SEQ_NAME").unwrap_or(name);
+        let n = rows.len();
+        std::fs::write(
+            format!("{dir}/{name}-{n}.json"),
+            serde_json::to_vec_pretty(&json!({"rows": rows, "prompts": prompts})).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 fn team_cfg(rig: &Rig, final_pass: Duration) -> TeamConfig {
@@ -287,12 +335,14 @@ fn wire(core: Core, worker: Arc<Worker>, rig: Rig) -> Engine {
     let _ = worker.tx.set(core.tx.clone());
     let _ = worker.bus.set(rig.team_bus());
     let events = core.subscribe();
+    let dump_events = core.subscribe();
     core.ping();
     Engine {
         core,
         worker,
         events,
         seen: Vec::new(),
+        _dump: Dump(rig.bus.clone(), dump_events),
         rig,
     }
 }
@@ -2197,4 +2247,142 @@ fn k2b_a_step_reusing_a_declined_id_is_planned_fresh_not_kept() {
         "{last}"
     );
     release_all(&w);
+}
+
+/// Temporary: mixtures of plan changes at one boundary. No assertions; the rows are the result.
+/// `raise` is the dispatch index whose diff raises the floor.
+fn mixture(name: &str, hc: HumanConfirm, edits: &[&str], pa: &[&str], raise: Option<usize>) {
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let g = go.clone();
+    let lines: Vec<String> = pa
+        .iter()
+        .map(|c| format!("PLAN+ {{\"steps\":[{{\"catalog\":\"{c}\"}}]}}"))
+        .collect();
+    let first = pa_output(&lines.join("\n"));
+    let w = Worker::scripted(move |_, n| {
+        if n == 0 {
+            wait_for("the release", || g.load(AtomicOrdering::SeqCst));
+        }
+        if n > 1 {
+            return hold();
+        }
+        Turn {
+            output: if n == 0 { first.clone() } else { pa_output("done") },
+            diff: (raise == Some(n)).then(|| vec!["src/lib.rs".to_string()]),
+            ..Turn::default()
+        }
+    });
+    let mut e = engine(name, w.clone());
+    let manual = !matches!(hc, HumanConfirm::None);
+    launch(&e, name, hc, docs_plan());
+    if manual {
+        e.wait_awaiting(name, crate::plan_gate::GATE_KIND, 1);
+        e.core.confirm_gate(name, approve()).unwrap();
+    }
+    wait_for("the first dispatch", || !e.worker.calls().is_empty());
+    for (i, c) in edits.iter().enumerate() {
+        let r = e.core.propose_plan(
+            name,
+            plan(json!({"steps": [{"catalog": c}]})),
+            &format!("req-{i}"),
+        );
+        println!("SEQ {name} edit {c}: {:?}", r.map(|_| ()).map_err(|x| x.to_string()));
+    }
+    go.store(true, AtomicOrdering::SeqCst);
+    std::thread::sleep(Duration::from_secs(5));
+    e.drain();
+    for ev in &e.seen {
+        if matches!(ev, CoreEvent::AwaitingHuman { .. }) {
+            println!("SEQ {name} {ev:?}");
+        }
+    }
+    println!("SEQ {name} calls {:?}", e.worker.calls());
+    release_all(&w);
+}
+
+/// Temporary: a plan amended or approved at a mid-run gate, then a second held plan.
+fn answered(name: &str, hc: HumanConfirm, answer: Option<Value>, second: &str, raise: bool) {
+    let next = pa_output(&if second.is_empty() {
+        "done".to_string()
+    } else {
+        format!(r#"PLAN+ {{"steps":[{{"catalog":"{second}"}}]}}"#)
+    });
+    let w = Worker::scripted(move |_, n| match n {
+        0 => turn(&pa_output(r#"PLAN+ {"steps":[{"catalog":"design"}]}"#), None),
+        1 => turn(&next, if raise { Some(&["src/lib.rs"]) } else { None }),
+        _ => hold(),
+    });
+    let mut e = engine(name, w.clone());
+    launch(&e, name, hc, docs_plan());
+    e.wait_awaiting(name, crate::plan_gate::GATE_KIND, 1);
+    e.core.confirm_gate(name, approve()).unwrap();
+    e.wait_awaiting(name, crate::plan_gate::GATE_KIND, 2);
+    let r = match answer {
+        Some(p) => e.core.confirm_gate(
+            name,
+            HumanDecision::EditPlan {
+                plan: plan(p),
+                note: None,
+            },
+        ),
+        None => e.core.confirm_gate(name, approve()),
+    };
+    println!("SEQ {name} answer: {:?}", r.map(|_| ()).map_err(|x| x.to_string()));
+    std::thread::sleep(Duration::from_secs(5));
+    println!("SEQ {name} calls {:?}", e.worker.calls());
+    e.drain();
+    println!("SEQ {name} pauses {:?}", e.awaiting(name));
+    release_all(&w);
+}
+#[test]
+fn seq_answer_approve_then_pa() {
+    answered("aap", HumanConfirm::Before(99), None, "understand", false);
+}
+#[test]
+fn seq_answer_add_then_pa() {
+    let p = json!({"steps": [{"catalog": "test_plan"}]});
+    answered("aad", HumanConfirm::Before(99), Some(p), "understand", false);
+}
+#[test]
+fn seq_answer_whole_then_pa() {
+    let p = json!({"steps": [{"catalog": "produce"}, {"catalog": "design"}, {"catalog": "test_plan"}, {"catalog": "critique"}]});
+    answered("awh", HumanConfirm::Before(99), Some(p), "understand", false);
+}
+#[test]
+fn seq_answer_not_now_then_pa() {
+    let p = json!({"steps": [{"catalog": "produce"}, {"catalog": "critique"}]});
+    answered("ann", HumanConfirm::Before(99), Some(p), "understand", false);
+}
+#[test]
+fn seq_answer_fields_then_pa() {
+    let p = json!({"steps": [{"catalog": "design", "id": "design", "instructions": "Keep it short."}]});
+    answered("afi", HumanConfirm::Before(99), Some(p), "understand", false);
+}
+#[test]
+fn seq_answer_add_then_raise() {
+    let p = json!({"steps": [{"catalog": "test_plan"}]});
+    answered("aar", HumanConfirm::Before(99), Some(p), "", true);
+}
+
+macro_rules! mix {
+    ($($n:ident: $hc:expr, $e:expr, $p:expr, $r:expr;)*) => {$(
+        #[test]
+        fn $n() {
+            mixture(stringify!($n), $hc, &$e, &$p, $r);
+        }
+    )*};
+}
+mix! {
+    seq_two_edits_raise: HumanConfirm::None, ["understand", "test_plan"], [] as [&str; 0], Some(0);
+    seq_two_edits_raise_later: HumanConfirm::None, ["understand", "test_plan"], [] as [&str; 0], Some(1);
+    seq_edit_pa_raise_later: HumanConfirm::None, ["understand"], ["design"], Some(1);
+    seq_edit_repeated_pa_raise: HumanConfirm::None, ["understand"], ["critique"], Some(0);
+    seq_repeated_pa_raise_later: HumanConfirm::None, [] as [&str; 0], ["critique"], Some(1);
+    seq_pa_repeated_pa_raise_later: HumanConfirm::None, [] as [&str; 0], ["design", "design"], Some(1);
+    seq_repeated_first_pa_raise_later: HumanConfirm::None, [] as [&str; 0], ["critique", "design"], Some(1);
+    seq_two_pa_raise: HumanConfirm::None, [] as [&str; 0], ["design", "test_plan"], Some(0);
+    seq_two_pa_raise_later: HumanConfirm::None, [] as [&str; 0], ["design", "test_plan"], Some(1);
+    seq_manual_edit_two_pa: HumanConfirm::Before(99), ["understand"], ["design", "test_plan"], None;
+    seq_manual_repeated_pa_then_pa: HumanConfirm::Before(99), [] as [&str; 0], ["critique", "design"], None;
+    seq_manual_edit_raise: HumanConfirm::Before(99), ["understand"], [] as [&str; 0], Some(0);
 }
