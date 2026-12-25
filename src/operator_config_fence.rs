@@ -22,8 +22,7 @@
 //! looking through `sh -c` / `bash -c` scripts and the usual wrappers (`env`, `timeout`, `nice`):
 //!
 //! 1. garden's MCP install script (`scripts/mcp/install.py`) in any position — it is the
-//!    workflow's consent-gated Tool phase, never a seat's. A plain read of the file (`cat`,
-//!    `grep`, `git diff`, …) passes (core#2117), unless its output may reach another program;
+//!    workflow's consent-gated Tool phase, never a seat's;
 //! 2. `wicked-installer`, run directly or through a package runner (`npx`, `pnpx`, `bunx`,
 //!    `npm exec`, `pnpm dlx`, `yarn dlx`) — it writes the operator's CLI configurations;
 //! 3. a coding-agent CLI's `mcp` subcommand other than a read (`claude mcp add`, `codex mcp add`,
@@ -90,9 +89,6 @@ const PACKAGE_RUNNERS: &[&str] = &["npx", "pnpx", "bunx"];
 /// Shells whose `-c` script is judged as a command in its own right.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 
-/// Programs that only print the files they are given.
-const READERS: &[&str] = &["cat", "head", "tail", "grep"];
-
 /// One refused invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OperatorConfigHit {
@@ -140,7 +136,6 @@ pub(crate) fn judge(
         // A `cd`/`pushd` anywhere in the command moves the shell where this literal scan cannot
         // follow every spelling: a RELATIVE config path is then judged as if outside (fail closed).
         moves: false,
-        leaks: false,
     };
     judge_script(command, &ctx, 0)
 }
@@ -159,8 +154,6 @@ struct Ctx {
     here: PathBuf,
     home: Option<PathBuf>,
     moves: bool,
-    /// What the script prints may reach a program that is not a plain read ([`output_leaks`]).
-    leaks: bool,
 }
 
 fn judge_script(script: &str, outer: &Ctx, depth: u8) -> Option<OperatorConfigHit> {
@@ -171,7 +164,6 @@ fn judge_script(script: &str, outer: &Ctx, depth: u8) -> Option<OperatorConfigHi
         here: outer.here.clone(),
         home: outer.home.clone(),
         moves: outer.moves || script_moves(script),
-        leaks: outer.leaks || output_leaks(script),
     };
     for segment in split_segments(script) {
         let tokens = tokenize(&segment);
@@ -182,10 +174,9 @@ fn judge_script(script: &str, outer: &Ctx, depth: u8) -> Option<OperatorConfigHi
             })
         };
         // (1) + (4): any token, whatever its position — an argument, a redirect target.
-        let read = is_plain_read(&tokens) && !ctx.leaks;
         for tok in &tokens {
             let path = strip_redirect(tok);
-            if names_install_script(path) && !read {
+            if names_install_script(path) {
                 return hit("scripts/mcp/install.py".to_string());
             }
             if let Some(marker) = names_operator_config(path, ctx) {
@@ -246,37 +237,6 @@ fn strip_redirect(tok: &str) -> &str {
 fn names_install_script(tok: &str) -> bool {
     let t = tok.replace('\\', "/");
     t == "mcp/install.py" || t.ends_with("/mcp/install.py")
-}
-
-/// Whether a segment only prints files: a [`READERS`] program, `git diff`, `git show` or
-/// `sed -n <lines>p`. It must be the first word (an assignment before it, such as
-/// `GIT_EXTERNAL_DIFF=…`, can name a program to run), and nothing may be written to a file.
-fn is_plain_read(tokens: &[String]) -> bool {
-    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    let reads = match words.as_slice() {
-        ["git", "diff" | "show", ..] => true,
-        // Only line numbers and `p`: sed's own `e` command runs a program.
-        ["sed", "-n", lines, files @ ..] => {
-            lines.chars().all(|c| "0123456789,$p;".contains(c))
-                && !files.iter().any(|f| f.starts_with('-'))
-        }
-        [program, ..] => READERS.contains(program),
-        [] => false,
-    };
-    let writes = words
-        .iter()
-        .any(|w| (w.contains('>') && *w != "2>/dev/null") || w.starts_with("--output"));
-    reads && !writes
-}
-
-/// Whether what a segment of `script` prints may reach another program: there is a pipe or a
-/// substitution in it (`cat x | python3`, `python3 <(cat x)`) and a segment that is no plain read.
-fn output_leaks(script: &str) -> bool {
-    let segments = split_segments(script);
-    script.contains('`')
-        || (segments.len() > 1
-            && script.contains(['|', '('])
-            && !segments.iter().all(|s| is_plain_read(&tokenize(s))))
 }
 
 /// `wicked-installer`, `wicked-installer@0.4.2`, `wicked-installer.cmd`.
@@ -424,49 +384,6 @@ mod tests {
             assert!(hit.reason().starts_with(REASON_PREFIX), "{cmd}");
             assert!(hit.reason().contains(REMEDY), "{cmd}");
         }
-    }
-
-    /// core#2117: a run that fixes garden's own install script may read it from the shell.
-    #[test]
-    fn a_plain_read_of_the_install_script_passes_and_nothing_that_runs_it_does() {
-        for cmd in [
-            "sed -n '1,120p' scripts/mcp/install.py",
-            "cat scripts/mcp/install.py",
-            "cd /runs/wt/abc && head -50 scripts/mcp/install.py",
-            "tail -n 20 ./scripts/mcp/install.py 2>/dev/null",
-            "grep -n \"def main(\\|argv\" scripts/mcp/install.py | head -5",
-            "git diff HEAD -- scripts/mcp/install.py",
-            "git show HEAD:scripts/mcp/install.py",
-            "git status; cat scripts/mcp/install.py",
-            "bash -lc \"sed -n '1,120p' scripts/mcp/install.py | head -20\"",
-        ] {
-            assert_eq!(j(cmd), None, "passes: {cmd}");
-        }
-        for cmd in [
-            "python3 scripts/mcp/install.py",
-            "./scripts/mcp/install.py --from-run",
-            "python3 < scripts/mcp/install.py",
-            "cat scripts/mcp/install.py | python3 - --from-run",
-            "cat scripts/mcp/install.py | tee x | python3",
-            "python3 <(cat scripts/mcp/install.py)",
-            "bash -c 'cat scripts/mcp/install.py; true' | python3",
-            "`cat scripts/mcp/install.py`",
-            "eval \"$(cat scripts/mcp/install.py)\"",
-            "cat scripts/mcp/install.py; python3 scripts/mcp/install.py",
-            "cat scripts/mcp/install.py > run.py",
-            "cat x.py > scripts/mcp/install.py",
-            "sed -n '1e python3 scripts/mcp/install.py' x",
-            "sed -n '1p' -i scripts/mcp/install.py",
-            "sed -i 's/a/b/' scripts/mcp/install.py",
-            "GIT_EXTERNAL_DIFF=scripts/mcp/install.py git diff",
-            "git -c diff.external=scripts/mcp/install.py diff",
-            "git diff --output=scripts/mcp/install.py",
-            "xargs python3 scripts/mcp/install.py",
-        ] {
-            assert!(j(cmd).is_some(), "refused: {cmd}");
-        }
-        // A read does not open the other rules.
-        assert!(j("cat scripts/mcp/install.py ~/.codex/config.toml").is_some());
     }
 
     #[test]
