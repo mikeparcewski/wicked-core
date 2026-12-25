@@ -13,6 +13,7 @@ fn kube() -> Kube {
     Kube {
         kubectl: PathBuf::from("/opt/k/kubectl"),
         kubeconfig: Some(PathBuf::from("/state/k8s/kubeconfig")),
+        desktop_revision: None,
         context: "wicked".into(),
         owner: "wabc123def456".into(),
     }
@@ -84,6 +85,80 @@ fn k8s_every_kubectl_argv_pins_the_kubeconfig_context_and_namespace() {
     assert!(cmd
         .get_envs()
         .any(|(key, v)| key == "KUBECONFIG" && v.is_none()));
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_admin_refuses_file_changes_before_invoking_kubectl() {
+    let root = std::env::temp_dir().join(format!("wicked-config-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("config");
+    std::fs::write(&file, "first").unwrap();
+    let mut k = kube();
+    k.kubectl = PathBuf::from("/usr/bin/true");
+    k.kubeconfig = Some(file.clone());
+    k.desktop_revision = desktop_revision(&file);
+    assert_eq!(k.desktop_revision.as_deref().unwrap().len(), 64);
+    assert!(k.source_matches());
+    let replacement = root.join("other");
+    std::fs::write(&replacement, "first").unwrap();
+    std::fs::rename(replacement, &file).unwrap();
+    assert!(!k.source_matches());
+    let r = k.call(None, &["config", "view"], None, CALL_TIMEOUT);
+    assert_eq!(
+        r.err_text(),
+        "the reviewed administrator configuration changed"
+    );
+    k.desktop_revision = desktop_revision(&file);
+    std::fs::write(&file, "changed").unwrap();
+    assert!(!k.source_matches());
+    assert_eq!(
+        k.call_capped(None, &["version"], None, CALL_TIMEOUT, 10)
+            .err_text(),
+        r.err_text()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(!k.source_matches());
+    k.desktop_revision = None;
+    assert!(k.source_matches());
+}
+
+#[test]
+fn config_view_is_offline_for_desktop_wrappers_and_keeps_both_pins() {
+    let kube = kube();
+    for flags in [
+        &["config", "view", "--minify", "-o", "json"][..],
+        &[
+            "config",
+            "view",
+            "--raw",
+            "--minify",
+            "--flatten",
+            "-o",
+            "json",
+        ],
+    ] {
+        let cmd = kube.command_for(None, flags);
+        let words = cmd
+            .get_args()
+            .map(|x| x.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(&words[..flags.len()], flags);
+        assert_eq!(
+            &words[flags.len()..],
+            &[
+                "--kubeconfig",
+                "/state/k8s/kubeconfig",
+                "--context",
+                "wicked"
+            ]
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "KUBECONFIG" && v.is_none()));
+    }
+    let online = kube.command_for(None, &["version", "-o", "json"]);
+    assert_eq!(online.get_args().next().unwrap(), "--kubeconfig");
 }
 
 /// D5: the current kubectl context is never used implicitly.
@@ -633,6 +708,7 @@ fn k8s_a_bounded_call_feeds_stdin_and_reports_the_exit() {
     let k = Kube {
         kubectl: PathBuf::from("/bin/sh"),
         kubeconfig: None,
+        desktop_revision: None,
         context: "x".into(),
         owner: "o".into(),
     };
@@ -1263,6 +1339,77 @@ fn k8s_a_release_scheduled_before_a_rearm_is_void() {
     // Scheduled at the old epoch: returns at once, touching nothing (no cluster is configured
     // in a unit test, and none is asked).
     super::release_run(&run, before);
+}
+
+#[cfg(unix)]
+#[test]
+fn k8s_a_review_or_delivery_pause_releases_only_its_idle_sync_pod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("wicked-park-delivery-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut k = kube();
+    k.kubectl = dir.join("kubectl");
+    let arguments = dir.join("arguments");
+    let listing = dir.join("pods.json");
+    let sync = json!({
+        "metadata": {"name": "sync", "labels": {(OWNER_LABEL): &k.owner, (ROLE_LABEL): "sync"}},
+        "status": {"phase": "Running"}
+    });
+    std::fs::write(&listing, json!({"items": [sync.clone()]}).to_string()).unwrap();
+    std::fs::write(
+        &k.kubectl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *' get pods '*) cat '{}' ;;\n  *' get pod sync '*) printf '%s' '{}' ;;\n  *' delete pod sync '*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+            arguments.display(), listing.display(), sync,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&k.kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let run = format!("park-delivery-{}", uuid::Uuid::new_v4().simple());
+    arming_with(&run, || ());
+    let gate_epoch = run_epoch(&run);
+    park_sync_at_gate_with(&k, &run, gate_epoch).unwrap();
+    let calls = std::fs::read_to_string(&arguments).unwrap();
+    let deletes: Vec<_> = calls
+        .lines()
+        .filter(|line| line.contains(" delete "))
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].contains(" delete pod sync "));
+    assert!(deletes[0].contains(&run_namespace_name(&k.owner, &run)));
+
+    std::fs::write(&arguments, "").unwrap();
+    std::fs::write(
+        &listing,
+        json!({"items": [sync, {
+            "metadata": {"name": "seat-2"}, "status": {"phase": "Pending"}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    park_sync_at_gate_with(&k, &run, gate_epoch).unwrap();
+    assert!(!std::fs::read_to_string(&arguments)
+        .unwrap()
+        .contains(" delete "));
+
+    let unexpected = json!({
+        "metadata": {"name": "sync", "labels": {(OWNER_LABEL): &k.owner, (ROLE_LABEL): "seat"}},
+        "status": {"phase": "Running"}
+    });
+    std::fs::write(&arguments, "").unwrap();
+    std::fs::write(&listing, json!({"items": [unexpected]}).to_string()).unwrap();
+    park_sync_at_gate_with(&k, &run, gate_epoch).unwrap();
+    assert!(!std::fs::read_to_string(&arguments)
+        .unwrap()
+        .contains(" delete "));
+
+    std::fs::write(&arguments, "").unwrap();
+    arming_with(&run, || ());
+    park_sync_at_gate_with(&k, &run, gate_epoch).unwrap();
+    assert!(std::fs::read_to_string(&arguments).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

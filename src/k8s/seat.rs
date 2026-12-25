@@ -5541,6 +5541,7 @@ esac
         let kube = crate::k8s::Kube {
             kubectl,
             kubeconfig: None,
+            desktop_revision: None,
             context: dir.0.display().to_string(),
             owner: "wtest".into(),
         };
@@ -5570,6 +5571,7 @@ mod pr_c2_tests {
         let kube = Kube {
             kubectl: kubectl.clone(),
             kubeconfig: None,
+            desktop_revision: None,
             context: "test".into(),
             owner: format!("sweep-{}", uuid::Uuid::new_v4()),
         };
@@ -5670,6 +5672,7 @@ else:
         let kube = Kube {
             kubectl,
             kubeconfig: None,
+            desktop_revision: None,
             context: "test".into(),
             owner: format!("retry-{}", uuid::Uuid::new_v4()),
         };

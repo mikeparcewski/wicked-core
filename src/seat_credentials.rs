@@ -554,6 +554,10 @@ fn opencode_local_providers(
         Some(i) => serde_json::from_str(&files.remove(i).1).unwrap_or_else(|_| json!({})),
         None => json!({}),
     };
+    // Local models can queue behind another worker or spend several minutes prefilling a long
+    // context. OpenCode's five-minute transport limits must not preempt the engine's turn
+    // budget. The engine still enforces the tighter per-step deadline.
+    let timeout_ms = crate::workflow::unit_timeout_ceiling().as_millis();
     for route in routes {
         let models: serde_json::Map<String, Value> = route
             .models
@@ -566,6 +570,8 @@ fn opencode_local_providers(
             "options": {
                 "baseURL": format!("{}/v1", route.gateway_url()),
                 "apiKey": "PLACEHOLDER-not-a-key",
+                "headerTimeout": timeout_ms,
+                "chunkTimeout": timeout_ms,
                 "headers": {crate::seat_gateway::UNIT_HEADER: unit_key}
             },
             "models": models
@@ -1240,6 +1246,12 @@ mod tests {
         let provider = &config["provider"]["local-ollama"];
         assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(provider["options"]["baseURL"], "http://agw:4100/v1");
+        let timeout = json!(crate::workflow::unit_timeout_ceiling().as_millis());
+        assert_eq!(provider["options"]["headerTimeout"], timeout);
+        assert_eq!(provider["options"]["chunkTimeout"], timeout);
+        assert!(config["provider"]["openai"]["options"]
+            .get("headerTimeout")
+            .is_none());
         assert_eq!(
             provider["options"]["headers"][crate::seat_gateway::UNIT_HEADER],
             KEY

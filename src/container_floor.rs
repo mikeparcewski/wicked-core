@@ -11,7 +11,10 @@
 //! and secret masks. [`crate::k8s::seat`] carries it into the pod along with the trusted floor
 //! image and Landlock policy. A pod that cannot start refuses the unit.
 //!
-//! `wicked-core seat-image build|status` builds or inspects the required images.
+//! `seat-image check` exercises CLI interfaces in disposable, isolated, offline
+//! containers with synthetic provider responses. They have no run, project,
+//! credentials, mounts, or connection to a model. Only Kubernetes executes jobs.
+//! `seat-image update` stages and verifies stable releases outside running jobs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use crate::worker_sandbox::{FloorUnarmed, SeatFloor};
 use wicked_apps_core::HardenedCommand;
+
+pub(crate) mod compatibility;
 
 /// Selects the seat floor for governed units: `container` runs them in the container floor.
 /// Anything else (unset included) keeps the step-0 host floor until slice C5 makes the container
@@ -114,6 +119,7 @@ pub(crate) const CANARY_PORT: u16 = 47913;
 /// The one seat Dockerfile; each CLI is its published package or its vendor tarball
 /// ([`SEAT_PACKAGES`]).
 const SEAT_DOCKERFILE: &str = include_str!("../containers/seats/seat.Dockerfile");
+const AGY_KEYRING_DOCKERFILE: &str = include_str!("../containers/seats/agy-keyring.Dockerfile");
 /// The floor image: static busybox, static landrun and the launcher, never run as a container.
 const FLOOR_DOCKERFILE: &str = include_str!("../containers/floor.Dockerfile");
 
@@ -142,22 +148,22 @@ pub(crate) struct SeatTarball {
     pub(crate) arm64: (&'static str, &'static str),
 }
 
-/// Google's Antigravity CLI 1.4.2 (build 4835981233356800): the archives Google publishes for the
+/// Google's Antigravity CLI 1.6.1 (build 5833254750781440): the archives Google publishes for the
 /// release (`storage.googleapis.com/antigravity-public/antigravity-cli/<ver>-<build>/…`), whose
 /// sha256 are the Homebrew cask's for the same release and whose sha512 match Google's own update
 /// manifest (`…/manifests/linux_{amd64,arm64}.json`). Each archive holds one static-ish Go binary,
 /// `antigravity` (glibc >= 2.26).
 const AGY_TARBALL: SeatTarball = SeatTarball {
-    version: "1.4.2",
-    build: "4835981233356800",
+    version: "1.6.1",
+    build: "5833254750781440",
     member: "antigravity",
     amd64: (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.2-4835981233356800/linux-x64/cli_linux_x64.tar.gz",
-        "6395837ac0e193dd3fe50f1228e1c4aea345ca99636d54404ab7e74397d4091c",
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz",
+        "773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b",
     ),
     arm64: (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.2-4835981233356800/linux-arm/cli_linux_arm64.tar.gz",
-        "08dd4a2ca52d531fef1dfae4ec2fbafcd56342bfa694c8193a60da2b26fb1898",
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-arm/cli_linux_arm64.tar.gz",
+        "ca5075ade756035c111c4e7a94387e28aa51d07e2eba7f3cdebd44a01ae895aa",
     ),
 };
 
@@ -670,12 +676,34 @@ pub(crate) fn seat_image_tag(
     base_id: Option<&str>,
     layers: &[&crate::seat_layers::Layer],
 ) -> Option<String> {
+    seat_release_tag(
+        cli,
+        base,
+        base_id,
+        layers,
+        compatibility::current(cli).as_ref(),
+    )
+}
+
+fn seat_release_tag(
+    cli: &str,
+    base: &str,
+    base_id: Option<&str>,
+    layers: &[&crate::seat_layers::Layer],
+    release: Option<&compatibility::Release>,
+) -> Option<String> {
     let package = seat_package(cli)?;
-    let pin = package.pin();
+    let pin = match release {
+        Some(r) => r.profile_pin(&wicked_apps_core::spawn::worker_home_base().ok()?),
+        None => package.pin(),
+    };
     let extra = crate::seat_layers::tag_parts(layers);
     let mut parts: Vec<&str> = vec![SEAT_DOCKERFILE, &pin, base];
     if let Some(id) = base_id {
         parts.push(id);
+    }
+    if cli == "agy" {
+        parts.push(AGY_KEYRING_DOCKERFILE);
     }
     parts.extend(extra.iter().map(String::as_str));
     Some(format!("wicked-seat-{cli}:{}", content_tag(&parts)))
@@ -692,11 +720,23 @@ fn seat_tag_on(
     base: &SeatBase,
     layers: &[&crate::seat_layers::Layer],
 ) -> Option<String> {
+    seat_tag_for(rt, cli, base, layers, compatibility::current(cli).as_ref())
+}
+
+/// [`seat_tag_on`] for a given release: the tag an update of `cli` to `release` publishes (the
+/// updater stages under a candidate tag and promotes to this one after the proof).
+fn seat_tag_for(
+    rt: &Runtime,
+    cli: &str,
+    base: &SeatBase,
+    layers: &[&crate::seat_layers::Layer],
+    release: Option<&compatibility::Release>,
+) -> Option<String> {
     if base.operator {
         let id = image_id(rt, &base.image)?;
-        seat_image_tag(cli, &base.image, Some(&id), &[])
+        seat_release_tag(cli, &base.image, Some(&id), &[], release)
     } else {
-        seat_image_tag(cli, &base.image, None, layers)
+        seat_release_tag(cli, &base.image, None, layers, release)
     }
 }
 
@@ -956,6 +996,36 @@ fn build_seat_image_on(
     base: &SeatBase,
     layers: &[&crate::seat_layers::Layer],
 ) -> Result<String, (FloorUnarmed, String)> {
+    let release = compatibility::current(cli);
+    build_seat_release_on(rt, cli, package, base, layers, release.as_ref())
+}
+
+fn build_seat_release_on(
+    rt: &Runtime,
+    cli: &str,
+    package: SeatPackage,
+    base: &SeatBase,
+    layers: &[&crate::seat_layers::Layer],
+    release: Option<&compatibility::Release>,
+) -> Result<String, (FloorUnarmed, String)> {
+    build_seat_release_as(rt, cli, package, base, layers, release, None).map(|(_, built)| built)
+}
+
+/// [`build_seat_release_on`], building under `stage_as` instead of the release's own tag when
+/// given. Returns the release's own tag and the tag that was built. The updater stages under a
+/// candidate tag so a build never moves the tag an arm admits by.
+fn build_seat_release_as(
+    rt: &Runtime,
+    cli: &str,
+    package: SeatPackage,
+    base: &SeatBase,
+    layers: &[&crate::seat_layers::Layer],
+    release: Option<&compatibility::Release>,
+    stage_as: Option<&str>,
+) -> Result<(String, String), (FloorUnarmed, String)> {
+    let seat_image_tag = |c: &str, b: &str, id: Option<&str>, ls: &[&crate::seat_layers::Layer]| {
+        seat_release_tag(c, b, id, ls, release)
+    };
     let no_image = |e: String| (FloorUnarmed::NoSeatImage, e);
     // The recipe this call rebuilt the base from, for the diagnosis of a base still missing.
     let mut rebuilt: Option<&Path> = None;
@@ -1006,7 +1076,7 @@ fn build_seat_image_on(
     // instead, keyed by the id inspected with it, else by name and keyed by name (below).
     let mut args = vec![format!("CLI={cli}")];
     let mut _base_pin: Option<SeatPin> = None;
-    let (tag, dockerfile) = if base.operator {
+    let (tag, mut dockerfile) = if base.operator {
         let nerdctl = rt.cli.file_name().is_some_and(|n| n == "nerdctl");
         let (tag, from) = match image_id(rt, &base.image) {
             // (core#1919) nerdctl builds on a BuildKit OCI worker, which cannot see the runtime's
@@ -1058,17 +1128,29 @@ fn build_seat_image_on(
             crate::seat_layers::compose(&default_seat_dockerfile(), layers),
         )
     };
-    args.extend(package.build_args());
-    build_image(rt, &dockerfile, &tag, &args).map_err(|e| {
-        if base.operator && image_presence(rt, &base.image) == Some(false) {
-            (
-                FloorUnarmed::SeatBaseMissing,
-                format!("{}: {e}", missing_base_error(base, rebuilt)),
-            )
-        } else {
-            no_image(e)
-        }
-    })
+    if cli == "agy" {
+        dockerfile.push('\n');
+        dockerfile.push_str(AGY_KEYRING_DOCKERFILE);
+    }
+    if let Some(release) = release {
+        release
+            .configure(&mut dockerfile, &mut args)
+            .map_err(no_image)?;
+    } else {
+        args.extend(package.build_args());
+    }
+    build_image(rt, &dockerfile, stage_as.unwrap_or(&tag), &args)
+        .map(|built| (tag.clone(), built))
+        .map_err(|e| {
+            if base.operator && image_presence(rt, &base.image) == Some(false) {
+                (
+                    FloorUnarmed::SeatBaseMissing,
+                    format!("{}: {e}", missing_base_error(base, rebuilt)),
+                )
+            } else {
+                no_image(e)
+            }
+        })
 }
 
 /// (core#1043 part 3) Why a unit on a repo's own base the runtime did not confirm gets no seat
@@ -1252,10 +1334,150 @@ pub(crate) fn inspect_seat_image(rt: &Runtime, image: &str) -> Result<ImageFacts
     inspect_seat_image_cached(rt, image, &SEEN)
 }
 
+type SeatMemo = Mutex<Option<std::collections::HashMap<String, ImageFacts>>>;
+
+/// One in-flight cold export of one image id: the caller that created it exports, every other
+/// caller of the same id waits here for that attempt's outcome. The outcome carries no facts: a
+/// waiter re-reads them through the same validated memo and facts-cache path as any caller.
+#[derive(Default)]
+struct SeatFlight {
+    outcome: Mutex<Option<Result<(), String>>>,
+    done: std::sync::Condvar,
+}
+
+/// The exports in flight, by image id. Different ids never share a slot, so they run in parallel.
+type SeatFlights = Mutex<std::collections::BTreeMap<String, std::sync::Arc<SeatFlight>>>;
+
+static SEAT_FLIGHTS: SeatFlights = Mutex::new(std::collections::BTreeMap::new());
+
+enum SeatClaim<'a> {
+    Lead(SeatFlightLead<'a>),
+    Wait(std::sync::Arc<SeatFlight>),
+}
+
+/// The exporting caller's hold on its slot. Dropping it, however the exporter ends (return, error
+/// or panic), clears the slot and wakes every waiter with the attempt's outcome; an exporter that
+/// never recorded one (a panic) fails its waiters. Nothing is remembered after the drop: the next
+/// call starts fresh.
+struct SeatFlightLead<'a> {
+    flights: &'a SeatFlights,
+    id: String,
+    flight: std::sync::Arc<SeatFlight>,
+    result: Option<Result<(), String>>,
+}
+
+impl SeatFlightLead<'_> {
+    fn finish(&mut self, result: Result<(), String>) {
+        self.result = Some(result);
+    }
+}
+
+impl Drop for SeatFlightLead<'_> {
+    fn drop(&mut self) {
+        let outcome = self.result.take().unwrap_or_else(|| {
+            Err(format!(
+                "seat image export for {} did not finish; retry",
+                self.id
+            ))
+        });
+        {
+            let mut slots = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if slots
+                .get(&self.id)
+                .is_some_and(|f| std::sync::Arc::ptr_eq(f, &self.flight))
+            {
+                slots.remove(&self.id);
+            }
+        }
+        *self
+            .flight
+            .outcome
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+        self.flight.done.notify_all();
+    }
+}
+
+fn claim_seat_flight<'a>(flights: &'a SeatFlights, id: &str) -> SeatClaim<'a> {
+    let mut slots = flights.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(flight) = slots.get(id) {
+        return SeatClaim::Wait(flight.clone());
+    }
+    let flight = std::sync::Arc::new(SeatFlight::default());
+    slots.insert(id.to_string(), flight.clone());
+    SeatClaim::Lead(SeatFlightLead {
+        flights,
+        id: id.to_string(),
+        flight,
+        result: None,
+    })
+}
+
+/// The outcome of the attempt `flight` stands for, or `None` once `deadline` passes first.
+fn wait_seat_flight(flight: &SeatFlight, deadline: Instant) -> Option<Result<(), String>> {
+    let mut outcome = flight.outcome.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if let Some(done) = outcome.clone() {
+            return Some(done);
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        outcome = flight
+            .done
+            .wait_timeout(outcome, left)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+}
+
+fn seat_flight_timeout(id: &str) -> String {
+    format!("timed out waiting for the seat image export of {id}")
+}
+
+/// The per-process memo, no disk.
+fn seat_memo_get(seen: &SeatMemo, id: &str) -> Option<ImageFacts> {
+    seen.lock().ok().and_then(|m| m.as_ref()?.get(id).cloned())
+}
+
+fn seat_memo_put(seen: &SeatMemo, facts: &ImageFacts) {
+    if let Ok(mut m) = seen.lock() {
+        m.get_or_insert_with(Default::default)
+            .insert(facts.id.clone(), facts.clone());
+    }
+}
+
+/// The facts cache on disk, validated by [`read_seat_facts`] (the file must name this id), then
+/// memoized.
+fn seat_facts_from_disk(seen: &SeatMemo, id: &str, path: Option<&Path>) -> Option<ImageFacts> {
+    let facts = read_seat_facts(path?, id)?;
+    seat_memo_put(seen, &facts);
+    Some(facts)
+}
+
 fn inspect_seat_image_cached(
     rt: &Runtime,
     image: &str,
-    seen: &Mutex<Option<std::collections::HashMap<String, ImageFacts>>>,
+    seen: &SeatMemo,
+) -> Result<ImageFacts, String> {
+    inspect_seat_image_flighted(
+        rt,
+        image,
+        seen,
+        &SEAT_FLIGHTS,
+        rt.bound(crate::k8s::images::IMAGE_TRANSFER_TIMEOUT),
+    )
+}
+
+/// [`inspect_seat_image_cached`] with its slots and transfer bound passed in. Concurrent callers
+/// of one image id share ONE export (single flight): the first caller exports, the others wait for
+/// that attempt and then re-read the memo and the facts cache. A failed attempt fails everyone
+/// waiting on it and leaves no slot, no negative cache and no stale fallback behind. Waiting is
+/// bounded by `limit`, the same bound as the export itself. Other ids never wait on each other.
+fn inspect_seat_image_flighted(
+    rt: &Runtime,
+    image: &str,
+    seen: &SeatMemo,
+    flights: &SeatFlights,
+    limit: Duration,
 ) -> Result<ImageFacts, String> {
     let mut c = rt.cmd();
     c.args([
@@ -1275,7 +1497,7 @@ fn inspect_seat_image_cached(
         .and_then(|(id, c)| Some((valid_image_id(id)?, c)))
         .ok_or_else(|| format!("could not inspect seat image {image}"))?;
     let id = id.as_str();
-    if let Some(f) = seen.lock().ok().and_then(|m| m.as_ref()?.get(id).cloned()) {
+    if let Some(f) = seat_memo_get(seen, id) {
         return Ok(f);
     }
     let facts_path = seat_facts_path(id);
@@ -1285,14 +1507,7 @@ fn inspect_seat_image_cached(
     if let Some(path) = facts_path.as_deref() {
         let _ = make_facts_dirs_private(path);
     }
-    if let Some(facts) = facts_path
-        .as_deref()
-        .and_then(|path| read_seat_facts(path, id))
-    {
-        if let Ok(mut m) = seen.lock() {
-            m.get_or_insert_with(Default::default)
-                .insert(id.to_string(), facts.clone());
-        }
+    if let Some(facts) = seat_facts_from_disk(seen, id, facts_path.as_deref()) {
         return Ok(facts);
     }
     let config: serde_json::Value = serde_json::from_str(config)
@@ -1309,14 +1524,64 @@ fn inspect_seat_image_cached(
         .and_then(|t| t.first())
         .and_then(|t| t.as_str())
         .is_some_and(|first| first != "NONE");
+    // Everything above is this caller's own and is judged per caller; only the export is shared.
+    let deadline = Instant::now() + limit;
+    loop {
+        match claim_seat_flight(flights, id) {
+            SeatClaim::Lead(mut lead) => {
+                // An attempt that ended between this caller's miss and its claim has already
+                // written the facts: read them, do not export again.
+                if let Some(f) = seat_memo_get(seen, id)
+                    .or_else(|| seat_facts_from_disk(seen, id, facts_path.as_deref()))
+                {
+                    lead.finish(Ok(()));
+                    return Ok(f);
+                }
+                let result = export_seat_facts(
+                    rt,
+                    id,
+                    volumes.clone(),
+                    healthcheck,
+                    facts_path.as_deref(),
+                    seen,
+                    limit,
+                );
+                lead.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                return result;
+            }
+            SeatClaim::Wait(flight) => match wait_seat_flight(&flight, deadline) {
+                Some(Err(e)) => return Err(e),
+                Some(Ok(())) => {
+                    if let Some(f) = seat_memo_get(seen, id)
+                        .or_else(|| seat_facts_from_disk(seen, id, facts_path.as_deref()))
+                    {
+                        return Ok(f);
+                    }
+                    // The attempt succeeded yet left nothing readable (the cache write failed
+                    // and the memo is unavailable): claim a fresh attempt while time remains.
+                    if Instant::now() >= deadline {
+                        return Err(seat_flight_timeout(id));
+                    }
+                }
+                None => return Err(seat_flight_timeout(id)),
+            },
+        }
+    }
+}
+
+/// The cold path: export the image, read its links, and record the facts (cache file, then memo).
+fn export_seat_facts(
+    rt: &Runtime,
+    id: &str,
+    volumes: Vec<String>,
+    healthcheck: bool,
+    facts_path: Option<&Path>,
+    seen: &SeatMemo,
+    limit: Duration,
+) -> Result<ImageFacts, String> {
     let dir = crate::k8s::images::archive_dir()?;
-    let archive = dir.0.join("seat.tar");
-    save_seat_archive(
-        rt,
-        id,
-        &archive,
-        rt.bound(crate::k8s::images::IMAGE_TRANSFER_TIMEOUT),
-    )?;
+    let archive = dir.path().join("seat.tar");
+    save_seat_archive(rt, id, &archive, limit)?;
     let symlinks = crate::image_archive::archive_symlinks(&archive, id)?;
     let facts = ImageFacts {
         id: id.to_string(),
@@ -1325,17 +1590,14 @@ fn inspect_seat_image_cached(
         healthcheck,
     };
     if let Some(path) = facts_path {
-        if let Err(e) = write_seat_facts(&path, &facts) {
+        if let Err(e) = write_seat_facts(path, &facts) {
             eprintln!(
                 "wicked-core: cannot cache seat image facts at {}: {e}",
                 path.display()
             );
         }
     }
-    if let Ok(mut m) = seen.lock() {
-        m.get_or_insert_with(Default::default)
-            .insert(id.to_string(), facts.clone());
-    }
+    seat_memo_put(seen, &facts);
     Ok(facts)
 }
 
@@ -2542,6 +2804,7 @@ fn seed_container_settings(
                 "defaultProvider",
                 "defaultModel",
                 "defaultThinkingLevel",
+                "httpIdleTimeoutMs",
                 "theme",
             ],
         ),
@@ -2677,6 +2940,34 @@ pub(crate) fn claim_config_home(cli: &str, home: &Path) -> Result<Option<ConfigH
     Ok(Some(ConfigHomeGuard(home.to_path_buf())))
 }
 
+/// A replacement can reach its fixed credential path while the cancelled worker is reaping
+/// its pod. Wait briefly for that worker's guard while keeping the path exclusive.
+pub(crate) fn claim_config_home_for_retry(
+    cli: &str,
+    home: &Path,
+    grace: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<ConfigHomeGuard>, String> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if cancelled() {
+            return Err(format!(
+                "{cli} replacement cancelled while waiting for its config home"
+            ));
+        }
+        match claim_config_home(cli, home) {
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn write_unit_seat_files(
     cmd: &mut Command,
     cli: &str,
@@ -2752,7 +3043,47 @@ pub(crate) fn write_seat_files(
         let path = home.join(rel);
         write_private_file(&path, body.as_bytes())?;
     }
+    if cli == "pi" && has_pi_local_provider(files) {
+        seed_pi_local_http_deadline(&home)?;
+    }
     Ok(())
+}
+
+fn has_pi_local_provider(files: &[(PathBuf, String)]) -> bool {
+    files
+        .iter()
+        .find(|(path, _)| path == Path::new("models.json"))
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| {
+            body["providers"].as_object().is_some_and(|providers| {
+                providers
+                    .keys()
+                    .any(|name| name.starts_with(crate::local_models::PROVIDER_PREFIX))
+            })
+        })
+}
+
+/// Pi starts with a five-minute pre-header deadline. Local providers can spend that time
+/// waiting to prefill a prompt. Use the engine's turn ceiling unless the seat has a preference.
+fn seed_pi_local_http_deadline(home: &Path) -> Result<(), String> {
+    let mut settings = match read_seed(home, "settings.json").map_err(|e| e.to_string())? {
+        Some(bytes) => {
+            match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
+                Ok(settings) => settings,
+                Err(_) => return Ok(()),
+            }
+        }
+        None => serde_json::Map::new(),
+    };
+    if settings.contains_key("httpIdleTimeoutMs") {
+        return Ok(());
+    }
+    settings.insert(
+        "httpIdleTimeoutMs".into(),
+        serde_json::json!(crate::workflow::unit_timeout_ceiling().as_millis()),
+    );
+    let body = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+    write_private_file(&home.join("settings.json"), &body)
 }
 
 /// A seat armed as a pod: the wrapper (`kubectl exec` into the seat pod), the argv to run after
@@ -3018,7 +3349,22 @@ fn placeholder_handoff_with(
     } else {
         key.bearer = key.key.clone();
     }
-    let env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    let mut env = crate::seat_gateway::seat_env_for_sign_in(cli, &sign_in, &key.bearer);
+    if cli == "opencode"
+        && local
+            .routes
+            .iter()
+            .any(|route| route.seats.iter().any(|seat| seat == cli) && !route.models.is_empty())
+    {
+        // OpenCode's native provider uses Bun fetch, whose socket timer is independent of
+        // the provider header and chunk limits. Local inference can wait for queue and prefill.
+        env.push((
+            "BUN_CONFIG_HTTP_IDLE_TIMEOUT".to_string(),
+            crate::workflow::unit_timeout_ceiling()
+                .as_secs()
+                .to_string(),
+        ));
+    }
     (key, env, files)
 }
 
@@ -3476,6 +3822,10 @@ pub(crate) fn arm_noting(
         .collect();
     let facts = inspect_seat_image(&rt, &image).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     check_seat_image(&facts, &dests).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
+    // A managed tag that moved under a saved selection admits the selection's own proven image,
+    // by id, when it is still here and still passes every check; never anything else.
+    let facts = compatibility::admit_resolving(&rt, cli, &image, facts, &dests)
+        .map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     let seat_pin =
         pin_seat_image(&rt, &image, &facts.id).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     let image = seat_pin.tag().to_string();
@@ -4389,10 +4739,16 @@ pub fn seat_image_main_for(args: &[String], repo: Option<&SeatImageRepo>) -> i32
         .map(String::as_str)
         .filter(|c| seat_package(c).is_none() && image_override(c).is_none())
         .collect();
-    let usage = "usage: wicked-core seat-image build [--layers <ids>|detect:<dir>|--repo <id> \
+    let usage = "usage: wicked-core seat-image <check|inspect|fetch|update> [--json] [<cli>…|all] | seat-image build [--layers <ids>|detect:<dir>|--repo <id> \
                  [--db <path>]] [<cli>…|all] | seat-image status [--json] [--layers \
                  <ids>|detect:<dir>|--repo <id> [--db <path>]] [<cli>…]";
     match args.first().map(String::as_str) {
+        Some(mode @ ("fetch" | "check" | "inspect" | "update"))
+            if repo.is_none() && layers.is_empty() =>
+        {
+            let enabled: Vec<_> = wanted.into_iter().filter(|cli| cli != "agy").collect();
+            compatibility::main(&rt, mode, &enabled)
+        }
         Some("build" | "status") if !unknown.is_empty() => {
             eprintln!(
                 "wicked-core seat-image: no seat image is defined for {}",
@@ -5036,6 +5392,362 @@ mod tests {
         }
     }
 
+    /// Puts the engine home at `dir` for one single-flight test (callers hold `ENV_LOCK` for write)
+    /// and restores the prior home on drop.
+    #[cfg(unix)]
+    struct FlightHome(Option<PathBuf>);
+    #[cfg(unix)]
+    impl FlightHome {
+        fn at(dir: &Path) -> Self {
+            let prior = crate::k8s::swap_engine_home_for_test(None);
+            crate::k8s::note_engine_home(dir);
+            FlightHome(prior)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for FlightHome {
+        fn drop(&mut self) {
+            let _ = crate::k8s::swap_engine_home_for_test(self.0.take());
+        }
+    }
+
+    /// Two images, `seat:a` and `seat:b`, and `seat:bad` (an id the runtime spells wrongly). The
+    /// stub's `save` runs `save_body` (a shell fragment; `$D` is the test dir, `$2` the id), then
+    /// writes that id's archive. Every call is logged to `calls`.
+    #[cfg(unix)]
+    fn flight_seats(save_body: &str) -> (RemoveOnDrop, Runtime, [String; 2], PathBuf) {
+        let dir = tmp(&format!("flight-{}", uuid::Uuid::new_v4().simple()));
+        let ids = ["a", "b"].map(|c| format!("sha256:{}", c.repeat(64)));
+        for id in &ids {
+            let hex = &id[7..];
+            let manifest = serde_json::to_vec(
+                &serde_json::json!([{"Config": format!("{hex}.json"), "Layers": []}]),
+            )
+            .unwrap();
+            let config = format!("{hex}.json");
+            let tar = image_tar(&[
+                ("manifest.json", b'0', manifest.as_slice(), ""),
+                (config.as_str(), b'0', b"{}".as_slice(), ""),
+            ]);
+            std::fs::write(dir.join(format!("save-{id}.tar")), tar).unwrap();
+        }
+        let log = dir.join("calls");
+        let cli = dir.join("docker");
+        let cfg = r#"{"Volumes":{"/data":{}}}"#;
+        crate::test_env::install_stub(
+            &cli,
+            &format!(
+                "#!/bin/sh\nD='{d}'\necho \"$*\" >> \"$D/calls\"\ncase \"$1\" in\nimage) case \"$5\" in\nseat:a) echo '{a} {cfg}';;\nseat:b) echo '{b} {cfg}';;\nseat:bad) echo 'not-an-id {{}}';;\n*) exit 1;;\nesac;;\nsave) {body}\ncat \"$D/save-$2.tar\";;\n*) exit 98;;\nesac\n",
+                d = dir.display(),
+                a = ids[0],
+                b = ids[1],
+                body = save_body,
+            ),
+        );
+        (RemoveOnDrop(dir), Runtime::answering(cli), ids, log)
+    }
+
+    #[cfg(unix)]
+    fn saves_in(log: &Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("save "))
+            .count()
+    }
+
+    fn slots_in(flights: &SeatFlights) -> usize {
+        flights.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_callers_of_one_cold_image_share_one_export() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, rt, ids, log) = flight_seats("sleep 1");
+        let _home = FlightHome::at(&dir.0);
+        let (seen, flights) = (Mutex::new(None), Mutex::new(Default::default()));
+        let limit = Duration::from_secs(60);
+        let start = std::sync::Barrier::new(6);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let (rt, seen, flights, start) = (&rt, &seen, &flights, &start);
+            let jobs: Vec<_> = (0..6)
+                .map(|_| {
+                    s.spawn(move || {
+                        start.wait();
+                        inspect_seat_image_flighted(rt, "seat:a", seen, flights, limit)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert_eq!(saves_in(&log), 1);
+        for r in &results {
+            let facts = r.as_ref().unwrap();
+            assert_eq!(facts.id, ids[0]);
+            assert_eq!(facts.volumes, vec!["/data"]);
+        }
+        assert_eq!(slots_in(&flights), 0);
+        // A later caller with a cold memo reads the cache the exporter wrote: no export.
+        let later = inspect_seat_image_flighted(&rt, "seat:a", &Mutex::new(None), &flights, limit);
+        assert_eq!(later.unwrap().id, ids[0]);
+        assert_eq!(saves_in(&log), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn different_images_export_in_parallel() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        // Each export waits (up to 20 s) until BOTH are running; serialized exports never see the
+        // other one and leave `serial` behind.
+        let body = "touch \"$D/up-$2\"; i=0; n=0; while [ $i -lt 200 ]; do n=$(ls \"$D\"/up-* | wc -l); [ \"$n\" -ge 2 ] && break; sleep 0.1; i=$((i+1)); done; [ \"$n\" -ge 2 ] || touch \"$D/serial\"";
+        let (dir, rt, ids, log) = flight_seats(body);
+        let _home = FlightHome::at(&dir.0);
+        let (seen, flights) = (Mutex::new(None), Mutex::new(Default::default()));
+        let limit = Duration::from_secs(60);
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = ["seat:a", "seat:b"]
+                .into_iter()
+                .map(|image| {
+                    let (rt, seen, flights) = (&rt, &seen, &flights);
+                    s.spawn(move || inspect_seat_image_flighted(rt, image, seen, flights, limit))
+                })
+                .collect();
+            for (job, id) in jobs.into_iter().zip(&ids) {
+                assert_eq!(&job.join().unwrap().unwrap().id, id);
+            }
+        });
+        assert_eq!(saves_in(&log), 2);
+        assert!(
+            !dir.0.join("serial").exists(),
+            "the two exports ran one after the other"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_export_fails_its_waiters_and_the_next_call_retries() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        // The export holds at a release gate (30 s ceiling) until the test has seen every waiter
+        // hold the slot, so no thread can arrive after the attempt ended and lead a second one.
+        let body = "i=0; while [ ! -e \"$D/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; if [ -e \"$D/fail\" ]; then echo boom >&2; exit 1; fi";
+        let (dir, rt, ids, log) = flight_seats(body);
+        let _home = FlightHome::at(&dir.0);
+        std::fs::write(dir.0.join("fail"), "").unwrap();
+        let (seen, flights) = (Mutex::new(None), Mutex::new(Default::default()));
+        let limit = Duration::from_secs(60);
+        let start = std::sync::Barrier::new(4);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let (rt, seen, flights, start) = (&rt, &seen, &flights, &start);
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(move || {
+                        start.wait();
+                        inspect_seat_image_flighted(rt, "seat:a", seen, flights, limit)
+                    })
+                })
+                .collect();
+            // Slot table entry + the leader's handle + three waiters.
+            let ceiling = Instant::now() + Duration::from_secs(20);
+            let mut joined = false;
+            while Instant::now() < ceiling && !joined {
+                joined = flights
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(ids[0].as_str())
+                    .is_some_and(|f| std::sync::Arc::strong_count(f) >= 5);
+                if !joined {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            std::fs::write(dir.0.join("go"), "").unwrap();
+            assert!(joined, "the three waiters never reached the slot");
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert_eq!(
+            saves_in(&log),
+            1,
+            "waiters of one attempt never export themselves"
+        );
+        for r in &results {
+            let e = r.as_ref().unwrap_err();
+            assert!(
+                e.contains("could not read seat image") && e.contains("boom"),
+                "{e}"
+            );
+        }
+        // No slot, no negative cache, no facts file, no memo entry.
+        assert_eq!(slots_in(&flights), 0);
+        assert!(seat_memo_get(&seen, &ids[0]).is_none());
+        assert!(!seat_facts_path(&ids[0]).unwrap().exists());
+        std::fs::remove_file(dir.0.join("fail")).unwrap();
+        let facts = inspect_seat_image_flighted(&rt, "seat:a", &seen, &flights, limit).unwrap();
+        assert_eq!(facts.id, ids[0]);
+        assert_eq!(saves_in(&log), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_whose_own_inspection_is_invalid_is_not_judged_by_another_export() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, rt, ids, log) = flight_seats("sleep 1");
+        let _home = FlightHome::at(&dir.0);
+        let (seen, flights) = (Mutex::new(None), Mutex::new(Default::default()));
+        let limit = Duration::from_secs(60);
+        std::thread::scope(|s| {
+            let good =
+                s.spawn(|| inspect_seat_image_flighted(&rt, "seat:a", &seen, &flights, limit));
+            let bad =
+                s.spawn(|| inspect_seat_image_flighted(&rt, "seat:bad", &seen, &flights, limit));
+            let error = bad.join().unwrap().unwrap_err();
+            assert!(
+                error.contains("could not inspect seat image seat:bad"),
+                "{error}"
+            );
+            assert_eq!(good.join().unwrap().unwrap().id, ids[0]);
+        });
+        assert_eq!(saves_in(&log), 1);
+        assert_eq!(slots_in(&flights), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_reads_the_facts_the_exporter_wrote() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, rt, ids, log) = flight_seats("exit 77");
+        let _home = FlightHome::at(&dir.0);
+        let flights: SeatFlights = Mutex::new(Default::default());
+        let facts = ImageFacts {
+            id: ids[0].clone(),
+            volumes: vec!["/data".into()],
+            ..Default::default()
+        };
+        let limit = Duration::from_secs(60);
+        let SeatClaim::Lead(mut lead) = claim_seat_flight(&flights, &ids[0]) else {
+            panic!("first claim must lead");
+        };
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                inspect_seat_image_flighted(&rt, "seat:a", &Mutex::new(None), &flights, limit)
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            // The exporter publishes the way the real one does: the file first, then the slot.
+            write_seat_facts(&seat_facts_path(&ids[0]).unwrap(), &facts).unwrap();
+            lead.finish(Ok(()));
+            drop(lead);
+            assert_eq!(waiter.join().unwrap().unwrap(), facts);
+        });
+        assert_eq!(saves_in(&log), 0);
+        assert_eq!(slots_in(&flights), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_whose_attempt_left_no_facts_takes_a_fresh_attempt() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, rt, ids, log) = flight_seats("true");
+        let _home = FlightHome::at(&dir.0);
+        let flights: SeatFlights = Mutex::new(Default::default());
+        let limit = Duration::from_secs(60);
+        let SeatClaim::Lead(mut lead) = claim_seat_flight(&flights, &ids[0]) else {
+            panic!("first claim must lead");
+        };
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                inspect_seat_image_flighted(&rt, "seat:a", &Mutex::new(None), &flights, limit)
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            lead.finish(Ok(()));
+            drop(lead);
+            assert_eq!(waiter.join().unwrap().unwrap().id, ids[0]);
+        });
+        assert_eq!(saves_in(&log), 1);
+    }
+
+    #[test]
+    fn a_panicking_exporter_clears_its_slot_and_fails_its_waiters() {
+        let flights: SeatFlights = Mutex::new(Default::default());
+        let id = format!("sha256:{}", "c".repeat(64));
+        let SeatClaim::Lead(lead) = claim_seat_flight(&flights, &id) else {
+            panic!("first claim must lead");
+        };
+        let SeatClaim::Wait(flight) = claim_seat_flight(&flights, &id) else {
+            panic!("second claim must wait");
+        };
+        assert_eq!(slots_in(&flights), 1);
+        std::thread::scope(|s| {
+            let exporter = s.spawn(move || {
+                let _held = lead;
+                panic!("exporter panicked on purpose");
+            });
+            assert!(exporter.join().is_err());
+        });
+        let outcome = wait_seat_flight(&flight, Instant::now() + Duration::from_secs(30));
+        assert!(outcome.unwrap().unwrap_err().contains("did not finish"));
+        assert_eq!(slots_in(&flights), 0);
+        // The next call leads a fresh attempt.
+        assert!(matches!(
+            claim_seat_flight(&flights, &id),
+            SeatClaim::Lead(_)
+        ));
+        // A poisoned table is still usable.
+        let poisoned: SeatFlights = Mutex::new(Default::default());
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = poisoned.lock().unwrap();
+                panic!("poison the table");
+            })
+            .join()
+        });
+        assert!(poisoned.is_poisoned());
+        assert!(matches!(
+            claim_seat_flight(&poisoned, &id),
+            SeatClaim::Lead(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_another_export_is_bounded() {
+        let _env = crate::test_env::ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dir, rt, ids, log) = flight_seats("exit 77");
+        let _home = FlightHome::at(&dir.0);
+        let flights: SeatFlights = Mutex::new(Default::default());
+        let SeatClaim::Lead(lead) = claim_seat_flight(&flights, &ids[0]) else {
+            panic!("first claim must lead");
+        };
+        let started = Instant::now();
+        let error = inspect_seat_image_flighted(
+            &rt,
+            "seat:a",
+            &Mutex::new(None),
+            &flights,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(saves_in(&log), 0);
+        // The timed-out waiter does not touch the exporter's slot.
+        assert_eq!(slots_in(&flights), 1);
+        drop(lead);
+        assert_eq!(slots_in(&flights), 0);
+    }
+
     /// (core#1848) J4 on train 12 re-cut 3: two launches of one CLI armed on different seat image
     /// ids, and the second one's pin cleanup removed the pin the first one's starting pod named
     /// (`ErrImageNeverPull`, the launch failed as a seat with `image_unavailable`). A pin a launch
@@ -5191,6 +5903,7 @@ mod tests {
             RUNTIME_ENV,
             NETWORK_ENV,
             "WICKED_SEAT_IMAGE_CLAUDE",
+            "WICKED_WORKER_HOME",
             crate::k8s::KUBECTL_ENV,
             crate::k8s::CONTEXT_ENV,
             crate::k8s::KUBECONFIG_ENV,
@@ -5285,6 +5998,9 @@ esac
             std::env::set_var(RUNTIME_ENV, &cli);
             std::env::set_var(NETWORK_ENV, "none");
             std::env::set_var("WICKED_SEAT_IMAGE_CLAUDE", "seat:test");
+            // This test exercises the Kubernetes-only launch of an already checked image.
+            std::env::set_var("WICKED_WORKER_HOME", &state);
+            compatibility::record_test_image("claude", &seat_id);
             std::env::set_var(crate::k8s::KUBECTL_ENV, &kubectl);
             std::env::set_var(crate::k8s::CONTEXT_ENV, dir.0.display().to_string());
             std::env::set_var(crate::k8s::KUBECONFIG_ENV, dir.0.join("config"));
@@ -6473,8 +7189,8 @@ esac
         }
     }
 
-    /// core#1043: with no layer that builds, the default base's seat tag is the one main always
-    /// computed (no daemon rebuilds on upgrade); a layer set is a new tag, whatever its order.
+    /// core#1043: preserve the default recipe's cached tag. A changed seat recipe or layer
+    /// set gets a new tag, whatever the layer order.
     #[test]
     fn a_seat_tag_without_layers_is_unchanged_and_layers_key_it() {
         let go = crate::seat_layers::parse("go").unwrap();
@@ -6482,10 +7198,11 @@ esac
         let base = default_base();
         for cli in seat_clis() {
             let pin = seat_package(cli).unwrap().pin();
-            let before = format!(
-                "wicked-seat-{cli}:{}",
-                content_tag(&[SEAT_DOCKERFILE, &pin, &base])
-            );
+            let mut recipe = vec![SEAT_DOCKERFILE, pin.as_str(), base.as_str()];
+            if cli == "agy" {
+                recipe.push(AGY_KEYRING_DOCKERFILE);
+            }
+            let before = format!("wicked-seat-{cli}:{}", content_tag(&recipe));
             assert_eq!(seat_image_tag(cli, &base, None, &[]).unwrap(), before);
             let base_only = crate::seat_layers::parse("rust,node").unwrap();
             assert_eq!(
@@ -7008,6 +7725,73 @@ esac
     }
 
     #[test]
+    fn replacement_waits_for_fixed_config_home_and_preserves_exclusivity() {
+        let home = c4_temp();
+        let previous = claim_config_home("pi", &home).unwrap();
+        assert!(claim_config_home_for_retry("pi", &home, Duration::ZERO, || false).is_err());
+        assert!(
+            claim_config_home_for_retry("pi", &home, Duration::from_secs(3), || true)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        let (waiting, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let replacement = scope.spawn(|| {
+                let checks = std::cell::Cell::new(0);
+                claim_config_home_for_retry("pi", &home, Duration::from_secs(3), || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        let _ = waiting.send(());
+                    }
+                    false
+                })
+            });
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(previous);
+            let next = replacement.join().unwrap().unwrap();
+            assert!(next.is_some());
+            assert!(claim_config_home("pi", &home).is_err());
+        });
+        assert!(claim_config_home("pi", &home).is_ok());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn pi_local_http_deadline_preserves_explicit_settings() {
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let home = c4_temp();
+        let mut command = Command::new("pi");
+        command
+            .hardened()
+            .env(wicked_apps_core::spawn::PI_AGENT_DIR_ENV, &home);
+        let models = PathBuf::from("models.json");
+        let settings = home.join("settings.json");
+        let cloud = serde_json::json!({"providers": {"openai": {}}});
+        write_seat_files(&command, "pi", &[(models.clone(), cloud.to_string())]).unwrap();
+        assert!(!settings.exists());
+        let local = serde_json::json!({"providers": {"local-ollama": {}}}).to_string();
+        let files = [(models, local)];
+        std::fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        write_seat_files(&command, "pi", &files).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(body["theme"], "dark");
+        assert_eq!(
+            body["httpIdleTimeoutMs"],
+            serde_json::json!(crate::workflow::unit_timeout_ceiling().as_millis())
+        );
+        std::fs::write(&settings, r#"{"httpIdleTimeoutMs":420000}"#).unwrap();
+        write_seat_files(&command, "pi", &files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            r#"{"httpIdleTimeoutMs":420000}"#
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn opencode_units_keep_separate_placeholders_in_shared_session_home() {
         let _env = crate::test_env::ENV_LOCK
             .read()
@@ -7210,6 +7994,49 @@ esac
             std::env::temp_dir().join(format!("wicked-local-{}", uuid::Uuid::new_v4().simple()));
         assert_eq!(local_routes_for("claude", &dir), (Vec::new(), None));
         assert_eq!(local_routes_for("opencode", &dir), (Vec::new(), None));
+    }
+
+    #[test]
+    fn opencode_local_seat_carries_the_bun_idle_timeout() {
+        use crate::seat_credentials::{CredentialKind, LocalProviders};
+        use crate::seat_gateway::LocalRoute;
+
+        let mut route = LocalRoute {
+            name: "ollama".into(),
+            port: 4100,
+            upstream: "127.0.0.1:11434".into(),
+            keyed: false,
+            models: vec!["local-test-model".into()],
+            seats: vec!["opencode".into(), "pi".into()],
+            wires: vec!["chat".into()],
+        };
+        let idle = "BUN_CONFIG_HTTP_IDLE_TIMEOUT";
+        let timeout = crate::workflow::unit_timeout_ceiling()
+            .as_secs()
+            .to_string();
+        let handoff_env = |cli: &str, routes: &[LocalRoute]| {
+            placeholder_handoff_with(
+                cli,
+                CredentialKind::ProviderKey,
+                "test-run",
+                "test-unit",
+                LocalProviders {
+                    routes,
+                    default: None,
+                },
+            )
+            .1
+        };
+        let routes = std::slice::from_ref(&route);
+        assert!(handoff_env("opencode", routes).contains(&(idle.into(), timeout)));
+        assert!(!handoff_env("pi", routes).iter().any(|(key, _)| key == idle));
+        assert!(!handoff_env("opencode", &[])
+            .iter()
+            .any(|(key, _)| key == idle));
+        route.seats.retain(|seat| seat != "opencode");
+        assert!(!handoff_env("opencode", &[route])
+            .iter()
+            .any(|(key, _)| key == idle));
     }
 
     #[test]

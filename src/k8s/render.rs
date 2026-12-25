@@ -803,6 +803,8 @@ pub(crate) struct LoginPod {
     pub(crate) image: String,
     /// Whether it reaches the vendor (`login` role) or nothing (`login-offline`).
     pub(crate) online: bool,
+    /// Interactive sign-ins persist their own session; a text reply only gets memory.
+    pub(crate) session_store: bool,
     /// The CLI's configuration-home variables (relative to HOME).
     pub(crate) homes: Vec<(String, String)>,
 }
@@ -818,14 +820,25 @@ pub(crate) fn login_pod(l: &LoginPod) -> Value {
     } else {
         LOGIN_OFFLINE_ROLE
     };
+    let home = if l.session_store { LOGIN_HOME } else { "/tmp" };
     let mut env = vec![
-        json!({"name": "HOME", "value": LOGIN_HOME}),
+        json!({"name": "HOME", "value": home}),
         json!({"name": "TMPDIR", "value": "/tmp"}),
         json!({"name": "LANG", "value": "C.UTF-8"}),
     ];
     for (var, dir) in &l.homes {
-        env.push(json!({"name": var, "value": format!("{LOGIN_HOME}/{dir}")}));
+        env.push(json!({"name": var, "value": format!("{home}/{dir}")}));
     }
+    let mut mounts = Vec::new();
+    let mut volumes = Vec::new();
+    if l.session_store {
+        mounts.push(json!({"name": "logins", "mountPath": home, "subPath": l.name}));
+        volumes.push(
+            json!({"name": "logins", "persistentVolumeClaim": {"claimName": GATEWAY_LOGINS_PVC}}),
+        );
+    }
+    mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    volumes.push(json!({"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}));
     json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -838,29 +851,23 @@ pub(crate) fn login_pod(l: &LoginPod) -> Value {
             "hostIPC": false,
             "restartPolicy": "Never",
             "terminationGracePeriodSeconds": 1,
-            "activeDeadlineSeconds": LOGIN_DEADLINE_SECS,
+            "activeDeadlineSeconds": if l.session_store { LOGIN_DEADLINE_SECS } else { 240 },
             "securityContext": pod_context(GATEWAY_UID),
             "containers": [{
                 "name": "login",
                 "image": l.image,
                 "imagePullPolicy": "Never",
                 "command": ["sh", "-c", "trap '' TERM INT HUP; while :; do sleep 2; done"],
-                "workingDir": LOGIN_HOME,
+                "workingDir": home,
                 "env": env,
                 "securityContext": hardened_context(),
                 "resources": {
                     "requests": {"memory": "64Mi", "cpu": "50m"},
                     "limits": {"memory": "1Gi"},
                 },
-                "volumeMounts": [
-                    {"name": "logins", "mountPath": LOGIN_HOME, "subPath": l.name},
-                    {"name": "tmp", "mountPath": "/tmp"},
-                ],
+                "volumeMounts": mounts,
             }],
-            "volumes": [
-                {"name": "logins", "persistentVolumeClaim": {"claimName": GATEWAY_LOGINS_PVC}},
-                {"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}},
-            ],
+            "volumes": volumes,
         }
     })
 }

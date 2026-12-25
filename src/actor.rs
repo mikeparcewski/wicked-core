@@ -13138,7 +13138,20 @@ fn pause_for_human_keyed(
         run_id: session.id.clone(),
         prompt,
     });
+    if parks_idle_sync(gate_kind) {
+        crate::k8s::park_sync_at_gate(session.id.clone());
+    }
     Ok(())
+}
+
+/// The gate kinds whose open decision waits on a person with no work running: the run's idle sync
+/// pod is released ([`crate::k8s::park_sync_at_gate`]: only that pod goes, the replica claim and
+/// the held decision stay, and the next arm recreates the pod). A capped review's
+/// `review_adjudication` is an escalation of the same kind (it only differs in its three arms), so
+/// it parks too. Every other kind keeps today's behaviour.
+fn parks_idle_sync(gate_kind: &str) -> bool {
+    matches!(gate_kind, "deliver" | "escalation" | "terminal")
+        || gate_kind == crate::review_context::REVIEW_ADJUDICATION_GATE
 }
 
 /// What [`reseat_off_benched_seat`] did with the cursor unit.
