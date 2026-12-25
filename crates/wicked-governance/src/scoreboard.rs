@@ -38,7 +38,11 @@ use crate::relink::{load_conformance_rules, parse_symbol_ref, resolve_ref};
 /// `n` of `d` as a percentage, or `None` when the denominator is empty (0/0 must render as
 /// "nothing to measure", never as 0% or 100% — both would lie in opposite directions).
 fn percent(n: usize, d: usize) -> Option<f64> {
-    (d > 0).then(|| (n as f64) * 100.0 / (d as f64))
+    if d > 0 {
+        Some((n as f64) * 100.0 / (d as f64))
+    } else {
+        None
+    }
 }
 
 /// Typing coverage — statements typed into enforcement classes (doc-side, arch-R4 frontmatter).
