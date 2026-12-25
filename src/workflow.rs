@@ -137,6 +137,7 @@ pub struct StepInput {
     pub process_gen: Option<uuid::Uuid>,
     /// Per-run monotonic launch sequence number. Incremented at every `begin_launch` call.
     /// Used together with `process_gen` as the bus dedup key and stale-completion guard.
+    /// An internal one-shot judge inherits the asking run's sequence so reassignment can cancel it.
     pub launch_seq: u64,
     /// Every `skill_ref` the RUN's plan names (deduplicated), computed by the actor from the
     /// session's units before dispatch (core#396). The runner refuses the launch when any is

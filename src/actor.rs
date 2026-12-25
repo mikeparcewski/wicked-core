@@ -176,6 +176,7 @@ pub(crate) fn judge_asking(
 ) -> crate::validator::Asking {
     crate::validator::Asking {
         run_id: run_id.to_string(),
+        launch_seq: 0,
         scope: in_process_governance().map(|_| crate::mcp_gate::EstateScope {
             project_id: session.project_id.clone(),
             repo_id: session.repo_ref.clone(),
