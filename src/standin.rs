@@ -1048,7 +1048,9 @@ pub(crate) fn packet_keeps(label: &str) -> bool {
         "[operator rulings — unit ",
         "[floor record — unit ",
     ];
-    ENGINE_RECORDS.iter().any(|r| label.starts_with(r))
+    label == crate::review_context::SELECTED_REQUIREMENTS_LABEL
+        || label == crate::qe_acceptance::release_record::LABEL
+        || ENGINE_RECORDS.iter().any(|r| label.starts_with(r))
         || [
             crate::repo::REQUIREMENTS_RECORD_LABEL,
             crate::editor_conformance::RECORD_LABEL,

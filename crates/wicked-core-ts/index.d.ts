@@ -254,7 +254,8 @@ export declare class Core {
   static spawnStub(path: string): Core
   /**
    * The production council roster (built-ins ∪ the user's `~/.config/wicked-council/clis.toml`),
-   * as a JSON array of `AgenticCli` — pass straight into `launchRun`'s `clisJson`.
+   * as a JSON array of `AgenticCli` — pass straight into `launchRun`'s `clisJson`. (core#2204)
+   * A seat that runs on the operator's local model backends carries `local_models`.
    */
   static registryRoster(): string
   /**
@@ -444,8 +445,9 @@ export declare class Core {
    * at `toDb` (a `postgres://...?schema=` spec), keeping each node's id (crew#2155). Idempotent and
    * resumable (a node the target holds is skipped), never changes the source; `dryRun` writes
    * nothing. Resolves to the JSON report `{ read, already_present, copied, renamed, dry_run,
-   * by_type, failed, target_missing }` (`renamed`: events whose id the target held for a different
-   * event, kept under a derived id; `target_missing`: a dry run found no complete store at `toDb`). Behind `wicked-crew governance migrate --to-team`.
+   * by_type, failed, target_missing }` (`renamed`: events whose id the target held for a
+   * different event, kept under a derived id; `target_missing`: a dry run found no complete
+   * store at `toDb`). Behind `wicked-crew governance migrate --to-team`.
    */
   static copyGovernanceEvents(fromDb: string, toDb: string, dryRun: boolean): Promise<string>
   /**
@@ -492,15 +494,13 @@ export declare class Core {
    * admin-only route) decides who may read; the engine only reads.
    */
   static listTeamRecords(toDb: string, kind: string, filterJson: string): Promise<string>
+  /** Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string. */
+  static countTeamRecords(toDb: string, kind: string): Promise<string>
   /**
-   * Every record id of `kind` on the team store at `toDb` (read-only) as a JSON array of strings: the proof that every local line is
-   * stored compares ids, not just totals (crew#2155).
+   * Every record id of `kind` on the team store at `toDb` (read-only), as a JSON array of strings: the E6 proof compares them with the
+   * ids the local files should have produced.
    */
   static teamRecordIds(toDb: string, kind: string): Promise<string>
-  /**
-   * Count the records of `kind` on the team store at `toDb` (a read-only open; the store must exist): a sanity figure, not a proof (equal totals can hide a missing id; the proof compares ids). Resolves to the count as a JSON number string.
-   */
-  static countTeamRecords(toDb: string, kind: string): Promise<string>
   /**
    * Subscribe to the live [`CoreEvent`] stream. `callback` follows the Node error-first
    * convention — `(err, eventJson)` — and is invoked once per event with the event serialized as
@@ -601,10 +601,9 @@ export declare class Core {
    * answer studio sends as `{approve: true, action: "use_stand_ins", scope}`): `scope` is `job`
    * or `always`, `actor` the person who answered (the server's, never a body's). The consent goes
    * on the run's contract and exactly the held check continues. Refused at any other gate, on a
-   * run that is not stand-in-aware or runs reduced, without an `actor` (consent is a person's), and
-   * with an error that starts `gate_changed:` when the opening `expectGateSeq` names (the open
-   * gate's `gateSeq`, required) or `expectOrd` is no longer the open one. Resolves to the status
-   * token.
+   * run that is not stand-in-aware or runs reduced, without an `actor` (consent is a person's),
+   * and with an error that starts `gate_changed:` when the opening `expectGateSeq` names
+   * (required) or `expectOrd` is no longer the open one. Resolves to the status token.
    */
   grantStandIns(runId: string, scope: string, expectGateSeq: number, actor?: string | undefined | null, expectOrd?: number | undefined | null): Promise<string>
   /**
@@ -756,9 +755,9 @@ export declare class Core {
    * `GateActions` object `{ord, gateKind, planRev?, gateSeq?, actions: [{action, intent, note,
    * noteIntent?, seats?, rules?, needsPlanRev?}]}`, or `null` when the run is not awaiting a
    * human. Each listed answer is one `confirmGate` (or, for `reassign`, `reassignUnit` then
-   * approve) accepts; nothing else is — except at an Apps publish's consent gate, judged on the QE
-   * record's tree, where a tree changed since the QE PASS is refused on answer (wicked-core#1534).
-   * Writes nothing to the store (wicked-core#1522: the
+   * approve) accepts; nothing else is — except at an Apps publish's consent gate, judged on the
+   * QE record's tree, where a tree changed since the QE PASS is refused on answer
+   * (wicked-core#1534). Writes nothing to the store (wicked-core#1522: the
    * rejudge probe's seat-directory preparation).
    */
   gateActions(runId: string): Promise<string>
@@ -1285,12 +1284,15 @@ export declare class Core {
   static listMcpTools(requestJson: string): Promise<string>
   /**
    * (DES-RULE-CHECK-001, S1) Which in-force rules a job is checked against. `args_json` is `{ rules:
-   * [ConformanceRule…], job: { workflow?, steps?: [{ tokens, kind? }], kinds?, project?, languages?, frameworks?,
-   * layers?, diff? } }`; resolves to `{ matches: [{ rule_id, status: "applies"|"may_apply"|"not_applicable", facts:
+   * [ConformanceRule…], job: { workflow?, repoRoot? (absolute path), steps?: [{ tokens, kind? }], kinds?,
+   * project?, languages?, frameworks?, layers?, diff? } }`; resolves to `{ matches: [{ rule_id,
+   * status: "applies"|"may_apply"|"not_applicable", facts:
    * [{ kind, detail }] }] }`: one match per rule, none dropped, in reading order. "not_applicable" is only ever a
    * recorded fact (no step of the job selects it, with the gate's literal tokens; tool tokens the MCP and editor gates
    * judge per call; another project; a facet or trigger the
-   * job's diff does not meet); an unknown fact decides nothing. Pure: no store, no model. Rejects with
+   * job's diff does not meet; a shipped pack does not fit the workflow and repoRoot's manifests);
+   * an unknown fact decides nothing. No store, no model. wicked-core#1703: `repoRoot` is an absolute path.
+   * Rejects with
    * `bad_request: …`. Static, like `evaluateMcpCall`.
    */
   static matchRules(argsJson: string): Promise<string>
@@ -1744,6 +1746,8 @@ export declare class Subscription {
  * engine, its seat process group reaped), except what the reap does not reach (see
  * {@link SupersededWorkerExitedEventJson}). Once per reassign, possibly after the run's terminal
  * frame; never for a worker that does not return or one superseded before a daemon restart.
+ * `unitReviewStarted` {session, ord, attempt, reviewer}: the executor returned and the
+ * engine is starting isolated QE. The attempt stays active until the review and gate fold settle.
  */
 export interface CoreEventJson {
   type: string

@@ -651,6 +651,7 @@ pub(crate) fn floor_note(units: &[WorkUnit], ord: u32, tree: &str) -> Option<Str
 const FLOOR_NOTE_CHECKS: usize = 160;
 
 pub(crate) mod cases;
+pub(crate) mod release_record;
 pub(crate) mod review;
 
 #[cfg(test)]

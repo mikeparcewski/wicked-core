@@ -1457,6 +1457,14 @@ pub enum CoreEvent {
         approach: Option<String>,
         decisions: Vec<(String, Option<String>)>,
     },
+    /// The executor returned and its isolated QE review is starting. The unit attempt remains
+    /// active until review and the rest of the fold finish.
+    UnitReviewStarted {
+        session: String,
+        ord: u32,
+        attempt: u32,
+        reviewer: String,
+    },
     /// A seat's tool call started or finished, live from its stream (operator ask 2026-10-30; the
     /// shape power-mode-ui renders). `state` is `started` | `finished`; `kind` is `read` | `search`
     /// | `run` | `test` | `edit` | `write` | `skill` | `task` | `other`; `target` is a
@@ -2552,6 +2560,18 @@ impl CoreEvent {
                     .iter()
                     .map(|(text, why)| json!({ "text": text, "why": why }))
                     .collect::<Vec<_>>(),
+            }),
+            CoreEvent::UnitReviewStarted {
+                session,
+                ord,
+                attempt,
+                reviewer,
+            } => json!({
+                "type": "unitReviewStarted",
+                "session": session,
+                "ord": ord,
+                "attempt": attempt,
+                "reviewer": reviewer,
             }),
             CoreEvent::ToolActivity {
                 session,
