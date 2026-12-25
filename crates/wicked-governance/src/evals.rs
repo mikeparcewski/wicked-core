@@ -722,6 +722,18 @@ pub fn import_corpus(
             "the eval corpus store is a SQLite file; {knowledge_db_shown:?} is a Postgres URL"
         );
     }
+    // core#2219: with a team store set, no local default store is made beside it.
+    let team_store_set = [wicked_apps_core::STORE_URL_ENV, "WICKED_KNOWLEDGE_DB"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .any(|v| wicked_apps_core::is_pg_spec(&v.to_string_lossy()));
+    if team_store_set && knowledge_db == default_knowledge_db() {
+        anyhow::bail!(
+            "a team store (Postgres) is set, so the corpus is not imported into the local default \
+             {knowledge_db_shown:?}; the eval corpus store is a SQLite file, name another one with \
+             --knowledge-db / knowledgeDb"
+        );
+    }
     let scope = format!("{EVAL_SCOPE_PREFIX}{name}");
 
     if let Some(parent) = Path::new(knowledge_db)
