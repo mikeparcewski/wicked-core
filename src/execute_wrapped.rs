@@ -9924,6 +9924,9 @@ fn compose_skill_prompt(
     // (the early return above already excludes validator/triage; the guard is kept explicit so the
     // predicate matches the contract). Creator/Neutral prompts never carry it.
     if is_reviewer(unit) {
+        if is_stand_in_unit(unit) {
+            prompt.push_str(" ||| REVIEW ROLE: You are a stand-in using a fresh session on an existing helper sign-in. Describe your review as a stand-in check. The assurance receipt records the model and role that ran.");
+        }
         prompt.push_str(crate::assumptions::EVALUATOR_VERDICT_CONVENTION);
     }
     prompt
@@ -18006,6 +18009,18 @@ mod tests {
             skill_prompt(&judge, None, SkillForm::ClaudePlugin, None),
             "judge this"
         );
+    }
+
+    #[test]
+    fn a_stand_in_reviewer_is_told_to_describe_its_role() {
+        let mut unit = WorkUnit::pending("s:review", "s", 3, "review the fixture");
+        unit.role = crate::workflow::PhaseRole::Evaluator;
+        let ordinary = skill_prompt(&unit, None, SkillForm::Unloaded, None);
+        unit.assigned_cli = Some("claude~1".into());
+        let stand_in = skill_prompt(&unit, None, SkillForm::Unloaded, None);
+        assert!(stand_in.contains("Describe your review as a stand-in check."));
+        assert!(!ordinary.contains("Describe your review as a stand-in check."));
+        assert!(stand_in.ends_with(crate::assumptions::EVALUATOR_VERDICT_CONVENTION));
     }
 
     #[test]

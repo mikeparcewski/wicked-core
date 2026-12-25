@@ -803,6 +803,7 @@ pub(crate) fn distribute_seated(
                         .next()
                         .expect("one stand-in asked for");
                     b.display = Some(crate::standin::display_name(configured, &b.base));
+                    let worker_template = d.assigned_invocation.clone();
                     d.assigned_invocation = invocation_of(clis, &b.base);
                     // (c-xmodel-review) A base that declares `review_models` runs the stand-in on a model other
                     // than the one its template pins (the builder's), or the unit is refused: never the builder's.
@@ -812,7 +813,20 @@ pub(crate) fn distribute_seated(
                                 crate::standin::note_model(&mut b, &choice);
                                 d.assigned_invocation = Some(choice.invocation);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // A launch catalog supplies the alternative only on seats
+                                // without a registry policy. A refused policy stays refused.
+                                if let Some(template) = d.assigned_invocation.as_deref() {
+                                    crate::standin::choose_review_model(
+                                        assurance,
+                                        &mut b,
+                                        template,
+                                        worker_template.as_deref(),
+                                    );
+                                    d.assigned_invocation =
+                                        crate::standin::binding_invocation(&b, template);
+                                }
+                            }
                             Err(why) => {
                                 return Err(crate::NoEligibleSeat {
                                     run_id: session_id.to_string(),
@@ -3948,6 +3962,7 @@ mod tests {
 
     fn aware(consent: bool, parties: &[&str]) -> crate::assurance::RunAssurance {
         crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             parties: parties.iter().map(|p| p.to_string()).collect(),
             consent: consent.then(|| crate::standin::StandInConsent {

@@ -3387,6 +3387,7 @@ fn one_cli_consented_review(
     let mut input = review_input(&repo, &base, &db);
     input.unit.assigned_cli = Some("claude~1".into());
     let mut run = crate::standin::LaunchStandIn {
+        review_models: Default::default(),
         aware: true,
         consent: Some(crate::standin::StandInConsent {
             scope: crate::standin::SCOPE_JOB.into(),

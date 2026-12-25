@@ -54,6 +54,7 @@ impl Dispatcher for NoBallots {
 struct Seat {
     verdict: &'static str,
     launches: Arc<Mutex<Vec<(String, String)>>>,
+    stand_in_invocations: Arc<Mutex<Vec<String>>>,
 }
 impl StepRunner for Seat {
     fn run_unit(&self, input: &StepInput) -> StepOutput {
@@ -65,6 +66,12 @@ impl StepRunner for Seat {
             .push((input.unit.session_id.clone(), seat.clone()));
         let output = if input.unit.session_id == "validator" {
             if seat.contains('~') {
+                if let Some(invocation) = &input.unit.assigned_invocation {
+                    self.stand_in_invocations
+                        .lock()
+                        .unwrap()
+                        .push(invocation.clone());
+                }
                 format!(
                     "{}\nthe fix divides the percentage by 100\n{}",
                     self.verdict, self.verdict
@@ -219,6 +226,7 @@ fn spec(sid: &str, repo_ref: &str, def: &str, consent: Option<StandInConsent>) -
         helper_gate_seats: Vec::new(),
         rigor_profile: None,
         stand_in: LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             parties: Vec::new(),
             consent,
@@ -234,6 +242,7 @@ struct Rig {
     core: Core,
     repo_ref: String,
     launches: Arc<Mutex<Vec<(String, String)>>>,
+    stand_in_invocations: Arc<Mutex<Vec<String>>>,
     dirs: Vec<PathBuf>,
 }
 
@@ -249,12 +258,14 @@ fn rig(name: &str, verdict: &'static str, pinned: bool) -> Rig {
     let repo = make_repo(&format!("{name}-repo"));
     let db = tmp(&format!("{name}-db"));
     let launches = Arc::new(Mutex::new(Vec::new()));
+    let stand_in_invocations = Arc::new(Mutex::new(Vec::new()));
     let core = Core::spawn_with_engine(
         db.join("estate.db").to_str().unwrap().to_string(),
         Arc::new(NoBallots),
         Arc::new(Seat {
             verdict,
             launches: launches.clone(),
+            stand_in_invocations: stand_in_invocations.clone(),
         }),
     );
     core.register_workflow(fix_def(&format!("{name}-def"), pinned))
@@ -272,6 +283,7 @@ fn rig(name: &str, verdict: &'static str, pinned: bool) -> Rig {
         core,
         repo_ref: entry.id,
         launches,
+        stand_in_invocations,
         dirs: vec![repo, db],
     }
 }
@@ -395,6 +407,33 @@ fn a_consented_one_cli_repo_run_has_its_default_judge_stand_in() {
         )),
         "standInSeated for the judge: {evs:?}"
     );
+}
+
+#[test]
+fn a_one_cli_judge_uses_the_alternate_model_and_discloses_the_stand_in() {
+    let rig = rig("alternate", "PASS", false);
+    let sid = "standin-judge-alternate";
+    let ev = rig.core.subscribe();
+    let mut launch = spec(sid, &rig.repo_ref, "alternate-def", Some(consent()));
+    launch.clis[0].headless_invocation = "claude -p {PROMPT}".into();
+    launch.stand_in.review_models.insert(
+        "claude".into(),
+        wicked_core::StandInReviewModels {
+            default_model: "work-model".into(),
+            models: vec!["work-model".into(), "alternate-review".into()],
+        },
+    );
+    rig.core.launch_run(launch).unwrap();
+    let events = collect_until(&ev, ends(sid));
+    let receipt = fix_receipt(&events, sid);
+    assert_eq!(judge_role(&receipt)["filled"], "stand_in", "{receipt}");
+    let calls = rig.stand_in_invocations.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains(" --model=alternate-review "), "{calls:?}");
+    assert!(events.iter().any(|event| matches!(
+        event, CoreEvent::StandInSeated { session, binding, .. }
+            if session == sid && binding.model.as_deref() == Some("alternate-review")
+    )));
 }
 
 /// T-R5: a pinned validator, one seat, consent. The stand-in's PASS passes the gate and its

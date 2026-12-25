@@ -189,6 +189,8 @@ export interface LaunchOptions {
    * launcher server's, never a request body's. Only with `standInAware`.
    */
   standInJson?: string
+  /** Server-read model catalogs for the exact credential instances in this run. */
+  standInModelsJson?: string
   /**
    * (program DES-POWER-MODE) Run in POWER MODE: an intake QE plan sizes the rigor, the `build`
    * step runs as one multi-turn orchestrator session, and a hand-off NOT-PASS goes back to that

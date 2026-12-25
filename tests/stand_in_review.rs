@@ -158,6 +158,7 @@ fn spec(sid: &str, stand_in: LaunchStandIn) -> LaunchSpec {
 
 fn aware(consent: Option<StandInConsent>) -> LaunchStandIn {
     LaunchStandIn {
+        review_models: Default::default(),
         aware: true,
         parties: Vec::new(),
         consent,
@@ -581,6 +582,7 @@ fn aware_and_reduced_or_consent_without_aware_is_refused_at_launch() {
     let s = spec(
         "standin-consent-unaware",
         LaunchStandIn {
+            review_models: Default::default(),
             aware: false,
             parties: Vec::new(),
             consent: Some(consent()),
