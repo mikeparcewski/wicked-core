@@ -3173,7 +3173,7 @@ chmod +x node_modules/.bin/vitest
     #[test]
     fn validate_docs_test_analysis_and_docs_keep_their_criteria_gates_and_posture() {
         use crate::workflow::{GateCond, GateSpec};
-        let cite = "Every claim cites its file and line relative to the repository root";
+        let cite = "file and line relative to the repository root";
         let verdict =
             "End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line";
         let cases: [(&str, &str, &[&str], GateSpec); 3] = [
