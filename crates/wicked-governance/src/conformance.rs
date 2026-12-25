@@ -350,6 +350,28 @@ impl ConformanceRule {
                 self.id
             );
         }
+        // INV-S5: the gate-time selector (`select_any`) compares `applies_to` / `excludes` tokens
+        // literally and holds no changed-file set, so a FILE GLOB (`tests/**`) on an effect-bearing
+        // rule would register and then never be selected (a deny that never fires), and a file glob in
+        // `excludes` would exempt nothing. Fail closed at authoring. A rule WITHOUT an effect may carry
+        // file globs: the review-time match (`rule_match`) evaluates them against the changed files.
+        if self.effect.is_some() {
+            if let Some(t) = self
+                .applies_to
+                .iter()
+                .chain(self.excludes.iter())
+                .find(|t| crate::rule_match::is_file_scope(t))
+            {
+                anyhow::bail!(
+                    "INV-S5: steering rule {:?} carries an effect and a file glob {t:?} in applies_to/excludes — \
+                     the gate selects by phase or tool token only and cannot evaluate files, so the rule \
+                     would never fire. Scope it by phase token (build, review, tool:Bash, ...) and use \
+                     `trigger` for file conditions, or drop the effect to make it an advisory rule \
+                     (advisory rules may use file globs such as tests/**, ./package.json, **/*.js)",
+                    self.id
+                );
+            }
+        }
         if let Some(pattern) = self.trigger.as_ref().and_then(|t| t.contains.as_deref()) {
             if let Err(e) = regex::Regex::new(pattern) {
                 anyhow::bail!(
@@ -1654,6 +1676,62 @@ mod tests {
     }
 
     // ── STEERING unification ────────────────────────────────────────────────
+
+    /// INV-S5: an effect-bearing rule with a file glob is refused at authoring (the gate cannot
+    /// evaluate files); an advisory rule may carry one; phase and tool tokens are unaffected.
+    #[test]
+    fn an_effect_bearing_rule_with_a_file_glob_is_refused_at_write_time() {
+        let base = |applies: &[&str], effect: Option<crate::domain::Effect>| ConformanceRule {
+            id: "POL-3001".into(),
+            rule_type: RuleType::Policy,
+            statement: "s".into(),
+            steering_type: "testing".into(),
+            applies_to: applies.iter().map(|s| s.to_string()).collect(),
+            effect,
+            ..Default::default()
+        };
+        let deny = Some(crate::domain::Effect::Deny);
+        for glob in [
+            "tests/**",
+            "./package.json",
+            "**/*.js",
+            "src/a.rs",
+            "*",
+            "tests/",
+        ] {
+            let e = base(&[glob], deny).validate().unwrap_err().to_string();
+            assert!(e.contains("INV-S5") && e.contains(glob), "{e}");
+            assert!(base(&[glob], None).validate().is_ok(), "advisory {glob}");
+        }
+        // Mixed with a phase token: still refused (the glob half would be dead).
+        assert!(base(&["build", "tests/**"], deny).validate().is_err());
+        // A file glob in excludes exempts nothing at the gate: refused too.
+        let mut ex = base(&["build"], deny);
+        ex.excludes = vec!["docs/**".into()];
+        assert!(ex.validate().unwrap_err().to_string().contains("INV-S5"));
+        // Phase and tool tokens are unchanged, including every namespaced token the gates emit (editor, mcp,
+        // plugin, plugin-topic, tool), whether they hold a `/` or a `*`.
+        for ok in [
+            "build",
+            "review",
+            "docs/guide",
+            "tool:Bash",
+            "mcp",
+            "mcp:srv/tool",
+            "mcp:srv/*",
+            "editor:id/perm",
+            "editor:id@1.0.0#abc/artifact.write",
+            "editor-perm:checks.read",
+            "mcp-mode:ask",
+            "plugin",
+            "plugin:acme",
+            "plugin:acme/observe:wicked.run.unit.*",
+            "plugin:acme@1.0.0#abc/observe:wicked.run.unit.*",
+            "plugin-topic:wicked.run.unit.*",
+        ] {
+            assert!(base(&[ok], deny).validate().is_ok(), "{ok}");
+        }
+    }
 
     /// The unified model round-trips: every steering field survives Node + wire JSON, losslessly.
     #[test]
