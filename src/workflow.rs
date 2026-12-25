@@ -804,9 +804,9 @@ pub trait StepRunner: Send + Sync {
     /// refuses later launches. The default is a no-op. Must not block the actor.
     fn on_shutdown(&self) {}
 
-    /// Stop the single wrapped child superseded by `ReassignUnit`. `epoch` and `launch_seq` are
-    /// the actor-minted identity of the old attempt; implementations must not cancel a newer
-    /// launch for the same run. Stateless and persistent-only runners have nothing to do.
+    /// Stop the wrapped workers under the launch superseded by `ReassignUnit`. `launch_seq` is
+    /// authoritative, even when the actor no longer has an active elicitation `epoch`.
+    /// Implementations must preserve any newer launch for the same run.
     /// Must be fire-and-forget — never block the actor thread.
     fn cancel_reassigned_worker(&self, _run_id: &str, _epoch: u64, _launch_seq: u64) {}
 

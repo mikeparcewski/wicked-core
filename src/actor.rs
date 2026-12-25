@@ -4710,7 +4710,7 @@ pub(crate) fn run(
                     (0, 0)
                 };
                 // A WRAPPED fallback has no ACP kill handle and no PTY terminal. Cancel its
-                // exact old epoch/launch before dispatching the replacement; this leaves the
+                // exact old launch before dispatching the replacement; this leaves the
                 // new launch alive and the token tombstone covers a child still between dispatch
                 // and token registration. ONLY with a real identity: `launch_seq == 0` means no
                 // launch was ever recorded (no lifecycle maps, or a never-launched run) — there
