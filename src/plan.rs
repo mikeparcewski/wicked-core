@@ -1880,7 +1880,16 @@ pub fn floor_fill(
     }
     let row = crate::review_scale::floor_for(input.score, input.destructive);
     let entry = |c: &str| catalog.iter().find(|e| e.id == c);
-    let order = |c: &str| catalog.iter().position(|e| e.id == c);
+    let order = |id: &str| {
+        // The editor host check produces evidence for the evaluators. The public catalog lists
+        // it with the tools, but floor-added reviews need it in the execution order before test.
+        let conformance = id == crate::editor_conformance::CATALOG_ID;
+        let slot = if conformance { "test" } else { id };
+        catalog
+            .iter()
+            .position(|entry| entry.id == slot)
+            .map(|rank| (rank, !conformance))
+    };
     // §8.5: a plan with no creator step has an empty floor and is never high risk.
     let creator = plan.has_creator_in(catalog);
     let high_risk = creator && row.high_risk;
@@ -2333,6 +2342,45 @@ mod tests {
         assert!(units
             .iter()
             .all(|u| u.tool_cmd.is_some() && u.write_set.is_empty()));
+    }
+
+    #[test]
+    fn editor_conformance_precedes_the_floor_review_of_its_build() {
+        let plan = PlanSteps {
+            steps: crate::catalog::builtin_preset("editor-plugin").unwrap(),
+            ..PlanSteps::default()
+        };
+        for score in [45, 60, 85] {
+            let filled = floor_fill(
+                crate::catalog::catalog(),
+                &plan,
+                FloorInput {
+                    score,
+                    destructive: false,
+                    human_confirm: &crate::domain::HumanConfirm::None,
+                    deliver: None,
+                    obligations: &[],
+                    ran: &[],
+                    requires_evaluator: true,
+                    requires_qe: true,
+                    power_absorbs: &[],
+                    qe_phases: &[],
+                },
+            )
+            .unwrap();
+            let position = |id| {
+                filled
+                    .def
+                    .phases
+                    .iter()
+                    .position(|phase| phase.id == id)
+                    .unwrap()
+            };
+            let conformance = position("conformance");
+            assert!(position("build") < conformance);
+            assert!(conformance < position("review"), "band score {score}");
+            assert!(conformance < position("test"));
+        }
     }
 
     // ---- plan_from_def: the data-driven planner (Law 2) ----

@@ -17509,6 +17509,84 @@ mod boundary_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // A failed directory change can leave every subsequent relative target in a
+    // read-only skills snapshot. Absolute draft paths still work from that directory.
+    #[test]
+    fn draft_writes_from_a_skills_snapshot_need_unambiguous_targets() {
+        use crate::path_policy::AllowedRoots;
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("draft-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).unwrap();
+        let wt = base.join("sandbox");
+        let draft = base
+            .join("interactive-drafts")
+            .join("proj__doc")
+            .join("attempt-r1");
+        let snapshot = base
+            .join("skills")
+            .join("snapshots")
+            .join("000010")
+            .join("skills")
+            .join("draft");
+        for d in [&wt, &draft, &snapshot] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let roots = AllowedRoots {
+            write: vec![wt.clone(), draft.clone()],
+            read: vec![snapshot.clone()],
+        };
+        // The earlier (allowed, read-only) call left the shell in the skills snapshot.
+        let state = base.join("install-fence-cwd-unit-2");
+        std::fs::write(&state, snapshot.to_string_lossy().as_bytes()).unwrap();
+        let check = |cmd: &str| {
+            boundary_denial_tracked(
+                &roots,
+                &wt,
+                None,
+                None,
+                &json!({ "command": cmd }),
+                "Bash",
+                Some(&state),
+                false,
+                &[],
+            )
+        };
+        let d = shell_read_951_path(&draft);
+        let html = "<!DOCTYPE html>\n<html><body><p>x</p></body></html>";
+        let relative = format!(
+            "cd {d}; mkdir -p records\ncat > doc-v1.html <<'E'\n{html}\nE\ncat > notes.json <<'E'\n{{}}\nE"
+        );
+        let (reason, fatal) =
+            check(&relative).expect("relative writes after a snapshot cwd are refused");
+        assert!(fatal, "unit-fatal, as before: {reason}");
+        assert!(
+            reason.contains("leaves the unit boundary") && reason.contains("snapshots"),
+            "names the snapshot-derived target: {reason}"
+        );
+        assert!(!reason.starts_with(UNCHAINED_CD_REASON_PREFIX), "{reason}");
+        assert_eq!(leading_cd_dominates(&relative, None), None);
+        // The seat's other spelling: `cd` chained, but a second statement on a new line.
+        let chained_multi =
+            format!("cd {d} && mkdir -p records\ncat > doc-v1.html <<'E'\n{html}\nE");
+        assert!(
+            check(&chained_multi).is_some_and(|(_, fatal)| fatal),
+            "{chained_multi}"
+        );
+        // ABSOLUTE targets (what the prompt now asks for), with or without the `cd`.
+        let absolute = format!(
+            "mkdir -p {d}/records\ncat > {d}/doc-v1.html <<'E'\n{html}\nE\ncat > {d}/notes.json <<'E'\n{{}}\nE"
+        );
+        assert_eq!(check(&absolute), None, "{absolute}");
+        let absolute_after_cd =
+            format!("cd {d}; mkdir -p {d}/records\ncat > {d}/doc-v1.html <<'E'\n{html}\nE");
+        assert_eq!(check(&absolute_after_cd), None, "{absolute_after_cd}");
+        // A single chained `cd` + heredoc write passes: the `cd` settles the base.
+        let chained = format!("cd {d} && cat > doc-v1.html <<'E'\n{html}\nE");
+        assert_eq!(check(&chained), None, "{chained}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A write after more directory changes than the scan follows is refused: the capped candidate
     /// set could have dropped the cwd the write lands in (codex on fix-multiline-cd: 63 `cd`s in a
     /// comment pushed out `env -C ..`, and `../victim` was judged inside the root).

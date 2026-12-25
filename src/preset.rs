@@ -613,6 +613,7 @@ mod tests {
                 "domain-extraction",
                 "editor-plugin",
                 "feature",
+                "infrastructure",
                 "interactive-chat",
                 "interactive-draft",
                 "interactive-draft-sourced",
@@ -640,7 +641,8 @@ mod tests {
                 "suite-health",
                 "test-analysis",
                 "test-plan",
-                "validate-docs"
+                "validate-docs",
+                "workflow-author"
             ]
         );
         assert!(seed_builtins(&mut store, 20).unwrap().is_empty());
@@ -683,6 +685,7 @@ mod tests {
                 "domain-extraction",
                 "editor-plugin",
                 "feature",
+                "infrastructure",
                 "interactive-chat",
                 "interactive-draft",
                 "interactive-draft-sourced",
@@ -710,7 +713,8 @@ mod tests {
                 "suite-health",
                 "test-analysis",
                 "test-plan",
-                "validate-docs"
+                "validate-docs",
+                "workflow-author"
             ]
         );
         let f = resolve(&store, None, "feature").unwrap().unwrap();
@@ -753,6 +757,7 @@ mod tests {
                 "domain-extraction",
                 "editor-plugin",
                 "feature",
+                "infrastructure",
                 "interactive-chat",
                 "interactive-draft",
                 "interactive-draft-sourced",
@@ -780,7 +785,8 @@ mod tests {
                 "suite-health",
                 "test-analysis",
                 "test-plan",
-                "validate-docs"
+                "validate-docs",
+                "workflow-author"
             ]
         );
         assert_eq!(resolve(&store, None, "chat").unwrap(), Some(saved.clone()));
@@ -1045,6 +1051,7 @@ mod tests {
                 ("domain-extraction".to_string(), GLOBAL_SCOPE.to_string()),
                 ("editor-plugin".to_string(), GLOBAL_SCOPE.to_string()),
                 ("feature".to_string(), format!("project:{pid}")),
+                ("infrastructure".to_string(), GLOBAL_SCOPE.to_string()),
                 ("interactive-chat".to_string(), GLOBAL_SCOPE.to_string()),
                 ("interactive-draft".to_string(), GLOBAL_SCOPE.to_string()),
                 (
@@ -1076,6 +1083,7 @@ mod tests {
                 ("test-analysis".to_string(), GLOBAL_SCOPE.to_string()),
                 ("test-plan".to_string(), GLOBAL_SCOPE.to_string()),
                 ("validate-docs".to_string(), GLOBAL_SCOPE.to_string()),
+                ("workflow-author".to_string(), GLOBAL_SCOPE.to_string()),
             ]
         );
     }
