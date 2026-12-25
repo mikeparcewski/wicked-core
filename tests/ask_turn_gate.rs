@@ -224,6 +224,8 @@ fn spec(run: &str, steps: Vec<Value>) -> LaunchSpec {
         // (ASK-K1a) The test reads the PA as `a`, so it chooses it.
         primary: Some("a".into()),
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

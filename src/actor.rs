@@ -1890,6 +1890,8 @@ pub(crate) fn run(
                     // refused below with the plan it would have led, never silently dropped.
                     primary,
                     reduced_assurance,
+                    helper_gate_seats: _,
+                    rigor_profile,
                     deliverables,
                     qe_acceptance,
                     // The legacy straight-through path runs no plan, so no power build.
@@ -1909,6 +1911,9 @@ pub(crate) fn run(
                     None,
                     &deliverables,
                 ) {
+                    Ok(_) if rigor_profile.is_some() => Err(anyhow::anyhow!(
+                        "a rigor profile requires the governed launch path"
+                    )),
                     // (EP-K3) A judge exclusion is honoured only on the governed dispatch: refused
                     // here rather than silently dropped.
                     Ok(None)
@@ -6522,6 +6527,8 @@ fn team_plan_at_launch(
             .collect(),
         deliver_step: spec.deliver_step.clone(),
         deliverables: spec.deliverables.clone(),
+        helper_gate_seats: spec.helper_gate_seats.clone(),
+        rigor_profile: spec.rigor_profile,
         requires_evaluator: assurance.enforces(crate::assurance::DISTINCT_EVALUATOR),
         requires_qe: assurance.enforces(crate::assurance::QE_ACCEPTANCE),
         power,
@@ -44264,6 +44271,8 @@ mod seat_failover_tests {
                 evidence_root: None,
                 primary: None,
                 reduced_assurance: false,
+                helper_gate_seats: Vec::new(),
+                rigor_profile: None,
                 stand_in: Default::default(),
                 power: false,
                 voice: None,
@@ -44455,6 +44464,8 @@ mod seat_failover_tests {
             evidence_root: None,
             primary: None,
             reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
             stand_in: Default::default(),
             power: false,
             voice: None,

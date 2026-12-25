@@ -78,6 +78,9 @@ pub struct TeamPlanState {
     pub approved_high_risk: bool,
     /// The ratcheted score (§8.5): the maximum any score of the run has reached. Only goes up.
     pub max_score: u8,
+    /// The operator's preference for this run. The plan ratchet and safety requirements still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigor_profile: Option<crate::power::RigorProfile>,
     /// A destructive signal was seen (§8.5: high risk in any band). Only goes up.
     pub destructive: bool,
     /// The preset the launch named, when it named one.
@@ -101,6 +104,9 @@ pub struct TeamPlanState {
     /// drop them (codex r1 on #858). Empty for a run that declared none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliverables: Vec<String>,
+    /// The person's selected gate reviewers, kept across re-planning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helper_gate_seats: Vec<String>,
     /// The accepted rev's `plan.accepted` body (a P1 required transition published before the
     /// rev's first dispatch). `None` while nothing is accepted (a plan held for approval).
     #[serde(default, skip_serializing_if = "Option::is_none")]
