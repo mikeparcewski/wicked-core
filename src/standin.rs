@@ -611,6 +611,81 @@ pub(crate) fn judge_offer(
     }
 }
 
+/// (rejudge readiness) What the judge's stand-in path would do for `unit` NOW, for the human-facing
+/// re-judge readiness ([`crate::cli_runner::rejudge_seats_for`]): the offer dispatch would mint
+/// ([`judge_offer`], the same call), or — on a stand-in-aware run with no consent yet — the key it
+/// would mint once consent is given, so the readiness can say "consent needed" rather than name
+/// nothing. Pure; writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JudgeStandInReadiness {
+    /// Consented: the stand-in dispatch would offer (its `key`, base and model are the minted ones).
+    Offer(Box<StandInBinding>),
+    /// Aware, the unit has a usable base, and the run has not consented: the key it would take.
+    NeedsConsent { key: String },
+    /// No stand-in applies (unaware, reduced, a tool step, a benched or unknown base).
+    None,
+}
+
+pub(crate) fn judge_readiness(
+    run: &crate::assurance::RunAssurance,
+    unit: &crate::domain::WorkUnit,
+    attempt: u32,
+    roster: &[crate::AgenticCli],
+    run_seats: &[String],
+    benched: &[crate::domain::BenchedSeat],
+) -> JudgeStandInReadiness {
+    if !active(run) || run.reduced() || unit.tool_cmd.is_some() {
+        return JudgeStandInReadiness::None;
+    }
+    if run.stand_in.is_some() {
+        return match judge_offer(run, unit, attempt, roster, run_seats, benched) {
+            Some(b) => JudgeStandInReadiness::Offer(Box::new(b)),
+            None => JudgeStandInReadiness::None,
+        };
+    }
+    let Some(cli) = unit.assigned_cli.as_deref() else {
+        return JudgeStandInReadiness::None;
+    };
+    let base = seat_id::credential(cli).to_string();
+    if benched.iter().any(|b| seat_id::credential(&b.cli) == base) {
+        return JudgeStandInReadiness::None;
+    }
+    let slot = next_slot(run.stand_ins.iter(), &base);
+    JudgeStandInReadiness::NeedsConsent {
+        key: binding_key(&base, slot),
+    }
+}
+
+/// (rejudge readiness) The stand-in step of the re-judge readiness, on a stand-in-AWARE run only:
+/// when no real seat is eligible, dispatch takes the stand-in offer ([`judge_offer`]) — so `eligible`
+/// names its key — or holds for consent, which `missing` says. A real eligible seat always stays
+/// the answer (dispatch tries it first and takes the stand-in only after it). Pure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_judge_stand_in(
+    eligible: &mut Vec<String>,
+    missing: &mut Vec<crate::MissingJudgeSeat>,
+    run: &crate::assurance::RunAssurance,
+    unit: &crate::domain::WorkUnit,
+    attempt: u32,
+    roster: &[crate::AgenticCli],
+    run_seats: &[String],
+    benched: &[crate::domain::BenchedSeat],
+) {
+    if !eligible.is_empty() {
+        return;
+    }
+    match judge_readiness(run, unit, attempt, roster, run_seats, benched) {
+        JudgeStandInReadiness::Offer(b) => eligible.push(b.key),
+        JudgeStandInReadiness::NeedsConsent { key } => missing.push(crate::MissingJudgeSeat {
+            seat: key,
+            reason: "needs your consent to stand in: no other helper can check this work and this \
+                     job has not allowed a stand-in"
+                .to_string(),
+        }),
+        JudgeStandInReadiness::None => {}
+    }
+}
+
 /// (§3.7) Why one role on the run has no independent helper, from the run's facts: a helper lost
 /// during the run; else only one helper on the run; else fewer helpers than the role needs (every
 /// other one built the work or shares it). `base` is the credential the stand-in would run on.
@@ -1523,6 +1598,69 @@ mod tests {
         let today = vec![claude_pinned(&[], Some("m1"))];
         let b = judge_offer(&c, &unit, 0, &today, &["claude".to_string()], &[]).expect("an offer");
         assert_eq!((b.model, b.builder_model), (None, None));
+    }
+
+    /// (g23) The readiness helper reports exactly the offer dispatch mints, a consent need when the
+    /// run has not consented, and nothing on an unaware run, a benched base or a tool step.
+    #[test]
+    fn g23_judge_readiness_is_the_dispatch_offer_or_a_consent_need() {
+        let unit = judge_unit();
+        let seats = ["claude".to_string()];
+        let c = consent_run();
+        let mut offer = judge_offer(&c, &unit, 1, &[], &seats, &[]).unwrap();
+        let JudgeStandInReadiness::Offer(said) = judge_readiness(&c, &unit, 1, &[], &seats, &[])
+        else {
+            panic!("a consented aware run reads an offer");
+        };
+        // The invocation id is a fresh uuid per mint; everything else is the offer.
+        offer.invocation = said.invocation.clone();
+        assert_eq!(*said, offer);
+        let mut no_consent = c.clone();
+        no_consent.stand_in = None;
+        assert_eq!(
+            judge_readiness(&no_consent, &unit, 1, &[], &seats, &[]),
+            JudgeStandInReadiness::NeedsConsent {
+                key: "claude~1".into()
+            }
+        );
+        assert_eq!(
+            judge_readiness(
+                &crate::assurance::RunAssurance::default(),
+                &unit,
+                1,
+                &[],
+                &seats,
+                &[]
+            ),
+            JudgeStandInReadiness::None
+        );
+        let benched = [crate::domain::BenchedSeat {
+            cli: "claude".into(),
+            reason: "quota_exhausted".into(),
+            source: "judge".into(),
+            governed_only: false,
+            benched_until: None,
+            strikes: 1,
+            replaced: None,
+        }];
+        assert_eq!(
+            judge_readiness(&c, &unit, 1, &[], &seats, &benched),
+            JudgeStandInReadiness::None
+        );
+        assert_eq!(
+            judge_readiness(&no_consent, &unit, 1, &[], &seats, &benched),
+            JudgeStandInReadiness::None
+        );
+        let mut tool = unit.clone();
+        tool.tool_cmd = Some(vec!["true".into()]);
+        assert_eq!(
+            judge_readiness(&c, &tool, 1, &[], &seats, &[]),
+            JudgeStandInReadiness::None
+        );
+        // A real eligible seat is never replaced by a stand-in.
+        let (mut eligible, mut missing) = (vec!["pi".to_string()], Vec::new());
+        add_judge_stand_in(&mut eligible, &mut missing, &c, &unit, 1, &[], &seats, &[]);
+        assert_eq!((eligible, missing.len()), (vec!["pi".to_string()], 0));
     }
 
     /// A model-distinct stand-in is still a stand-in: its role record is `filled: stand_in`, so the decision is

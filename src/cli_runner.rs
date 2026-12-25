@@ -4224,6 +4224,92 @@ fn run_unit_and_judge_standing_in(
     )
 }
 
+/// (test) Dispatch `unit`'s judge as `dispatch_unit` hands it over — the run's roster and bench, the
+/// work's creators, and on an aware run the stand-in offer — over fabricated seats: every real
+/// seat refuses (signed out), a stand-in seat answers PASS. Returns the seat the verdict names and
+/// every judge seat launched, in order. No live CLI.
+#[cfg(test)]
+pub(crate) fn dispatched_judge_seat(
+    unit: &crate::domain::WorkUnit,
+    roster: &[crate::AgenticCli],
+    run_roster: &[String],
+    bench: &[crate::domain::BenchedSeat],
+    work_authors: &[String],
+    stand_in: &crate::standin::JudgeStandIn,
+) -> (Option<String>, Vec<String>) {
+    struct Refusing(std::sync::Mutex<Vec<String>>);
+    impl StepRunner for Refusing {
+        fn run_unit(&self, input: &StepInput) -> StepOutput {
+            let seat = input.unit.assigned_cli.clone().unwrap_or_default();
+            let output = if input.unit.session_id == "validator" {
+                self.0.lock().unwrap().push(seat.clone());
+                if wicked_apps_core::spawn::seat_id::is_stand_in(&seat) {
+                    "PASS\nread the work cold\nPASS".to_string()
+                } else {
+                    "Not logged in · Please run /login".to_string()
+                }
+            } else {
+                "did the work".to_string()
+            };
+            StepOutput {
+                run_id: input.run_id.clone(),
+                unit_ix: input.unit_ix,
+                attempt: input.attempt,
+                output,
+                status: StepStatus::Ok,
+                usage: None,
+                files: Vec::new(),
+                tools: Vec::new(),
+                governed: false,
+            }
+        }
+    }
+    let seen = Arc::new(Refusing(std::sync::Mutex::new(Vec::new())));
+    let runner: Arc<dyn StepRunner> = seen.clone();
+    let input = StepInput {
+        base_commit: None,
+        run_id: "r".into(),
+        unit_ix: unit.ord as usize,
+        attempt: 1,
+        unit: unit.clone(),
+        workflow_id: "review-change".into(),
+        entity_mode: EntityMode::Isolated,
+        workdir: Some(std::env::temp_dir()),
+        governance: None,
+        prior_outputs: Vec::new(),
+        elicitation_epoch: 0,
+        process_gen: None,
+        launch_seq: 0,
+        required_skills: Vec::new(),
+    };
+    let bench = &crate::domain::ungoverned_bench(bench);
+    let benched: Vec<String> = bench.iter().map(|b| b.cli.clone()).collect();
+    let (_, verdict, _) = run_unit_and_judge_on(
+        &runner,
+        &input,
+        None,
+        &|_| {},
+        roster,
+        run_roster,
+        &benched,
+        JudgeFallbackCtx {
+            pool: &[],
+            registry: roster,
+            bench,
+            work_authors,
+            author_binaries: Some(&[]),
+            reprobe: false,
+            rule_council: None,
+            stand_in_judge: Some(stand_in),
+        },
+        None,
+        None,
+        None,
+    );
+    let launched = seen.0.lock().unwrap().clone();
+    (verdict.and_then(|v| v.judge_cli), launched)
+}
+
 /// (PRODUCT-WORKS J4) The production judge path with the re-probe armed: what [`run_unit_and_judge`]
 /// does, over a fabricated `roster` (the registry the due seats are looked up in).
 #[cfg(test)]
@@ -4425,6 +4511,8 @@ pub(crate) fn unit_team_monitors(unit: &crate::domain::WorkUnit) -> Vec<String> 
 /// The judge pool's reason for a seat recorded as having built the work.
 const BUILT_THIS_WORK: &str = "built this work";
 
+// Kept for the readiness tests that pin the unaware read; production calls `rejudge_seats_for`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rejudge_seats(
     unit: &crate::domain::WorkUnit,
@@ -4435,6 +4523,36 @@ pub(crate) fn rejudge_seats(
     author_binaries: Option<&[String]>,
     pool: &[crate::AgenticCli],
     registry: &[crate::AgenticCli],
+) -> (Vec<String>, Vec<crate::MissingJudgeSeat>) {
+    rejudge_seats_for(
+        unit,
+        roster,
+        run_roster,
+        bench,
+        work_authors,
+        author_binaries,
+        pool,
+        registry,
+        false,
+    )
+}
+
+/// [`rejudge_seats`] for a run that may be stand-in-aware. On an AWARE run a work creator is
+/// never re-admitted as the judge (DES-STANDIN-001 §3.6): dispatch excludes the creators
+/// outright and, with no distinct judge left, takes the stand-in offer or holds — so the
+/// readiness excludes them the same way instead of the rotation's `exclude_creators` fallback.
+/// `stand_in_aware == false` is [`rejudge_seats`] exactly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rejudge_seats_for(
+    unit: &crate::domain::WorkUnit,
+    roster: &[crate::AgenticCli],
+    run_roster: &[String],
+    bench: &[crate::domain::BenchedSeat],
+    work_authors: &[String],
+    author_binaries: Option<&[String]>,
+    pool: &[crate::AgenticCli],
+    registry: &[crate::AgenticCli],
+    stand_in_aware: bool,
 ) -> (Vec<String>, Vec<crate::MissingJudgeSeat>) {
     use crate::team::runner::seat_key;
     let observed = crate::observed_provider::Observed {
@@ -4579,7 +4697,18 @@ pub(crate) fn rejudge_seats(
         )
     };
     let monitor_fallback = exclude_monitors(&mut excluded, &monitors, &creators, has_judge);
-    let creator_fallback = exclude_creators(&mut excluded, &creators, has_judge);
+    // (DES-STANDIN-001 §3.6) As dispatch does on an aware run: the creators are excluded outright,
+    // never re-admitted; the stand-in offer or the hold decides when no other judge is left.
+    let creator_fallback = if stand_in_aware {
+        for c in &creators {
+            if !excluded.contains(&c.as_str()) {
+                excluded.push(c.as_str());
+            }
+        }
+        None
+    } else {
+        exclude_creators(&mut excluded, &creators, has_judge)
+    };
     parties.retain(|(k, _)| excluded.contains(&k.as_str()));
     // A creator that also monitored stays out as a creator once the monitors are re-admitted
     // (xreview on #1165).
@@ -13060,6 +13189,199 @@ mod tests {
             "{v:?}"
         );
         assert!(runner.0.lock().unwrap().is_empty(), "the ladder was asked");
+    }
+
+    /// (g23) `rejudge_seats_for(.., aware = false)` IS `rejudge_seats`: across evaluator and
+    /// non-evaluator units, a pinned gate and an unpinned one, with and without creators or a
+    /// creator fallback, an unaware read is the same eligible list and the same missing reasons.
+    #[test]
+    fn g23_rejudge_seats_for_unaware_equals_rejudge_seats_across_contracts() {
+        let roster = vec![
+            seat("claude", "claude -p {PROMPT}"),
+            seat("codex", "codex exec {PROMPT}"),
+            seat("pi", "pi ask {PROMPT}"),
+        ];
+        for run in [
+            vec!["claude", "codex"],
+            vec!["claude", "codex", "pi"],
+            vec!["codex"],
+        ] {
+            let run: Vec<String> = run.into_iter().map(String::from).collect();
+            for role in [
+                crate::workflow::PhaseRole::Evaluator,
+                crate::workflow::PhaseRole::Creator,
+                crate::workflow::PhaseRole::Neutral,
+            ] {
+                for pinned in [false, true] {
+                    for creators in [vec![], vec!["claude".to_string()]] {
+                        let mut unit = crate::domain::WorkUnit::pending("r:u", "r", 3, "review");
+                        unit.assigned_cli = Some("codex".into());
+                        unit.role = role;
+                        if pinned {
+                            unit.validator = Some(crate::validator::DeterministicValidator {
+                                criterion: "c".into(),
+                                script: "true".into(),
+                                approved: true,
+                            });
+                        }
+                        let a = rejudge_seats(
+                            &unit,
+                            &roster,
+                            &run,
+                            &[],
+                            &creators,
+                            Some(&[]),
+                            &[],
+                            &roster,
+                        );
+                        let b = rejudge_seats_for(
+                            &unit,
+                            &roster,
+                            &run,
+                            &[],
+                            &creators,
+                            Some(&[]),
+                            &[],
+                            &roster,
+                            false,
+                        );
+                        assert_eq!(
+                            a, b,
+                            "{role:?} pinned={pinned} creators={creators:?} run={run:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// (g23) On an AWARE run the creator-only remainder is empty (the creator is never re-admitted),
+    /// where the unaware read names the creator; with a distinct seat both read the same; a
+    /// non-evaluator unit (no creators) and a run without creators read the same either way.
+    #[test]
+    fn g23_aware_rejudge_seats_excludes_creators_outright_unaware_readmits_them() {
+        let roster = vec![
+            seat("claude", "claude -p {PROMPT}"),
+            seat("codex", "codex exec {PROMPT}"),
+            seat("pi", "pi ask {PROMPT}"),
+        ];
+        let creators = vec!["claude".to_string()];
+        let mut review = crate::domain::WorkUnit::pending("r:u", "r", 3, "review");
+        review.assigned_cli = Some("codex".into());
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        let two: Vec<String> = vec!["claude".into(), "codex".into()];
+        let (unaware, _) = rejudge_seats_for(
+            &review,
+            &roster,
+            &two,
+            &[],
+            &creators,
+            Some(&[]),
+            &[],
+            &roster,
+            false,
+        );
+        let (aware, missing) = rejudge_seats_for(
+            &review,
+            &roster,
+            &two,
+            &[],
+            &creators,
+            Some(&[]),
+            &[],
+            &roster,
+            true,
+        );
+        assert_eq!(
+            unaware,
+            ["claude"],
+            "the rotation's fallback re-admits the creator"
+        );
+        assert!(aware.is_empty(), "{aware:?}");
+        assert!(
+            missing
+                .iter()
+                .any(|m| m.seat == "claude" && m.reason == "created the work this review reads"),
+            "{missing:?}"
+        );
+        let three: Vec<String> = vec!["claude".into(), "codex".into(), "pi".into()];
+        assert_eq!(
+            rejudge_seats_for(
+                &review,
+                &roster,
+                &three,
+                &[],
+                &creators,
+                Some(&[]),
+                &[],
+                &roster,
+                true
+            ),
+            rejudge_seats_for(
+                &review,
+                &roster,
+                &three,
+                &[],
+                &creators,
+                Some(&[]),
+                &[],
+                &roster,
+                false
+            ),
+            "a distinct seat exists: aware and unaware agree"
+        );
+        let mut fix = review.clone();
+        fix.role = crate::workflow::PhaseRole::Creator;
+        assert_eq!(
+            rejudge_seats_for(
+                &fix,
+                &roster,
+                &two,
+                &[],
+                &creators,
+                Some(&[]),
+                &[],
+                &roster,
+                true
+            ),
+            rejudge_seats_for(
+                &fix,
+                &roster,
+                &two,
+                &[],
+                &creators,
+                Some(&[]),
+                &[],
+                &roster,
+                false
+            ),
+            "a non-evaluator unit has no creators to exclude"
+        );
+        assert_eq!(
+            rejudge_seats_for(
+                &review,
+                &roster,
+                &two,
+                &[],
+                &[],
+                Some(&[]),
+                &[],
+                &roster,
+                true
+            ),
+            rejudge_seats_for(
+                &review,
+                &roster,
+                &two,
+                &[],
+                &[],
+                Some(&[]),
+                &[],
+                &roster,
+                false
+            ),
+            "no creators: no creator fallback to change"
+        );
     }
 
     #[test]

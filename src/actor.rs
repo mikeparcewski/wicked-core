@@ -15691,25 +15691,9 @@ fn dispatch_unit_with(
         // stand-in-aware run seats a stand-in reviewer, persisted on the run's contract and
         // announced before the reviewer runs. A real seat always wins (only an empty list asks).
         if stamped.qe_reviewer_seats.is_empty() && crate::qe_acceptance::review::applies(&stamped) {
-            let registry = crate::registry_roster();
-            let launch = launch_roster(&session)?;
-            let roster: Vec<crate::AgenticCli> = if launch.is_empty() {
-                session
-                    .clis
-                    .iter()
-                    .filter_map(|k| registry.iter().find(|c| &c.key == k).cloned())
-                    .collect()
-            } else {
-                launch
-            };
-            if let Some((seat, binding)) = crate::qe_acceptance::review::stand_in_reviewer(
-                &session,
-                &units,
-                &stamped,
-                session.attempt,
-                &roster,
-                &registry,
-            ) {
+            if let Some((seat, binding)) =
+                qe_stand_in_for_attempt(&session, &units, &stamped, session.attempt)?
+            {
                 if let Some(mut fresh) = crate::domain::get_session(store, run_id)? {
                     if !fresh
                         .assurance
@@ -21580,6 +21564,37 @@ fn launch_roster(session: &AgentSession) -> anyhow::Result<Vec<wicked_council::A
         .map_err(|e| anyhow::anyhow!("run {run_id}: the launch roster does not parse: {e}"))
 }
 
+/// Resolve a consented QE stand-in from the launch roster without persisting the binding.
+fn qe_stand_in_for_attempt(
+    session: &AgentSession,
+    units: &[crate::domain::WorkUnit],
+    unit: &crate::domain::WorkUnit,
+    attempt: u32,
+) -> anyhow::Result<
+    Option<(
+        crate::domain::QeReviewerSeat,
+        crate::standin::StandInBinding,
+    )>,
+> {
+    if !crate::standin::active(&session.assurance) || session.assurance.stand_in.is_none() {
+        return Ok(None);
+    }
+    let registry = crate::registry_roster();
+    let launch = launch_roster(session)?;
+    let roster = if launch.is_empty() {
+        session
+            .clis
+            .iter()
+            .filter_map(|key| registry.iter().find(|cli| &cli.key == key).cloned())
+            .collect()
+    } else {
+        launch
+    };
+    Ok(crate::qe_acceptance::review::stand_in_reviewer(
+        session, units, unit, attempt, &roster, &registry,
+    ))
+}
+
 /// (T3) Re-plan a run whose every unit is still unrun onto an edit accepted at its plan gate —
 /// called only after [`stage_edit`] proved the def passes every check: the new units are
 /// planned, distributed and written first and the old ones not in the new set removed after; the
@@ -23424,6 +23439,16 @@ fn judge_registries() -> (Vec<crate::AgenticCli>, Vec<crate::AgenticCli>) {
     )
 }
 
+/// The roster dispatch mints a judge's stand-in offer against (`dispatch_unit`: [`crate::registry_roster`]),
+/// so the readiness names the same seat and model. Tests pin it beside [`judge_registries`].
+fn judge_offer_roster() -> Vec<crate::AgenticCli> {
+    #[cfg(test)]
+    if let Some((roster, _)) = REJUDGE_REGISTRY.with(|c| c.borrow().clone()) {
+        return roster;
+    }
+    crate::registry_roster()
+}
+
 /// (rejudge) Whether `run_id`'s open gate can re-run its judge now: the cursor unit is denied
 /// `judge_unavailable` (no judge seat could rule — never a seat that RULED, a QE reviewer, a team
 /// member's step or a team pause), and which seats the engine's own judge selection would draw
@@ -23487,7 +23512,8 @@ fn rejudge_readiness_of(
     let author_binaries = pipeline::work_author_binaries(units, cursor.ord);
     let (roster, registry) = judge_registries();
     let pool = crate::cli_runner::judge_fallback_pool(&registry);
-    let (eligible, missing) = crate::cli_runner::rejudge_seats(
+    let aware = session.assurance.stand_in_aware;
+    let (mut eligible, mut missing) = crate::cli_runner::rejudge_seats_for(
         cursor,
         &roster,
         &session.clis,
@@ -23496,7 +23522,24 @@ fn rejudge_readiness_of(
         author_binaries.as_deref(),
         &pool,
         &registry,
+        aware,
     );
+    // (DES-STANDIN-001 §3.6) On an aware run with no other judge left, dispatch seats the stand-in
+    // offer minted on the unit's own seat base (or holds for consent): say the same here.
+    // (The roster is read only when no real seat is eligible.)
+    if aware && eligible.is_empty() {
+        crate::standin::add_judge_stand_in(
+            &mut eligible,
+            &mut missing,
+            &session.assurance,
+            cursor,
+            // The re-dispatch bumps the attempt (as the `judgeRerunRequested` event says).
+            session.attempt.saturating_add(1),
+            &judge_offer_roster(),
+            &session.clis,
+            &session.benched_seats,
+        );
+    }
     crate::domain::RejudgeReadiness {
         applies: true,
         available: !eligible.is_empty(),
@@ -23575,7 +23618,10 @@ fn qe_redo_check(
     if let Err(why) = r::redo_offer(cursor) {
         anyhow::bail!("unit {}: {why} — {still}", cursor.ord);
     }
-    if r::candidates(session, units, cursor).is_empty() {
+    if r::candidates(session, units, cursor).is_empty()
+        && qe_stand_in_for_attempt(session, units, cursor, session.attempt.saturating_add(1))?
+            .is_none()
+    {
         anyhow::bail!(
             "no run seat can review unit {}'s QE evidence in isolation now (every seat is benched, \
              excluded, an author of the work, or does not admit the QE skill) — sign a distinct \
@@ -35838,6 +35884,353 @@ mod request_changes_tests {
         assert!(fix.requested_rejudge.is_none());
     }
 
+    // ── (g23) the Rejudge readiness agrees with dispatch on a stand-in-aware run ──────────────────
+
+    /// How the run stands for the stand-in tests: unaware; aware with no consent; aware with consent.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stand {
+        Unaware,
+        AwareNoConsent,
+        AwareConsented,
+    }
+
+    /// An EVALUATOR unit (ord 3, `codex`, no pinned validator: the default judge) denied `judge_unavailable`, whose work
+    /// `claude` created (units 1-2), on a run of `clis`. The judge registries are pinned to the
+    /// built-in `claude`, `codex` and `pi` records. The C65 shape (certification 460472cc).
+    fn seed_evaluator_gate(store: &mut dyn GraphStore, run_id: &str, clis: &[&str], stand: Stand) {
+        seed_rejudge_fix(store, run_id, clis);
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        for u in units.iter_mut().take(2) {
+            u.role = crate::workflow::PhaseRole::Creator;
+            u.stage = crate::domain::StageKind::Build;
+            u.assigned_cli = Some("claude".into());
+            u.authored_by = vec!["claude".into()];
+        }
+        let review = &mut units[2];
+        review.role = crate::workflow::PhaseRole::Evaluator;
+        review.stage = crate::domain::StageKind::Review;
+        review.assigned_cli = Some("codex".into());
+        review.authored_by = Vec::new();
+        review.validator = None;
+        for u in &units {
+            put_node(store, u.to_node()).unwrap();
+        }
+        let mut session = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        session.assurance = crate::standin::LaunchStandIn {
+            aware: stand != Stand::Unaware,
+            consent: (stand == Stand::AwareConsented).then(|| crate::standin::StandInConsent {
+                scope: "job".into(),
+                by: "operator".into(),
+                at: 1,
+                via: "launch".into(),
+            }),
+            review_models: std::iter::once((
+                "codex".to_string(),
+                crate::standin::ReviewModels {
+                    default_model: "gpt-6.1".into(),
+                    models: vec!["gpt-6.1".into(), "gpt-6.2-sol".into()],
+                },
+            ))
+            .collect(),
+            ..Default::default()
+        }
+        .apply(crate::assurance::RunAssurance::new(None, false));
+        put_node(store, session.to_node()).unwrap();
+        let roster: Vec<crate::AgenticCli> = wicked_council::registry::builtin()
+            .into_iter()
+            .filter(|c| ["claude", "codex", "pi"].contains(&c.key.as_str()))
+            .collect();
+        REJUDGE_REGISTRY.with(|c| *c.borrow_mut() = Some((roster.clone(), roster)));
+    }
+
+    /// What dispatch does for the gated unit of `run_id` now: the seat its judge's verdict names
+    /// and the judge seats it launched, built from the same session, units and registry the
+    /// readiness reads (the actor's `dispatch_unit` offer, then the judge path).
+    fn dispatched_judge(store: &dyn GraphStore, run_id: &str) -> (Option<String>, Vec<String>) {
+        let session = crate::domain::get_session(store, run_id).unwrap().unwrap();
+        let units = crate::domain::session_units(store, run_id).unwrap();
+        let cursor = &units[session.unit_ix];
+        let (roster, _) = judge_registries();
+        let stand_in = crate::standin::JudgeStandIn {
+            aware: session.assurance.stand_in_aware,
+            offer: crate::standin::judge_offer(
+                &session.assurance,
+                cursor,
+                session.attempt.saturating_add(1),
+                &roster,
+                &session.clis,
+                &session.benched_seats,
+            ),
+        };
+        let stand_in = if session.assurance.stand_in_aware {
+            stand_in
+        } else {
+            Default::default()
+        };
+        crate::cli_runner::dispatched_judge_seat(
+            cursor,
+            &roster,
+            &session.clis,
+            &session.benched_seats,
+            &pipeline::fallback_work_authors(&units, cursor.ord),
+            &stand_in,
+        )
+    }
+
+    /// Pin the review unit's validator, so dispatch reaches the pinned judge path (the unpinned
+    /// default judge is convened only for a changed tree, which a fabricated run has not).
+    fn pin_review_validator(store: &mut dyn GraphStore, run_id: &str) {
+        let mut units = crate::domain::session_units(store, run_id).unwrap();
+        units[2].validator = Some(crate::validator::DeterministicValidator {
+            criterion: "the change is right".into(),
+            script: "true".into(),
+            approved: true,
+        });
+        put_node(store, units[2].to_node()).unwrap();
+    }
+
+    /// FAILS ON THE UNPATCHED CODE (eligible is empty there): on an aware, consented run whose only
+    /// other seat is the unit's own, readiness and dispatch name the SAME judge seat — the stand-in
+    /// `codex~1`, and dispatch never launches the creator.
+    #[test]
+    fn g23_readiness_equals_the_seat_dispatch_would_seat_on_an_aware_run() {
+        let run_id = format!("g23-equiv-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex"],
+            Stand::AwareConsented,
+        );
+        pin_review_validator(&mut store, &run_id);
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        let (seated, launched) = dispatched_judge(&store, &run_id);
+        assert_eq!(r.eligible, ["codex~1"], "{r:?}");
+        assert_eq!(seated.as_deref(), Some("codex~1"), "{launched:?}");
+        assert_eq!(
+            launched,
+            ["codex~1"],
+            "the creator is never launched as the judge"
+        );
+    }
+
+    /// FAILS ON THE UNPATCHED CODE (it names the creator `claude`): on an aware, consented run whose
+    /// only other seat is the unit's own, readiness and dispatch name the SAME judge — the stand-in
+    /// on the unit's own base (`codex~1`) with another model — never the work's creator.
+    #[test]
+    fn g23_aware_readiness_names_the_stand_in_dispatch_seats_never_the_creator() {
+        let run_id = format!("g23-aware-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex"],
+            Stand::AwareConsented,
+        );
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        assert!(r.applies && r.available, "{r:?}");
+        assert_eq!(r.eligible, ["codex~1"], "{r:?}");
+        assert!(
+            r.missing
+                .iter()
+                .any(|m| m.seat == "claude" && m.reason == "created the work this review reads"),
+            "{r:?}"
+        );
+        // The offer is the one dispatch mints: base codex, another model than the builder's.
+        let session = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        let (roster, _) = judge_registries();
+        let offer = crate::standin::judge_offer(
+            &session.assurance,
+            &units[2],
+            session.attempt + 1,
+            &roster,
+            &session.clis,
+            &session.benched_seats,
+        )
+        .expect("a consented aware run offers one");
+        assert_eq!(
+            (offer.key.as_str(), offer.base.as_str()),
+            ("codex~1", "codex")
+        );
+        assert_eq!(offer.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(offer.builder_model.as_deref(), Some("gpt-6.1"));
+    }
+
+    /// FAILS ON THE UNPATCHED CODE: arming the re-judge records the seats the readiness named, and
+    /// those are the dispatched judge's — `judgeRerunRequested.seats` and `requested_rejudge.seats`
+    /// say `codex~1`, not the creator.
+    #[test]
+    fn g23_the_recorded_rerun_seats_equal_the_dispatched_judge_on_an_aware_run() {
+        let run_id = format!("g23-record-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex"],
+            Stand::AwareConsented,
+        );
+        pin_review_validator(&mut store, &run_id);
+        let (seated_before, _) = dispatched_judge(&store, &run_id);
+        let mut subs = crate::event_log::EventSink::default();
+        let (esub, erx) = channel();
+        subs.push(esub);
+        rejudge(&mut store, &mut subs, &run_id).unwrap();
+        let units = crate::domain::session_units(&store, &run_id).unwrap();
+        let armed = units[2].requested_rejudge.as_ref().expect("armed");
+        let evs = drain(&erx);
+        let seats = evs
+            .iter()
+            .find_map(|e| match e {
+                CoreEvent::JudgeRerunRequested { seats, .. } => Some(seats.clone()),
+                _ => None,
+            })
+            .expect("judgeRerunRequested");
+        assert_eq!(seats, armed.seats);
+        assert_eq!(Some(seats[0].clone()), seated_before, "{seats:?}");
+        assert_eq!(seats, ["codex~1"]);
+        // The event keeps its shape: seats stay plain strings.
+        let at = evs
+            .iter()
+            .position(|e| matches!(e, CoreEvent::JudgeRerunRequested { .. }))
+            .unwrap();
+        assert_eq!(evs[at].to_json()["seats"], serde_json::json!(["codex~1"]));
+    }
+
+    /// FAILS ON THE UNPATCHED CODE (it offers the creator `claude`): an aware run with NO consent
+    /// has nobody to re-run the judge — never the creator — and says consent is needed; dispatch
+    /// launches no judge and mints no offer.
+    #[test]
+    fn g23_aware_run_without_consent_says_consent_needed_and_never_offers_the_creator() {
+        let run_id = format!("g23-noconsent-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex"],
+            Stand::AwareNoConsent,
+        );
+        pin_review_validator(&mut store, &run_id);
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        assert!(r.applies && !r.available && r.eligible.is_empty(), "{r:?}");
+        let need = r
+            .missing
+            .iter()
+            .find(|m| m.seat == "codex~1")
+            .unwrap_or_else(|| panic!("consent needed is said: {r:?}"));
+        assert!(need.reason.contains("consent"), "{need:?}");
+        let (seated, launched) = dispatched_judge(&store, &run_id);
+        assert_eq!((seated, launched), (None, Vec::new()));
+        let mut subs = crate::event_log::EventSink::default();
+        let err = rejudge(&mut store, &mut subs, &run_id)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs your consent"), "{err}");
+    }
+
+    /// The creator-only remainder, on an aware run: with the unit's base benched (its credential
+    /// failed) no stand-in is minted either — dispatch and readiness both name nobody.
+    #[test]
+    fn g23_aware_run_with_the_base_benched_offers_neither_creator_nor_stand_in() {
+        let run_id = format!("g23-benched-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex"],
+            Stand::AwareConsented,
+        );
+        pin_review_validator(&mut store, &run_id);
+        let mut session = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        session.benched_seats = vec![crate::domain::BenchedSeat {
+            cli: "codex".into(),
+            reason: "quota_exhausted (no success in the run)".into(),
+            source: "judge".into(),
+            governed_only: false,
+            benched_until: Some(crate::seat_bench::now_ms() + 60 * 60 * 1000),
+            strikes: 1,
+            replaced: None,
+        }];
+        put_node(&mut store, session.to_node()).unwrap();
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        assert!(!r.available && r.eligible.is_empty(), "{r:?}");
+        assert!(!r.missing.iter().any(|m| m.seat.contains('~')), "{r:?}");
+        let (seated, launched) = dispatched_judge(&store, &run_id);
+        assert_eq!((seated, launched), (None, Vec::new()));
+    }
+
+    /// A real distinct seat always comes before a stand-in: with `pi` on the run, readiness names
+    /// `pi` only (no stand-in key), and dispatch launches `pi` first.
+    #[test]
+    fn g23_a_real_distinct_seat_is_named_before_any_stand_in() {
+        let run_id = format!("g23-real-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(
+            &mut store,
+            &run_id,
+            &["claude", "codex", "pi"],
+            Stand::AwareConsented,
+        );
+        pin_review_validator(&mut store, &run_id);
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        assert_eq!(r.eligible, ["pi"], "{r:?}");
+        let (_, launched) = dispatched_judge(&store, &run_id);
+        assert_eq!(
+            launched.first().map(String::as_str),
+            Some("pi"),
+            "{launched:?}"
+        );
+    }
+
+    /// UNCHANGED: an UNAWARE run keeps the rotation's creator re-admission — readiness names the
+    /// creator and dispatch launches it as the judge (as before this patch).
+    #[test]
+    fn g23_an_unaware_run_still_readmits_the_creator_as_before() {
+        let run_id = format!("g23-unaware-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_evaluator_gate(&mut store, &run_id, &["claude", "codex"], Stand::Unaware);
+        let r = rejudge_readiness(&store, &run_id).unwrap();
+        assert_eq!(r.eligible, ["claude"], "{r:?}");
+        assert!(!r.missing.iter().any(|m| m.seat.contains('~')), "{r:?}");
+    }
+
+    /// UNCHANGED: a NON-evaluator unit (a creator's fix step) has no creators to exclude, so an
+    /// aware run reads exactly as an unaware one when a real seat is eligible.
+    #[test]
+    fn g23_a_non_evaluator_unit_reads_the_same_aware_or_unaware() {
+        let mut reads = Vec::new();
+        for (i, stand) in [Stand::Unaware, Stand::AwareConsented]
+            .into_iter()
+            .enumerate()
+        {
+            let run_id = format!("g23-noneval-{i}-{}", std::process::id());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_rejudge_fix(&mut store, &run_id, &["claude", "pi"]);
+            let mut session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            session.assurance = crate::standin::LaunchStandIn {
+                aware: stand == Stand::AwareConsented,
+                consent: (stand == Stand::AwareConsented).then(|| crate::standin::StandInConsent {
+                    scope: "job".into(),
+                    by: "operator".into(),
+                    at: 1,
+                    via: "launch".into(),
+                }),
+                ..Default::default()
+            }
+            .apply(crate::assurance::RunAssurance::new(None, false));
+            put_node(&mut store, session.to_node()).unwrap();
+            reads.push(rejudge_readiness(&store, &run_id).unwrap());
+        }
+        assert_eq!(reads[0], reads[1]);
+        assert_eq!(reads[0].eligible.first().map(String::as_str), Some("pi"));
+    }
+
     /// (rejudge) A SECOND re-judge, after the first one's judge failed as a seat too: the basis the
     /// first one left (the seat attempt still judged, its team monitors) carries over, although the
     /// re-judge attempt's own team snapshot no longer names those monitors — a monitor never
@@ -39110,6 +39503,57 @@ mod request_changes_tests {
                 crate::assurance::QE_BASIS_OPERATOR
             )
         );
+    }
+
+    #[test]
+    fn retry_qe_accepts_a_consented_single_seat_stand_in() {
+        use crate::qe_acceptance::review as r;
+        let run_id = "qe-redo-consented-one-seat";
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_judge_unavailable_verify(&mut store, run_id);
+        require_qe(&mut store, run_id);
+        park_qe_gate(
+            &mut store,
+            run_id,
+            qe_inconclusive(),
+            qe_record(r::OUTCOME_INCONCLUSIVE, Some("FAIL")),
+            false,
+        );
+        let mut session = crate::domain::get_session(&store, run_id).unwrap().unwrap();
+        session.assurance.stand_in_aware = true;
+        let units = crate::domain::session_units(&store, run_id).unwrap();
+        assert!(r::candidates(&session, &units, &units[3]).is_empty());
+        let lists_retry = |store: &dyn GraphStore| {
+            gate_actions::gate_actions(store, run_id)
+                .unwrap()
+                .unwrap()
+                .actions
+                .iter()
+                .any(|action| action.action == crate::workflow::RETRY_QE_ACTION)
+        };
+        put_node(&mut store, session.to_node()).unwrap();
+        assert!(!lists_retry(&store));
+
+        session.assurance.stand_in = Some(crate::standin::StandInConsent {
+            scope: crate::standin::SCOPE_JOB.into(),
+            by: "operator".into(),
+            at: 1,
+            via: "launch".into(),
+        });
+        put_node(&mut store, session.to_node()).unwrap();
+        assert!(lists_retry(&store));
+        let (result, _) = answer(&mut store, run_id, HumanDecision::RetryQe);
+        result.unwrap();
+        let units = crate::domain::session_units(&store, run_id).unwrap();
+        assert_eq!(units[3].qe_redos.len(), 1);
+        assert!(units[3].qe_review.is_none());
+        assert!(crate::domain::get_session(&store, run_id)
+            .unwrap()
+            .unwrap()
+            .assurance
+            .qe
+            .unwrap()
+            .required());
     }
 
     /// (F23) No reviewer at all, and a record that bound no verdict, take the redo too (each leads
