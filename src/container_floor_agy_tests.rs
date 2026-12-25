@@ -13,14 +13,11 @@ fn tmp(tag: &str) -> PathBuf {
 }
 
 static OTHER_BUILD: SeatTarball = SeatTarball {
-    version: "1.4.2",
-    build: "4835981233356800",
-    member: "antigravity",
     amd64: (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.2-4835981233356800/linux-x64/cli_linux_x64.tar.gz",
+        AGY_TARBALL.amd64.0,
         "0000000000000000000000000000000000000000000000000000000000000000",
     ),
-    arm64: AGY_TARBALL.arm64,
+    ..AGY_TARBALL
 };
 
 /// The agy seat image installs Google's release tarball for the host's architecture at the pinned
@@ -32,7 +29,7 @@ fn the_agy_seat_image_installs_its_pinned_tarball_verified_before_unpacking() {
     let Some(SeatPackage::Tarball(t)) = seat_package("agy") else {
         panic!("agy is installed from its tarball");
     };
-    assert_eq!((t.version, t.member), ("1.4.2", "antigravity"));
+    assert_eq!((t.version, t.member), ("1.6.1", "antigravity"));
     for ((url, sum), leaf) in [
         (t.amd64, "linux-x64/cli_linux_x64.tar.gz"),
         (t.arm64, "linux-arm/cli_linux_arm64.tar.gz"),
@@ -52,7 +49,7 @@ fn the_agy_seat_image_installs_its_pinned_tarball_verified_before_unpacking() {
     }
     assert!(!t.member.contains('/') && !t.member.contains(".."));
     let pkg = SeatPackage::Tarball(t);
-    assert_eq!(pkg.version(), Some("1.4.2"));
+    assert_eq!(pkg.version(), Some("1.6.1"));
     let args = pkg.build_args();
     for want in [
         format!("CLI_TARBALL_MEMBER={}", t.member),
@@ -84,6 +81,9 @@ fn the_agy_seat_image_installs_its_pinned_tarball_verified_before_unpacking() {
     ));
     assert!(df.contains("amd64) url=\"$CLI_TARBALL_URL_AMD64\"; sum=\"$CLI_TARBALL_SHA256_AMD64\""));
     assert!(df.contains("arm64) url=\"$CLI_TARBALL_URL_ARM64\"; sum=\"$CLI_TARBALL_SHA256_ARM64\""));
+    let login_uid = crate::k8s::render::GATEWAY_UID;
+    assert!(AGY_KEYRING_DOCKERFILE.contains(&format!("useradd --uid {login_uid}")));
+    assert!(AGY_KEYRING_DOCKERFILE.contains("dbus-daemon gnome-keyring"));
     // Every byte that identifies the release is in the image tag.
     let other = SeatPackage::Tarball(&OTHER_BUILD);
     assert!(pkg.pin().contains(t.amd64.1) && pkg.pin().contains(t.arm64.1));

@@ -366,12 +366,12 @@ pub(crate) fn open_mutation_lock(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The held broker mutation lock. Dropping it UNLOCKS before it closes: an `flock` belongs to the
+/// A broker or worker mutation lock. Dropping it unlocks before closing. A `flock` belongs to the
 /// open file description, and a child that another thread forks while the lock is held shares
 /// that description until its exec, so a bare close could leave the lock held after its owner
 /// is done (a concurrent refresher then saw `Busy` for a free broker). An explicit unlock
 /// releases it for every descriptor sharing the description.
-pub(crate) struct MutationLock(std::fs::File);
+pub(crate) struct MutationLock(pub(crate) std::fs::File);
 
 impl Drop for MutationLock {
     fn drop(&mut self) {

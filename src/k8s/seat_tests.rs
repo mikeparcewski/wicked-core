@@ -1568,6 +1568,7 @@ fn k8s_a_key_registers_and_revokes_without_deadlocking_the_publish_lock() {
         kube: super::Kube {
             kubectl,
             kubeconfig: None,
+            desktop_revision: None,
             context: "t".into(),
             owner: "o".into(),
         },
@@ -3722,6 +3723,7 @@ fn record_kube(dir: &Path) -> super::Kube {
     super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     }
@@ -5218,6 +5220,7 @@ fn k8s_a_refused_copy_in_is_reported_as_copy_in_refused() {
     let kube = super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };
@@ -5305,6 +5308,7 @@ fn k8s_a_partial_clone_with_missing_objects_is_refused_as_partial_clone() {
     let kube = super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };
@@ -6198,6 +6202,7 @@ fn k8s_a_live_writable_seat_mount_prevents_a_repo_stamp_hit() {
     let kube = super::Kube {
         kubectl: host.join("unused-kubectl"),
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };
@@ -6433,6 +6438,7 @@ fn k8s_a_writable_overlap_names_the_writer_as_why_a_root_is_re_read() {
     let kube = super::Kube {
         kubectl: host.join("unused-kubectl"),
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };
@@ -6654,6 +6660,7 @@ elif args[0] == 'exec':
     let kube = super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "warm-test".into(),
         owner: "owner".into(),
     };
@@ -7757,6 +7764,7 @@ fn local_codec_kube(dir: &Path, replica: &Path, forged: Option<&Path>) -> super:
     super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     }
@@ -8335,6 +8343,7 @@ fn run_left_out_link_seat(
     let kube = super::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };
