@@ -2009,7 +2009,7 @@ pub(crate) fn run(
                             || spec.deliver_step.is_some())
                     {
                         anyhow::bail!(
-                            "an explicit commit base requires a read-only review-change run"
+                            "an explicit commit base requires a review-change run with a repository and no delivery"
                         );
                     }
                     if in_flight.contains(&run_id) {
