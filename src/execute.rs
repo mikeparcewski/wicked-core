@@ -426,10 +426,25 @@ fn work_output_node(
             m.insert("denial".into(), v);
         }
     }
-    scrub_notes_fields(m, &["output", "denial_reason", "denial"]);
-    crate::tool_activity::redact_fields(m, &["output", "denial_reason", "denial"]);
-    scrub_notes_fields(m, &["output", "denial_reason", "denial"]);
+    scrub_transcript_output(m);
+    scrub_notes_fields(m, &["denial_reason", "denial"]);
+    crate::tool_activity::redact_fields(m, &["denial_reason", "denial"]);
+    scrub_notes_fields(m, &["denial_reason", "denial"]);
     node
+}
+
+fn scrub_transcript_output(map: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(serde_json::Value::String(output)) = map.get_mut("output") {
+        let scrubbed = crate::worktree_guard::scrub_notes_paths(output);
+        let evidence = crate::tool_activity::redact_evidence(&scrubbed);
+        // A continued notes path must still be scrubbed even when the secret matcher
+        // preserves the original line break.
+        let joined = crate::tool_activity::redact(&scrubbed);
+        *output = match crate::worktree_guard::scrub_notes_paths(&joined) {
+            std::borrow::Cow::Owned(scrubbed_path) => scrubbed_path,
+            std::borrow::Cow::Borrowed(_) => evidence,
+        };
+    }
 }
 
 /// (core#1380) No host temp path in a persisted unit record: a read-only unit's notes root is an
@@ -534,9 +549,7 @@ pub(crate) fn record_attempt_output(
     if !output.trim().is_empty() {
         m.insert("output".into(), s(output));
     }
-    scrub_notes_fields(m, &["output"]);
-    crate::tool_activity::redact_fields(m, &["output"]);
-    scrub_notes_fields(m, &["output"]);
+    scrub_transcript_output(m);
     put_node(store, node)
 }
 
@@ -552,7 +565,8 @@ mod tests {
         let unit = WorkUnit::pending("s:u1", "s", 1, "build it");
         let token = format!(concat!("gh", "p_", "{}"), "Fake7".repeat(4));
         let sensitive = format!("I used {token} to push");
-        let plain = "  Reviewed café.\r\n\tKeep  both spaces.\n";
+        let plain =
+            "  Reviewed café.\r\n\tKeep  both spaces.\n#define EXAMPLE(x) \\\n    ((x) + 1)\n";
         for (attempt, output, expected) in [
             (0, sensitive.as_str(), "I used *** to push"),
             (1, plain, plain),
@@ -565,6 +579,10 @@ mod tests {
             let stored = node.metadata["output"].as_str().unwrap();
             assert_eq!(stored.as_bytes(), expected.as_bytes());
             assert!(!stored.contains(&token));
+            let denial = UnitDenial::new("worker_failure", "fixture outcome");
+            record_rejected_output(&mut store, &unit, "s", output, &denial, attempt).unwrap();
+            let stored = get_unit_transcript(&store, &unit.id).unwrap().output;
+            assert_eq!(stored.as_deref(), Some(expected));
         }
     }
 
