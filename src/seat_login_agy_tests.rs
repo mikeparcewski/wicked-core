@@ -102,6 +102,42 @@ fn an_agy_sign_in_is_its_gemini_api_key_in_the_broker() {
 }
 
 #[test]
+fn offline_seats_block_managed_agy_replies() {
+    use wicked_apps_core::HardenedCommand;
+
+    const CHILD: &str = "WICKED_TEST_AGY_REPLY_OFFLINE";
+    const TEST: &str = "seat_login::agy_tests::offline_seats_block_managed_agy_replies";
+    if let Ok(opt_in) = std::env::var(CHILD) {
+        // A relative directory would fail immediately on any attempt to reach the broker.
+        let reply = managed_agy_google_reply(Path::new("relative"), "test", None, None);
+        if opt_in == "1" {
+            assert_eq!(
+                reply.unwrap_err(),
+                "Antigravity cannot send a Google reply while seats are offline."
+            );
+        } else {
+            assert_eq!(reply, Ok(None));
+        }
+        println!("checked managed reply");
+        return;
+    }
+
+    // Exercise the actual environment flags without changing another test's seat policy.
+    for opt_in in ["0", "1"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .hardened()
+            .env(CHILD, opt_in)
+            .env("WICKED_AGY_MANAGED_GOOGLE_LOGIN", opt_in)
+            .env("WICKED_SEAT_NETWORK", "none")
+            .args(["--exact", TEST, "--nocapture"]);
+        let out = crate::k8s::run_capped(child, None, Duration::from_secs(20), 64 * 1024);
+        assert!(out.ok(), "{opt_in}: {}", out.err_text());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("checked managed reply"));
+    }
+}
+
+#[test]
 fn agy_google_profile_is_private_and_follows_broker_ingest_and_sign_out() {
     use super::io_tests::MemIo;
     use base64::{engine::general_purpose::STANDARD, Engine};

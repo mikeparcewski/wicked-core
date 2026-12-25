@@ -3084,6 +3084,10 @@ pub(crate) fn managed_agy_google_reply(
     if std::env::var("WICKED_AGY_MANAGED_GOOGLE_LOGIN").as_deref() != Ok("1") {
         return Ok(None);
     }
+    // This path uses an online login pod, bypassing the usual seat network configuration.
+    if crate::container_floor::offline_seats() {
+        return Err("Antigravity cannot send a Google reply while seats are offline.".into());
+    }
     let io = crate::k8s::login::K8sIo::for_dir(dir, false)?;
     let profile = {
         let _lock = crate::seat_refresh::mutation_lock(dir)?;
