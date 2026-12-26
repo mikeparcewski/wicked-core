@@ -10511,6 +10511,17 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_image_check_is_said_on_the_unit_without_the_build_command() {
+        use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
+        let why = FloorUnarmed::SeatImageCheckFailed;
+        let detail = "The isolated worker check timed out. Try again.";
+        let text = refusal_with_detail(floor_refusal_text("codex", why), why, detail);
+        assert!(text.contains("seat_image_check_failed"), "{text}");
+        assert!(text.contains(detail), "{text}");
+        assert!(!text.contains("seat-image build"), "{text}");
+    }
+
+    #[test]
     fn arm_refusal_output_keeps_diagnoses_and_the_existing_network_budget() {
         use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
 

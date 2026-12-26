@@ -382,6 +382,9 @@ pub(crate) enum FloorUnarmed {
     SeatNetworkUnavailable,
     /// Container floor: the seat's image is not defined for this CLI or could not be built.
     NoSeatImage,
+    /// Container floor: the seat's image is present, but its compatibility check failed or timed
+    /// out (or the operator's own image has no CLI that can start).
+    SeatImageCheckFailed,
     /// A managed worker no longer matches the image or version proved by its saved selection.
     SeatImageUpdateRequired,
     /// Container floor: the operator's seat base image (`WICKED_SEAT_BASE_IMAGE`) is not on the
@@ -499,6 +502,10 @@ impl FloorUnarmed {
             FloorUnarmed::NoSeatImage => {
                 "no_seat_image: the seat's container image is not defined for this CLI or could not \
                  be built (`wicked-core seat-image build <cli>` shows why)"
+            }
+            FloorUnarmed::SeatImageCheckFailed => {
+                "seat_image_check_failed: the seat's container image is present but did not pass \
+                 its compatibility check (its detail follows)"
             }
             FloorUnarmed::SeatImageUpdateRequired => {
                 "seat_image_update_required: the managed worker needs an online update"
@@ -623,6 +630,7 @@ impl FloorUnarmed {
             | FloorUnarmed::PidsUnlimited
             | FloorUnarmed::CopyInRefused
             | FloorUnarmed::PartialClone
+            | FloorUnarmed::SeatImageCheckFailed
             | FloorUnarmed::SeatImageUpdateRequired
             | FloorUnarmed::SeatBaseMissing => true,
             FloorUnarmed::NotAWorktree
@@ -658,6 +666,7 @@ impl FloorUnarmed {
             FloorUnarmed::AddressPoolsExhausted => "address_pools_exhausted",
             FloorUnarmed::SeatNetworkUnavailable => "seat_network_unavailable",
             FloorUnarmed::NoSeatImage => "no_seat_image",
+            FloorUnarmed::SeatImageCheckFailed => "seat_image_check_failed",
             FloorUnarmed::SeatImageUpdateRequired => "seat_image_update_required",
             FloorUnarmed::SeatBaseMissing => "seat_base_missing",
             FloorUnarmed::ContainerUnsupportedHost => "container_unsupported_host",
@@ -1979,6 +1988,7 @@ esac
             FloorUnarmed::PartialClone,
             FloorUnarmed::AddressPoolsExhausted,
             FloorUnarmed::SeatNetworkUnavailable,
+            FloorUnarmed::SeatImageCheckFailed,
             FloorUnarmed::SeatImageUpdateRequired,
             FloorUnarmed::SeatBaseMissing,
         ] {

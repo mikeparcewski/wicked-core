@@ -46,11 +46,62 @@ fn inspection() -> Inspection {
         namespace_name: format!("wicked-sys-{OWNER}"),
         namespace: Namespace::Absent,
         single_node: Some(true),
+        image_store: Some(cluster::ImageStore::Shared),
         credential_present: false,
         credential_same_cluster: None,
         policy: Policy::Absent,
         objects: Objects::Clean,
     }
+}
+
+/// The limit `setup` enforces (`prepare_floor`) is on the inspection, by name.
+#[test]
+fn k8s_modes_inspect_names_the_kind_and_k3s_setup_limit() {
+    let kind = json!({"spec": {"providerID": "kind://docker/c/n"},
+        "status": {"nodeInfo": {"containerRuntimeVersion": "containerd://1.7"}}});
+    let k3s = json!({"spec": {"providerID": "k3s://n"},
+        "status": {"nodeInfo": {"containerRuntimeVersion": "containerd://1.7"}}});
+    let docker = json!({"status": {"nodeInfo": {"containerRuntimeVersion": "docker://27.0.0"}}});
+    for (node, nerdctl, name, allowed) in [
+        (&kind, false, "kind", false),
+        (&kind, true, "kind", false),
+        (&k3s, false, "k3s", false),
+        (&k3s, true, "shared", true),
+        (&docker, false, "shared", true),
+    ] {
+        for (mode, state) in [
+            (Mode::New, Controller::Absent),
+            (Mode::Existing, Controller::Ready),
+        ] {
+            let mut i = inspection();
+            i.controller = state;
+            i.image_store = store_of(node, || nerdctl);
+            let v = i.to_json();
+            assert_eq!(v["imageStore"]["state"], name);
+            if allowed {
+                assert_eq!(v["allowedModes"], json!([mode.as_str()]));
+                assert!(v["imageStore"]["setupLimit"].is_null(), "{v}");
+                assert!(decide(mode, &i).is_ok());
+                continue;
+            }
+            assert_eq!(v["allowedModes"], json!([]));
+            assert!(
+                v["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(format!("image_store_{name}"))),
+                "{v}"
+            );
+            let (reason, detail) = decide(mode, &i).unwrap_err();
+            assert_eq!(reason, "image_store_unsupported");
+            assert!(detail.contains(name) && detail.contains("cluster install"));
+            assert_eq!(v["imageStore"]["setupLimit"], detail);
+        }
+    }
+    // A node whose store is not known is said to be unknown, never "shared".
+    let mut i = inspection();
+    i.image_store = store_of(&json!({}), || false);
+    assert_eq!(i.to_json()["imageStore"]["state"], "unknown");
 }
 
 fn refusal(mode: Mode, i: &Inspection) -> &'static str {
@@ -835,6 +886,28 @@ mod with_kubectl {
             "credentials are never unredacted:\n{calls}"
         );
         assert!(!calls.contains(" exec "), "no pod is touched");
+    }
+
+    #[test]
+    fn k8s_modes_inspect_reads_the_kind_store_from_the_node() {
+        let mut rules = scenario("", "", "", 1, "u");
+        let node = json!({"metadata": {"name": "n", "uid": "nu"},
+            "spec": {"providerID": "kind://docker/c/n"},
+            "status": {"nodeInfo": {"containerRuntimeVersion": "containerd://1.7"}}});
+        for r in rules.iter_mut().filter(|r| r.0 == " get nodes ") {
+            r.1 = json!({"items": [node]}).to_string();
+        }
+        let f = Fake::new(&rules);
+        let v = inspect(&f.kube, &f.home()).unwrap().to_json();
+        assert_eq!(v["allowedModes"], json!([]), "{v}");
+        assert!(v["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("image_store_kind")));
+        let t = v["target"].as_str().unwrap();
+        let (rc, v) = setup_with(&f.kube, &f.home(), Mode::New, Some(t), false, None);
+        assert_eq!((rc, reason(&v)), (3, "image_store_unsupported"));
+        assert_no_writes(&f.calls());
     }
 
     #[test]

@@ -3771,7 +3771,7 @@ pub(crate) fn arm_noting(
     // Egress is never widened for a layer: the unit is told which of its hosts the allowlist
     // lacks (an offline seat chose no egress at all). A unit whose layers did not build is told
     // that instead (coord R2 F1).
-    let notes: Vec<String> = match fell_back {
+    let mut notes: Vec<String> = match fell_back {
         Some(note) => vec![note],
         None => (!offline_seats())
             .then(|| {
@@ -3824,7 +3824,8 @@ pub(crate) fn arm_noting(
     check_seat_image(&facts, &dests).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     // A managed tag that moved under a saved selection admits the selection's own proven image,
     // by id, when it is still here and still passes every check; never anything else.
-    let facts = compatibility::admit_resolving(&rt, cli, &image, facts, &dests)?;
+    let (facts, unproven) = compatibility::admit_resolving(&rt, cli, &image, facts, &dests)?;
+    notes.extend(unproven);
     let seat_pin =
         pin_seat_image(&rt, &image, &facts.id).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
     let image = seat_pin.tag().to_string();

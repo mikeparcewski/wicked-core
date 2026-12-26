@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use wicked_apps_core::HardenedCommand;
@@ -390,13 +392,9 @@ struct Exercise {
     reason: Option<String>,
 }
 
-fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exercise, String> {
-    if super::valid_image_id(id).is_none() || package_name(cli).is_none() {
-        return Err("Invalid worker identity.".into());
-    }
-    // Only the synthetic fixture and CLI name cross stdin. No workspace, token,
-    // host mounts, registered credentials, user prompt or access to other hosts.
-    let name = format!("wicked-check-{}", uuid::Uuid::new_v4().simple());
+/// `docker run` of the image `id` in the check's sandbox: no network, host mounts or credentials,
+/// started with `entrypoint`. The caller adds what follows the entrypoint.
+fn isolated(rt: &Runtime, name: &str, entrypoint: &str, id: &str) -> Command {
     let mut c = rt.cmd();
     c.args([
         "run",
@@ -415,13 +413,54 @@ fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exe
         "-w",
         "/tmp",
         "--name",
-        &name,
-        "--entrypoint=node",
+        name,
+        &format!("--entrypoint={entrypoint}"),
         "-i",
         id,
-        "-",
-        cli,
     ]);
+    c
+}
+
+/// The failed checks of the operator's own images in this process, by CLI and image id: when, and
+/// why. A later unit says the same warning without running the whole check again for a day.
+static OPERATOR_WARNED: Mutex<BTreeMap<(String, String), (u64, String)>> =
+    Mutex::new(BTreeMap::new());
+
+fn operator_warned(cli: &str, id: &str) -> Option<String> {
+    image_override(cli)?;
+    OPERATOR_WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(cli.to_string(), id.to_string()))
+        .filter(|(at, _)| now().saturating_sub(*at) < MAX_AGE)
+        .map(|(_, why)| why.clone())
+}
+
+/// Whether the image has no `cli` command that can start: the seat runs the CLI by its name on
+/// the image's `PATH`, and 127 is the runtime's (and a script's missing interpreter's) "not
+/// found". Any other answer, a timeout included, proves nothing.
+fn cannot_start(rt: &Runtime, cli: &str, id: &str) -> bool {
+    let name = format!("wicked-check-{}", uuid::Uuid::new_v4().simple());
+    let mut c = isolated(rt, &name, cli, id);
+    c.arg("--version");
+    let out = crate::k8s::run_capped(c, None, rt.bound(PROBE_TIMEOUT), MAX_RECEIPT);
+    if out.code.is_none() {
+        let mut remove = rt.cmd();
+        remove.args(["rm", "-f", &name]);
+        crate::k8s::run_bounded(remove, None, Duration::from_secs(5));
+    }
+    out.code == Some(127)
+}
+
+fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exercise, String> {
+    if super::valid_image_id(id).is_none() || package_name(cli).is_none() {
+        return Err("Invalid worker identity.".into());
+    }
+    // Only the synthetic fixture and CLI name cross stdin. No workspace, token,
+    // host mounts, registered credentials, user prompt or access to other hosts.
+    let name = format!("wicked-check-{}", uuid::Uuid::new_v4().simple());
+    let mut c = isolated(rt, &name, "node", id);
+    c.args(["-", cli]);
     let out = crate::k8s::run_capped(
         c,
         Some(source.as_bytes()),
@@ -468,16 +507,19 @@ fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exe
 
 fn verify(rt: &Runtime, cli: &str, id: &str, force: bool) -> Result<Proof, String> {
     let path = receipt_path(cli, id)?;
-    if !force {
-        if let Some(saved) = read::<Proof>(&path).filter(|p| fresh(p, cli, id, now())) {
-            return Ok(saved);
-        }
+    let known = || {
+        read::<Proof>(&path)
+            .filter(|p| fresh(p, cli, id, now()))
+            .map(Ok)
+            .or_else(|| operator_warned(cli, id).map(Err))
+            .filter(|_| !force)
+    };
+    if let Some(saved) = known() {
+        return saved;
     }
     let _lock = exclusive(&path, true)?;
-    if !force {
-        if let Some(saved) = read::<Proof>(&path).filter(|p| fresh(p, cli, id, now())) {
-            return Ok(saved);
-        }
+    if let Some(saved) = known() {
+        return saved;
     }
     let result = (|| {
         let test = run_image_test(rt, cli, id, PROBE)?;
@@ -514,6 +556,12 @@ fn verify(rt: &Runtime, cli: &str, id: &str, force: bool) -> Result<Proof, Strin
         }
         Err(e) => {
             let _ = fs::remove_file(path);
+            if image_override(cli).is_some() && !cannot_start(rt, cli, id) {
+                OPERATOR_WARNED
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert((cli.to_string(), id.to_string()), (now(), e.clone()));
+            }
             Err(e)
         }
     }
@@ -545,17 +593,71 @@ fn validate_active(cli: &str, tag: &str, proof: &Proof) -> Result<(), String> {
 /// Only the seat sign-in calls this, and that needs a Unix host (`k8s::login`).
 #[cfg(unix)]
 pub(crate) fn admit(rt: &Runtime, cli: &str, tag: &str, id: &str) -> Result<(), String> {
-    admit_for_arm(rt, cli, tag, id).map_err(|(_, detail)| detail)
+    let note = admit_for_arm(rt, cli, tag, id).map_err(|(_, detail)| detail)?;
+    if let Some(note) = note {
+        eprintln!("wicked-core: {note}");
+    }
+    Ok(())
 }
 
+/// What can help after a failed check of a managed image. The commands check the plain image of
+/// this daemon's base; an image made for one repository has no command.
+fn check_advice(rt: &Runtime, cli: &str, tag: &str) -> String {
+    if active_tag(rt, cli, &SeatBase::from_env()).as_deref() == Some(tag) {
+        format!(
+            "Run `wicked-core seat-image check {cli}` to repeat the check, or `wicked-core \
+             seat-image update {cli}` while online to try the newest release."
+        )
+    } else {
+        "This image was made for this repository; retry the job to repeat its check. If it keeps \
+         failing, `WICKED_SEAT_LAYERS=off` leaves out detected toolchain layers, and a \
+         repository's own seat base needs a fix in its image."
+            .into()
+    }
+}
+
+/// The operator's own image is used as-is: a failed check (`why`) is said on the unit and the
+/// image still runs, unless it is proven to have no CLI that can start.
+fn admit_operator(
+    rt: &Runtime,
+    cli: &str,
+    id: &str,
+    why: &str,
+) -> Result<Option<String>, (FloorUnarmed, String)> {
+    let var = format!("WICKED_SEAT_IMAGE_{}", cli.to_ascii_uppercase());
+    if operator_warned(cli, id).is_none() && cannot_start(rt, cli, id) {
+        return Err((
+            FloorUnarmed::SeatImageCheckFailed,
+            format!(
+                "The image set in {var} has no `{cli}` command that can start (exit 127). Set \
+                 {var} to an image that has it, or unset it to use the built-in worker."
+            ),
+        ));
+    }
+    Ok(Some(format!(
+        "[engine — seat image] the image set in {var} did not pass the compatibility check and is \
+         used anyway: {why} `wicked-core seat-image check {cli}` repeats the check."
+    )))
+}
+
+/// `Ok` carries the unit's note when the operator's own image did not pass its check.
 fn admit_for_arm(
     rt: &Runtime,
     cli: &str,
     tag: &str,
     id: &str,
-) -> Result<(), (FloorUnarmed, String)> {
+) -> Result<Option<String>, (FloorUnarmed, String)> {
     if package_name(cli).is_some() {
-        let proof = verify(rt, cli, id, false).map_err(|e| (FloorUnarmed::NoSeatImage, e))?;
+        let proof = match verify(rt, cli, id, false) {
+            Ok(proof) => proof,
+            Err(e) if image_override(cli).is_some() => return admit_operator(rt, cli, id, &e),
+            Err(e) => {
+                return Err((
+                    FloorUnarmed::SeatImageCheckFailed,
+                    format!("{e} {}", check_advice(rt, cli, tag)),
+                ))
+            }
+        };
         // Only a selection mismatch needs an update. A rebuild cannot change the saved selection.
         validate_active(cli, tag, &proof).map_err(|e| {
             (
@@ -564,7 +666,7 @@ fn admit_for_arm(
             )
         })?;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn same_image(a: &str, b: &str) -> bool {
@@ -579,24 +681,24 @@ fn same_image(a: &str, b: &str) -> bool {
 /// passes the container safety checks. Anything else falls through to [`admit`] and today's
 /// refusal. The selection is read once here: the updater retags first and saves the selection
 /// after (an atomic rename), so either consistent state admits and a half-promoted state never
-/// does.
+/// does. The second value is the unit's note ([`admit_operator`]).
 pub(crate) fn admit_resolving(
     rt: &Runtime,
     cli: &str,
     tag: &str,
     facts: ImageFacts,
     dests: &[PathBuf],
-) -> Result<ImageFacts, (FloorUnarmed, String)> {
+) -> Result<(ImageFacts, Option<String>), (FloorUnarmed, String)> {
     if package_name(cli).is_some() && image_override(cli).is_none() {
         if let Some(selection) = selected(cli) {
             if selection.tag == tag && !same_image(&selection.proof.image_id, &facts.id) {
                 if let Some(proven) = resolve_proven(rt, cli, tag, &selection, dests) {
-                    return Ok(proven);
+                    return Ok((proven, None));
                 }
             }
         }
     }
-    admit_for_arm(rt, cli, tag, &facts.id).map(|()| facts)
+    admit_for_arm(rt, cli, tag, &facts.id).map(|note| (facts, note))
 }
 
 fn resolve_proven(

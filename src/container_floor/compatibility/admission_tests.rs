@@ -85,7 +85,12 @@ build)
   printf '%s sha256:%s\n' "$name" "$n" > "$S/tags/$(safe "$name")";;
 save) cat "$S/archive-${2#sha256:}.tar";;
 run)
+  case "$*" in *"--entrypoint=claude "*)
+    [ -f "$S/no-cli" ] && exit 127
+    echo 1.0.0; exit 0;;
+  esac
   cat > /dev/null
+  if [ -f "$S/no-node" ]; then echo 'exec: "node": not found' >&2; exit 127; fi
   if [ -f "$S/watch" ]; then cp "$S/tags/$(cat "$S/watch")" "$S/during" 2>/dev/null; fi
   if [ -f "$S/rival" ]; then
     read rt ri < "$S/rival"
@@ -317,7 +322,12 @@ impl Rig {
     fn arm(&self, tag: &str) -> Result<ImageFacts, (FloorUnarmed, String)> {
         let facts = inspect_seat_image(&self.rt, tag).unwrap();
         check_seat_image(&facts, &[]).unwrap();
-        admit_resolving(&self.rt, CLI, tag, facts, &[])
+        admit_resolving(&self.rt, CLI, tag, facts, &[]).map(|(facts, _)| facts)
+    }
+
+    fn arm_note(&self, tag: &str) -> Option<String> {
+        let facts = inspect_seat_image(&self.rt, tag).unwrap();
+        admit_resolving(&self.rt, CLI, tag, facts, &[]).unwrap().1
     }
 }
 
@@ -543,6 +553,64 @@ fn unmanaged_overrides_are_unchanged() {
     std::env::set_var("WICKED_SEAT_IMAGE_CLAUDE", &tag);
     // The operator's image is admitted as itself; the managed selection is never consulted.
     assert_eq!(rig.arm(&tag).unwrap().id, id('2'));
+}
+
+#[test]
+fn a_failed_managed_check_keeps_its_reason_and_names_commands_that_help() {
+    let rig = Rig::new();
+    let tag = seat_tag_on(&rig.rt, CLI, &SeatBase::from_env(), &[]).unwrap();
+    rig.set_tag(&tag, '3');
+    rig.flag("fail-proof", true);
+    let (why, detail) = rig.arm(&tag).unwrap_err();
+    assert_eq!(why.as_str(), "seat_image_check_failed");
+    assert!(why.keeps_arm_detail());
+    assert!(
+        detail.starts_with("Worker check failed at probe failed."),
+        "{detail}"
+    );
+    assert!(detail.contains("seat-image check claude"), "{detail}");
+    assert!(!detail.contains("seat-image build"), "{detail}");
+    // The sign-in says the same.
+    assert_eq!(admit(&rig.rt, CLI, &tag, &id('3')).unwrap_err(), detail);
+    // No command checks an image made for one repository, so none is named.
+    let layered = format!("{tag}-layers");
+    rig.set_tag(&layered, '4');
+    let (_, detail) = rig.arm(&layered).unwrap_err();
+    assert!(detail.starts_with("Worker check failed at"), "{detail}");
+    assert!(detail.contains("retry the job"), "{detail}");
+    assert!(!detail.contains("seat-image check"), "{detail}");
+}
+
+#[test]
+fn an_operator_image_that_fails_the_check_is_used_with_a_warning() {
+    let rig = Rig::new();
+    std::env::set_var("WICKED_SEAT_IMAGE_CLAUDE", "own:1");
+    rig.set_tag("own:1", 'd');
+    rig.flag("no-node", true);
+    assert_eq!(rig.arm("own:1").unwrap().id, id('d'));
+    let note = rig.arm_note("own:1").unwrap();
+    assert!(note.contains("WICKED_SEAT_IMAGE_CLAUDE"), "{note}");
+    assert!(note.contains("The isolated check could not run"), "{note}");
+    assert!(admit(&rig.rt, CLI, "own:1", &id('d')).is_ok());
+    // The failed check is kept for the day: warned each time, exercised once.
+    assert_eq!(rig.calls().matches("--entrypoint=node").count(), 1);
+    // A check that passes later ends the warning.
+    rig.flag("no-node", false);
+    prove_image(&rig.rt, CLI, "own:1", true).unwrap();
+    assert_eq!(rig.arm_note("own:1"), None);
+}
+
+#[test]
+fn an_operator_image_without_the_cli_is_refused_by_name() {
+    let rig = Rig::new();
+    std::env::set_var("WICKED_SEAT_IMAGE_CLAUDE", "own:2");
+    rig.set_tag("own:2", 'e');
+    rig.flag("no-node", true);
+    rig.flag("no-cli", true);
+    let (why, detail) = rig.arm("own:2").unwrap_err();
+    assert_eq!(why.as_str(), "seat_image_check_failed");
+    assert!(detail.contains("WICKED_SEAT_IMAGE_CLAUDE"), "{detail}");
+    assert!(!detail.contains("seat-image build"), "{detail}");
 }
 
 #[test]

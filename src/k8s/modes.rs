@@ -2,10 +2,10 @@
 //! worker-runtime setup next to the historical `cluster install` (which is unchanged).
 //!
 //! - `inspect` is a read-only preflight: `kubectl get`, `version` and `config view` (never
-//!   `--raw`) only. It prints ONE JSON object ([`INSPECT_SCHEMA`]) with no secret, path, token or
-//!   kubeconfig content: the API server as `scheme://host[:port]`, a fingerprint of the target
-//!   (API server URL + the `kube-system` namespace UID) and the states that decide which modes
-//!   are allowed.
+//!   `--raw`) only, and on k3s the image builder's `version`. It prints ONE JSON object
+//!   ([`INSPECT_SCHEMA`]) with no secret, path, token or kubeconfig content: the API server
+//!   as `scheme://host[:port]`, a fingerprint of the target (API server URL + the `kube-system`
+//!   namespace UID) and the states that decide which modes are allowed.
 //! - `setup` re-runs the same inspection immediately before any write and refuses (exit 3, JSON
 //!   [`SETUP_SCHEMA`]) on anything unknown or pre-existing it cannot prove to be its own.
 //!   `new` needs the controller ABSENT and nothing of this daemon on the cluster; it installs the
@@ -182,6 +182,8 @@ pub(crate) struct Inspection {
     pub(crate) namespace_name: String,
     pub(crate) namespace: Namespace,
     pub(crate) single_node: Option<bool>,
+    /// The one node's image store; `None` when it is not one node or its store is not known.
+    pub(crate) image_store: Option<cluster::ImageStore>,
     /// The daemon's own scoped credential file exists (its content is never read).
     pub(crate) credential_present: bool,
     /// Whether that credential points at the same API server as the admin context.
@@ -433,6 +435,12 @@ pub(crate) fn objects_from(reads: &[ObjectRead], owner: &str) -> (Objects, Polic
 // Decision (pure)
 // ---------------------------------------------------------------------------------------------
 
+const KIND_LIMIT: &str = "kind keeps its own image store, and cluster setup needs one shared with \
+    the image builder; use `wicked-core cluster install`, which loads the images into kind";
+const K3S_LIMIT: &str = "k3s keeps its own image store unless the image builder is nerdctl, and \
+    cluster setup needs a shared one; select nerdctl on the k3s containerd, or use `wicked-core \
+    cluster install`, which loads the images into k3s";
+
 /// Reasons the profile on this cluster blocks `mode`, in refusal priority order. Stable codes.
 /// Empty = the mode is allowed.
 pub(crate) fn blockers(i: &Inspection, mode: Mode) -> Vec<&'static str> {
@@ -470,6 +478,12 @@ pub(crate) fn blockers(i: &Inspection, mode: Mode) -> Vec<&'static str> {
         Some(true) => {}
         Some(false) => b.push("not_single_node"),
         None => b.push("single_node_unknown"),
+    }
+    // The limit [`prepare_floor`] enforces: setup loads no image into a separate node store.
+    match i.image_store {
+        Some(cluster::ImageStore::Kind { .. }) => b.push("image_store_kind"),
+        Some(cluster::ImageStore::K3s) => b.push("image_store_k3s"),
+        Some(cluster::ImageStore::Shared) | None => {}
     }
     let mut seen: Vec<&'static str> = Vec::new();
     b.retain(|x| {
@@ -555,6 +569,8 @@ pub(crate) fn decide(mode: Mode, i: &Inspection) -> Result<(), (&'static str, St
             "not_single_node",
             "the runtime certifies a single-node cluster; this one is not, or its nodes could not be read",
         ),
+        "image_store_kind" => ("image_store_unsupported", KIND_LIMIT),
+        "image_store_k3s" => ("image_store_unsupported", K3S_LIMIT),
         _ => ("mode_not_allowed", "the mode is not allowed for this cluster"),
     };
     Err((reason, detail.to_string()))
@@ -776,15 +792,32 @@ fn target_for(kube: &Kube, desktop: bool) -> Result<(String, String), Fail> {
     Ok((host, fingerprint(&server, &uid)))
 }
 
-fn read_single_node(kube: &Kube) -> Option<bool> {
+/// Whether the cluster is one node, and that node's image store when it is known.
+fn read_nodes(kube: &Kube) -> (Option<bool>, Option<cluster::ImageStore>) {
     let r = kube.call(None, &["get", "nodes", "-o", "json"], None, READ_TIMEOUT);
     if !r.ok() {
-        return None;
+        return (None, None);
     }
-    let v: Value = serde_json::from_slice(&r.stdout).ok()?;
-    v.get("items")
-        .and_then(Value::as_array)
-        .map(|n| n.len() == 1)
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap_or_default();
+    match v.get("items").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([node]) => (Some(true), store_of(node, nerdctl_builds)),
+        Some(_) => (Some(false), None),
+        None => (None, None),
+    }
+}
+
+/// The node's image store, as `setup` classifies it. The builder is asked for only on k3s, the
+/// one store it decides.
+fn store_of(node: &Value, nerdctl: impl FnOnce() -> bool) -> Option<cluster::ImageStore> {
+    match cluster::ImageStore::classify(node, false).ok()? {
+        cluster::ImageStore::K3s if nerdctl() => Some(cluster::ImageStore::Shared),
+        store => Some(store),
+    }
+}
+
+fn nerdctl_builds() -> bool {
+    crate::container_floor::runtime()
+        .is_ok_and(|rt| rt.cli.file_name().is_some_and(|n| n == "nerdctl"))
 }
 
 /// The host of the daemon's own scoped credential (a local read of one non-secret field).
@@ -847,6 +880,7 @@ fn inspect_for(kube: &Kube, home: &Path, desktop: bool) -> Result<Inspection, Fa
     } else {
         None
     };
+    let (single_node, image_store) = read_nodes(kube);
     Ok(Inspection {
         host,
         context: kube.context.clone(),
@@ -856,7 +890,8 @@ fn inspect_for(kube: &Kube, home: &Path, desktop: bool) -> Result<Inspection, Fa
         manager,
         namespace_name,
         namespace,
-        single_node: read_single_node(kube),
+        single_node,
+        image_store,
         credential_present,
         credential_same_cluster,
         policy,
@@ -880,6 +915,19 @@ impl Inspection {
             },
             "namespace": {"name": self.namespace_name, "state": self.namespace.as_str()},
             "singleNode": self.single_node,
+            "imageStore": {
+                "state": match self.image_store {
+                    Some(cluster::ImageStore::Shared) => "shared",
+                    Some(cluster::ImageStore::Kind { .. }) => "kind",
+                    Some(cluster::ImageStore::K3s) => "k3s",
+                    None => "unknown",
+                },
+                "setupLimit": match self.image_store {
+                    Some(cluster::ImageStore::Kind { .. }) => Some(KIND_LIMIT),
+                    Some(cluster::ImageStore::K3s) => Some(K3S_LIMIT),
+                    _ => None,
+                },
+            },
             "scopedCredential": {
                 "present": self.credential_present,
                 "sameCluster": self.credential_same_cluster,
