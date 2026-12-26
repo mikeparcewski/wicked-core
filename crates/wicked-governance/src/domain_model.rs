@@ -2081,10 +2081,8 @@ pub fn persist_domain_model_expecting(
     // node an earlier build wrote is removed with ALL its edges, then this build is written, in one
     // batch. A kept requirement keeps its id ([`stabilize_requirement_ids`]) but never an edge the
     // new build did not state (a `SatisfiedBy` to code it no longer covers, a dropped dependency).
-    let stale: Vec<String> = previous_graph_nodes(&*store)?
-        .into_iter()
-        .map(|n| n.location.file)
-        .collect();
+    let old_nodes = previous_graph_nodes(&*store)?;
+    let stale: Vec<String> = old_nodes.iter().map(|n| n.location.file.clone()).collect();
     // The build record: which build this is (a reader compares it before and after), the model's
     // metadata (so an EMPTY build still reads back as built), and every requirement number each
     // domain has ever used (so a retired id is never handed to different code, even after builds
@@ -2103,6 +2101,29 @@ pub fn persist_domain_model_expecting(
             }
         }
     }
+    // (core#1927) The code -> id binding of every requirement this build no longer holds, so the code
+    // gets its id back when a later build states it again.
+    let mut absent = previous.absent;
+    for (dname, rkey, n) in requirement_ids(&old_nodes) {
+        if let Some(code) = n.metadata.get("code_symbol").and_then(|v| v.as_str()) {
+            absent
+                .entry(dname.to_string())
+                .or_default()
+                .insert(code.to_string(), rkey.to_string());
+        }
+    }
+    for (dname, ids) in absent.iter_mut() {
+        if let Some(domain) = model.domains.get(dname) {
+            ids.retain(|code, id| {
+                !domain.requirements.contains_key(id.as_str())
+                    && !domain
+                        .requirements
+                        .values()
+                        .any(|r| r.code_symbol.as_deref() == Some(code.as_str()))
+            });
+        }
+    }
+    absent.retain(|_, ids| !ids.is_empty());
     let mut record = mk(
         BUILD_SCHEME,
         BUILD_ID,
@@ -2120,6 +2141,11 @@ pub fn persist_domain_model_expecting(
     record
         .metadata
         .insert("req_high".to_string(), serde_json::to_value(&high)?);
+    if !absent.is_empty() {
+        record
+            .metadata
+            .insert(ABSENT_KEY.to_string(), serde_json::to_value(&absent)?);
+    }
     if !previous.retired.is_empty() {
         record.metadata.insert(
             RETIRED_KEY.to_string(),
@@ -2212,6 +2238,8 @@ struct BuildRecord {
     /// Every requirement an operator retired ([`retire_requirement`], core#1698), oldest first:
     /// the paper trail, carried into each later build's record.
     retired: Vec<serde_json::Value>,
+    /// Per domain, the code symbol -> id of each requirement a build dropped (core#1927).
+    absent: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// The `schema_version` of the persisted domain model (`None` when nothing is persisted, or a
@@ -2260,6 +2288,11 @@ fn read_build_record(store: &dyn GraphRead) -> anyhow::Result<BuildRecord> {
             .get(RETIRED_KEY)
             .and_then(|v| v.as_array())
             .cloned()
+            .unwrap_or_default(),
+        absent: node
+            .metadata
+            .get(ABSENT_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default(),
     })
 }
@@ -2351,15 +2384,16 @@ pub fn stabilize_requirement_ids(
 
 /// [`stabilize_requirement_ids`], choosing whether a previous requirement whose code left the index
 /// is carried into `model`. A 1.2.0 build (J6 v3, DES-C2-v2 F13) emits only its live set: it keeps
-/// the ids of requirements still present and never reuses an id (the high-water marks), but does
-/// not carry an absent one back.
+/// the ids of requirements still present and never gives an id to other code (the high-water marks),
+/// but does not carry an absent requirement back. Code that returns gets the id it had (core#1927).
 pub fn stabilize_requirement_ids_with(
     store: &dyn GraphRead,
     model: &mut DomainModel,
     carry_absent: bool,
 ) -> anyhow::Result<u64> {
     use std::collections::{BTreeMap, HashMap, HashSet};
-    let generation = read_build_record(store)?.generation;
+    let record = read_build_record(store)?;
+    let generation = record.generation;
     let high = previous_req_high(store)?;
     // (domain, key) -> previous id. Keyed by the code's SymbolId when the build recorded it
     // (unique); else by its first `file#name` (a build persisted before the SymbolId rode on the
@@ -2392,6 +2426,15 @@ pub fn stabilize_requirement_ids_with(
     }
     for k in &ambiguous {
         previous.remove(k);
+    }
+    if !carry_absent {
+        for (dname, ids) in record.absent {
+            for (code, id) in ids {
+                previous
+                    .entry((dname.clone(), format!("sym:{code}")))
+                    .or_insert(id);
+            }
+        }
     }
     for (dname, domain) in model.domains.iter_mut() {
         let old = std::mem::take(&mut domain.requirements);
@@ -2520,6 +2563,8 @@ fn req_number(key: &str) -> Option<u32> {
 
 /// The build-record key of the retirement log ([`retire_requirement`]).
 const RETIRED_KEY: &str = "retired";
+/// The build-record key of the ids of requirements a build dropped (core#1927).
+const ABSENT_KEY: &str = "absent_ids";
 
 /// What [`retire_requirement`] removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4288,6 +4333,67 @@ mod tests {
                 .unwrap();
             assert_ne!(back, gone, "a retired id is never handed out again");
             assert!(reqs.contains_key(&kept));
+        }
+
+        /// core#1927: a 1.2.0 build drops a requirement whose code states nothing, and gives the id
+        /// back when the code returns, also when the whole domain was gone in between. An id an
+        /// operator retired is not given back.
+        #[test]
+        fn a_returning_anchor_gets_its_id_back_when_absent_ones_are_not_carried() {
+            fn build(s: &mut SqliteStore) -> std::collections::BTreeMap<String, String> {
+                let mut m = build_at(s, 100);
+                stabilize_requirement_ids_with(&*s, &mut m, false).unwrap();
+                persist_domain_model(s, &m).unwrap();
+                m.domains
+                    .get("billing")
+                    .into_iter()
+                    .flat_map(|d| &d.requirements)
+                    .map(|(id, r)| (r.title.clone(), id.clone()))
+                    .collect()
+            }
+            fn add(s: &mut SqliteStore, name: &str) {
+                let n = node(s, name, NodeKind::Function, &format!("billing/{name}.rs"));
+                map(s, &n, "seat", "rule");
+            }
+            let mut s = store();
+            // Keeps the store from ever being empty of code.
+            let other = node(&mut s, "ship", NodeKind::Function, "shipping/ship.rs");
+            map(&mut s, &other, "seat", "rule");
+            add(&mut s, "charge");
+            add(&mut s, "refund");
+            let first = build(&mut s);
+            assert_eq!(first.len(), 2, "{first:?}");
+            let (charge, refund) = (first["charge"].clone(), first["refund"].clone());
+
+            s.remove_file("billing/charge.rs").unwrap();
+            let without = build(&mut s);
+            assert!(!without.contains_key("charge"), "{without:?}");
+            assert_eq!(without["refund"], refund);
+            // New code never takes the absent id, and a second build keeps the binding.
+            add(&mut s, "audit");
+            let audit = build(&mut s)["audit"].clone();
+            assert!(audit != charge && audit != refund, "{audit}");
+
+            for name in ["refund", "audit"] {
+                s.remove_file(&format!("billing/{name}.rs")).unwrap();
+            }
+            assert!(build(&mut s).is_empty(), "the domain is gone");
+
+            for name in ["charge", "refund", "audit"] {
+                add(&mut s, name);
+            }
+            let back = build(&mut s);
+            assert_eq!(
+                (&back["charge"], &back["refund"], &back["audit"]),
+                (&charge, &refund, &audit)
+            );
+            assert!(read_build_record(&s).unwrap().absent.is_empty());
+
+            s.remove_file("billing/charge.rs").unwrap();
+            retire_requirement(&mut s, "billing", &charge).unwrap();
+            build(&mut s);
+            add(&mut s, "charge");
+            assert_ne!(build(&mut s)["charge"], charge);
         }
 
         #[test]
