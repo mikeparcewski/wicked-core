@@ -3777,7 +3777,12 @@ fn unit_body_from_finalize(dir: &Path, cli: &str, envs: &[(String, String)]) -> 
 /// [`unit_body_from_finalize`] whose argv is replaced by `/bin/sh -c script`.
 /// Every argv the wrapper hands `/floor/busybox` is logged to `busybox-argv.log`.
 #[cfg(unix)]
-fn run_wrapper(host: &Path, body: &str, script: &str) -> std::process::Output {
+fn run_wrapper(host: &Path, body: &str, script: &str, busybox: bool) -> std::process::Output {
+    let (shell, args, applets) = if busybox {
+        ("busybox", &["ash", "-c"][..], "busybox")
+    } else {
+        ("/bin/sh", &["-c"][..], "/usr/bin/env")
+    };
     let unit = host.join("unit");
     std::fs::create_dir_all(&unit).unwrap();
     let body = body.replace("/wicked-unit", &unit.to_string_lossy());
@@ -3795,20 +3800,44 @@ fn run_wrapper(host: &Path, body: &str, script: &str) -> std::process::Output {
     crate::test_env::install_stub(
         &shim,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec /usr/bin/env \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec {applets} \"$@\"\n",
             host.join("busybox-argv.log").display()
         ),
     );
     let wrapper = seat::WRAPPER
         .replace("/wicked-unit", &unit.to_string_lossy())
         .replace("/floor/busybox", &shim.to_string_lossy());
-    std::process::Command::new("/bin/sh")
+    std::process::Command::new(shell)
         .hardened()
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .args(["-c", &wrapper])
+        .args(args)
+        .arg(&wrapper)
         .output()
         .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
+    assert_claude_record_lifecycle(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn k8s_the_busybox_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
+    match std::process::Command::new("busybox")
+        .hardened()
+        .args(["ash", "-c", ":"])
+        .output()
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping Claude record test under ash: busybox is unavailable");
+            return;
+        }
+        result => assert!(result.expect("start BusyBox ash").status.success()),
+    }
+    assert_claude_record_lifecycle(true);
 }
 
 /// wicked-garden#1365, through the production handoff: the unit file `finalize` builds for a
@@ -3818,8 +3847,9 @@ fn run_wrapper(host: &Path, body: &str, script: &str) -> std::process::Output {
 /// record path or its temporary name (a directory, a link) is removed first and never followed,
 /// and both names are removed once the CLI exits, whatever its exit code.
 #[cfg(unix)]
-#[test]
-fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
+fn assert_claude_record_lifecycle(busybox: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let host = tmp("claude-record");
     let cfg = host.join("cfg");
     let rec = cfg.join(".credentials.json");
@@ -3828,12 +3858,12 @@ fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
     let target = host.join("planted-target");
     std::fs::write(&target, "untouched").unwrap();
     std::os::unix::fs::symlink(&target, &tmp_name).unwrap();
-    let token = format!("sk-ant-oat01-{}", "X".repeat(40));
+    let token = "fake-claude-oauth-record"; // ggignore
     let body = unit_body_from_finalize(
         &host,
         "claude",
         &[
-            ("CLAUDE_CODE_OAUTH_TOKEN".into(), token.clone()),
+            ("CLAUDE_CODE_OAUTH_TOKEN".into(), token.into()),
             (
                 "CLAUDE_CONFIG_DIR".into(),
                 cfg.to_string_lossy().into_owned(),
@@ -3849,7 +3879,8 @@ fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
     let out = run_wrapper(
         &host,
         &body,
-        "cat \"$CLAUDE_CONFIG_DIR/.credentials.json\" > seen; env > seen-env; exit 3",
+        "cp -p \"$CLAUDE_CONFIG_DIR/.credentials.json\" seen && env > seen-env || exit 4; exit 3",
+        busybox,
     );
     assert_eq!(
         out.status.code(),
@@ -3857,9 +3888,12 @@ fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let snapshot = host.join("seen");
+    let mode = std::fs::metadata(&snapshot).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600, "record mode at CLI startup");
     let seen: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(host.join("seen")).unwrap()).unwrap();
-    assert_eq!(seen["claudeAiOauth"]["accessToken"], token.as_str());
+        serde_json::from_str(&std::fs::read_to_string(snapshot).unwrap()).unwrap();
+    assert_eq!(seen["claudeAiOauth"]["accessToken"], token);
     let seen_env = std::fs::read_to_string(host.join("seen-env")).unwrap();
     assert!(
         !seen_env.contains("WICKED_CLAUDE_RECORD"),
@@ -3876,7 +3910,7 @@ fn k8s_the_wrapper_holds_the_claude_record_only_while_the_cli_runs() {
         argv.contains("mv -f"),
         "the shim saw the wrapper's execs: {argv}"
     );
-    assert!(!argv.contains(&token), "the token rode an exec argv");
+    assert!(!argv.contains(token), "the token rode an exec argv");
     assert!(
         !argv.contains("claudeAiOauth"),
         "the record rode an exec argv"
@@ -3922,6 +3956,7 @@ fn k8s_an_api_key_claude_unit_removes_a_left_record() {
         &host,
         &body,
         "for f in \"$CLAUDE_CONFIG_DIR\"/.credentials.json*; do [ -e \"$f\" ] && exit 9; done; exit 0",
+        false,
     );
     assert_eq!(
         out.status.code(),
@@ -3973,6 +4008,12 @@ fn k8s_a_container_seat_never_gets_a_host_domain_store_pin() {
 #[test]
 fn k8s_a_claude_record_that_cannot_be_removed_fails_the_unit() {
     use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid reads the effective user ID without dereferencing any pointers.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping Claude record permission-denial test: root can remove the record");
+        return;
+    }
+
     let host = tmp("claude-record-stuck");
     let cfg = host.join("cfg");
     std::fs::create_dir_all(&cfg).unwrap();
@@ -3982,7 +4023,7 @@ fn k8s_a_claude_record_that_cannot_be_removed_fails_the_unit() {
         &[
             (
                 "CLAUDE_CODE_OAUTH_TOKEN".into(),
-                format!("sk-ant-oat01-{}", "Y".repeat(40)),
+                "fake-claude-oauth-record".into(), // ggignore
             ),
             (
                 "CLAUDE_CONFIG_DIR".into(),
@@ -3991,20 +4032,16 @@ fn k8s_a_claude_record_that_cannot_be_removed_fails_the_unit() {
         ],
     );
     // The CLI makes its config home read-only: the record can no longer be removed.
-    let out = run_wrapper(&host, &body, "chmod a-w \"$CLAUDE_CONFIG_DIR\"; exit 0");
+    let out = run_wrapper(&host, &body, "chmod a-w \"$CLAUDE_CONFIG_DIR\"", false);
     let stuck = std::fs::metadata(cfg.join(".credentials.json")).is_ok();
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if stuck {
-        assert_eq!(out.status.code(), Some(125));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("could not be removed"));
-        assert_eq!(
-            std::fs::read_to_string(host.join("unit/rc")).unwrap(),
-            "125\n"
-        );
-    } else {
-        // Root ignores the mode bits (a container CI runner): the record was removed after all.
-        assert_eq!(out.status.code(), Some(0));
-    }
+    assert!(stuck, "the fixture must leave the record in place");
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not be removed"));
+    assert_eq!(
+        std::fs::read_to_string(host.join("unit/rc")).unwrap(),
+        "125\n"
+    );
     std::fs::remove_dir_all(host).unwrap();
 }
 
