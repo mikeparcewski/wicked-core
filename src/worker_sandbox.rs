@@ -382,6 +382,8 @@ pub(crate) enum FloorUnarmed {
     SeatNetworkUnavailable,
     /// Container floor: the seat's image is not defined for this CLI or could not be built.
     NoSeatImage,
+    /// A managed worker no longer matches the image or version proved by its saved selection.
+    SeatImageUpdateRequired,
     /// Container floor: the operator's seat base image (`WICKED_SEAT_BASE_IMAGE`) is not on the
     /// container runtime and no recipe rebuilt it, so the seat image is refused before its build
     /// (which would pull the base from a registry), core#1053.
@@ -397,6 +399,8 @@ pub(crate) enum FloorUnarmed {
     /// Container floor: the daemon's model gateway (the seat's only egress) could not be started
     /// or attached.
     GatewayUnavailable,
+    /// Another worker still owns the run's fixed credential paths.
+    ConfigHomeBusy,
     /// Container floor: a governed claude seat on an operator-supplied image, whose claude the
     /// engine cannot verify honours the blocking HTTP gate hook.
     UnverifiedHookImage,
@@ -496,6 +500,9 @@ impl FloorUnarmed {
                 "no_seat_image: the seat's container image is not defined for this CLI or could not \
                  be built (`wicked-core seat-image build <cli>` shows why)"
             }
+            FloorUnarmed::SeatImageUpdateRequired => {
+                "seat_image_update_required: the managed worker needs an online update"
+            }
             FloorUnarmed::SeatBaseMissing => {
                 "seat_base_missing: the container runtime says the operator's seat base image \
                  (WICKED_SEAT_BASE_IMAGE) is not there and its recipe did not rebuild it (or it has \
@@ -520,6 +527,9 @@ impl FloorUnarmed {
             FloorUnarmed::GatewayUnavailable => {
                 "gateway_unavailable: the daemon's model gateway (agentgateway, the seat's only \
                  egress) could not be started or attached to the seat's network"
+            }
+            FloorUnarmed::ConfigHomeBusy => {
+                "config_home_busy: the seat's config home is still in use by another worker"
             }
             FloorUnarmed::UnverifiedHookImage => {
                 "unverified_hook_image: a governed claude seat runs only the engine's pinned claude \
@@ -613,6 +623,7 @@ impl FloorUnarmed {
             | FloorUnarmed::PidsUnlimited
             | FloorUnarmed::CopyInRefused
             | FloorUnarmed::PartialClone
+            | FloorUnarmed::SeatImageUpdateRequired
             | FloorUnarmed::SeatBaseMissing => true,
             FloorUnarmed::NotAWorktree
             | FloorUnarmed::SeatArmsItsOwn
@@ -626,6 +637,7 @@ impl FloorUnarmed {
             | FloorUnarmed::GateHookUnreachable
             | FloorUnarmed::HostOnlyCarrier
             | FloorUnarmed::GatewayUnavailable
+            | FloorUnarmed::ConfigHomeBusy
             | FloorUnarmed::UnverifiedHookImage
             | FloorUnarmed::AgentSignedOut
             | FloorUnarmed::NeedsContainerFloor
@@ -646,11 +658,13 @@ impl FloorUnarmed {
             FloorUnarmed::AddressPoolsExhausted => "address_pools_exhausted",
             FloorUnarmed::SeatNetworkUnavailable => "seat_network_unavailable",
             FloorUnarmed::NoSeatImage => "no_seat_image",
+            FloorUnarmed::SeatImageUpdateRequired => "seat_image_update_required",
             FloorUnarmed::SeatBaseMissing => "seat_base_missing",
             FloorUnarmed::ContainerUnsupportedHost => "container_unsupported_host",
             FloorUnarmed::GateHookUnreachable => "gate_hook_unreachable",
             FloorUnarmed::HostOnlyCarrier => "host_only_carrier",
             FloorUnarmed::GatewayUnavailable => "gateway_unavailable",
+            FloorUnarmed::ConfigHomeBusy => "config_home_busy",
             FloorUnarmed::UnverifiedHookImage => "unverified_hook_image",
             FloorUnarmed::AgentSignedOut => "agent_signed_out",
             FloorUnarmed::NeedsContainerFloor => "needs_container_floor",
@@ -1267,13 +1281,20 @@ pub(crate) fn opencode_pinned_server_argv(argv: &[String], port: u16) -> Option<
 "$oc" serve --hostname 127.0.0.1 --port "$port" >"${TMPDIR:-.}/opencode-serve-$port.log" 2>&1 &
 srv=$!
 trap 'kill "$srv" 2>/dev/null' EXIT INT TERM
-i=0
-while [ "$i" -lt 150 ]; do
-  if curl -s -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null; then break; fi
-  i=$((i + 1)); sleep 0.1
-done
 srv_url="http://127.0.0.1:$port"
 srv_au="opencode:${OPENCODE_SERVER_PASSWORD:-$OPENCODE_PASSWORD}"
+# The web shell comes up before the API. Never touch credentials until the
+# authenticated API is ready. Bound both a stalled response and total wait.
+i=0; ready=""; deadline=$(($(date +%s) + 15))
+while [ "$i" -lt 150 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+  code=$(curl -q -s --noproxy '*' --max-time 1 -o /dev/null -w '%{http_code}' -u "$srv_au" "$srv_url/api/location" 2>/dev/null)
+  case "$code" in
+    200) ready=1; break ;;
+    401|403) break ;;
+  esac
+  i=$((i + 1)); sleep 0.1
+done
+[ -n "$ready" ] || { echo "wicked-core: opencode serve did not become ready. No work was started." >&2; exit 1; }
 rows=""
 if [ -n "${OPENCODE_CONFIG:-}" ] && [ -f "${OPENCODE_CONFIG%/*}/wicked-credentials.json" ]; then
   rows="${OPENCODE_CONFIG%/*}/wicked-credentials.json"
@@ -1317,7 +1338,20 @@ case "${WICKED_OPENCODE_ASK:-}" in *__WICKED_MCP_TOKEN__*)
   slot=__WICKED_MCP_TOKEN__
   body="${WICKED_OPENCODE_ASK%%"$slot"*}${WICKED_MCP_TOKEN:-}${WICKED_OPENCODE_ASK#*"$slot"}"
   if printf '%s' "$body" | curl -sS -f -o /dev/null -u "$au" -X PUT -H 'content-type: application/json' --data-binary @- --url-query "location[directory]=$PWD" "http://127.0.0.1:$port/api/experimental/mcp/wicked" \
-    && curl -sS -f -o /dev/null -u "$au" -X POST --url-query "location[directory]=$PWD" "http://127.0.0.1:$port/api/experimental/mcp/wicked/connect"; then :; else
+    && curl -sS -f -o /dev/null -u "$au" -X POST --url-query "location[directory]=$PWD" "http://127.0.0.1:$port/api/experimental/mcp/wicked/connect"; then
+    # Older servers report connected before the first request can see the
+    # tool list. Match the settle interval in the offline compatibility test.
+    j=0; ready=""; deadline=$(($(date +%s) + 5))
+    while [ "$j" -lt 50 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+      if curl -q -sf --noproxy '*' --max-time 1 -u "$au" --url-query "location[directory]=$PWD" "$srv_url/api/mcp" 2>/dev/null | grep -Eq '"name"[ ]*:[ ]*"wicked",[ ]*"status"[ ]*:[ ]*\{[ ]*"status"[ ]*:[ ]*"connected"'; then ready=1; break; fi
+      j=$((j + 1)); sleep 0.1
+    done
+    if [ -n "$ready" ]; then
+      sleep 0.4
+    else
+      echo "wicked-core: opencode did not confirm the ask MCP connection" >&2
+    fi
+  else
     echo "wicked-core: the ask MCP server could not be registered with opencode; the seat runs without it" >&2
   fi ;;
 esac
@@ -1699,6 +1733,10 @@ case "$*" in
       printf '%s{"id":"%s","integrationID":"x","label":"%s","active":%s,"value":{"type":"key","key":"P"}}' "$sep" "$id" "$label" "$active"; sep=,
     done < "$T/state"
     printf ']}';;
+  *'/api/location')
+    if [ "$FAIL_AT" = auth ]; then printf 401; exit 0; fi
+    if [ "$FAIL_AT" = slow ] && [ ! -f "$T/waited" ]; then touch "$T/waited"; printf 503; exit 0; fi
+    touch "$T/ready"; printf 200; exit 0;;
   *) exit 0;;
 esac
 "#,
@@ -1723,6 +1761,7 @@ esac
             std::fs::write(&state, initial).unwrap();
             let _ = std::fs::remove_file(&log);
             let _ = std::fs::remove_file(dir.join("lists"));
+            let _ = std::fs::remove_file(dir.join("ready"));
             // spawn-audit: test-only — the engine's pinned script with a fake opencode and server.
             let mut cmd = std::process::Command::new(&pinned[0]);
             cmd.args(&pinned[1..])
@@ -1776,6 +1815,13 @@ esac
             );
             assert!(!log_text.contains("oc run "), "{fail}: {log_text}");
         }
+        // A responsive web page can precede the authenticated API.
+        let (out, log_text, _) = run(true, "slow");
+        assert!(out.status.success() && log_text.contains("oc run "));
+        assert!(dir.join("waited").exists() && dir.join("ready").exists());
+        let (out, log_text, _) = run(true, "auth");
+        assert!(!out.status.success() && log_text.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("did not become ready"));
         // No unit file (a key-only seat): engine rows are removed, nothing is imported.
         let (out, log_text, table) = run(false, "");
         assert!(out.status.success(), "{out:?}");
@@ -1817,7 +1863,7 @@ esac
         write(
             "curl",
             format!(
-                "#!/bin/sh\necho \"curl $*\" >> {l}\ncase \"$*\" in *--data-binary*) printf 'body ' >> {l}; cat >> {l}; echo >> {l};; esac\nexit 0\n",
+                "#!/bin/sh\ncase \"$*\" in *http_code*) printf 200; exit 0;; */api/mcp\\?*|*/api/mcp) printf '{{\"data\":[{{\"name\":\"wicked\",\"status\":{{\"status\":\"connected\"}}}}]}}'; exit 0;; esac\necho \"curl $*\" >> {l}\ncase \"$*\" in *--data-binary*) printf 'body ' >> {l}; cat >> {l}; echo >> {l};; esac\nexit 0\n",
                 l = log.display()
             ),
         );
@@ -1933,6 +1979,7 @@ esac
             FloorUnarmed::PartialClone,
             FloorUnarmed::AddressPoolsExhausted,
             FloorUnarmed::SeatNetworkUnavailable,
+            FloorUnarmed::SeatImageUpdateRequired,
             FloorUnarmed::SeatBaseMissing,
         ] {
             assert!(why.keeps_arm_detail(), "{why:?}");

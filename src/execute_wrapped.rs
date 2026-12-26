@@ -3568,12 +3568,18 @@ impl WrappedCliStepRunner {
             crate::container_floor::container_mode(),
         ) {
             match seat_config.root().map(|home| {
-                crate::container_floor::claim_config_home(
-                    wicked_apps_core::spawn::SeatCli::from_binary(&binary)
-                        .root_name()
-                        .unwrap_or_default(),
-                    home,
-                )
+                let seat = wicked_apps_core::spawn::SeatCli::from_binary(&binary);
+                let cli = seat.root_name().unwrap_or_default();
+                if input.attempt > 0 && !is_engine_internal(&input.unit) {
+                    crate::container_floor::claim_config_home_for_retry(
+                        cli,
+                        home,
+                        Duration::from_secs(15),
+                        || self.launch_cancelled(input),
+                    )
+                } else {
+                    crate::container_floor::claim_config_home(cli, home)
+                }
             }) {
                 Some(Ok(guard)) => guard,
                 Some(Err(why)) => {
@@ -3581,7 +3587,7 @@ impl WrappedCliStepRunner {
                     let mut out = floor_refused(
                         input,
                         &cli_key,
-                        crate::worker_sandbox::FloorUnarmed::GatewayUnavailable,
+                        crate::worker_sandbox::FloorUnarmed::ConfigHomeBusy,
                     );
                     out.output.push_str(&format!("\n{why}"));
                     return out;
@@ -3907,6 +3913,43 @@ impl WrappedCliStepRunner {
                     uses_container_seat(runs_in_seat(input), container),
                 ) {
                     return posture_refusal(input, &why);
+                }
+                #[cfg(unix)]
+                if cli_key == "agy"
+                    && seat_cli == SeatCli::Agy
+                    && uses_container_seat(runs_in_seat(input), container)
+                    && input.workdir.is_none()
+                {
+                    if let Some(home) = self.operational_home.as_ref() {
+                        let option = |name: &str| {
+                            argv.windows(2)
+                                .find(|args| args[0] == name)
+                                .map(|args| args[1].as_str())
+                        };
+                        match crate::seat_login::managed_agy_google_reply(
+                            &home.join("gateway"),
+                            &prompt,
+                            option("--model"),
+                            option("--effort"),
+                        ) {
+                            Ok(Some(output)) => {
+                                emit(&output);
+                                return StepOutput {
+                                    run_id: input.run_id.clone(),
+                                    unit_ix: input.unit_ix,
+                                    attempt: input.attempt,
+                                    output,
+                                    status: StepStatus::Ok,
+                                    usage: None,
+                                    files: Vec::new(),
+                                    tools: Vec::new(),
+                                    governed: false,
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(why) => return posture_refusal(input, &why),
+                        }
+                    }
                 }
             } else if takes_lever {
                 match apply_no_code_posture(&mut argv, posture, codex_checks.as_ref()) {
@@ -4682,7 +4725,9 @@ impl WrappedCliStepRunner {
                         // Each CLI's own sandbox off inside ours (codex's cannot run in a
                         // container: it needs user namespaces).
                         crate::worker_sandbox::codex_sandbox_off_under_floor(&mut argv);
-                        crate::worker_sandbox::agy_permissions_under_floor(&mut argv);
+                        if !tool_less {
+                            crate::worker_sandbox::agy_permissions_under_floor(&mut argv);
+                        }
                         if let Some(port) = opencode_port {
                             if let Some(pinned) =
                                 crate::worker_sandbox::opencode_pinned_server_argv(&argv, port)
@@ -7808,6 +7853,9 @@ pub(crate) fn apply_tool_less_posture(
                 claude_hooks_silenced("claude", "claude").is_none(),
             ));
         }
+        if SeatCli::from_binary(&binary) == SeatCli::Agy {
+            return apply_agy_tool_less_posture(argv, posture);
+        }
         apply_no_code_posture(argv, posture, None)?;
         return Ok(());
     }
@@ -7842,6 +7890,65 @@ pub(crate) fn apply_tool_less_posture(
     }
     argv.extend(flags);
     argv.extend(positional);
+    Ok(())
+}
+
+fn apply_agy_tool_less_posture(argv: &mut Vec<String>, posture: Vec<String>) -> Result<(), String> {
+    let refusal = || {
+        "tool-less Antigravity needs one headless prompt and only model, effort, format, or timeout options"
+            .to_string()
+    };
+    if !posture.is_empty() {
+        return Err(refusal());
+    }
+    let mut checked = vec![argv[0].clone()];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut prompt = None;
+    let mut options = argv.iter().skip(1).map(String::as_str);
+    while let Some(arg) = options.next() {
+        if let Some(value) = arg.strip_prefix("-p=") {
+            if value.trim().is_empty() || prompt.replace(arg).is_some() {
+                return Err(refusal());
+            }
+            continue;
+        }
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, value),
+            None => (arg, options.next().ok_or_else(refusal)?),
+        };
+        if !matches!(
+            flag,
+            "--model" | "--effort" | "--output-format" | "--print-timeout"
+        ) || value.is_empty()
+            || value.starts_with('-')
+            || !seen.insert(flag)
+        {
+            return Err(refusal());
+        }
+        checked.extend([flag.into(), value.into()]);
+    }
+    let settings = serde_json::json!({
+        "permissions": {
+            "deny": [
+                "read_file(*)", "write_file(*)", "command(*)", "read_url(*)",
+                "execute_url(*)", "download_url(*)", "mcp(*)"
+            ]
+        },
+        "allowNonWorkspaceAccess": false,
+        "disableSlashCommands": true
+    });
+    checked.extend(
+        [
+            "--no-server",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings",
+        ]
+        .map(str::to_owned),
+    );
+    checked.push(settings.to_string());
+    checked.push(prompt.ok_or_else(refusal)?.into());
+    *argv = checked;
     Ok(())
 }
 
@@ -10366,6 +10473,18 @@ mod stdin_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn selection_mismatch_keeps_the_update_command_on_the_unit() {
+        use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
+        let why = FloorUnarmed::SeatImageUpdateRequired;
+        let detail = "The managed worker image changed. Run `wicked-core seat-image update claude` while online, then retry.";
+        let text = refusal_with_detail(floor_refusal_text("claude#2", why), why, detail);
+        assert_eq!(why.as_str(), "seat_image_update_required");
+        assert!(text.contains("could not run"), "{text}");
+        assert!(text.contains(detail), "{text}");
+        assert!(!text.contains("seat-image build"), "{text}");
+    }
+
+    #[test]
     fn arm_refusal_output_keeps_diagnoses_and_the_existing_network_budget() {
         use crate::worker_sandbox::{floor_refusal_text, FloorUnarmed};
 
@@ -12255,6 +12374,7 @@ mod tests {
         let kube = crate::k8s::Kube {
             kubectl: kubectl.clone(),
             kubeconfig: None,
+            desktop_revision: None,
             context: "t".into(),
             owner: "o".into(),
         };
@@ -15546,6 +15666,9 @@ mod tests {
             // core#1744: pi is host-floor benched, so it is never offered as a remedy.
             assert!(!why.contains("claude or pi"), "{why}");
             let mut argv = vec![format!("/opt/bin/{seat}")];
+            if seat == "agy" {
+                argv.push("-p=answer".into());
+            }
             apply_tool_less_posture(&mut argv, vec![], false, true).unwrap();
             if seat == "codex" {
                 assert!(argv
@@ -15553,6 +15676,60 @@ mod tests {
                     .any(|w| w[0] == "--sandbox" && w[1] == "read-only"));
             }
         }
+    }
+
+    #[test]
+    fn tool_less_agy_uses_session_denials_and_rejects_template_overrides() {
+        let argv = |extra: &[&str]| {
+            [
+                "agy",
+                "--model=fixture",
+                "--effort",
+                "low",
+                "-p=text --remote-agent",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        let mut command = argv(&[]);
+        apply_tool_less_posture(&mut command, vec![], false, true).unwrap();
+        assert_eq!(command.last().unwrap(), "-p=text --remote-agent");
+        assert_eq!(&command[1..5], ["--model", "fixture", "--effort", "low"]);
+        assert!(command.iter().any(|arg| arg == "--sandbox"));
+        let settings = command.iter().position(|arg| arg == "--settings").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&command[settings + 1]).unwrap();
+        assert_eq!(
+            value["permissions"]["deny"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "command(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)"
+            ])
+        );
+        for flags in [
+            &["--settings", "{}"][..],
+            &["--dangerously-skip-permissions"],
+            &["--remote-agent"],
+            &["--server"],
+            &["--model=other"],
+            &["-p=duplicate"],
+            &["--effort", "--settings={}"],
+        ] {
+            assert!(apply_tool_less_posture(&mut argv(flags), vec![], false, true).is_err());
+        }
+        assert!(apply_tool_less_posture(
+            &mut argv(&[]),
+            vec!["--dangerously-skip-permissions".into()],
+            false,
+            true,
+        )
+        .is_err());
     }
 
     /// core#1744 (red on main): the host-floor refusal of a tool-less turn names only remedies

@@ -90,6 +90,62 @@ impl K8sIo {
         Ok(self.gw()?.exec(script, None, STORE_TIMEOUT))
     }
 
+    pub(crate) fn answer_agy_google(&self, request: &[u8]) -> Result<String, String> {
+        use crate::container_floor::{image_override, BASE_IMAGE_ENV};
+        if image_override("agy").is_some() || std::env::var_os(BASE_IMAGE_ENV).is_some() {
+            return Err("Antigravity's native profile requires the built-in seat image".into());
+        }
+        let gw = self.gw()?;
+        self.prepare_login("agy")?;
+        let image = self.login_image()?;
+        let name = format!("agy-answer-{}", uuid::Uuid::new_v4().simple());
+        let spec = render::LoginPod {
+            name: name.clone(),
+            namespace: gw.ns.clone(),
+            owner: gw.kube.owner.clone(),
+            image: image.clone(),
+            online: true,
+            session_store: false,
+            homes: Vec::new(),
+        };
+        let reply = start_login_pod(gw, &name, &image, &spec).and_then(|()| {
+            let out = gw.kube.call_capped(
+                Some(&gw.ns),
+                &[
+                    "exec",
+                    "-i",
+                    &name,
+                    "-c",
+                    "login",
+                    "--",
+                    "/usr/local/bin/wicked-agy-login",
+                    "answer",
+                ],
+                Some(request),
+                Duration::from_secs(120),
+                1024 * 1024,
+            );
+            let timed_out =
+                crate::execute_wrapped::agy_print_timed_out(&String::from_utf8_lossy(&out.stderr));
+            if !out.ok() || timed_out {
+                // The vendor CLI can put account information in its diagnostics.
+                return Err("the native Antigravity reply did not complete".into());
+            }
+            agy_answer_text(&out.stdout)
+        });
+        let cleanup = self.stop_login(&name);
+        reply.and_then(|text| cleanup.map(|()| text))
+    }
+
+    fn login_image(&self) -> Result<String, String> {
+        self.image
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|pin| pin.tag().to_string())
+            .ok_or_else(|| "the login image was not prepared".into())
+    }
+
     /// A store script that must succeed. Its diagnostics are never returned (review B-4 #7): they
     /// name paths inside a store a vendor CLI wrote, and a path can carry a credential.
     fn store_ok(&self, script: &str, what: &str) -> Result<(), String> {
@@ -218,7 +274,13 @@ pub(crate) fn init_store_script(cli: &str, session: &str) -> Result<String, Stri
 
 /// The argv crew's terminal runs for session `session` (pure): `kubectl exec -it` into its
 /// login pod, running the agent's login command. No credential is on it.
-pub(crate) fn login_exec_argv(kube: &Kube, ns: &str, cli: &str, session: &str) -> Vec<String> {
+pub(crate) fn login_exec_argv(
+    kube: &Kube,
+    ns: &str,
+    cli: &str,
+    session: &str,
+    agy_google: bool,
+) -> Vec<String> {
     // The terminal's own `KUBECONFIG` is dropped, as every engine call drops it (review B-4 #1):
     // with only a context pinned, it could name another cluster with a context of that name.
     let mut argv: Vec<String> = ["/usr/bin/env", "-u", "KUBECONFIG"]
@@ -231,28 +293,97 @@ pub(crate) fn login_exec_argv(kube: &Kube, ns: &str, cli: &str, session: &str) -
             .iter()
             .map(|s| (*s).to_string()),
     );
-    argv.extend(
+    let command = if cli == "agy" && agy_google {
+        &["/usr/local/bin/wicked-agy-login", "login"][..]
+    } else {
         crate::seat_login::login_command(cli)
-            .iter()
-            .map(|s| (*s).to_string()),
-    );
+    };
+    argv.extend(command.iter().map(|s| (*s).to_string()));
     argv
 }
 
 /// The login pod of `cli`'s session (pure).
-pub(crate) fn login_pod_spec(gw: &Gw, cli: &str, session: &str, image: &str) -> render::LoginPod {
+pub(crate) fn login_pod_spec(
+    gw: &Gw,
+    cli: &str,
+    session: &str,
+    image: &str,
+    agy_google: bool,
+) -> render::LoginPod {
     render::LoginPod {
         name: session.to_string(),
         namespace: gw.ns.clone(),
         owner: gw.kube.owner.clone(),
         image: image.to_string(),
-        // agy's API-key sign-in only reads a paste: no network at all.
-        online: cli != "agy",
+        // Only Antigravity's Gemini API-key sign-in can complete offline.
+        online: cli != "agy" || agy_google,
+        session_store: true,
         homes: crate::seat_login::login_homes(cli)
             .iter()
             .map(|(var, dir)| ((*var).to_string(), (*dir).to_string()))
             .collect(),
     }
+}
+
+fn start_login_pod(
+    gw: &Gw,
+    name: &str,
+    image: &str,
+    spec: &render::LoginPod,
+) -> Result<(), String> {
+    let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
+    super::images::ensure_for(&gw.kube, &rt, &[image]).map_err(described)?;
+    gw.kube.apply(&[render::login_pod(spec)])?;
+    let start = Instant::now();
+    loop {
+        if let Some(pod) = gw.kube.get_json(Some(&gw.ns), "pod", name)? {
+            if cluster::running_pod(std::slice::from_ref(&pod)).is_some() {
+                return Ok(());
+            }
+            if let Some(why) = super::floor::stuck(&pod) {
+                return Err(format!("{why}; {}", super::images::start_fix(&gw.kube)));
+            }
+        }
+        if start.elapsed() > LOGIN_START {
+            return Err(format!("the pod did not start within {LOGIN_START:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn agy_answer_text(stdout: &[u8]) -> Result<String, String> {
+    let mut answer = None;
+    for line in stdout.split(|byte| *byte == b'\n') {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match event.get("event").and_then(Value::as_str) {
+            Some("step_update")
+                if event
+                    .pointer("/step_update/step_type")
+                    .and_then(Value::as_str)
+                    == Some("tool") =>
+            {
+                return Err("Antigravity attempted a tool in the text-only worker".into());
+            }
+            Some("result") => {
+                let result = event
+                    .get("result")
+                    .ok_or("Antigravity omitted the reply result")?;
+                if result.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+                    return Err("Antigravity did not complete the native reply".into());
+                }
+                answer = result
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    answer
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "Antigravity returned no reply".into())
 }
 
 impl BrokerIo for K8sIo {
@@ -368,8 +499,10 @@ impl BrokerIo for K8sIo {
         let rt = crate::container_floor::runtime()
             .map_err(|why| format!("an image builder is required: {}", why.describe()))?;
         let image = crate::container_floor::ensure_seat_image(&rt, cli)?;
-        let id = crate::container_floor::image_id(&rt, &image).ok_or("the login image vanished")?;
-        let image = crate::container_floor::pin_seat_image(&rt, &image, &id)?;
+        let facts = crate::container_floor::inspect_seat_image(&rt, &image)?;
+        crate::container_floor::check_seat_image(&facts, &[])?;
+        crate::container_floor::compatibility::admit(&rt, cli, &image, &facts.id)?;
+        let image = crate::container_floor::pin_seat_image(&rt, &image, &facts.id)?;
         // No vendor CLI starts on a cluster that has not proved it holds pods (review B-4 #4):
         // the same pids-limit and NetworkPolicy-enforcement probe a seat arm runs.
         let floor = crate::container_floor::ensure_floor_image(&rt)?;
@@ -381,50 +514,17 @@ impl BrokerIo for K8sIo {
     fn open_login(&self, cli: &str, session: &str) -> Result<Vec<String>, String> {
         session_name(session)?;
         let gw = self.gw()?;
-        let image = self
-            .image
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|pin| pin.tag().to_string())
-            .ok_or("the login was not prepared")?;
-        let rt = crate::container_floor::runtime().map_err(|w| w.describe().to_string())?;
-        super::images::ensure_for(&gw.kube, &rt, &[&image]).map_err(described)?;
-        let doc = render::login_pod(&login_pod_spec(gw, cli, session, &image));
-        if let Err(e) = gw.kube.apply(&[doc]) {
+        let image = self.login_image()?;
+        // The managed worker still uses the Gemini route by default. Opt in on the test
+        // daemon to exercise vendor OAuth and broker persistence while its carrier is wired.
+        let agy_google =
+            cli == "agy" && std::env::var("WICKED_AGY_MANAGED_GOOGLE_LOGIN").as_deref() == Ok("1");
+        let spec = login_pod_spec(gw, cli, session, &image, agy_google);
+        if let Err(e) = start_login_pod(gw, session, &image, &spec) {
             let _ = self.stop_login(session);
-            return Err(format!("the login pod was not admitted: {e}"));
+            return Err(format!("the login pod could not start: {e}"));
         }
-        let start = Instant::now();
-        loop {
-            match gw.kube.get_json(Some(&gw.ns), "pod", session) {
-                Ok(Some(p)) => {
-                    if cluster::running_pod(std::slice::from_ref(&p)).is_some() {
-                        break;
-                    }
-                    if let Some(why) = super::floor::stuck(&p) {
-                        let _ = self.stop_login(session);
-                        return Err(format!(
-                            "the login pod cannot start: {why}; {}",
-                            super::images::start_fix(&gw.kube)
-                        ));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = self.stop_login(session);
-                    return Err(format!("the login pod could not be read: {e}"));
-                }
-            }
-            if start.elapsed() > LOGIN_START {
-                let _ = self.stop_login(session);
-                return Err(format!(
-                    "the login pod did not start within {LOGIN_START:?}"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        Ok(login_exec_argv(&gw.kube, &gw.ns, cli, session))
+        Ok(login_exec_argv(&gw.kube, &gw.ns, cli, session, agy_google))
     }
 
     fn read_login(&self, session: &str, paths: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -497,6 +597,7 @@ mod tests {
         Kube {
             kubectl: PathBuf::from("/opt/k/kubectl"),
             kubeconfig: Some(PathBuf::from("/state/k8s/kubeconfig")),
+            desktop_revision: None,
             context: "wicked".into(),
             owner: "wabc123def456".into(),
         }
@@ -529,7 +630,13 @@ mod tests {
     /// deadline even if no engine is left. Its environment names homes, never a credential.
     #[test]
     fn k8s_a_login_pod_is_restricted_scoped_to_its_session_and_ends_by_itself() {
-        let pod = render::login_pod(&login_pod_spec(&gw(), "claude", SESSION, "seat:claude"));
+        let pod = render::login_pod(&login_pod_spec(
+            &gw(),
+            "claude",
+            SESSION,
+            "seat:claude",
+            false,
+        ));
         let spec = &pod["spec"];
         assert_eq!(spec["automountServiceAccountToken"], json!(false));
         assert_eq!(spec["enableServiceLinks"], json!(false));
@@ -563,11 +670,50 @@ mod tests {
         assert!(env.contains("claude_config_dir"), "{env}");
         assert!(!env.contains("token") && !env.contains("key"), "{env}");
         // agy reads a paste only: a role no egress policy selects.
-        let agy = render::login_pod(&login_pod_spec(&gw(), "agy", SESSION, "seat:agy"));
+        let agy = render::login_pod(&login_pod_spec(&gw(), "agy", SESSION, "seat:agy", false));
         assert_eq!(
             agy["metadata"]["labels"][super::super::ROLE_LABEL],
             json!(render::LOGIN_OFFLINE_ROLE)
         );
+        let google = render::login_pod(&login_pod_spec(&gw(), "agy", SESSION, "seat:agy", true));
+        assert_eq!(
+            google["metadata"]["labels"][super::super::ROLE_LABEL],
+            json!(render::LOGIN_ROLE)
+        );
+        assert_eq!(google["spec"], agy["spec"]);
+        let argv = login_exec_argv(&kube(), "wicked-sys-wabc123def456", "agy", SESSION, true);
+        assert!(argv.ends_with(&["/usr/local/bin/wicked-agy-login".into(), "login".into()]));
+    }
+
+    #[test]
+    fn k8s_native_agy_answer_uses_only_memory_and_releases_only_successful_text() {
+        let mut spec = login_pod_spec(&gw(), "agy", SESSION, "seat:agy", true);
+        spec.session_store = false;
+        spec.homes.clear();
+        let pod = render::login_pod(&spec);
+        assert_eq!(
+            pod["spec"]["volumes"],
+            json!([{"name":"tmp","emptyDir":{"medium":"Memory","sizeLimit":"256Mi"}}])
+        );
+        assert_eq!(
+            pod["spec"]["containers"][0]["volumeMounts"],
+            json!([{"name":"tmp","mountPath":"/tmp"}])
+        );
+        assert_eq!(
+            pod["spec"]["containers"][0]["securityContext"],
+            render::hardened_context()
+        );
+        let reply =
+            br#"{"event":"result","result":{"status":"SUCCESS","response":"fixture answer"}}"#;
+        assert_eq!(agy_answer_text(reply).unwrap(), "fixture answer");
+        let tool = br#"{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}"#;
+        let both = [tool.as_slice(), b"\n", reply.as_slice()].concat();
+        assert!(agy_answer_text(&both)
+            .unwrap_err()
+            .contains("attempted a tool"));
+        let failure =
+            br#"{"event":"result","result":{"status":"FAILURE","error":"FAKE-account-detail"}}"#;
+        assert!(!agy_answer_text(failure).unwrap_err().contains("FAKE"));
     }
 
     /// B-4: the daemon objects carry the login store and the login egress; the egress is the
@@ -676,7 +822,13 @@ mod tests {
     /// command is the agent's own, and nothing secret is on it.
     #[test]
     fn k8s_the_login_argv_is_a_pinned_exec_into_the_sessions_pod() {
-        let argv = login_exec_argv(&kube(), "wicked-sys-wabc123def456", "copilot", SESSION);
+        let argv = login_exec_argv(
+            &kube(),
+            "wicked-sys-wabc123def456",
+            "copilot",
+            SESSION,
+            false,
+        );
         // B-4 review #1: the terminal's KUBECONFIG never picks the cluster.
         assert_eq!(
             argv[..3],

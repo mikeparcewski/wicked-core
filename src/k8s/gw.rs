@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,16 @@ struct RecordFollower {
     child: Arc<Mutex<Child>>,
     writer: Option<std::thread::JoinHandle<()>>,
     failed: Arc<AtomicBool>,
+    file: std::fs::Metadata,
+    empty_start: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowerStart {
+    BeforeActivation,
+    Resume,
+    // A replacement discovered by the watch can already have served a live lease.
+    DuringLease,
 }
 
 impl Drop for RecordFollower {
@@ -176,6 +186,10 @@ struct Coverage {
 struct PodRecords {
     name: String,
     path: PathBuf,
+    file: Option<std::fs::Metadata>,
+    // Survives follower exit. A truncated file may keep its inode and receive later appends.
+    committed: Arc<AtomicU64>,
+    empty_start: bool,
     attached_after: u64,
     restarts: u64,
     follower: Option<RecordFollower>,
@@ -316,8 +330,9 @@ impl RecordSpool {
                         restarts: pod.restarts,
                         lease: None,
                     };
-                    match self.follow(&identity, &pod.path, true) {
+                    match self.follow(&identity, pod, FollowerStart::Resume) {
                         Ok((follower, offset)) => {
+                            pod.empty_start = follower.empty_start;
                             pod.follower = Some(follower);
                             pod.attached_after = offset;
                             pod.finished = false;
@@ -346,14 +361,16 @@ impl RecordSpool {
         };
         if first {
             // Publish coverage only after both the list and the new watch are up.
-            let start = self.snapshot().and_then(|version| {
-                let stdout = self.start_watch(&version)?;
-                let spool = Arc::clone(self);
-                std::thread::Builder::new()
-                    .name("gateway-records".into())
-                    .spawn(move || spool.run_watch(version, stdout))
-                    .map_err(|e| e.to_string())
-            });
+            let start = self
+                .snapshot(FollowerStart::BeforeActivation)
+                .and_then(|version| {
+                    let stdout = self.start_watch(&version)?;
+                    let spool = Arc::clone(self);
+                    std::thread::Builder::new()
+                        .name("gateway-records".into())
+                        .spawn(move || spool.run_watch(version, stdout))
+                        .map_err(|e| e.to_string())
+                });
             match start {
                 Ok(handle) => {
                     *worker = Some(handle);
@@ -391,7 +408,7 @@ impl RecordSpool {
                 // tracked, so the final lease can cancel it while it is reading the list.
                 std::thread::sleep(Duration::from_millis(100));
                 loop {
-                    match self.snapshot() {
+                    match self.snapshot(FollowerStart::DuringLease) {
                         Ok(next) => {
                             version = next;
                             break;
@@ -481,7 +498,7 @@ impl RecordSpool {
         }
     }
 
-    fn snapshot(&self) -> Result<String, String> {
+    fn snapshot(&self, start: FollowerStart) -> Result<String, String> {
         let selector =
             super::owner_selector(&self.gw.kube.owner, &[(super::ROLE_LABEL, "gateway")]);
         let stdout = self.start_stream(
@@ -516,7 +533,7 @@ impl RecordSpool {
             pod.running = false;
         }
         for pod in pods {
-            self.observe(&mut state, pod, false);
+            self.observe(&mut state, pod, false, start);
         }
         Self::reap(&mut state);
         state.prune();
@@ -556,7 +573,12 @@ impl RecordSpool {
                             interrupted = true;
                             break;
                         };
-                        self.observe(&mut state, &event["object"], event["type"] == "DELETED");
+                        self.observe(
+                            &mut state,
+                            &event["object"],
+                            event["type"] == "DELETED",
+                            FollowerStart::DuringLease,
+                        );
                         *version = next.to_string();
                         Self::reap(&mut state);
                         state.prune();
@@ -596,7 +618,13 @@ impl RecordSpool {
         }
     }
 
-    fn observe(&self, state: &mut RecordState, pod: &serde_json::Value, deleted: bool) {
+    fn observe(
+        &self,
+        state: &mut RecordState,
+        pod: &serde_json::Value,
+        deleted: bool,
+        start: FollowerStart,
+    ) {
         let Some(identity) = LogState::from_pod(pod) else {
             state.gap();
             return;
@@ -631,6 +659,9 @@ impl RecordSpool {
             let mut records = PodRecords {
                 name: identity.pod.clone(),
                 path,
+                file: None,
+                committed: Arc::new(AtomicU64::new(0)),
+                empty_start: false,
                 attached_after: 0,
                 restarts: identity.restarts,
                 follower: None,
@@ -641,8 +672,10 @@ impl RecordSpool {
                 running,
             };
             if running && !deleted {
-                match self.follow(&identity, &records.path, false) {
+                match self.follow(&identity, &records, start) {
                     Ok((follower, offset)) => {
+                        records.file = Some(follower.file.clone());
+                        records.empty_start = follower.empty_start;
                         records.follower = Some(follower);
                         records.attached_after = offset;
                     }
@@ -679,6 +712,11 @@ impl RecordSpool {
                 pod.sealed |= follower.failed.load(Ordering::Acquire);
                 match status {
                     Ok(Some(status)) => {
+                        if pod.running {
+                            eprintln!(
+                                "wicked-core: gateway log follower exited while the pod was live ({status}); active coverage is incomplete"
+                            );
+                        }
                         // Join the writer before declaring EOF or inspecting its failure.
                         let follower = pod.follower.take().expect("active follower");
                         let failed = Arc::clone(&follower.failed);
@@ -701,22 +739,50 @@ impl RecordSpool {
     fn follow(
         &self,
         pod: &LogState,
-        path: &Path,
-        resume: bool,
+        records: &PodRecords,
+        start: FollowerStart,
     ) -> Result<(RecordFollower, u64), String> {
-        use std::io::{Read as _, Write as _};
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        let resume = start == FollowerStart::Resume;
         let mut opts = std::fs::OpenOptions::new();
-        opts.append(true).create_new(!resume);
+        opts.read(resume).append(true).create_new(!resume);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = opts.open(path).map_err(|e| e.to_string())?;
-        let offset = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut file = opts.open(&records.path).map_err(|e| e.to_string())?;
+        let opened = file.metadata().map_err(|e| e.to_string())?;
+        let offset = opened.len();
         if offset >= self.cap {
             return Err("gateway pod spool is at its size cap".into());
         }
+        if resume {
+            // An exited writer may have left half a line. Joining the next request onto
+            // that prefix would make it disappear even though the final line matched.
+            let mut last = [0];
+            if !same_spool(records, &opened)
+                || offset != records.committed.load(Ordering::Acquire)
+                || file.seek(SeekFrom::End(-1)).is_err()
+                || file.read_exact(&mut last).is_err()
+                || last[0] != b'\n'
+            {
+                return Err("gateway follower cannot safely append to the old spool".into());
+            }
+        }
+        // Only while the new seat key is still inactive can we skip pod history. A short
+        // replay is safe only when its exact stamped checkpoint arrives before arm returns.
+        let checkpoint = match start {
+            FollowerStart::DuringLease => None,
+            // On a successful empty read the key cannot have been used. Follow the
+            // full stream and insist on a nonempty stamped proof at release.
+            FollowerStart::BeforeActivation => self.latest_line(&pod.pod)?,
+            FollowerStart::Resume => Some(
+                self.latest_line(&pod.pod)?
+                    .ok_or("gateway has no resume checkpoint")?,
+            ),
+        };
+        let bounded_replay = checkpoint.is_some();
         let mut cmd = self.gw.kube.cmd(Some(&self.gw.ns));
         cmd.args([
             "logs",
@@ -731,9 +797,8 @@ impl RecordSpool {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-        if resume {
-            // Earlier leases retain their gap. New launches append without replay.
-            cmd.arg("--tail=0");
+        if bounded_replay {
+            cmd.arg(format!("--tail={CATCH_UP_TAIL_ENTRIES}"));
         }
         #[cfg(unix)]
         {
@@ -741,20 +806,40 @@ impl RecordSpool {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let mut stdout = child.stdout.take().expect("piped gateway logs");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped gateway logs"));
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
         let mut follower = RecordFollower {
             child: Arc::new(Mutex::new(child)),
             writer: None,
             failed: Arc::new(AtomicBool::new(false)),
+            file: opened,
+            empty_start: start == FollowerStart::BeforeActivation && !bounded_replay,
         };
         let child = Arc::clone(&follower.child);
         let failed = Arc::clone(&follower.failed);
+        let committed = Arc::clone(&records.committed);
         let cap = self.cap;
         let writer = std::thread::Builder::new()
             .name("gateway-record-writer".into())
             .spawn(move || {
                 let result = (|| -> std::io::Result<()> {
                     let mut written = offset;
+                    if let Some(mut line) = checkpoint {
+                        line.push('\n');
+                        reach_checkpoint(&mut stdout, line.as_bytes())?;
+                        // Resumes keep the old prefix and its gap. Never append that prefix twice.
+                        if !resume {
+                            written += line.len() as u64;
+                            if written > cap {
+                                return Err(std::io::Error::other(
+                                    "gateway checkpoint exceeds spool cap",
+                                ));
+                            }
+                            file.write_all(line.as_bytes())?;
+                            committed.store(written, Ordering::Release);
+                        }
+                        let _ = ready.send(());
+                    }
                     let mut buf = [0; 8192];
                     loop {
                         let count = match stdout.read(&mut buf) {
@@ -770,6 +855,7 @@ impl RecordSpool {
                         }
                         file.write_all(&buf[..allowed])?;
                         written += allowed as u64;
+                        committed.store(written, Ordering::Release);
                         if allowed < count {
                             return Err(std::io::Error::other(
                                 "gateway pod spool size cap reached",
@@ -786,6 +872,9 @@ impl RecordSpool {
             })
             .map_err(|e| e.to_string())?;
         follower.writer = Some(writer);
+        if bounded_replay && started.recv_timeout(CATCH_UP_WAIT).is_err() {
+            return Err("gateway follower did not confirm its starting checkpoint".into());
+        }
         Ok((follower, offset))
     }
 
@@ -871,13 +960,9 @@ impl RecordSpool {
             CATCH_UP_SNAPSHOT_CAP,
         );
         if !out.ok() {
-            return Err(out.err_text());
+            return Err("gateway snapshot request failed".into());
         }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .rev()
-            .find(|l| !l.is_empty())
-            .map(str::to_string))
+        latest_stamped_line(&out.stdout)
     }
 
     fn records(&self, id: &str, unit: &str) -> (Vec<GatewayRecord>, bool) {
@@ -911,8 +996,9 @@ impl RecordSpool {
             complete &= !pod.failed && (!pod.gone || pod.finished);
             // (core#1716) A live follower must have been proven caught up; one that joined the
             // lease while the proof ran never was.
-            complete &= pod.follower.is_none() || pod.finished || proven.contains(uid);
-            match std::fs::read_to_string(&pod.path) {
+            complete &= proven.contains(uid)
+                || (!pod.empty_start && (pod.follower.is_none() || pod.finished));
+            match read_spool(pod, self.cap) {
                 Ok(log) => {
                     // An empty, still-pending stream has not demonstrated attachment yet.
                     complete &= (log.len() as u64 > pod.attached_after || pod.finished)
@@ -926,7 +1012,13 @@ impl RecordSpool {
                         .as_ref()
                         .is_some_and(|f| f.failed.load(Ordering::Acquire));
                 }
-                Err(_) => complete = false,
+                Err(e) => {
+                    complete = false;
+                    eprintln!(
+                        "wicked-core: gateway spool could not be read ({:?})",
+                        e.kind()
+                    );
+                }
             }
         }
         (records, complete)
@@ -942,6 +1034,101 @@ const CATCH_UP_SNAPSHOT_CAP: u64 = 8 * 1024 * 1024;
 /// than this (each up to the runtime's line size, 16 KiB on containerd) reads as not caught up.
 const CATCH_UP_TAIL_ENTRIES: u32 = 64;
 
+/// Match a complete, timestamped record. A partial final line must never turn the
+/// preceding complete line into a false checkpoint.
+fn latest_stamped_line(bytes: &[u8]) -> Result<Option<String>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let malformed = "gateway snapshot has no complete stamped tail";
+    let line = bytes
+        .strip_suffix(b"\n")
+        .ok_or(malformed)?
+        .rsplit(|b| *b == b'\n')
+        .next()
+        .ok_or(malformed)?;
+    let text = std::str::from_utf8(line).map_err(|_| malformed)?;
+    let (stamp, payload) = text.split_once(' ').ok_or(malformed)?;
+    if stamp.len() < 20
+        || !stamp.as_bytes()[0].is_ascii_digit()
+        || !stamp.contains('T')
+        || !stamp.ends_with('Z')
+        || payload.is_empty()
+        || text.contains(['\r', '\0'])
+    {
+        return Err(malformed.into());
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Discard only the bounded history preceding the exact checkpoint. Reading through
+/// the same buffered stream preserves any subsequent lines delivered in this chunk.
+fn reach_checkpoint(input: &mut impl std::io::BufRead, checkpoint: &[u8]) -> std::io::Result<()> {
+    use std::io::{BufRead as _, Read as _};
+    let mut replay = input.take(CATCH_UP_SNAPSHOT_CAP);
+    let mut line = Vec::new();
+    while replay.read_until(b'\n', &mut line)? > 0 {
+        if line == checkpoint && line.ends_with(b"\n") {
+            return Ok(());
+        }
+        line.clear();
+    }
+    Err(std::io::Error::other(
+        "gateway starting checkpoint missing from bounded replay",
+    ))
+}
+
+fn same_spool(pod: &PodRecords, found: &std::fs::Metadata) -> bool {
+    let Some(expected) = &pod.file else {
+        return false;
+    };
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        found.dev() == expected.dev() && found.ino() == expected.ino()
+    };
+    #[cfg(not(unix))]
+    let same = found
+        .created()
+        .is_ok_and(|t| expected.created().is_ok_and(|e| e == t));
+    same && found.is_file()
+}
+
+/// An unlinked writer can still succeed. Check the named file against the opened
+/// writer both before and after reading, including when the follower has exited.
+fn read_spool(pod: &PodRecords, cap: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let check = |found: std::fs::Metadata, minimum: u64| -> std::io::Result<()> {
+        if !same_spool(pod, &found) || found.len() < minimum || found.len() > cap {
+            return Err(std::io::Error::other(
+                "gateway spool identity or length changed",
+            ));
+        }
+        Ok(())
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&pod.path)?;
+    let minimum = pod.committed.load(Ordering::Acquire);
+    check(file.metadata()?, minimum)?;
+    let mut log = String::new();
+    file.take(cap + 1).read_to_string(&mut log)?;
+    // Normal appends after our read reached EOF need only be present on disk.
+    let current = pod.committed.load(Ordering::Acquire);
+    check(std::fs::symlink_metadata(&pod.path)?, current)?;
+    if !(minimum..=cap).contains(&(log.len() as u64)) {
+        return Err(std::io::Error::other(
+            "incomplete or oversized gateway spool",
+        ));
+    }
+    Ok(log)
+}
+
 /// (core#1716) Whether the spool at `path` holds `line` as one whole line, polling the appended
 /// bytes until `deadline` (one pass at least). Reads only what was appended since the last poll
 /// (the spool may hold up to [`POD_SPOOL_CAP_BYTES`]), and compares complete lines only.
@@ -950,9 +1137,27 @@ fn spool_holds_line(path: &Path, line: &[u8], deadline: Instant) -> bool {
     let mut from = 0u64;
     let mut partial: Vec<u8> = Vec::new();
     loop {
-        if let Ok(mut file) = std::fs::File::open(path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut file) = opts.open(path) {
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() >= from && m.len() <= POD_SPOOL_CAP_BYTES)
+            {
+                return false;
+            }
             let mut appended = Vec::new();
-            if file.seek(SeekFrom::Start(from)).is_ok() && file.read_to_end(&mut appended).is_ok() {
+            if file.seek(SeekFrom::Start(from)).is_ok()
+                && file
+                    .take(POD_SPOOL_CAP_BYTES - from)
+                    .read_to_end(&mut appended)
+                    .is_ok()
+            {
                 from += appended.len() as u64;
                 partial.extend_from_slice(&appended);
                 if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
@@ -2256,15 +2461,22 @@ case "$1:$2" in
         [ -f gateway.log ] || stamp < record > gateway.log
         case " $* " in *' -f '*) ;; *)
             # The release snapshot: its tail, after an optional delay.
+            if [ -f fail-snapshot ]; then exit 22; fi
+            if [ -f torn-snapshot ]; then printf '2026-11-23T00:00:01.000000001Z partial'; exit 0; fi
             if [ -f slow-snapshot ]; then sleep "$(cat slow-snapshot)"; fi
             tail -n 1 gateway.log | unstamp; exit 0;;
         esac
         echo "$$" >> followers
         sleep 300 &
         echo "$!" > follower-descendant
-        # A fresh follower replays the gateway's log from its start: `record` as it is now.
-        stamp < record > gateway.log
+        # The kubelet keeps the same stamps between a snapshot and a follower. A rotation
+        # can remove the snapshot position before that follower attaches.
+        if [ -f rotate-on-follow ]; then stamp < record > gateway.log; fi
         sent=0
+        case " $* " in *' --tail=64 '*)
+            echo bounded >> replay
+            sent=$(( $(wc -c < gateway.log) - $(tail -n 64 gateway.log | wc -c) ));;
+        esac
         while :; do
             if [ -f burst ]; then stamp < burst >> gateway.log; rm burst; fi
             # `hold`: the follower lags the gateway (a record in flight through logs -f).
@@ -2295,6 +2507,7 @@ esac
             kube: Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "test".into(),
             },
@@ -2316,6 +2529,225 @@ esac
             .unwrap();
         let stat = String::from_utf8_lossy(&result.stdout);
         !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_pre_activation_replay_preserves_overlapping_nonces_and_live_capacity() {
+        let dir = TestDir::new();
+        let gw = record_gateway(&dir);
+        let mut history = "unrelated old record\n".repeat(150);
+        history.push_str("activation boundary\n");
+        let cap = 1024;
+        assert!(history.len() as u64 > cap);
+        std::fs::write(dir.path().join("record"), history).unwrap();
+        std::fs::create_dir_all(dir.path().join("records")).unwrap();
+        let spool = Arc::new(RecordSpool {
+            gw,
+            state: Mutex::new(RecordState::default()),
+            worker: Mutex::new(None),
+            cap,
+        });
+        let a = spool.open_lease("uid-1").unwrap();
+        let b = spool.open_lease("uid-1").unwrap();
+        let path = dir.path().join("records/uid-1.log");
+        // The follower has reached the exact position before either key can be used.
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(strip_log_stamps(&log), "activation boundary\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("replay")).unwrap(),
+            "bounded\n"
+        );
+        let burst = |key: &str| {
+            let value = serde_json::json!({"scope":"request","wicked_unit":key,
+                "wicked_run":"test","http.status":200,"endpoint":"model.example:443"});
+            std::fs::write(dir.path().join("burst.tmp"), format!("{value}\n")).unwrap();
+            std::fs::rename(dir.path().join("burst.tmp"), dir.path().join("burst")).unwrap();
+            wait_until("the launch was not spooled", || {
+                !dir.path().join("burst").exists()
+                    && std::fs::read_to_string(&path).is_ok_and(|s| s.contains(key))
+            });
+        };
+        let key_a = "test#2@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "test#2@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        burst(key_a);
+        burst(key_b);
+        for (lease, key) in [(&a, key_a), (&b, key_b)] {
+            let (records, complete) = spool.records(&lease.id, key);
+            assert!(complete);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].unit, key);
+        }
+        assert!(spool.records(&a.id, "test#2").0.is_empty());
+        drop(a);
+        assert!(spool.records(&b.id, key_b).1);
+        drop(b);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replay_requires_a_whole_stamped_line_and_keeps_newer_buffered_records() {
+        use std::io::Read as _;
+        let stamp = "2026-11-23T00:00:01.000000001Z ";
+        let full = format!("{stamp}work\n");
+        assert_eq!(latest_stamped_line(b"").unwrap(), None);
+        for invalid in ["work\n", "work\r\n", "work\\n", "work", "wo\0rk\n"] {
+            let candidate = format!("{full}{stamp}{invalid}");
+            if invalid == "work\n" {
+                assert_eq!(
+                    latest_stamped_line(candidate.as_bytes()).unwrap().unwrap(),
+                    full.trim_end()
+                );
+            } else {
+                assert!(latest_stamped_line(candidate.as_bytes()).is_err());
+            }
+        }
+        assert!(latest_stamped_line(b"no stamp\n").is_err());
+        let prefix = format!("{stamp}work extended\n");
+        let stale = "2026-11-23T00:00:01.000000000Z work\n";
+        for invalid in [prefix.as_str(), stale, full.trim_end()] {
+            assert!(reach_checkpoint(&mut invalid.as_bytes(), full.as_bytes()).is_err());
+        }
+        let combined = format!("{stale}{prefix}{full}later\n");
+        let mut reader = std::io::BufReader::new(combined.as_bytes());
+        reach_checkpoint(&mut reader, full.as_bytes()).unwrap();
+        let mut later = String::new();
+        reader.read_to_string(&mut later).unwrap();
+        assert_eq!(later, "later\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_new_gateway_collects_its_first_request_and_needs_a_positive_final_proof() {
+        let dir = TestDir::new();
+        let gw = record_gateway(&dir);
+        std::fs::write(dir.path().join("record"), b"").unwrap();
+        let first = gw.log_state().unwrap();
+        let overlap = gw.log_state().unwrap();
+        let unit = "test#2@cccccccccccccccccccccccccccccccc";
+        assert_eq!(gw.records("0", unit, Some(&first)), (Vec::new(), false));
+        assert!(!dir.path().join("replay").exists());
+        let event = serde_json::json!({"scope":"request", "wicked_unit":unit,
+            "wicked_run":"test", "http.status":200, "endpoint":"model.example:443"});
+        std::fs::write(dir.path().join("burst.tmp"), format!("{event}\n")).unwrap();
+        std::fs::rename(dir.path().join("burst.tmp"), dir.path().join("burst")).unwrap();
+        wait_until("the first request was not streamed", || {
+            std::fs::read_to_string(dir.path().join("records/uid-1.log"))
+                .is_ok_and(|s| s.contains(unit))
+        });
+        let (records, complete) = gw.records("0", unit, Some(&first));
+        assert!(complete);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].unit, unit);
+        assert!(gw.records("0", "another", Some(&overlap)).0.is_empty());
+        std::fs::write(dir.path().join("gateway.log"), b"").unwrap();
+        assert!(!gw.records("0", unit, Some(&first)).1);
+        assert!(!gw.records("0", unit, Some(&overlap)).1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_follower_cannot_resume_onto_a_partial_record_or_an_empty_snapshot() {
+        for torn in [true, false] {
+            let dir = TestDir::new();
+            let gw = record_gateway(&dir);
+            let arm = gw.log_state().unwrap();
+            let spool = &arm.lease.as_ref().unwrap().spool;
+            assert!(gw.records("0", "launch@nonce", Some(&arm)).1);
+            {
+                let state = spool.state.lock().unwrap();
+                let follower = state.pods["uid-1"].follower.as_ref().unwrap();
+                stop_record_child(&mut follower.child.lock().unwrap());
+            }
+            assert!(!gw.records("0", "launch@nonce", Some(&arm)).1);
+            if torn {
+                std::fs::write(dir.path().join("records/uid-1.log"), b"partial").unwrap();
+            } else {
+                std::fs::write(dir.path().join("gateway.log"), b"").unwrap();
+            }
+            let later = gw.log_state().unwrap();
+            let event = serde_json::json!({"scope":"request", "wicked_unit":"launch@resumed",
+                "wicked_run":"run", "http.status":200, "endpoint":"model.example:443"});
+            std::fs::write(dir.path().join("burst"), format!("{event}\n{event}\n")).unwrap();
+            assert!(!gw.records("0", "launch@resumed", Some(&later)).1);
+            assert!(!gw.records("0", "launch@nonce", Some(&arm)).1);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("followers"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_or_rotated_start_checkpoint_never_proves_a_live_lease() {
+        for path in ["fail-snapshot", "torn-snapshot", "rotate-on-follow"] {
+            let dir = TestDir::new();
+            let gw = record_gateway(&dir);
+            std::fs::write(dir.path().join(path), b"").unwrap();
+            let arm = gw.log_state().unwrap();
+            let (records, complete) = gw.records("0", "launch@nonce", Some(&arm));
+            assert!(!complete);
+            assert!(records.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncation_after_proof_and_later_appends_invalidate_both_leases() {
+        let dir = TestDir::new();
+        let gw = record_gateway(&dir);
+        let first = gw.log_state().unwrap();
+        let second = gw.log_state().unwrap();
+        let lease = first.lease.as_ref().unwrap();
+        let unit = "scope#1@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let path = dir.path().join("records/uid-1.log");
+        let append = |endpoint: &str| {
+            let event = serde_json::json!({"scope":"request", "wicked_unit":unit,
+                "wicked_run":"scope", "http.status":200, "endpoint":endpoint});
+            std::fs::write(dir.path().join("burst.tmp"), format!("{event}\n")).unwrap();
+            std::fs::rename(dir.path().join("burst.tmp"), dir.path().join("burst")).unwrap();
+            wait_until("the synthetic request did not arrive", || {
+                !dir.path().join("burst").exists()
+                    && std::fs::read_to_string(&path).is_ok_and(|s| s.contains(endpoint))
+            });
+        };
+        append("first.example:443");
+        let proof = lease.spool.caught_up(&lease.id);
+        let read = || lease.spool.read_records(&lease.id, unit, &proof);
+        assert!(read().1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert_eq!(read(), (Vec::new(), false));
+        append("second.example:443");
+        for arm in [&first, &second] {
+            assert_eq!(gw.records("0", unit, Some(arm)), (Vec::new(), false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn released_observation_requires_the_same_named_spool() {
+        let dir = TestDir::new();
+        let gw = record_gateway(&dir);
+        let arm = gw.log_state().unwrap();
+        let lease = arm.lease.as_ref().unwrap();
+        let proof = lease.spool.caught_up(&lease.id);
+        let read = || lease.spool.read_records(&lease.id, "launch@nonce", &proof);
+        assert!(read().1);
+        let path = dir.path().join("records/uid-1.log");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(), (Vec::new(), false));
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(read(), (Vec::new(), false));
     }
 
     #[cfg(unix)]
@@ -2392,6 +2824,7 @@ esac
 
         // Keep the idle spool alive to exercise its reset path, rather than a new registry entry.
         std::fs::write(dir.path().join("record"), b"fresh\n").unwrap();
+        std::fs::remove_file(dir.path().join("gateway.log")).unwrap();
         let next = gw.log_state().unwrap();
         assert!(Arc::ptr_eq(&spool, &next.lease.as_ref().unwrap().spool));
         wait_until("a later lease did not start fresh", || {
@@ -2843,6 +3276,7 @@ esac
             kube: Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "test".into(),
             },
@@ -2986,6 +3420,7 @@ esac
             kube: Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "test".into(),
             },
