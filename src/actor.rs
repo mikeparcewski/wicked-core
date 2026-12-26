@@ -11126,11 +11126,40 @@ fn deliver_override_changed_tree(
     previous.map(|p| (p.to_string(), current.to_string()))
 }
 
-/// (core#1114) [`deliver_refusal_prompt`] for a refusal on a tree the lift changed after the
-/// operator overrode the floor on the previous one: one sentence before the options says the
-/// earlier override covered the previous tree only, and approve says it re-runs the checks on this
-/// same tree. Every other refusal gets [`deliver_refusal_prompt`] byte for byte; the offer clause
-/// stays right before "or reject".
+/// Explain a same-tree mismatch using the closest recorded override. An exact key gives us
+/// no basis to blame the base or check configuration for the refusal.
+fn deliver_override_same_tree_reason(
+    unit: &crate::domain::WorkUnit,
+    session: &crate::domain::AgentSession,
+) -> Option<&'static str> {
+    if !deliver_floor_overridable(unit) {
+        return None;
+    }
+    let current = unit.repo_checks.as_ref()?.key.as_ref()?;
+    let mut reason = None;
+    for previous in session
+        .assurance
+        .floor_overrides
+        .iter()
+        .filter_map(|judge| judge.floor_override.as_ref()?.key.as_ref())
+        .filter(|key| key.tree == current.tree)
+    {
+        if previous == current {
+            return None;
+        }
+        if previous.base == current.base {
+            reason = Some(
+                "Earlier floor overrides on this tree and base covered a different check configuration",
+            );
+        } else {
+            reason.get_or_insert("Earlier floor overrides on this tree covered a different base");
+        }
+    }
+    reason
+}
+
+/// Give the reason an earlier floor override cannot carry before the approval options. The
+/// offer clause stays right before "or reject".
 fn deliver_refusal_prompt_for(
     unit: &crate::domain::WorkUnit,
     session: &crate::domain::AgentSession,
@@ -11138,6 +11167,9 @@ fn deliver_refusal_prompt_for(
     offer: &str,
 ) -> String {
     let Some((was, now)) = deliver_override_changed_tree(unit, session) else {
+        if let Some(reason) = deliver_override_same_tree_reason(unit, session) {
+            return deliver_refusal_prompt(&format!("{detail}. {reason}"), offer);
+        }
         return deliver_refusal_prompt(detail, offer);
     };
     let short = |t: &str| t.chars().take(10).collect::<String>();
@@ -32801,8 +32833,47 @@ mod request_changes_tests {
         );
     }
 
-    /// (core#1114) No earlier override, an override on the same tree, or a refusal that is not an
-    /// overridable re-verify keeps today's prompt byte for byte.
+    #[test]
+    fn the_deliver_refusal_explains_a_same_tree_override_with_different_base_or_checks() {
+        let u = deliver_unit_on_lifted_tree();
+        let offer = deliver_floor_override_offer(&u);
+        let current = u.repo_checks.as_ref().unwrap().key.as_ref().unwrap();
+
+        let mut different_base = current.clone();
+        different_base.base = Some("another-base".into());
+        let mut different_checks = current.clone();
+        different_checks.checks = "creator-checks".into();
+        let with_key = |key: crate::repo_checks::FloorKey| {
+            let mut prior = floor_override_on(None, None);
+            prior.key = Some(key);
+            prior
+        };
+        for (keys, reason) in [
+            (
+                vec![different_base.clone()],
+                "Earlier floor overrides on this tree covered a different base.",
+            ),
+            (
+                vec![different_checks.clone(), different_base],
+                "Earlier floor overrides on this tree and base covered a different check configuration.",
+            ),
+        ] {
+            let s = session_with_overrides(keys.into_iter().map(with_key).collect());
+            let prompt = deliver_refusal_prompt_for(&u, &s, "deliver: the checks FAILED", offer);
+            assert!(prompt.contains(reason), "{prompt}");
+            assert!(prompt.find(reason).unwrap() < prompt.find("Approve").unwrap());
+            assert!(prompt.contains(offer), "{prompt}");
+        }
+
+        let s = session_with_overrides(vec![with_key(different_checks), with_key(current.clone())]);
+        assert_eq!(
+            deliver_refusal_prompt_for(&u, &s, "deliver: the checks FAILED", offer),
+            deliver_refusal_prompt("deliver: the checks FAILED", offer)
+        );
+    }
+
+    /// A matching override, no keyed override on the same tree, or a refusal outside re-verify
+    /// keeps the generic prompt.
     #[test]
     fn the_deliver_refusal_prompt_is_unchanged_without_a_different_overridden_tree() {
         let u = deliver_unit_on_lifted_tree();
@@ -32816,7 +32887,10 @@ mod request_changes_tests {
             ),
             (
                 "same tree via key",
-                vec![floor_override_on(None, Some("tree-lifted"))],
+                vec![crate::assurance::FloorOverride {
+                    key: Some(lifted_key()),
+                    ..floor_override_on(None, None)
+                }],
             ),
             ("no tree recorded", vec![floor_override_on(None, None)]),
             (
