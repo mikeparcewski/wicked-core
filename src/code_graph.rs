@@ -156,7 +156,7 @@ pub struct RankedSymbol {
 
 /// Definition kinds that can be a hotspot — substantive, human-authored declarations. Excludes
 /// imports/files/modules/namespaces (structural) AND fields/constants/variables/parameters (data,
-/// not "load-bearing code") + synthetic nodes. (Mirrors command_iq's function/method/class/interface
+/// not "load-bearing code") + synthetic nodes. (Mirrors private-corpus's function/method/class/interface
 /// type filter, generalized.)
 fn is_def_kind(k: &NodeKind) -> bool {
     matches!(
