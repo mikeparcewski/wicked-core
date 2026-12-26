@@ -1,2 +1,2 @@
 category: changed
-When a reviewer or judge stands in, Core can choose a different model from the catalog saved at launch. Two models can share one sign-in.
+A Claude or Codex helper standing in for a review step or judge can use another model from the catalog saved at launch. The two models can share a sign-in.

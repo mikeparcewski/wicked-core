@@ -1,2 +1,2 @@
 category: fixed
-OpenCode and Antigravity can now report running token counts during a turn. OpenCode also reports cost when available. The final usage record is unchanged.
+OpenCode and Antigravity seats in containers can report running token counts during a turn. OpenCode can also report cost when available.

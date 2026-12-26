@@ -1,2 +1,2 @@
 category: fixed
-Updates the commands for the optional Antigravity adapter. Set `WICKED_AGY_PAUSED=1` to remove Antigravity from the fallback judges. Core leaves this setting off by default.
+Core updates the optional Antigravity adapter and its sign-in instructions. Set `WICKED_AGY_PAUSED=1` to exclude Antigravity from fallback judges, including an explicit fallback list.

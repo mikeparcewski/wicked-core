@@ -1,2 +1,2 @@
 category: fixed
-Rejected work now keeps the evidence of its own attempt instead of reusing an earlier observation, and the right attempt and output are stored before the next step depends on them.
+When a worker finishes and a built-in check rejects its output, Core can retain the record of model providers the worker called. A lead’s review of a team member’s step no longer makes that record unknown on its own.

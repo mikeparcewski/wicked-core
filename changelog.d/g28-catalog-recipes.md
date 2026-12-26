@@ -1,2 +1,2 @@
 category: changed
-The built-in workflows use the updated rules for launches, review and judging. The test-writing workflow (`qe-author-tests`) now includes a fifth step for acceptance after verification and review. Use a matching Crew version that shows and enforces this requirement.
+Two new workflows help plan infrastructure and draft a reusable workflow. A sourced report can go back to its writer after a failed check. The test-writing preset adds a fifth declared step for acceptance after verification and review. On hosts without the required write sandbox, acceptance can stop for a decision.

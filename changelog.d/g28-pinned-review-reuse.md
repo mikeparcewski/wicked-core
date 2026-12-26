@@ -1,2 +1,2 @@
 category: fixed
-Starting a review under a used run id with a different commit is refused instead of quietly reading the earlier commit. The earlier copy is kept.
+If an earlier run kept a worktree or branch at a different commit, Core refuses to reuse its run ID for the new review. Start the review with a new ID.

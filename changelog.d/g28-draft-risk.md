@@ -1,2 +1,2 @@
 category: changed
-Drafts preserve the restrictions on prompt-only turns and the answers to risk questions about the current task. Plans and workflows can specify a reviewer. Enforcing that choice and requesting automatic rework require the matching reviewer support.
+Appending a turn keeps the original turn’s prompt-only restrictions. Core accepts a valid short risk rating from the lead for the current brief. Host Codex can assess a task without a repository under Core’s read-only rules. Plans and workflows can name a reviewer.

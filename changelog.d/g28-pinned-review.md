@@ -1,2 +1,2 @@
 category: changed
-A review of a selected commit now opens in its own dedicated worktree, keeps the commit identifier out of branch routing, and rejects unsupported launches.
+A repository review can open at a specific commit in its own worktree. Choose a review without delivery to use this option.

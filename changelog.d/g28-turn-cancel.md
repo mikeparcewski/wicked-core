@@ -1,2 +1,2 @@
 category: fixed
-Reassigning a seat across elicitation epochs now cancels only the superseded worker and preserves the parent attempt.
+Reassigning a step can now stop work still running for the replaced attempt after its first turn has ended. The replacement keeps its own launch number.

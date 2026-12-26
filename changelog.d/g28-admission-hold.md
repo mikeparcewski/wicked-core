@@ -1,2 +1,2 @@
 category: fixed
-When the cluster cannot start a worker yet, for example because of a quota or a lack of memory, and the run has human confirmations on or the step has a human gate, the run now pauses instead of moving to another helper by itself. The pause names the cluster's own reason, and you can retry the same helper or stop the run. Without either, the run still moves to the next eligible helper.
+When worker admission is pending, for example because of a quota or insufficient memory, Core pauses if run confirmations are on or the step calls for a human decision after it runs. The pause shows the cluster’s reason when available. Retry the same helper or stop the run. Without either requirement, Core can still try another eligible helper.

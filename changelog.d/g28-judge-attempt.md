@@ -1,2 +1,2 @@
 category: fixed
-Validator and judge requests now carry their original launch sequence, so cancelling an internal judge no longer leaves work behind on the reassigned seat.
+Reassigning a step can now cancel its local validator, stand-in and rule judge calls. This excludes validator requests sent over the execution bus, failure triage, replanning after a send-back and delivery-stage judging.
