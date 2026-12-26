@@ -1,0 +1,2 @@
+category: security
+When a step fails, the triage judge can no longer add a flag of its own choice to the retried seat. Only `--skip-git-repo-check` is applied without a person; every other flag pauses the run at the triage gate with the flag named, and a retry from that gate runs without it. Before, only flags with certain words in them were stopped, so some that widen what a seat may do were applied unasked. The judge's prompt now says which flag it may use.

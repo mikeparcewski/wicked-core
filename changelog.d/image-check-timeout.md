@@ -1,0 +1,2 @@
+category: fixed
+When the check of a helper's container image that Core manages runs out of time, Core now runs it once more before it refuses the job. For opencode this also covers a server start or a command that hits its own time limit. A check that failed is not repeated, and a passed check still counts for 24 hours. If the second attempt runs out of time too, the job is refused, and the message says that the computer may be busy and how to repeat the check. Before, one slow check on a busy computer refused a job although the image had not changed. (Fixes #2315)

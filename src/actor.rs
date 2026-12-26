@@ -14222,7 +14222,9 @@ fn prior_context_label(
 /// The DENY-DOMINATES policy filter over a triage judge's decision, applied before anything acts
 /// on it. A judge may PROPOSE any remedy; two classes are never auto-applied and escalate to the
 /// operator with the proposal named instead:
-///  - a flag smelling of privilege bypass (`dangerous`, `bypass`, `allow-all`, `skip-permissions`);
+///  - any flag not on the engine's short list ([`crate::validator::TRIAGE_RETRY_FLAGS`]): the CLIs
+///    spell sandbox, approval, tool, directory, config and model switches in too many ways to
+///    list the unsafe ones;
 ///  - (N4) ANY re-run of the DELIVER unit: a re-dispatched deliver unit pushes, and nothing leaves
 ///    the machine without a human gate. This is the apply-side twin of the `deliver_strand` guard
 ///    in `apply_step_result`, which keeps a deliver failure from reaching the judge at all — so no
@@ -14232,7 +14234,6 @@ fn filter_triage_decision(
     unit: &crate::domain::WorkUnit,
 ) -> crate::validator::TriageDecision {
     use crate::validator::TriageDecision;
-    const DANGER: &[&str] = &["dangerous", "bypass", "allow-all", "skip-permissions"];
     match decision {
         TriageDecision::Retry | TriageDecision::RetryWithFlag(_)
             if crate::deliver_lift::is_deliver_unit(unit) =>
@@ -14248,13 +14249,14 @@ fn filter_triage_decision(
                  needs a human gate"
             ))
         }
-        TriageDecision::RetryWithFlag(flag)
-            if DANGER.iter().any(|d| flag.to_lowercase().contains(d)) =>
-        {
-            TriageDecision::Escalate(format!(
-                "triage proposed privileged flag {flag} — operator approval required"
-            ))
-        }
+        TriageDecision::RetryWithFlag(flag) => match crate::validator::triage_retry_flag(&flag) {
+            // The engine's own spelling goes on the command line, never the judge's.
+            Some(listed) => TriageDecision::RetryWithFlag(listed.to_string()),
+            None => TriageDecision::Escalate(format!(
+                "triage proposed adding the flag {flag}, which the engine does not add by itself; \
+                 a retry from this gate runs without it"
+            )),
+        },
         // (e2e F30) A TOOL step's non-zero exit is a check failing (qe-author-tests' `verify`,
         // a domain host step), not a seat to retry or a run to end: a `fail` ruling parks at the
         // triage gate, where the person can send the work back to the step that made it, run the
@@ -28134,6 +28136,102 @@ retry the deliver phase";
             ),
             TriageDecision::Escalate(_)
         ));
+    }
+
+    /// The judge's reply line, parsed and then filtered for an ordinary build step.
+    fn ruled_on_a_build(flag: &str) -> crate::validator::TriageDecision {
+        let build = WorkUnit::pending("r:build", "r", 3, "build — x");
+        let reply = format!("DECISION: RETRY_WITH_FLAG {flag}\nthe CLI refused");
+        filter_triage_decision(crate::validator::parse_triage_decision(&reply).0, &build)
+    }
+
+    /// A triage judge may add only the flags on the engine's short list. Every flag that changes
+    /// what a seat may do, read, load or talk to goes to the person, named, whichever CLI has it.
+    #[test]
+    fn a_triage_flag_off_the_list_goes_to_the_person_for_every_cli() {
+        use crate::validator::TriageDecision;
+        #[rustfmt::skip]
+        let per_cli: &[(&str, &[&str])] = &[
+            ("claude", &[
+                "--permission-mode", "--permission-mode=acceptEdits", "--allowedTools",
+                "--allowed-tools=Bash", "--tools=default", "--add-dir", "--settings",
+                "--setting-sources=user", "--mcp-config", "--plugin-dir", "--model=opus",
+                "--agent=x", "--dangerously-skip-permissions",
+            ]),
+            ("codex", &[
+                "--yolo", "--full-auto", "--sandbox", "--sandbox=workspace-write",
+                "--sandbox=danger-full-access", "-s", "-s=danger-full-access",
+                "-sdanger-full-access", "--ask-for-approval=never", "-a", "--add-dir", "--cd", "-C",
+                "-c", "--config", "--config=sandbox_mode=danger-full-access", "--enable=x",
+                "--profile=x", "-p", "--model=x", "-m", "--oss", "--local-provider=ollama",
+                "--search", "--ignore-rules", "--dangerously-bypass-approvals-and-sandbox",
+            ]),
+            ("agy", &["--sandbox=false", "--add-dir", "--settings", "--model=x"]),
+            ("pi", &[
+                "--approve", "-a", "--provider=x", "--model=x", "--tools=bash", "--extension", "-e",
+            ]),
+            ("copilot", &[
+                "--yolo", "--allow-all", "--allow-all-tools", "--allow-all-paths",
+                "--allow-all-urls", "--allow-tool=shell", "--allow-url", "--add-dir",
+                "--autopilot", "--additional-mcp-config", "--model=x",
+            ]),
+            ("opencode", &["--auto", "--agent=build", "--model=x", "--server", "--attach"]),
+            ("any", &[
+                "--trust", "--skip-trust", "--approve-all", "--force", "--yes", "--endpoint=x",
+                "--base-url=x", "--unknown",
+            ]),
+        ];
+        for (cli, flags) in per_cli {
+            for flag in *flags {
+                for spelled in [
+                    flag.to_string(),
+                    flag.to_uppercase(),
+                    format!("--{}", flag.trim_start_matches('-').replace('-', "_")),
+                    format!("{flag}=true"),
+                ] {
+                    match ruled_on_a_build(&spelled) {
+                        TriageDecision::Escalate(why) => {
+                            assert!(why.contains(&spelled), "{cli} {spelled}: {why}")
+                        }
+                        other => panic!("{cli}: {spelled} must go to the person, got {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The listed flag still retries, always in the CLI's own spelling, never the judge's; a value
+    /// on it, a prefix of it or a name that only resembles it goes to the person.
+    #[test]
+    fn a_listed_triage_flag_still_retries_and_a_look_alike_does_not() {
+        use crate::validator::TriageDecision;
+        for spelled in [
+            "--skip-git-repo-check",
+            "--Skip-Git-Repo-Check",
+            "--skip_git_repo_check",
+        ] {
+            assert_eq!(
+                ruled_on_a_build(spelled),
+                TriageDecision::RetryWithFlag("--skip-git-repo-check".into()),
+                "{spelled}"
+            );
+        }
+        for spelled in [
+            "--skip-git-repo-check=true",
+            "--skip-git-repo-check=--yolo",
+            "--skip-git-repo-checks",
+            "--skip-git-repo-check-",
+            "--skip-git-repo",
+            "--skip",
+            "-skip-git-repo-check",
+            "---skip-git-repo-check",
+            "--no-skip-git-repo-check",
+        ] {
+            match ruled_on_a_build(spelled) {
+                TriageDecision::Escalate(why) => assert!(why.contains(spelled), "{why}"),
+                other => panic!("{spelled} must go to the person, got {other:?}"),
+            }
+        }
     }
 
     /// (e2e F30) A triage `fail` on a TOOL step (a check that exited non-zero) parks at the triage

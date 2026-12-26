@@ -5425,6 +5425,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn host_login_argv_needs_the_cli_on_path_answering_a_version() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         if crate::validator::skip_when_nested(
             "host_login_argv_needs_the_cli_on_path_answering_a_version",
         ) {
