@@ -1607,7 +1607,12 @@ mod tests {
     #[test]
     fn bound_neutral_plans_do_not_need_a_third_seat() {
         let two = [roster_seat("jsa", "claude"), roster_seat("jsa", "codex")];
-        for workflow in ["domain-extraction", "analyze"] {
+        for workflow in [
+            "domain-extraction",
+            "analyze",
+            "infrastructure",
+            "workflow-author",
+        ] {
             let shape = PreflightShape {
                 workflow: Some(workflow.into()),
                 primary: Some("jsa-claude".into()),

@@ -252,7 +252,7 @@
    {
     "catalog": "produce",
     "id": "propose",
-    "instructions": "From the prior analysis, emit the PROPOSED steering rules as one JSON array. Each entry is a conformance-rule object: id (PAT-<digits> for rule_type \"pattern\", POL-<digits> for \"policy\"), rule_type, statement, severity (info|warn|error|critical), confidence (a NUMBER 0..1), steering_type (default to the type named in the problem statement), provenance {\"source\":\"chat\"}, and — only where the source material supports them — the enforcement fields applies_to (array of phase tokens or globs), excludes, weight, obligations (array of strings), criteria (ONE string, never a list). Omit targets, effect and trigger unless you can express them in the store schema exactly: targets is a {language, layer, framework} facet OBJECT (never a file list — files belong in applies_to), and trigger is a structured condition object (never prose). Put that JSON array in your reply, ONCE, as a single ```json fenced block (the whole array, valid JSON): your reply IS the proposal — crew reads the array from it when the human approves. Do not write it to any file and do not create files for it. This output is a PROPOSAL for the human gate: rules land in the governance store only after approval, written crew-side — do not write any rule to any store yourself.",
+    "instructions": "From the prior analysis, emit the PROPOSED steering rules as one JSON array. Each entry is a conformance-rule object: id (PAT-<digits> for rule_type \"pattern\", POL-<digits> for \"policy\"), rule_type, statement, severity (info|warn|error|critical), confidence (a NUMBER 0..1), steering_type (default to the type named in the problem statement), provenance {\"source\":\"chat\"}, and — only where the source material supports them — the enforcement fields applies_to (array of phase tokens; a rule WITHOUT an effect may also hold file globs such as tests/**, ./package.json or **/*.js, which are root-anchored, where * is one path segment and ** spans segments, with no regex, case-sensitive, and a root file needs the ./ prefix; a rule WITH an effect takes phase and tool tokens only and a file glob there is refused), excludes, weight, obligations (array of strings), criteria (ONE string, never a list). Omit targets, effect and trigger unless you can express them in the store schema exactly: targets is a {language, layer, framework, project} facet OBJECT (never a file list — file globs go in applies_to of a rule without an effect), and trigger is a structured condition object (never prose). When the requested rule is limited to a project, set targets.project to its exact registered project ID. If the ID is not available, report the missing scope instead of proposing a global version of the rule. Put that JSON array in your reply, ONCE, as a single ```json fenced block (the whole array, valid JSON): your reply IS the proposal — crew reads the array from it when the human approves. Do not write it to any file and do not create files for it. This output is a PROPOSAL for the human gate: rules land in the governance store only after approval, written crew-side — do not write any rule to any store yourself.",
     "gate": {
      "human_confirm": {
       "unconditional": true
@@ -318,14 +318,14 @@
    {
     "catalog": "understand",
     "id": "recon",
-    "instructions": "Phase 1/4 PLAN (qe skill, plan action): read the repository and its existing tests, detect the test harness (vitest/jest/pytest/Playwright/node:test and any loopback e2e fixture), map the operator intent to behaviours, and list the coverage gaps — cite file:line for anything you claim is already covered. Analysis only: write no files.",
+    "instructions": "PLAN (qe skill, plan action): read the repository and its existing tests, detect the test harness (vitest/jest/pytest/Playwright/node:test and any loopback e2e fixture), map the operator intent to behaviours, and list the coverage gaps — cite file:line for anything you claim is already covered. Analysis only: write no files.",
     "gate_type": "strategy",
     "skill_ref": "wicked-garden-qe"
    },
    {
     "catalog": "build",
     "id": "author",
-    "instructions": "Phase 2/4 AUTHOR (qe skill, author action): write BEHAVIOUR tests for the planned gaps against the repository's own harness, plus tests/PLAN-<slug>.md recording each test, the exact command that runs it and its observed result. RUN every test you write before claiming it. Never push, never open or edit a pull request — the run's deliver phase does that.",
+    "instructions": "AUTHOR (qe skill, author action): write BEHAVIOUR tests for the planned gaps against the repository's own harness, plus tests/PLAN-<slug>.md recording each test with its file:line citation, the exact command that runs it and its observed result. RUN every test you write before claiming it. Never push, never open or edit a pull request — the run's deliver phase does that.",
     "depends_on": [
      "recon"
     ],
@@ -353,7 +353,7 @@
    {
     "catalog": "review",
     "id": "review",
-    "instructions": "Phase 4/4 REVIEW (qe skill, review action): judge the produced tests independently — behaviour vs implementation coupling, every claim of existing coverage verified at file:line, no sleeps or flaky waits, the PLAN matches what shipped, and the verify phase's QE-VERIFY report shows every produced test executed. A pre-existing-on-base file passes only if each of its failing tests also fails in the base run. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line. Read-only: change nothing.",
+    "instructions": "REVIEW (qe skill, review action): independently check behaviour, no flakiness, file:line citations for every covered plan row, and the QE-VERIFY execution report. Check each base failure against the base run. The acceptance step after this review creates and judges its own evidence. Review the tests, plan and verify report here. Read-only. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line.",
     "gate": {
      "human_confirm_if": "verdict_not_pass"
     },
@@ -472,7 +472,7 @@
     "kind": "build",
     "gate_type": "execution",
     "gate": "consent_before",
-    "instructions": "Install for running — or update the installed copy when this server key is already installed. Nothing has been installed yet: this asks before the install runs, and each answer lists exactly the files it would write (from the install-plan dry run). Install for workers (the default) builds the server from this run's tree into ~/.wicked/mcp-servers/<key>/current, registers it in wicked-crew's MCP tools under its key (an existing entry is re-registered in place; the first use of a changed tool still asks) and writes it into the worker homes' CLI MCP configurations — program-owned files only. Also install into my CLIs does the same and also writes it into your own CLI MCP configurations through wicked-installer (one entry per key, never a second copy; CLI entries carry no secret). Both probe tools/list. The one secret variable <SERVER>_TOKEN is named, never written: when the daemon cannot resolve it the registration is reported as pending with the remedy. Writes happen on the daemon host as the daemon user. Decline for not now — the pull request already delivered stays as it is.",
+    "instructions": "Install for running — or update the installed copy when this server key is already installed. Nothing has been installed yet: this asks before the install runs, and each answer lists exactly the files it would write (from the install-plan dry run). Install for workers (the default) builds the server from this run's tree into ~/.wicked/mcp-servers/<key>/current, registers it in wicked-crew's MCP tools under its key (an existing entry is re-registered in place; the first use of a changed tool still asks) and writes it into the worker homes' CLI MCP configurations — program-owned files only. Also install into my CLIs does the same and also writes it into your own CLI MCP configurations through wicked-installer (one entry per key, never a second copy; CLI entries carry no secret). Both probe tools/list. The one secret variable <SERVER>_TOKEN is named, never written: when the daemon cannot resolve it the registration is reported as pending with the remedy. Writes happen on the daemon host as the daemon user. Decline ends the run without installing. Any existing delivery is kept.",
     "depends_on": [
      "install-plan"
     ],

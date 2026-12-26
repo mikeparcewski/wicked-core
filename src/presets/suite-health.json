@@ -13,7 +13,7 @@
     "diagnose"
    ],
    "skill_ref": "wicked-garden-qe-test-automation-engineer",
-   "instructions": "Phase 2/4 FIX (test automation engineer): fix the ranked tests at their root: make a flaky test deterministic, give a weak test real assertions and its negative case, refresh or shrink a snapshot only after checking the behaviour it pins, and speed up a slow test without dropping what it checks. Change tests and test helpers only, never the code under test. Never push, never open or edit a pull request — the run's deliver phase does that."
+   "instructions": "Phase 2/4 FIX (test automation engineer): fix the ranked tests at their root: make a flaky test deterministic, give a weak test real assertions and its negative case, refresh or shrink a snapshot only after checking the behaviour it pins, and speed up a slow test without dropping what it checks. Keep test names and assertions faithful to the requested behaviour. For each new claim, identify the specific regression its assertion catches. If testing async ordering, control the dependency, check the result stays pending until release, then release it and check the outcome. A call count or one scheduler tick cannot prove ordering. Change tests and test helpers only, never the code under test. Never push, never open or edit a pull request — the run's deliver phase does that."
   },
   {
    "catalog": "test",
@@ -23,7 +23,7 @@
     "fix"
    ],
    "skill_ref": "wicked-garden-qe",
-   "instructions": "Phase 3/4 VERIFY (qe skill, independent evaluator): run every test the fix changed, and the tests around them, under the repository's own harness and its own commands (several runs in a row for a flaky test, timed for a slow one), and report each with its command and its result. A snapshot change is verified by the test that reads it. Change nothing: report a test that still fails, flakes or is slow, never fix it here. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line."
+   "instructions": "Phase 3/4 VERIFY (qe skill, independent evaluator): run every test the fix changed, and the tests around them, under the repository's own harness and its own commands (several runs in a row for a flaky test, timed for a slow one), and report each with its command and its result. A snapshot change is verified by the test that reads it. Challenge each new or changed guarantee within scope using safe inputs or in-memory counterexamples. Cite the assertion, the passing control and the failure it catches. An empty run or broken harness proves nothing. For async ordering, keep the call and arguments but await unrelated work instead of its result. Fail verification if a test still passes on the regression it claims to catch. Change nothing: report a test that still fails, flakes or is slow, never fix it here. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line."
   },
   {
    "catalog": "review",
@@ -37,7 +37,7 @@
     "verify"
    ],
    "skill_ref": "wicked-garden-qe",
-   "instructions": "Phase 4/4 REVIEW (qe skill, independent evaluator): read the diff and the verify step's report. For each fixed test, confirm the fix addresses the diagnosed cause and that the test still checks what it checked, or more: no assertion weakened, no case deleted, no retry or sleep hiding a flake. List each finding, the most harmful first. PASS only when every fixed test holds and the verify step passed."
+   "instructions": "Phase 4/4 REVIEW (qe skill, independent evaluator): read the diff and the verify step's report. For each fixed test, confirm the fix addresses the diagnosed cause and that the test still checks what it checked, or more: no assertion weakened, no case deleted, no retry or sleep hiding a flake. Independently challenge the claimed behaviour at the assertion, including any extra guarantee in a test name. Recheck a reported counterexample, such as an async result settling before its dependency completes. If the changed test accepts the behaviour it claims to reject, cite the contradiction and fail review even when the minimum request is met. Keep unrelated suggestions separate. List each finding, the most harmful first. PASS only when every fixed test holds and the verify step passed."
   }
  ]
 }

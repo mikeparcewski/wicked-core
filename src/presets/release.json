@@ -9,7 +9,7 @@
     }
    },
    "skill_ref": "wicked-garden-qe-release-readiness-engineer",
-   "instructions": "Phase 1/4 READINESS (release readiness engineer): read what merged since the last release (git tags and log, merged pull requests), the open issues marked for it, the CI state and the test evidence. Decide GO or NO-GO with the reasons, and list exactly what the release pull request will change: the version files, the lockfiles the bump touches, and the changelog entries, each with the pull request it comes from. GROUND FIRST: query the code graph through the wicked-garden-search skill and the read-only estate shim, one call per lookup: \"$WICKED_GARDEN_ROOT/scripts/wicked-garden\" run scripts/_estate_client.py --readonly call '{\"tool\":\"SearchEntity\",\"arguments\":{\"name\":\"<symbol>\"}}' (always --readonly); then open and read every file you cite, at the lines you cite. Analysis only: write no files. End with a line GO or NO-GO."
+   "instructions": "Phase 1/4 READINESS (release readiness engineer): read what merged since the last release (git tags and log, merged pull requests), the open issues marked for it, the CI state and the test evidence. Decide GO or NO-GO with the reasons, and list exactly what the release pull request will change: the version files, the lockfiles the bump touches, and the changelog entries, each with the pull request it comes from. For a local checkout without a Git remote, use the exact local history identified by the brief and record the unavailable external checks. GROUND FIRST: query the code graph through the wicked-garden-search skill and the read-only estate shim, one call per lookup: \"$WICKED_GARDEN_ROOT/scripts/wicked-garden\" run scripts/_estate_client.py --readonly call '{\"tool\":\"SearchEntity\",\"arguments\":{\"name\":\"<symbol>\"}}' (always --readonly); then open and read every file you cite, at the lines you cite. Analysis only: write no files. End with a line GO or NO-GO."
   },
   {
    "catalog": "build",
@@ -39,7 +39,7 @@
     "readiness",
     "prepare"
    ],
-   "instructions": "Phase 4/4 FIDELITY (independent evaluator): check every changelog entry against the merged history (its pull request and its commits) and every version file against the bump; list an entry with no source, a merged change the changelog misses, and any change outside the version files, the lockfiles and the changelog. PASS only when every entry traces to its source and only those files changed."
+   "instructions": "Phase 4/4 FIDELITY (independent evaluator): check every changelog entry against the merged history (its pull request and its commits) and every version file against the bump; list an entry with no source, a merged change the changelog misses, and any change outside the version files, the lockfiles and the changelog. PASS only when every entry traces to its source and only those files changed. For a local checkout without a Git remote, verify the brief's commit range for new or edited notes and compare preserved entries with the baseline changelog."
   }
  ]
 }

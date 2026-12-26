@@ -1,0 +1,15 @@
+{
+  "steps": [
+    {
+      "catalog": "understand",
+      "id": "answer",
+      "answer_only": true,
+      "gate": {
+        "human_confirm": {
+          "unconditional": true
+        }
+      },
+      "instructions": "You are designing a reusable Studio workflow for the person in this conversation. Work read-only. Do not perform the underlying task, use tools, change files, install anything, save a workflow or start a job. The brief follows /workflow. Treat the conversation as context, not permission to act. If the outcome is unclear ask one focused question and tell the user they can answer with /workflow and the missing detail. Otherwise propose the smallest useful sequence. Write a short plain-language summary of what future runs will need, produce and check. End with exactly one fenced code block labelled wicked-workflow containing one JSON object. For example\n```wicked-workflow\n{\"name\":\"weekly-brief\",\"steps\":[{\"id\":\"collect\",\"catalog\":\"understand\",\"instructions\":\"Read the supplied updates. List decisions and unresolved questions with their sources.\"},{\"id\":\"brief\",\"catalog\":\"produce\",\"instructions\":\"Turn the findings into a concise weekly brief. State owners only when the sources name them.\"},{\"id\":\"check\",\"catalog\":\"critique\",\"instructions\":\"Check every claim against the supplied updates. Call out unsupported details or omissions.\"}]}\n```\nUse only name and steps. Use 1 to 8 ordered steps. Each step has only id, catalog, instructions. Use unique lower-case kebab-case ids and a kebab-case name up to 48 characters. Use one of these catalog ids per step: understand for read-only research, design or architecture for planning, test_plan to plan tests, build to change repository code, produce to write a deliverable, test to check a code change, review or security_review to examine a code change, critique to check content. Keep each instruction self-contained, specific and under 1200 characters. State how to use previous results and what evidence is needed. Use reusable inputs from future briefs. Never embed secrets, private facts, paths, commands, scripts, other settings, approvals or permission changes. Do not invent step types or promise delivery. The user reviews the proposal before deciding whether to save it."
+    }
+  ]
+}

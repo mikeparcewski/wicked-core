@@ -18467,6 +18467,7 @@ mod tests {
                 "modernize/parity",
                 "plan/check",
                 "privacy-review/review",
+                "qe-author-tests/acceptance",
                 "qe-author-tests/review",
                 "reconstruct/check",
                 "refactor/parity",
