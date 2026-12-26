@@ -861,11 +861,15 @@ fn worktree_evidence_for_judge(workdir: &std::path::Path) -> Option<String> {
 /// governance), so without this a review-change judge cannot check a single `path:line` finding:
 /// run f1d5b8e9's judge said so, and its reply never closed. Each cited `path:line` or
 /// `path:line-line` that names a regular file under the worktree root (relative, no `..`, the
-/// file opened beneath the root with no link followed) is shown with two lines of context,
-/// redacted like the activity feed; a cite the harness cannot read is named as such. Bounded: the first
-/// [`CITED_MAX`] distinct cites, [`CITED_SPAN`] lines each, [`CITED_CAP`] bytes in all. `None`
+/// file opened beneath the root with no link followed) is shown, redacted like the activity feed;
+/// a cite the harness cannot read is named as such. Bounded by [`CITED_MAX`] source ranges,
+/// [`CITED_SPAN`] lines each and [`CITED_CAP`] bytes in all, the elision marker included. Every
+/// cite's own lines are served first, in the order the work made them (a later short cite is
+/// served when an earlier long one does not fit, and a range too long for what is left is shown as
+/// far as it fits, never cutting a continuation chain); only the bytes left over buy surrounding lines
+/// (4 for a report, 2 otherwise), none of them a line shown already ([`allocate_cited`]). `None`
 /// when the WORK cites nothing.
-fn cited_source_for_judge(workdir: &std::path::Path, work: &str) -> Option<String> {
+fn cited_source_for_judge(workdir: &std::path::Path, work: &str, report: bool) -> Option<String> {
     // Only a unix host opens beneath the root with no link followed; elsewhere a junction or a link
     // under the checkout could lead the read out, so the judge gets no cited lines there.
     if !cfg!(unix) {
@@ -873,80 +877,392 @@ fn cited_source_for_judge(workdir: &std::path::Path, work: &str) -> Option<Strin
     }
     let root = std::fs::canonicalize(workdir).ok()?;
     let mut seen: Vec<(String, usize, usize)> = Vec::new();
-    for cite in work
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | ':')))
-        .filter_map(parse_cite)
-    {
-        if seen.len() == CITED_MAX {
-            break;
-        }
-        if !seen.contains(&cite) {
-            seen.push(cite);
+    let mut additional = Vec::new();
+    'work: for group in work.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '–' | ':' | ','))
+    }) {
+        let mut path = None::<String>;
+        for part in group.split(',') {
+            let cite = parse_cite(part).or_else(|| {
+                let file = path.as_deref()?;
+                let rows = part.strip_prefix(':').unwrap_or(part);
+                if !rows
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–'))
+                {
+                    return None;
+                }
+                parse_cite(&format!("{file}:{rows}"))
+            });
+            path = cite.as_ref().map(|(file, _, _)| file.clone());
+            if let Some((file, first, last)) = cite {
+                let covered = seen.iter().any(|(shown, start, end)| {
+                    shown == &file
+                        && first >= *start
+                        && last <= (*end).min(start.saturating_add(CITED_SPAN))
+                });
+                if !covered {
+                    // A report often cites one implementation file many times before citing
+                    // its tests. Give each cited file room before taking more from any one.
+                    if report && seen.iter().any(|(shown, _, _)| shown == &file) {
+                        if additional.len() < CITED_MAX {
+                            additional.push((file, first, last));
+                        }
+                        continue;
+                    }
+                    seen.push((file, first, last));
+                    if seen.len() == CITED_MAX {
+                        break 'work;
+                    }
+                }
+            }
         }
     }
     if seen.is_empty() {
         return None;
     }
-    let mut out = String::from(
+    for cite in additional {
+        if seen.len() == CITED_MAX {
+            break;
+        }
+        let (path, first, last) = &cite;
+        if !seen.iter().any(|(shown, start, end)| {
+            shown == path && first >= start && *last <= (*end).min(start.saturating_add(CITED_SPAN))
+        }) {
+            seen.push(cite);
+        }
+    }
+    let context = if report { 4 } else { 2 };
+    let header =
         "\n\nCITED SOURCE (read by the harness from the run's worktree at each path:line the work \
-         cites; you have no repository access, so check the citations against these lines):\n",
-    );
-    for (path, first, last) in seen {
-        let mut block = String::new();
-        // Opened beneath the root with no link followed and read through the open handle, so a
-        // path swapped for a link or a FIFO after the cite was parsed cannot lead the read out.
-        let bytes = crate::draft_render::open_beneath(&root, &root.join(&path))
-            .ok()
-            .and_then(|f| {
-                use std::io::Read;
-                if !f.metadata().ok()?.is_file() {
-                    return None;
+         cites; you have no repository access, so check the citations against these lines):\n";
+    let reads: Vec<CitedRead> = seen
+        .into_iter()
+        .map(|(path, first, last)| read_cited(&root, path, first, last, context))
+        .collect();
+    // The marker is counted inside the cap: when a first allocation drops a cite, the allocation
+    // is redone with the marker's bytes (for the largest possible count) held back.
+    let budget = CITED_CAP.saturating_sub(header.len());
+    let mut plan = allocate_cited(&reads, budget, context);
+    if plan.dropped + plan.partial > 0 {
+        let reserve = cited_marker(reads.len(), reads.len()).len();
+        plan = allocate_cited(&reads, budget.saturating_sub(reserve), context);
+    }
+    let mut out = String::from(header);
+    for (read, shown) in reads.iter().zip(&plan.shown) {
+        match read {
+            CitedRead::Note(note) => {
+                if !shown.is_empty() {
+                    out.push_str(note);
                 }
-                let mut buf = Vec::new();
-                f.take(CITED_FILE_MAX + 1).read_to_end(&mut buf).ok()?;
-                (buf.len() as u64 <= CITED_FILE_MAX).then_some(buf)
-            });
-        match bytes {
-            None => block.push_str(&format!(
-                "{path}:{first}: (not read: no regular file at that path in the worktree, a \
-                 link, or over {CITED_FILE_MAX} bytes)\n"
-            )),
-            Some(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<&str> = text.lines().collect();
-                if first > lines.len() {
-                    block.push_str(&format!(
-                        "{path}:{first}: (past the end: the file has {} lines)\n",
-                        lines.len()
-                    ));
-                } else {
-                    let from = first.saturating_sub(2).max(1);
-                    let to = last
-                        .min(first.saturating_add(CITED_SPAN))
-                        .saturating_add(2)
-                        .min(lines.len());
-                    let shown = redacted_lines(&lines, from - 1, to - 1);
-                    for n in from..=to {
-                        match &shown[n - from] {
-                            Some(line) => {
-                                let line: String = line.chars().take(240).collect();
-                                block.push_str(&format!("{path}:{n}: {line}\n"));
-                            }
-                            None => block.push_str(&format!(
-                                "{path}:{n}: (withheld: a continued line the redactor cuts)\n"
-                            )),
-                        }
+            }
+            CitedRead::Lines { from, rows, .. } => {
+                for n in shown {
+                    out.push_str(&rows[n - from]);
+                }
+            }
+        }
+    }
+    if plan.dropped + plan.partial > 0 {
+        out.push_str(&cited_marker(plan.dropped, plan.partial));
+    }
+    Some(out)
+}
+
+/// The elision marker, counted inside [`CITED_CAP`]: how many cites were left out whole and how
+/// many were cut short (their leading lines shown, the rest not).
+fn cited_marker(dropped: usize, partial: usize) -> String {
+    if partial == 0 {
+        format!("… [further cited lines elided by the harness] ({dropped} cites not shown)\n")
+    } else {
+        format!(
+            "… [further cited lines elided by the harness] ({dropped} cites not shown, \
+             {partial} shown in part)\n"
+        )
+    }
+}
+
+/// One cite as read from the worktree.
+enum CitedRead {
+    /// A single note line: the file was not read, or the cite is past its end.
+    Note(String),
+    /// The formatted `path:N: text` rows of lines `from..` (the exact lines `first..=exact_to`
+    /// and the context around them, clipped to the file).
+    Lines {
+        path: String,
+        from: usize,
+        first: usize,
+        exact_to: usize,
+        rows: Vec<String>,
+        /// Per row: the line ends in a `\` that joins it to the next line of the file (a
+        /// continuation chain, which the redactor judges whole).
+        joins: Vec<bool>,
+    },
+}
+
+/// Open and read one cite beneath the root. Rows are redacted over the whole window at once, so a
+/// continuation chain is judged whole whichever of its lines a later trim keeps.
+fn read_cited(
+    root: &std::path::Path,
+    path: String,
+    first: usize,
+    last: usize,
+    context: usize,
+) -> CitedRead {
+    // Opened beneath the root with no link followed and read through the open handle, so a
+    // path swapped for a link or a FIFO after the cite was parsed cannot lead the read out.
+    let bytes = crate::draft_render::open_beneath(root, &root.join(&path))
+        .ok()
+        .and_then(|f| {
+            use std::io::Read;
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut buf = Vec::new();
+            f.take(CITED_FILE_MAX + 1).read_to_end(&mut buf).ok()?;
+            (buf.len() as u64 <= CITED_FILE_MAX).then_some(buf)
+        });
+    let Some(bytes) = bytes else {
+        return CitedRead::Note(format!(
+            "{path}:{first}: (not read: no regular file at that path in the worktree, a \
+             link, or over {CITED_FILE_MAX} bytes)\n"
+        ));
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if first > lines.len() {
+        return CitedRead::Note(format!(
+            "{path}:{first}: (past the end: the file has {} lines)\n",
+            lines.len()
+        ));
+    }
+    let from = first.saturating_sub(context).max(1);
+    let exact_to = last.min(first.saturating_add(CITED_SPAN)).min(lines.len());
+    let to = exact_to.saturating_add(context).min(lines.len());
+    let shown = redacted_lines(&lines, from - 1, to - 1);
+    let rows = (from..=to)
+        .map(|n| match &shown[n - from] {
+            Some(line) => {
+                // Characters, never bytes: a multi-byte character is not cut.
+                let line: String = line.chars().take(240).collect();
+                format!("{path}:{n}: {line}\n")
+            }
+            None => format!("{path}:{n}: (withheld: a continued line the redactor cuts)\n"),
+        })
+        .collect();
+    let joins = (from..=to)
+        .map(|n| n < lines.len() && lines[n - 1].trim_end_matches([' ', '\t']).ends_with('\\'))
+        .collect();
+    CitedRead::Lines {
+        path,
+        from,
+        first,
+        exact_to,
+        rows,
+        joins,
+    }
+}
+
+/// What to print: per cite the line numbers shown (a note counts as one entry), and how many
+/// cites were left out whole (`dropped`) or shown only by their leading lines (`partial`).
+struct CitedPlan {
+    shown: Vec<Vec<usize>>,
+    dropped: usize,
+    partial: usize,
+}
+
+/// Spend `budget` bytes in two passes. Pass 1 gives every cite its exact lines, in order, skipping
+/// a cite whose exact lines do not fit (a later, shorter one may) and any line an earlier cite
+/// already shows; a skipped range then gets the leading lines that still fit, in order (pass 1b). Pass 2 spends what is left on context, outward from each cite's own lines and
+/// never across a line already shown, so what a cite shows stays one run: first an equal share of
+/// the spare bytes per cite, then what is still left one line further out per round, so no cite
+/// is given its whole window before another has any.
+fn allocate_cited(reads: &[CitedRead], budget: usize, context: usize) -> CitedPlan {
+    let mut spend = CitedSpend {
+        reads,
+        taken: std::collections::HashSet::new(),
+        left: budget,
+        // Per cite and side (before, after): the next distance to take, and whether the side is over.
+        sides: vec![[(1, false); 2]; reads.len()],
+        plan: CitedPlan {
+            shown: vec![Vec::new(); reads.len()],
+            dropped: 0,
+            partial: 0,
+        },
+    };
+    // Cites whose exact lines did not fit whole, in order: they get their leading lines below.
+    let mut deferred = Vec::new();
+    for (i, read) in reads.iter().enumerate() {
+        let fits = match read {
+            CitedRead::Note(note) => {
+                let fits = note.len() <= spend.left;
+                if fits {
+                    spend.left -= note.len();
+                    spend.plan.shown[i].push(0);
+                }
+                fits
+            }
+            CitedRead::Lines {
+                path,
+                from,
+                first,
+                exact_to,
+                rows,
+                ..
+            } => {
+                let need: Vec<usize> = (*first..=*exact_to)
+                    .filter(|n| !spend.taken.contains(&(path.as_str(), *n)))
+                    .collect();
+                let cost: usize = need.iter().map(|n| rows[n - from].len()).sum();
+                let fits = cost <= spend.left;
+                if fits {
+                    spend.left -= cost;
+                    spend.taken.extend(need.iter().map(|n| (path.as_str(), *n)));
+                    spend.plan.shown[i] = need;
+                }
+                fits
+            }
+        };
+        if !fits {
+            match read {
+                CitedRead::Note(_) => spend.plan.dropped += 1,
+                CitedRead::Lines { .. } => deferred.push(i),
+            }
+        }
+        if !fits || matches!(read, CitedRead::Note(_)) {
+            spend.sides[i] = [(1, true); 2];
+        }
+    }
+    // Pass 1b: what is left buys each deferred cite's leading exact lines, in order, so a long
+    // range (even a first one over the whole budget) is shown as far as it fits. A cut never falls
+    // inside a continuation chain: the whole chain is left out (or, when that would leave
+    // nothing, taken whole if it fits).
+    for i in deferred {
+        let CitedRead::Lines {
+            path,
+            from,
+            first,
+            exact_to,
+            rows,
+            joins,
+        } = &reads[i]
+        else {
+            continue;
+        };
+        let need: Vec<usize> = (*first..=*exact_to)
+            .filter(|n| !spend.taken.contains(&(path.as_str(), *n)))
+            .collect();
+        let cost_of = |k: usize| -> usize { need[..k].iter().map(|n| rows[n - from].len()).sum() };
+        let mut keep = (0..=need.len())
+            .take_while(|k| cost_of(*k) <= spend.left)
+            .last()
+            .unwrap_or(0);
+        while keep > 0 && joins[need[keep - 1] - from] {
+            keep -= 1;
+        }
+        if keep == 0 {
+            let mut whole = 1;
+            while whole < need.len() && joins[need[whole - 1] - from] {
+                whole += 1;
+            }
+            if !need.is_empty() && !joins[need[whole - 1] - from] && cost_of(whole) <= spend.left {
+                keep = whole;
+            }
+        }
+        if keep == 0 {
+            spend.plan.dropped += 1;
+            continue;
+        }
+        spend.left -= cost_of(keep);
+        spend
+            .taken
+            .extend(need[..keep].iter().map(|n| (path.as_str(), *n)));
+        spend.plan.shown[i] = need[..keep].to_vec();
+        spend.plan.partial += 1;
+    }
+    let live = spend.sides.iter().filter(|s| !s[0].1).count();
+    if let Some(share) = spend.left.checked_div(live) {
+        for i in 0..reads.len() {
+            let mut own = share;
+            loop {
+                let mut took = 0;
+                for side in 0..2 {
+                    let cost = spend.step(i, side, own - took).unwrap_or(0);
+                    took += cost;
+                }
+                own -= took;
+                if took == 0 {
+                    break;
+                }
+            }
+        }
+        for round in 1..=context {
+            for i in 0..reads.len() {
+                for side in 0..2 {
+                    if spend.sides[i][side].0 <= round {
+                        spend.step(i, side, spend.left);
                     }
                 }
             }
         }
-        if out.len() + block.len() > CITED_CAP {
-            out.push_str("… [further cited lines elided by the harness]\n");
-            break;
-        }
-        out.push_str(&block);
     }
-    Some(out)
+    for shown in &mut spend.plan.shown {
+        shown.sort_unstable();
+    }
+    spend.plan
+}
+
+/// The state of [`allocate_cited`].
+struct CitedSpend<'a> {
+    reads: &'a [CitedRead],
+    taken: std::collections::HashSet<(&'a str, usize)>,
+    left: usize,
+    sides: Vec<[(usize, bool); 2]>,
+    plan: CitedPlan,
+}
+
+impl CitedSpend<'_> {
+    /// Take the next context row on one side of a cite (0 before, 1 after) if it costs at most
+    /// `limit` bytes and `left`; the bytes taken, or `None`. A side ends at the window's edge or
+    /// at a line already shown; a row that costs too much leaves it where it is.
+    fn step(&mut self, i: usize, side: usize, limit: usize) -> Option<usize> {
+        let (distance, over) = self.sides[i][side];
+        let CitedRead::Lines {
+            path,
+            from,
+            first,
+            exact_to,
+            rows,
+            ..
+        } = &self.reads[i]
+        else {
+            return None;
+        };
+        if over {
+            return None;
+        }
+        let line = if side == 0 {
+            first.checked_sub(distance)
+        } else {
+            Some(exact_to + distance)
+        };
+        let line = line.filter(|n| {
+            *n >= *from && *n < from + rows.len() && !self.taken.contains(&(path.as_str(), *n))
+        });
+        let Some(line) = line else {
+            self.sides[i][side].1 = true;
+            return None;
+        };
+        let cost = rows[line - from].len();
+        if cost > limit || cost > self.left {
+            return None;
+        }
+        self.left -= cost;
+        self.taken.insert((path.as_str(), line));
+        self.plan.shown[i].push(line);
+        self.sides[i][side].0 += 1;
+        Some(cost)
+    }
 }
 
 /// Lines `from..=to` (0-based) of a file, redacted for the judge: a line on its own is redacted as
@@ -995,8 +1311,8 @@ fn redacted_lines(lines: &[&str], from: usize, to: usize) -> Vec<Option<String>>
     out
 }
 
-/// At most this many distinct cites are shown to the judge.
-const CITED_MAX: usize = 12;
+/// At most this many source ranges are shown to the judge.
+const CITED_MAX: usize = 16;
 /// A cited range shows at most this many lines past its first.
 const CITED_SPAN: usize = 20;
 /// The CITED SOURCE section's byte budget.
@@ -1004,9 +1320,9 @@ const CITED_CAP: usize = 6 * 1024;
 /// A cited file larger than this is not read.
 const CITED_FILE_MAX: u64 = 4 << 20;
 
-/// One `path:line` or `path:line-line` cite (a trailing `:column` is ignored), as
-/// `(path, first, last)`. The path is relative, has no `..` or empty component, and its last
-/// component has an extension, so prose such as `note:3` or a URL is not a cite.
+/// One `path:line` or `path:line-line` cite as `(path, first, last)`. A range may use an en dash.
+/// A trailing `:column` is ignored. Paths are relative, with no `..` or empty component, and the
+/// last component requires an extension, so prose such as `note:3` or a URL is not a cite.
 fn parse_cite(token: &str) -> Option<(String, usize, usize)> {
     let token = token.trim_end_matches(['.', ':', '-']);
     let (path, rest) = token.split_once(':')?;
@@ -1017,11 +1333,12 @@ fn parse_cite(token: &str) -> Option<(String, usize, usize)> {
     let first = digits(rest)?;
     let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
     let last = after
-        .strip_prefix('-')
+        .strip_prefix(['-', '–'])
         .and_then(digits)
         .filter(|l| *l >= first)
         .unwrap_or(first);
-    let ok_path = !path.starts_with('/')
+    let ok_path = !path.contains('–')
+        && !path.starts_with('/')
         && path
             .split('/')
             .all(|c| !c.is_empty() && c != ".." && c != ".")
@@ -3149,6 +3466,27 @@ fn tail_marked(text: &str, cap: usize) -> String {
         text.len(),
         &text[start..]
     )
+}
+
+fn append_report_process_record<'a>(
+    work: std::borrow::Cow<'a, str>,
+    prior: &[crate::workflow::PriorUnitOutput],
+) -> std::borrow::Cow<'a, str> {
+    let records = prior.iter().filter(|block| {
+        block.label.starts_with("[operator rulings —")
+            || block.label.starts_with("[floor record —")
+            || block.label.starts_with("[QE acceptance record — unit ")
+    });
+    let mut out = work;
+    for block in records {
+        let record = crate::tool_activity::redact_prose(&block.output);
+        let record = tail_marked(&record, 2 * 1024).replace("```", "\\u0060\\u0060\\u0060");
+        out.to_mut().push_str(&format!(
+            "\n\nWorkflow process record (engine data, separate from repository findings)\n{}\n{record}",
+            block.label
+        ));
+    }
+    out
 }
 
 /// (core#1378) The attempt whose work the engine record describes: the reviewed seat attempt on a
@@ -7039,9 +7377,39 @@ fn run_unit_and_judge_in<'scope, 'env>(
     let work_owned = match will_judge
         .then_some(input.workdir.as_deref())
         .flatten()
-        .and_then(|dir| cited_source_for_judge(dir, &work_owned))
+        .and_then(|dir| cited_source_for_judge(dir, &work_owned, report_judge))
     {
         Some(cited) => std::borrow::Cow::Owned(format!("{work_owned}{cited}")),
+        None => work_owned,
+    };
+    // A report judge checks the review against the actual process record, including rulings
+    // and floor evidence. Those records can support process claims but are not repository findings.
+    let work_owned = if report_judge {
+        append_report_process_record(work_owned, &input.prior_outputs)
+    } else {
+        work_owned
+    };
+    // Dispatch attaches this labeled block only after checking the launch preset and repository.
+    let work_owned = match input.prior_outputs.iter().find(|block| {
+        will_judge && block.label == crate::review_context::SELECTED_REQUIREMENTS_LABEL
+    }) {
+        Some(records) => {
+            let rows = records.output.replace("```", "\\u0060\\u0060\\u0060");
+            std::borrow::Cow::Owned(format!(
+                "{work_owned}\n\nSelected requirement records from the launch brief (source data):\n{rows}"
+            ))
+        }
+        None => work_owned,
+    };
+    let work_owned = match input
+        .prior_outputs
+        .iter()
+        .find(|block| will_judge && block.label == crate::qe_acceptance::release_record::LABEL)
+    {
+        Some(record) => std::borrow::Cow::Owned(format!(
+            "{work_owned}\n\n{}\n{}",
+            record.label, record.output
+        )),
         None => work_owned,
     };
     // (DES-STANDIN-001 §3.4) A stand-in judge never reads the team's ledger or comms: its work is
@@ -7548,7 +7916,19 @@ fn run_unit_and_judge_in<'scope, 'env>(
             let registry = roster;
             let mut roster = run_x.as_slice();
             let criterion = if let Some(rubric) = report_rubric.filter(|_| report_judge) {
-                crate::rubric::judge_criterion(input.unit.instructions.as_deref(), rubric)
+                let local = (input.unit.phase_id() == Some("fidelity")
+                    && input.prior_outputs.iter().any(|block| {
+                        block.label == crate::qe_acceptance::release_record::LOCAL_FIDELITY_LABEL
+                    }))
+                .then(|| {
+                    crate::qe_acceptance::release_record::local_fidelity_instructions(
+                        input.unit.instructions.as_deref(),
+                    )
+                });
+                crate::rubric::judge_criterion(
+                    local.as_deref().or(input.unit.instructions.as_deref()),
+                    rubric,
+                )
             } else {
                 crate::validator::default_judge_criterion(&input.unit)
             };
@@ -9545,6 +9925,10 @@ mod tests {
             Some(("src/a.js".into(), 7, 9))
         );
         assert_eq!(
+            parse_cite("src/a.js:007–009"),
+            Some(("src/a.js".into(), 7, 9))
+        );
+        assert_eq!(
             parse_cite("src/a.js:12:5"),
             Some(("src/a.js".into(), 12, 12))
         );
@@ -9552,6 +9936,7 @@ mod tests {
             "../x.js:1",
             "/etc/hosts.txt:1",
             "src/./a.js:1",
+            "src/a–b.js:1",
             "note:3",
             "http://example.com:80",
             "src/a.js:0",
@@ -9564,6 +9949,23 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "OUTSIDE-THE-TREE\n").unwrap();
         std::fs::write(dir.join("src/a.js"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(
+            dir.join("src/range.js"),
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        )
+        .unwrap();
+        let range = cited_source_for_judge(&dir, "See `src/range.js:3–8`.", false).unwrap();
+        assert!(range.contains("src/range.js:8: eight"), "{range}");
+        let grouped = cited_source_for_judge(
+            &dir,
+            "See `src/range.js:1,7–8` and `src/range.js:7`, `src/a.js:2`.",
+            false,
+        )
+        .unwrap();
+        assert!(grouped.contains("src/range.js:1: one"), "{grouped}");
+        assert!(grouped.contains("src/range.js:8: eight"), "{grouped}");
+        assert_eq!(grouped.matches("src/range.js:7: seven").count(), 1);
+        assert!(grouped.contains("src/a.js:2: two"), "{grouped}");
         std::fs::write(
             dir.join("src/env.sh"),
             "API_KEY=\\\nOpaqueValue0123456789\nNot logged in\n",
@@ -9598,6 +10000,7 @@ mod tests {
                  src/env3.sh:3 src/pipe.txt:1 src/max.txt:1 src/over.txt:1",
                 usize::MAX
             ),
+            false,
         )
         .unwrap();
         assert!(shown.contains("src/a.js:2: two"), "{shown}");
@@ -9616,19 +10019,480 @@ mod tests {
         let long: String = (0..12)
             .map(|k| format!("src/long.txt:{}-{} ", k * 30 + 1, k * 30 + 20))
             .collect();
-        let shown = cited_source_for_judge(&dir, &long).unwrap();
+        let shown = cited_source_for_judge(&dir, &long, false).unwrap();
         assert!(shown.contains("src/long.txt:1: xxx"), "{shown}");
         assert!(shown.contains("[further cited lines elided by the harness]"));
         assert!(!shown.contains("src/long.txt:331:"));
         assert!(shown.len() <= CITED_CAP + 100, "{}", shown.len());
         // Many cites stay within the count.
         let many: String = (1..=200).map(|n| format!("src/f{n}.js:{n} ")).collect();
-        let shown = cited_source_for_judge(&dir, &many).unwrap();
+        let shown = cited_source_for_judge(&dir, &many, false).unwrap();
         assert!(shown.len() <= CITED_CAP + 200, "{}", shown.len());
         assert_eq!(shown.matches("(not read").count(), CITED_MAX);
-        assert!(cited_source_for_judge(&dir, "no cites here").is_none());
+        assert!(cited_source_for_judge(&dir, "no cites here", false).is_none());
+
+        std::fs::write(
+            dir.join("src/init.c"),
+            "line\n".repeat(198) + "return init();\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/init_test.py"),
+            "line\n".repeat(27) + "assert init()\n",
+        )
+        .unwrap();
+        let repeated: String = (1..=CITED_MAX)
+            .map(|n| format!("src/long.txt:{} ", n * 15))
+            .collect();
+        let report = format!("{repeated} src/init.c:196 src/init_test.py:25");
+        let shown = cited_source_for_judge(&dir, &report, true).unwrap();
+        assert!(shown.contains("src/init.c:199: return init();"), "{shown}");
+        assert!(
+            shown.contains("src/init_test.py:28: assert init()"),
+            "{shown}"
+        );
+        assert!(shown.len() <= CITED_CAP + 100, "{}", shown.len());
+
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    // ---- W18: two-pass allocation of the CITED SOURCE section -------------------------------
+
+    /// A scratch worktree for a cite test: files are written under it, the directory is removed on drop.
+    #[cfg(unix)]
+    struct CiteTree(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl CiteTree {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("core-w18-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn put(&self, rel: &str, body: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+
+        /// `count` lines `"<tag> line NNN <pad>"`, each `width` bytes before its newline.
+        fn numbered(&self, rel: &str, tag: &str, count: usize, width: usize) {
+            let body: String = (1..=count)
+                .map(|n| {
+                    let head = format!("{tag} line {n:03} ");
+                    format!("{head}{}\n", "=".repeat(width.saturating_sub(head.len())))
+                })
+                .collect();
+            self.put(rel, &body);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CiteTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The marker the section ends with (the wording the tests pin).
+    #[cfg(unix)]
+    fn marker_text(dropped: usize, partial: usize) -> String {
+        if partial == 0 {
+            format!("… [further cited lines elided by the harness] ({dropped} cites not shown)\n")
+        } else {
+            format!(
+                "… [further cited lines elided by the harness] ({dropped} cites not shown, \
+                 {partial} shown in part)\n"
+            )
+        }
+    }
+
+    /// How many times `path:n:` heads a row of the section.
+    #[cfg(unix)]
+    fn cite_rows(shown: &str, path: &str, n: usize) -> usize {
+        shown.matches(&format!("\n{path}:{n}: ")).count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_short_cite_after_many_window_cites_is_still_served_w18() {
+        // The replay of the watcher's review of the report-mode citations: a dozen overlapping
+        // window cites on one file, then one short exact line. Windows are paid for first on the
+        // pristine code, which stopped at the first block that did not fit.
+        let tree = CiteTree::new("replay");
+        tree.numbered("docs/plan.md", "plan", 100, 120);
+        let mut work: Vec<String> = (0..11)
+            .map(|k| format!("docs/plan.md:{}", 10 + 4 * k))
+            .collect();
+        work.push("docs/plan.md:90".to_string());
+        let work = work.join(" ");
+        for report in [true, false] {
+            let shown = cited_source_for_judge(&tree.0, &work, report).unwrap();
+            assert!(
+                cite_rows(&shown, "docs/plan.md", 90) == 1,
+                "{report}: {shown}"
+            );
+            for k in 0..11 {
+                assert_eq!(cite_rows(&shown, "docs/plan.md", 10 + 4 * k), 1, "{shown}");
+            }
+            assert!(shown.len() <= CITED_CAP, "{}", shown.len());
+            assert!(!shown.contains("elided"), "nothing was dropped: {shown}");
+            // Spare bytes went to context, each line once.
+            for n in 1..=100 {
+                assert!(cite_rows(&shown, "docs/plan.md", n) <= 1, "{n}: {shown}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_exact_lines_alone_over_the_cap_cut_or_drop_cites_and_the_marker_counts_them_w18() {
+        let tree = CiteTree::new("over");
+        tree.numbered("big.txt", "big", 200, 200);
+        tree.put("small.txt", "alpha\nbeta\n");
+        // Three 20-line ranges cannot all fit (each is about 4.3 KB); a short cite after them can.
+        // The second range is shown as far as the rest of the budget goes, the third not at all.
+        let shown = cited_source_for_judge(
+            &tree.0,
+            "big.txt:1-20 big.txt:41-60 big.txt:81-100 small.txt:2",
+            false,
+        )
+        .unwrap();
+        assert_eq!(cite_rows(&shown, "big.txt", 1), 1, "{shown}");
+        assert_eq!(cite_rows(&shown, "big.txt", 20), 1, "{shown}");
+        assert_eq!(cite_rows(&shown, "big.txt", 41), 1, "{shown}");
+        assert_eq!(cite_rows(&shown, "big.txt", 60), 0, "{shown}");
+        assert_eq!(cite_rows(&shown, "big.txt", 81), 0, "{shown}");
+        assert_eq!(cite_rows(&shown, "small.txt", 2), 1, "{shown}");
+        assert!(shown.ends_with(&marker_text(1, 1)), "{shown}");
+        assert!(shown.len() <= CITED_CAP, "{}", shown.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_the_marker_is_inside_the_cap_whatever_the_line_width_w18() {
+        let tree = CiteTree::new("marker");
+        let mut dropped_somewhere = false;
+        for width in (60..=239).step_by(7) {
+            tree.numbered("f.txt", "w", 400, width);
+            let work: String = (0..CITED_MAX + 4)
+                .map(|k| format!("f.txt:{}-{} ", 1 + k * 22, 12 + k * 22))
+                .collect();
+            for report in [false, true] {
+                let shown = cited_source_for_judge(&tree.0, &work, report).unwrap();
+                assert!(shown.len() <= CITED_CAP, "{width}: {}", shown.len());
+                let marked = shown.contains("[further cited lines elided by the harness]");
+                let first_rows = (0..CITED_MAX)
+                    .filter(|k| cite_rows(&shown, "f.txt", 1 + k * 22) == 1)
+                    .count();
+                let whole = (0..CITED_MAX)
+                    .filter(|k| cite_rows(&shown, "f.txt", 12 + k * 22) == 1)
+                    .count();
+                if marked {
+                    dropped_somewhere = true;
+                    let marker = marker_text(CITED_MAX - first_rows, first_rows - whole);
+                    assert!(
+                        shown.ends_with(&marker),
+                        "{width} {first_rows} {whole}: {shown}"
+                    );
+                } else {
+                    assert_eq!(whole, CITED_MAX, "{width}");
+                }
+            }
+        }
+        assert!(dropped_somewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_overlapping_ranges_and_windows_show_every_line_once_in_cite_order_w18() {
+        let tree = CiteTree::new("overlap");
+        tree.numbered("src/deep/a.rs", "a", 40, 30);
+        tree.numbered("b.rs", "b", 40, 30);
+        // Ranges overlap (5-9 and 7-12), a window reaches into another cite's lines, and the same
+        // line is cited in two files.
+        let work = "src/deep/a.rs:5-9 src/deep/a.rs:7-12 src/deep/a.rs:14 b.rs:7 src/deep/a.rs:30";
+        for report in [false, true] {
+            let shown = cited_source_for_judge(&tree.0, work, report).unwrap();
+            for n in 1..=40 {
+                assert!(cite_rows(&shown, "src/deep/a.rs", n) <= 1, "{n}: {shown}");
+                assert!(cite_rows(&shown, "b.rs", n) <= 1, "{n}: {shown}");
+            }
+            for n in (5..=12).chain([14, 30]) {
+                assert_eq!(cite_rows(&shown, "src/deep/a.rs", n), 1, "{n}: {shown}");
+            }
+            assert_eq!(cite_rows(&shown, "b.rs", 7), 1, "{shown}");
+            // Context fills what is left, up to the window of the mode.
+            let around = if report { 4 } else { 2 };
+            assert_eq!(
+                cite_rows(&shown, "src/deep/a.rs", 30 - around),
+                1,
+                "{shown}"
+            );
+            assert_eq!(
+                cite_rows(&shown, "src/deep/a.rs", 30 + around),
+                1,
+                "{shown}"
+            );
+            assert_eq!(
+                cite_rows(&shown, "src/deep/a.rs", 30 + around + 1),
+                0,
+                "{shown}"
+            );
+            // No marker, and the cites keep the order they were made in.
+            assert!(!shown.contains("elided"), "{shown}");
+            let at = |p: &str, n: usize| shown.find(&format!("\n{p}:{n}: ")).unwrap();
+            if !report {
+                assert!(at("src/deep/a.rs", 5) < at("src/deep/a.rs", 14));
+                assert!(at("src/deep/a.rs", 14) < at("b.rs", 7));
+                assert!(at("b.rs", 7) < at("src/deep/a.rs", 30));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_trimmed_window_never_reaches_into_another_cites_lines_when_the_budget_is_tight_w18()
+    {
+        let tree = CiteTree::new("tight");
+        tree.numbered("t.txt", "t", 300, 200);
+        // Sixteen distinct single-line cites about 17 lines apart: exact lines cost ~3.5 KB, so
+        // only about a dozen context lines fit. Round-robin gives each cite one line of context
+        // before any cite gets a second.
+        let work: String = (0..CITED_MAX)
+            .map(|k| format!("t.txt:{} ", 10 + k * 17))
+            .collect();
+        let shown = cited_source_for_judge(&tree.0, &work, true).unwrap();
+        assert!(shown.len() <= CITED_CAP);
+        for k in 0..CITED_MAX {
+            assert_eq!(cite_rows(&shown, "t.txt", 10 + k * 17), 1, "{k}: {shown}");
+        }
+        let near = |d: usize| {
+            (0..CITED_MAX)
+                .map(|k| {
+                    cite_rows(&shown, "t.txt", 10 + k * 17 - d)
+                        + cite_rows(&shown, "t.txt", 10 + k * 17 + d)
+                })
+                .sum::<usize>()
+        };
+        assert!(near(1) > 0 && near(1) >= near(2), "{} {}", near(1), near(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_window_boundary_inside_a_continuation_chain_never_shows_the_chain_w18() {
+        let tree = CiteTree::new("chain");
+        tree.put(
+            "run.sh",
+            "echo one\necho two\nAPI_KEY=\\\n\\\n\\\nOpaqueValue0123456789\nnext one\nnext two\nnext three\n",
+        );
+        // Cite 5 and 6: with a window of 2 or 4 the first row is inside the chain, or its middle.
+        for work in [
+            "run.sh:6",
+            "run.sh:5",
+            "run.sh:4",
+            "run.sh:7",
+            "run.sh:6-7",
+            "run.sh:2",
+        ] {
+            for report in [false, true] {
+                let shown = cited_source_for_judge(&tree.0, work, report).unwrap();
+                assert!(!shown.contains("OpaqueValue0123456789"), "{work}: {shown}");
+                assert!(!shown.contains("API_KEY="), "{work}: {shown}");
+                // Every row of the chain that is shown is withheld, none is printed bare.
+                for n in 3..=6 {
+                    let row = shown.find(&format!("\nrun.sh:{n}: "));
+                    if let Some(at) = row {
+                        assert!(
+                            shown[at..].starts_with(&format!("\nrun.sh:{n}: (withheld")),
+                            "{work} {n}: {shown}"
+                        );
+                    }
+                }
+            }
+        }
+        // A chain that is clean is shown as it is, whichever of its rows a window starts on.
+        tree.put("ok.sh", "a\nb \\\nc \\\nd\ne\n");
+        let shown = cited_source_for_judge(&tree.0, "ok.sh:4", false).unwrap();
+        assert!(shown.contains("ok.sh:3: c \\"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_multi_byte_lines_are_counted_in_bytes_and_never_cut_inside_a_character_w18() {
+        let tree = CiteTree::new("utf8");
+        let emoji = "😀".repeat(300);
+        let combining = "e\u{301}".repeat(300);
+        let cjk = "漢字".repeat(150);
+        let body: String = (0..30)
+            .map(|k| match k % 3 {
+                0 => format!("{emoji}\n"),
+                1 => format!("{combining}\n"),
+                _ => format!("{cjk}\n"),
+            })
+            .collect();
+        tree.put("u.txt", &body);
+        let work: String = (0..CITED_MAX)
+            .map(|k| format!("u.txt:{} ", 1 + k))
+            .collect();
+        for report in [false, true] {
+            let shown = cited_source_for_judge(&tree.0, &work, report).unwrap();
+            assert!(shown.len() <= CITED_CAP, "{}", shown.len());
+            assert!(shown.chars().count() < shown.len());
+            assert!(!shown.contains('\u{fffd}'));
+            let row = shown
+                .lines()
+                .find(|l| l.starts_with("u.txt:1: "))
+                .expect("cite 1 is served");
+            // 240 whole characters of the emoji line, not 240 bytes and not a cut character.
+            assert_eq!(row, format!("u.txt:1: {}", "😀".repeat(240)));
+        }
+        // A long multi-byte line against a cap that falls inside it: whole rows only.
+        tree.put("v.txt", &format!("{}\n", "😀".repeat(240)).repeat(20));
+        let work: String = (1..=CITED_MAX).map(|k| format!("v.txt:{k} ")).collect();
+        let shown = cited_source_for_judge(&tree.0, &work, false).unwrap();
+        assert!(shown.len() <= CITED_CAP, "{}", shown.len());
+        assert!(shown.is_char_boundary(shown.len()));
+        assert!(shown.ends_with(" cites not shown)\n"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_the_sixteen_cite_limit_and_a_cite_repeated_across_files_hold_w18() {
+        let tree = CiteTree::new("limit");
+        for f in ["a", "b", "c"] {
+            tree.numbered(&format!("{f}/x.txt"), f, 60, 20);
+        }
+        // The same line number in three files is three cites; 20 distinct lines of one file is
+        // 16 cites, in order.
+        let mut work = String::from("a/x.txt:2 b/x.txt:2 c/x.txt:2 ");
+        for n in 10..30 {
+            work.push_str(&format!("a/x.txt:{n} "));
+        }
+        let shown = cited_source_for_judge(&tree.0, &work, false).unwrap();
+        for f in ["a", "b", "c"] {
+            assert_eq!(cite_rows(&shown, &format!("{f}/x.txt"), 2), 1, "{shown}");
+        }
+        for n in 10..(10 + CITED_MAX - 3) {
+            assert_eq!(cite_rows(&shown, "a/x.txt", n), 1, "{n}: {shown}");
+        }
+        for n in (10 + CITED_MAX - 3 + 3)..30 {
+            assert_eq!(cite_rows(&shown, "a/x.txt", n), 0, "{n}: {shown}");
+        }
+        assert!(shown.len() <= CITED_CAP);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_first_cite_alone_over_the_cap_shows_its_leading_rows_w18() {
+        let tree = CiteTree::new("first");
+        // 240 CJK characters are 720 bytes a row: 21 rows are far over the cap.
+        let line = "漢".repeat(240);
+        tree.put("wide.txt", &format!("{line}\n").repeat(40));
+        for report in [false, true] {
+            let shown = cited_source_for_judge(&tree.0, "wide.txt:3-30", report).unwrap();
+            assert_eq!(cite_rows(&shown, "wide.txt", 3), 1, "{shown}");
+            assert_eq!(cite_rows(&shown, "wide.txt", 4), 1, "{shown}");
+            assert_eq!(cite_rows(&shown, "wide.txt", 23), 0, "{shown}");
+            // Leading rows only, in order, no row twice, whole characters.
+            let rows: Vec<usize> = (1..=40)
+                .filter(|n| cite_rows(&shown, "wide.txt", *n) == 1)
+                .collect();
+            assert_eq!(
+                rows,
+                (rows[0]..=*rows.last().unwrap()).collect::<Vec<_>>(),
+                "{rows:?}"
+            );
+            assert_eq!(rows[0], 3, "{rows:?}");
+            assert!(shown.ends_with(&marker_text(0, 1)), "{shown}");
+            assert!(shown.len() <= CITED_CAP, "{}", shown.len());
+            assert!(shown.contains(&format!("wide.txt:3: {line}\n")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_partial_range_never_cuts_a_continuation_chain_nor_shows_redacted_content_w18() {
+        let tree = CiteTree::new("partial");
+        let mut hit = false;
+        for chars in (150..=240).step_by(3) {
+            for lead in 3..=9 {
+                let wide = "漢".repeat(chars);
+                let mut body = String::new();
+                for _ in 0..lead {
+                    body.push_str(&format!("{wide}\n"));
+                }
+                // A secret continuation chain of eleven lines, then more wide lines.
+                body.push_str("API_KEY=\\\n");
+                body.push_str(&"\\\n".repeat(9));
+                body.push_str("OpaqueValue0123456789\n");
+                for _ in 0..12 {
+                    body.push_str(&format!("{wide}\n"));
+                }
+                tree.put("run.sh", &body);
+                let (c0, c1) = (lead + 1, lead + 11);
+                let last = 1 + CITED_SPAN;
+                let shown =
+                    cited_source_for_judge(&tree.0, &format!("run.sh:1-{last}"), false).unwrap();
+                let ctx = format!("{chars} {lead}");
+                assert!(shown.len() <= CITED_CAP, "{ctx}: {}", shown.len());
+                assert!(!shown.contains("OpaqueValue0123456789"), "{ctx}: {shown}");
+                assert!(!shown.contains("API_KEY="), "{ctx}: {shown}");
+                assert_eq!(cite_rows(&shown, "run.sh", 1), 1, "{ctx}: {shown}");
+                let chain = (c0..=c1)
+                    .filter(|n| cite_rows(&shown, "run.sh", *n) == 1)
+                    .count();
+                assert!(
+                    chain == 0 || chain == 11,
+                    "{ctx}: chain cut in half ({chain}): {shown}"
+                );
+                for n in c0..=c1 {
+                    if cite_rows(&shown, "run.sh", n) == 1 {
+                        let at = shown.find(&format!("\nrun.sh:{n}: ")).unwrap();
+                        assert!(
+                            shown[at..].starts_with(&format!("\nrun.sh:{n}: (withheld")),
+                            "{ctx} {n}: {shown}"
+                        );
+                    }
+                }
+                let last_row = (1..=last)
+                    .filter(|n| cite_rows(&shown, "run.sh", *n) == 1)
+                    .max()
+                    .unwrap();
+                if cite_rows(&shown, "run.sh", last) == 0 {
+                    // Cut short: the marker says so, inside the cap.
+                    assert!(shown.ends_with(&marker_text(0, 1)), "{ctx}: {shown}");
+                    if chain == 0 && last_row + 1 == c0 {
+                        // The leading rows before the chain were kept, the chain left out whole.
+                        hit = true;
+                    }
+                }
+            }
+        }
+        assert!(hit, "no run cut the range at a chain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cited_a_note_that_does_not_fit_is_dropped_and_counted_w18() {
+        let tree = CiteTree::new("note");
+        let mut hit = false;
+        for width in 150..=239 {
+            tree.numbered("f.txt", "n", 60, width);
+            let work = "f.txt:1-20 f.txt:41-47 missing.txt:3";
+            let shown = cited_source_for_judge(&tree.0, work, false).unwrap();
+            assert!(shown.len() <= CITED_CAP, "{width}: {}", shown.len());
+            if !shown.contains("missing.txt:3: (not read") {
+                hit = true;
+                assert!(shown.contains(" cites not shown"), "{width}: {shown}");
+                let tail = shown.rsplit('(').next().unwrap();
+                let dropped: usize = tail.split(' ').next().unwrap().parse().unwrap();
+                assert!(dropped >= 1, "{width}: {shown}");
+            }
+        }
+        assert!(hit, "no width left the note without room");
     }
 
     #[test]
@@ -9845,6 +10709,67 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
         (rec, verdict)
+    }
+
+    #[test]
+    fn a_generated_workflow_keeps_selected_requirements_in_the_judge_prompt() {
+        let (dir, mut input) = stored_report_input_2140();
+        input.workflow_id = format!("wf-{}", input.run_id);
+        let row = "- fixture totals.js::REQ-001: Keep every entry.";
+        input.prior_outputs.push(crate::workflow::PriorUnitOutput {
+            label: crate::review_context::SELECTED_REQUIREMENTS_LABEL.into(),
+            output: row.into(),
+        });
+        input.prior_outputs.push(crate::workflow::PriorUnitOutput {
+            label: "[operator rulings — unit 2]".into(),
+            output: "Keep the original scope for this requirement.".into(),
+        });
+        input.prior_outputs.push(crate::workflow::PriorUnitOutput {
+            label: "[QE acceptance record — unit 1]".into(),
+            output: r#"{"verdict":"PASS","reviewer_basis":"executor_seat","same_cli":false}"#
+                .into(),
+        });
+        input.prior_outputs.push(crate::workflow::PriorUnitOutput {
+            label: "[claude — unit 1 — depends_on `map`]".into(),
+            output: "UNVERIFIED AUTHOR PROCESS CLAIM".into(),
+        });
+        let roster = [
+            seat("codex", "codex exec {PROMPT}"),
+            seat("pi", "pi -p {PROMPT}"),
+        ];
+        let recorded = Arc::new(CriterionFollowingJudge::default());
+        let runner: Arc<dyn StepRunner> = recorded.clone();
+        let _ = run_unit_and_judge_on(
+            &runner,
+            &input,
+            None,
+            &|_| {},
+            &roster,
+            &[],
+            &[],
+            JudgeFallbackCtx::default(),
+            None,
+            None,
+            None,
+        );
+        let calls = recorded.0.lock().unwrap();
+        let prompt = &calls
+            .iter()
+            .find(|call| call.unit.session_id == "validator")
+            .expect("judge call")
+            .unit
+            .description;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(prompt.contains(&format!(
+            "Selected requirement records from the launch brief (source data):\n{row}"
+        )));
+        assert!(prompt
+            .contains("Workflow process record (engine data, separate from repository findings)"));
+        assert!(prompt.contains("Keep the original scope for this requirement."));
+        assert!(prompt.contains(
+            "[QE acceptance record — unit 1]\n{\"verdict\":\"PASS\",\"reviewer_basis\":\"executor_seat\",\"same_cli\":false}"
+        ));
+        assert!(!prompt.contains("UNVERIFIED AUTHOR PROCESS CLAIM"));
     }
 
     /// (core#2140) A report judge's criterion carries the rubric once, and never the rubric's

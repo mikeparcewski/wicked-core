@@ -16065,6 +16065,65 @@ fn dispatch_unit_with(
             }
         }
     }
+    if unit.role == crate::workflow::PhaseRole::Evaluator && unit.tool_cmd.is_none() {
+        if let Some(output) = session.repo_ref.as_deref().and_then(|repo_ref| {
+            crate::review_context::selected_requirements(
+                &session.workflow_id,
+                session
+                    .team_plan
+                    .as_ref()
+                    .and_then(|plan| plan.preset.as_deref()),
+                &session.problem,
+                repo_ref,
+            )
+        }) {
+            let label = crate::review_context::SELECTED_REQUIREMENTS_LABEL.to_string();
+            context_items.push(crate::event::InjectedContext::new(
+                unit.ord,
+                label.clone(),
+                output.len(),
+            ));
+            prior_outputs.push(PriorUnitOutput { label, output });
+        }
+    }
+    let preset = session
+        .team_plan
+        .as_ref()
+        .and_then(|plan| plan.preset.as_deref())
+        .unwrap_or(&session.workflow_id);
+    if preset == "release"
+        && unit.tool_cmd.is_none()
+        && (unit.role == crate::workflow::PhaseRole::Evaluator
+            || crate::qe_acceptance::review::applies(unit))
+    {
+        if let Some(record) = subscribers
+            .log_root()
+            .and_then(|root| crate::qe_acceptance::release_record::for_run(root, run_id))
+        {
+            context_items.push(crate::event::InjectedContext::new(
+                unit.ord,
+                record.label.clone(),
+                record.output.len(),
+            ));
+            prior_outputs.push(record);
+        }
+        if unit.phase_id() == Some("fidelity")
+            && !session.auto_deliver
+            && session
+                .workdir
+                .as_deref()
+                .is_some_and(crate::repo::has_no_git_remote)
+        {
+            let label = crate::qe_acceptance::release_record::LOCAL_FIDELITY_LABEL.to_string();
+            let output = crate::qe_acceptance::release_record::LOCAL_FIDELITY.to_string();
+            context_items.push(crate::event::InjectedContext::new(
+                unit.ord,
+                label.clone(),
+                output.len(),
+            ));
+            prior_outputs.push(PriorUnitOutput { label, output });
+        }
+    }
     // Operator ruling 2026-11-06: a reviewer and QE acceptance are handed the requirements the change
     // touches, with any known code mismatch and how the map relates to this run's base (a map from
     // another commit is labelled stale, and every map describes the code BEFORE the change). The
@@ -32044,6 +32103,63 @@ mod request_changes_tests {
         .unwrap();
         let units = crate::domain::session_units(&store, &run_id).unwrap();
         assert!(units[3].carried_keys.is_empty() && units[3].carried_tree.is_none());
+    }
+
+    #[test]
+    fn a_catalog_map_dispatch_injects_selected_requirements_from_the_launch() {
+        let run_id = format!("requirements-context-{}", std::process::id());
+        let mut store = open_store(Some(":memory:")).unwrap();
+        seed_bug(&mut store, &run_id, true);
+        let row = "- fixture totals.js::REQ-001: Keep every entry.";
+        let mut session = crate::domain::get_session(&store, &run_id)
+            .unwrap()
+            .unwrap();
+        session.workflow_id = format!("wf-{run_id}");
+        session.team_plan = Some(crate::plan_gate::TeamPlanState {
+            preset: Some("map-requirements".into()),
+            ..Default::default()
+        });
+        session.repo_ref = Some("fixture".into());
+        session.problem = format!(
+            "Map this requirement.\n\nSelected requirement records (source data):\n{row}\n\n\
+             Map these exact records. Compare observations recovered from code with documented intent separately."
+        );
+        session.status = SessionStatus::Executing;
+        session.unit_ix = 3;
+        put_node(&mut store, session.to_node()).unwrap();
+        let mut units = crate::domain::session_units(&store, &run_id).unwrap();
+        units[3].status = UnitStatus::Pending;
+        put_node(&mut store, units[3].to_node()).unwrap();
+
+        let mut subscribers = crate::event_log::EventSink::default();
+        let (subscriber, events) = channel();
+        subscribers.push(subscriber);
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        dispatch_unit(
+            &mut store,
+            &mut subscribers,
+            &runner,
+            &tx,
+            &run_id,
+            3,
+            &None,
+            &None,
+            uuid::Uuid::nil(),
+            false,
+        )
+        .unwrap();
+        assert!(drain(&events).into_iter().any(|event| match event {
+            CoreEvent::UnitContextInjected {
+                ord: 4,
+                prior_units,
+                ..
+            } => prior_units.iter().any(|item| {
+                item.label == crate::review_context::SELECTED_REQUIREMENTS_LABEL
+                    && item.output_bytes == row.len()
+            }),
+            _ => false,
+        }));
     }
 
     /// (core#2256, round 3) DISPATCH level, a plain (non-editor) run: the verify review's own

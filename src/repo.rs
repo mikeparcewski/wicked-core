@@ -1530,6 +1530,16 @@ pub(crate) fn requirements_evidence_for(
 /// The whole drift read's git budget: the requirements read sits in crew's 5 s window.
 const DRIFT_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Distinguish an explicitly local checkout from one whose remote could not be read.
+pub(crate) fn has_no_git_remote(root: &str) -> bool {
+    git_run(
+        root,
+        &["remote"],
+        std::time::Instant::now() + DRIFT_GIT_BUDGET,
+    )
+    .is_some_and(|result| result.status.success() && result.stdout.is_empty())
+}
+
 /// `git -C <root> <args>` that must finish by `deadline` (killed and reaped otherwise), never
 /// prompts and never lazily fetches a missing object in a partial clone. Its trimmed stdout on
 /// success when non-empty, else `None`.
