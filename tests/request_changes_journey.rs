@@ -571,6 +571,40 @@ fn a_failed_tool_check_ruled_fail_parks_and_send_back_reworks_the_creator() {
     );
 }
 
+/// A triage judge that asks for a flag the engine does not let it add parks the run at the triage
+/// gate, the flag named, before anything runs again.
+#[cfg(unix)]
+#[test]
+fn a_triage_flag_off_the_list_parks_the_run_with_the_flag_named() {
+    let run = "tool-check-flag";
+    let (_core, ev, _handed, triaged, log) = launch_tool_check(
+        "tool-check-flag",
+        run,
+        "test",
+        "DECISION: RETRY_WITH_FLAG --yolo",
+    );
+    let seen = drain_until(&ev, run, |e| {
+        matches!(
+            e,
+            CoreEvent::AwaitingHuman { .. } | CoreEvent::SessionFailed { .. }
+        )
+    });
+    assert!(
+        seen.iter().any(
+            |e| matches!(e, CoreEvent::AwaitingHuman { ord: 2, gate_kind, prompt, .. }
+            if gate_kind == "triage" && prompt.contains("--yolo"))
+        ),
+        "the person is asked, with the flag named: {seen:?}"
+    );
+    assert_eq!(*triaged.lock().unwrap(), 1);
+    let runs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "nothing ran again before the person answered: {runs:?} {seen:?}"
+    );
+}
+
 /// (e2e F30, threat T2) No answer at the new triage gate gets past the failed check without it
 /// running again: each answer is either refused, or the check runs again (and, still failing,
 /// parks again). The one way on is the creator's rework (request changes / an accepted
