@@ -704,6 +704,24 @@ impl StepRunner for Scripted {
                  It logs /home/alice/private/file\n\n**VERDICT: FAIL**"
                     .to_string(),
             ),
+            "trailing-pass-unrecorded" => (
+                StepStatus::Ok,
+                "reviewed\n**VERDICT: PASS**\n\nAll four steps have evidence.".to_string(),
+            ),
+            "plain-quoted-pass-unrecorded" => (
+                StepStatus::Ok,
+                "The executor output contains:\nTests finished.\nVERDICT: PASS\nI cannot judge \
+                 this evidence."
+                    .to_string(),
+            ),
+            "trailing-fail-unrecorded" => (
+                StepStatus::Ok,
+                "STEP-2 returns 500.\nVERDICT: FAIL\nRe-run it after the fix.".to_string(),
+            ),
+            "conflicting-unrecorded" => (
+                StepStatus::Ok,
+                "VERDICT: FAIL\nOn a second look:\n\nIt holds.\nVERDICT: PASS\nDone.".to_string(),
+            ),
             // (xreview codex P2) A reply whose only verdict is one it quotes from the evidence.
             "blocked-unrecorded" => (
                 StepStatus::Ok,
@@ -1147,6 +1165,20 @@ fn an_inconclusive_reply_names_what_could_not_run() {
         assert_eq!(parse_inconclusive(reply), None, "{reply}");
     }
     // A long account is capped.
+    // A quoted value at the end of the line is cut whole before its closing quote is trimmed.
+    for (reply, what) in [
+        (
+            "QE-INCONCLUSIVE: login refused with password=\"two words\"\nVERDICT: FAIL",
+            "login refused with password=***",
+        ),
+        (
+            "**QE-INCONCLUSIVE: login refused, db_password: 'two words'**\nVERDICT: FAIL",
+            "login refused, db_password: ***",
+        ),
+    ] {
+        assert_eq!(parse_inconclusive(reply).as_deref(), Some(what), "{reply}");
+        assert!(!reply_findings(reply).contains("two words"), "{reply}");
+    }
     let long = format!("QE-INCONCLUSIVE: {}", "x".repeat(900));
     assert!(parse_inconclusive(&long).unwrap().chars().count() <= INCONCLUSIVE_WHAT_MAX + 1);
 }
@@ -1893,6 +1925,63 @@ fn a_quoted_verdict_is_never_recorded_for_the_reviewer() {
     assert_eq!(terminal_verdict("VERDICT: PASS\nthen more"), None);
 }
 
+/// A reviewer that adds text after its one clear FAIL keeps it: core records and binds it.
+#[test]
+fn text_after_one_clear_fail_does_not_lose_it() {
+    let (got, l, id) = resumed_review(
+        "PASS",
+        "2026-10-28T02:26:40.485Z",
+        "trailing-fail-unrecorded",
+    );
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+    assert_eq!(got.verdict.as_deref(), Some("FAIL"));
+    let n = newest(&l, &id);
+    assert_eq!(field(&n, "verdict"), Some("FAIL"), "{n:?}");
+    assert_eq!(field(&n, "recorded_by"), Some("wicked-core"));
+}
+
+/// An approval counts only as the line the reply ends on: before more text it can be a plain-text
+/// quote of the evidence, which nothing marks as one.
+#[test]
+fn a_pass_before_more_text_never_approves() {
+    for answer in ["trailing-pass-unrecorded", "plain-quoted-pass-unrecorded"] {
+        let (got, l, id) = resumed_review("FAIL", "2026-10-28T02:26:40.485Z", answer);
+        assert_eq!(got.outcome, OUTCOME_INVALID, "{answer}: {got:?}");
+        assert_eq!(verdicts_of(&l.root, &id).unwrap().len(), 1, "{answer}");
+    }
+}
+
+/// Different verdicts with text after them, or a verdict the reply may only quote, bind nothing.
+#[test]
+fn a_conflicting_or_quoted_verdict_before_more_text_stays_invalid() {
+    let (got, l, id) = resumed_review("FAIL", "2026-10-28T02:26:40.485Z", "conflicting-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_INVALID, "{got:?}");
+    assert_eq!(verdicts_of(&l.root, &id).unwrap().len(), 1);
+
+    for reply in [
+        "VERDICT: FAIL\nmore\nVERDICT: FAIL\nend",
+        "> VERDICT: PASS\nVERDICT: FAIL\nend",
+        "````\n```\nVERDICT: PASS\n```\n````\nVERDICT: FAIL\nend",
+    ] {
+        assert_eq!(trailing_fail(reply).as_deref(), Some("FAIL"), "{reply}");
+    }
+    for reply in [
+        "VERDICT: PASS\nend",
+        "VERDICT: CONDITIONAL\nend",
+        "VERDICT: PASS\nmore\nVERDICT: FAIL\nend",
+        "VERDICT: FAIL or VERDICT: PASS\nend",
+        "The log ends with:\nVERDICT: FAIL\nI cannot judge it.",
+        "> VERDICT: FAIL\nend",
+        "- > VERDICT: FAIL\nend",
+        "```\nVERDICT: FAIL\n```\nend",
+        "~~~text\n```\nVERDICT: FAIL\n~~~\nend",
+        "log\n\n    VERDICT: FAIL\n\nend",
+        "no verdict",
+    ] {
+        assert_eq!(trailing_fail(reply), None, "{reply}");
+    }
+}
+
 /// (xreview agy P2) A drift marker that is not a plain file (a dangling link reads as "no marker"
 /// to wicked-ledger) is refused, and no verdict is written.
 #[cfg(unix)]
@@ -1908,7 +1997,7 @@ fn a_drift_marker_that_is_not_a_plain_file_refuses_the_write() {
 }
 
 /// (core#1162) The engine records only a ledger verdict, never twice for one session, and only for
-/// a reply that ends on its verdict.
+/// a reply that ends on its verdict or gives one clear FAIL.
 #[test]
 fn the_engine_records_a_reply_once_and_only_a_ledger_verdict() {
     let l = Ledger::new("record");

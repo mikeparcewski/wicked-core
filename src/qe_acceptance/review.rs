@@ -339,9 +339,10 @@ pub(crate) fn reviewer_brief(dir: &str) -> String {
          wicked-core started this session for this review alone (no plan writing, no test \
          execution): judge the scenario, plan and evidence in that dir (no plan: judge the \
          scenario's assertions), plus any engine records named below. End with your own \
-         `VERDICT: <token>`. Core records that line in the QE ledger for this session. Leave the \
-         ledger untouched. Use `{INCONCLUSIVE_MARKER} <what, why>` before VERDICT only when a \
-         required check has no reviewable result."
+         `VERDICT: <token>` as the last line, outside any code fence. Core records \
+         that line in the QE ledger for this session. Leave the ledger untouched. Use \
+         `{INCONCLUSIVE_MARKER} <what, why>` before VERDICT only when a required check has no \
+         reviewable result."
     )
 }
 
@@ -817,7 +818,10 @@ pub(crate) fn parse_inconclusive(output: &str) -> Option<String> {
     };
     let decoration = |c: char| c.is_whitespace() || "*-_>#`\"'".contains(c);
     if let Some(what) = inconclusive_marker(output) {
-        return Some(cap(what.trim_matches(decoration)));
+        // Redacted before the outer marks are cut: a value that lost its closing quote
+        // (`password="…"` at the end of the line) no longer reads as one.
+        let clean = crate::deliver_lift::redact_log_text(what);
+        return Some(cap(clean.trim_matches(|c: char| decoration(c) && c != '*')));
     }
     output.lines().rev().find_map(|l| {
         let mut t = l.trim_start_matches(decoration);
@@ -1221,8 +1225,8 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
 
 /// (core#1162, xreview codex P2) The verdict the reply ENDS on, as the reviewer contract asks
 /// ("end your reply with the reviewer's VERDICT line"): its last non-blank line, outside any code
-/// fence and not a `>` quote. `None` otherwise — a verdict quoted from the evidence, or one the
-/// reply went on past, is never recorded on the reviewer's behalf.
+/// fence and not a `>` quote. `None` otherwise: a verdict quoted from the evidence is never recorded
+/// on the reviewer's behalf, and of those the reply went on past only a FAIL ([`trailing_fail`]).
 pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
     let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
@@ -1237,6 +1241,60 @@ pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
     crate::validator::parse_evaluator_verdict(line).token
 }
 
+/// The reviewer's one clear FAIL when its reply goes on past it (a closing remark, a note). Every
+/// verdict line of its own must name FAIL and no other token. A line in a code fence, in an indented
+/// block, on a `>` quote or introduced by a line ending in `:` can be quoted evidence, so it is not
+/// the reviewer's own. Plain text can quote a verdict without any of these marks, so no other token
+/// is taken from here: an approval counts only as the line the reply ends on.
+fn trailing_fail(output: &str) -> Option<String> {
+    let mut fence: Option<&str> = None;
+    let mut introduced = false;
+    let mut found: Option<String> = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let after_intro = std::mem::replace(&mut introduced, line.ends_with(':'));
+        let mark = line.chars().next().filter(|c| "`~".contains(*c));
+        let rest = mark.map_or(line, |c| line.trim_start_matches(c));
+        let run = &line[..line.len() - rest.len()];
+        match fence {
+            // Closed only by a bare run of the opening mark, at least as long.
+            Some(open) => {
+                if run.starts_with(open) && rest.is_empty() {
+                    fence = None;
+                }
+                continue;
+            }
+            None if run.len() >= 3 => {
+                fence = Some(run);
+                continue;
+            }
+            None => {}
+        }
+        let indented = raw.starts_with("    ") || raw.starts_with('\t');
+        let quoted = line
+            .chars()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(|c| c == '>');
+        if after_intro || indented || quoted {
+            continue;
+        }
+        let Some(token) = crate::validator::parse_evaluator_verdict(line).token else {
+            continue;
+        };
+        let names_another = line
+            .split(|c: char| !c.is_alphanumeric() && c != '-')
+            .any(|w| w != token && LEDGER_VERDICTS.contains(&w));
+        if names_another || found.as_ref().is_some_and(|f| *f != token) {
+            return None;
+        }
+        found = Some(token);
+    }
+    found.filter(|t| t == "FAIL")
+}
+
 /// (core#1162) Make the latest attempt's verdict the one that governs its QE run. The isolated
 /// reviewer's reply IS its judgment, captured by the engine from the session it started (rig run
 /// 115fabdb: on a resumed same-tree QE run the reviewer ended on `VERDICT: PASS`, said "the
@@ -1246,7 +1304,8 @@ pub(crate) fn terminal_verdict(output: &str) -> Option<String> {
 /// and dated after every verdict already on the QE run — when:
 ///
 /// - the reviewer recorded no verdict under its nonce, and its reply ENDS on `VERDICT <token>`
-///   (`terminal`, see [`terminal_verdict`]); or
+///   (`terminal`, see [`terminal_verdict`]) or gives one clear FAIL and goes on past it (see
+///   [`trailing_fail`]); or
 /// - (xreview agy P3) it did record `token`, but an earlier verdict is dated at or after it (a
 ///   skewed seat clock): the engine re-states it, so the stale one never outranks it.
 ///
@@ -1286,8 +1345,8 @@ pub(crate) fn record_reply_verdict(
         }
         None if !terminal => {
             return Err(format!(
-                "its reply does not end on its VERDICT {token} line (a quoted or mid-reply \
-                 verdict is never recorded for it)"
+                "its reply does not end on its VERDICT {token} line (only one clear FAIL may have \
+                 text after it)"
             ))
         }
         None => reason.to_string(),
@@ -1848,7 +1907,10 @@ pub(crate) fn run(
             &input.run_id,
             &nonce,
             &token,
-            terminal_verdict(&out.output).as_deref() == Some(token.as_str()),
+            terminal_verdict(&out.output)
+                .or_else(|| trailing_fail(&out.output))
+                .as_deref()
+                == Some(token.as_str()),
             &c.seat,
             &reply_reason,
         ) {

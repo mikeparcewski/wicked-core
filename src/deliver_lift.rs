@@ -129,7 +129,7 @@ pub(crate) const OUTCOME_CHECKS_UNKNOWN: &str = "checks_unknown";
 /// assignments, auth headers, flags, config pairs), URL credentials, and home / temp paths.
 pub(crate) fn redact_log_text(text: &str) -> String {
     wicked_apps_core::emit::redact_paths(&wicked_apps_core::emit::redact_userinfo(
-        &crate::tool_activity::redact(text),
+        &crate::tool_activity::redact_quoted_fields(&crate::tool_activity::redact(text)),
     ))
 }
 

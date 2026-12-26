@@ -1413,6 +1413,20 @@ pub fn redact(cmd: &str) -> String {
     redact_text(&continuation().replace_all(cmd, ""))
 }
 
+/// A bare key whose name says secret with a quoted value, as YAML writes it (`password: "v"`). The
+/// header rule in [`redactors`] stops at a quote. A quote left open is cut to the end of its line.
+pub(crate) fn redact_quoted_fields(text: &str) -> String {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r#"(\b{SECRET_NAME}:[ \t]*)(?:"(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?)"#
+        ))
+        .expect("redaction pattern")
+    })
+    .replace_all(text, "${1}***")
+    .into_owned()
+}
+
 /// Preserve the original line breaks in displayed evidence when the full shell-aware
 /// matcher finds nothing to cut. If it cuts anything, use the same result as `redact`.
 pub(crate) fn redact_evidence(text: &str) -> String {
@@ -1911,6 +1925,28 @@ mod tests {
             }
             out.push_str(&stream.finish());
             assert_eq!(out, expected, "three chunks: {case}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_after_a_bare_secret_key_is_cut_from_log_text() {
+        for (text, expected) in [
+            ("db_password: \"two words\"", "db_password: ***"),
+            (
+                "  api_key: 'synthetic value'\nport: 1",
+                "  api_key: ***\nport: 1",
+            ),
+            (
+                "{secret: \"a\\\"b\", name: \"kept\"}",
+                "{secret: ***, name: \"kept\"}",
+            ),
+            (
+                "password: \"open value\nnext line",
+                "password: ***\nnext line",
+            ),
+            ("title: \"kept as it is\"", "title: \"kept as it is\""),
+        ] {
+            assert_eq!(crate::deliver_lift::redact_log_text(text), expected);
         }
     }
 
