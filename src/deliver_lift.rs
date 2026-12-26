@@ -313,7 +313,7 @@ impl LiftReport {
     /// Except where the clone's mapping was refused: the script fetches with the fixed mapping too, and
     /// would rebase onto the very branch the refusal is about, so the delivery stops.
     fn not_fetched(e: &str) -> Self {
-        if e.starts_with(MAPPING_REFUSED) {
+        if is_mapping_refusal(e) {
             return LiftReport {
                 outcome: LiftOutcome::Failed,
                 ..LiftReport::skipped(e)
@@ -455,6 +455,12 @@ fn fetch_origin_at(
 
 /// How [`fetch_ado_origin`] begins its refusal of a mapping: the lift stops the delivery on it.
 const MAPPING_REFUSED: &str = "not fetched because of the clone's branch mapping";
+
+/// Whether a failed [`fetch_origin`] was refused for the clone's mapping. A run is then not started: what
+/// the clone already has on that name may be the other branch.
+pub(crate) fn is_mapping_refusal(e: &str) -> bool {
+    e.starts_with(MAPPING_REFUSED)
+}
 
 /// (core#1994) The Azure DevOps fetch uses [`ORIGIN_REFSPEC`], not origin's configured mapping. Where
 /// that mapping fills the default branch's `origin/<name>`, the base a run starts from, with something
@@ -2748,8 +2754,9 @@ pub(crate) fn lift_and_reverify(
         // (core#1994) Nothing was fetched, so nothing was lifted: the worktree is as it was verified.
         LiftOutcome::Failed if report.base_after.is_none() => {
             return Err(format!(
-                "deliver: {}. Nothing was lifted or pushed, and the worktree is untouched. Correct \
-                 remote.origin.fetch in the registered clone, then approve to retry the deliver phase.",
+                "deliver: {}. Nothing was lifted or pushed, and the worktree is untouched. This run may \
+                 have started from the other branch: correct remote.origin.fetch in the registered \
+                 clone and start a new run; do not retry this one.",
                 report.note.as_deref().unwrap_or("no reason recorded")
             )
             .into())

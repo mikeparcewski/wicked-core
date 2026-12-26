@@ -2715,6 +2715,11 @@ pub(crate) fn resolve_run_base(
     let root = Path::new(repo_root);
     let (fetched, fetch_note) = match crate::deliver_lift::fetch_origin(root) {
         Ok(()) => (true, None),
+        // (core#1994) The clone's own mapping fills the default branch's name with something else, so what it
+        // already has there is no base to fall back to: the run does not start.
+        Err(e) if crate::deliver_lift::is_mapping_refusal(&e) => anyhow::bail!(
+            "the run was not started: {e}. Correct remote.origin.fetch in {repo_root}, then start it again"
+        ),
         Err(e) => (false, Some(format!("`git fetch origin` failed ({e})"))),
     };
     if let Some(name) = explicit {
@@ -6538,6 +6543,73 @@ mod tests {
         let (_, today) = create_worktree_based(lone.to_str().unwrap(), "r-today", None).unwrap();
         assert!(today.unwrap().base_ref.is_none());
         rm_repo(&base);
+    }
+
+    /// (core#1994) With an Azure DevOps credential of the engine's own, a clone that maps another branch
+    /// onto `origin/main` starts no run, and nothing is made for it; an ordinary clone starts as before,
+    /// from what it has when the remote does not answer. The remote is never reached: the clone's proxy
+    /// is a port nothing listens on.
+    #[test]
+    fn a_clone_that_maps_another_branch_onto_the_default_starts_no_run_1994() {
+        const PAT: &str = "AZURE_DEVOPS_EXT_PAT";
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(PAT, v),
+                    None => std::env::remove_var(PAT),
+                }
+            }
+        }
+        let _env = crate::code_graph::REPO_GRAPH_ROOT_ENV_LOCK
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let _restore = Restore(std::env::var_os(PAT));
+        std::env::set_var(PAT, "made-up-for-the-1994-test");
+
+        let root = git_repo("ado-mapping-1994");
+        let p = root.to_str().unwrap();
+        for args in [
+            [
+                "remote",
+                "add",
+                "origin",
+                "https://dev.azure.com/org/p/_git/r",
+            ]
+            .as_slice(),
+            &["config", "http.proxy", "http://127.0.0.1:9"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        ] {
+            assert!(git(p, args).unwrap().0, "{args:?}");
+        }
+        let (_, base) = create_worktree_based(p, "ordinary", None).unwrap();
+        let base = base.expect("a fresh worktree reports its base");
+        assert!(!base.fetched, "{base:?}");
+        assert!(
+            base.note.as_deref().unwrap_or("").contains("failed"),
+            "{base:?}"
+        );
+
+        assert!(
+            git(
+                p,
+                &[
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "+refs/heads/release:refs/remotes/origin/main",
+                ],
+            )
+            .unwrap()
+            .0
+        );
+        let err = create_worktree_based(p, "moved", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the run was not started"), "{err}");
+        assert!(err.contains("remote.origin.fetch"), "{err}");
+        assert!(!worktree_path(p, "moved").exists());
+        rm_repo(&root);
     }
 
     #[test]
