@@ -403,8 +403,8 @@ fn fetch_origin_at(
     // script does, rather than failing for want of a credential helper and skipping the lift.
     let ado = ado_fetch_for(cwd, env)
         .map_err(|e| format!("could not mint the Azure DevOps credential for the fetch: {e}"))?;
-    if ado.is_some() {
-        return fetch_origin_with(cwd, env, ado.as_ref(), FETCH_TIMEOUT);
+    if let Some(ado) = &ado {
+        return fetch_ado_origin(cwd, env, ado);
     }
     // (core#1959) A GitHub origin the plain fetch could not read (a private repo, no git
     // credential helper) is fetched once more with the credential the deliver script pushes with,
@@ -434,6 +434,47 @@ fn fetch_origin_at(
         }),
         Err((with, why)) => Err(format!("{first}; not fetched again with {with}: {why}")),
     }
+}
+
+/// (core#1994) The Azure DevOps fetch uses [`ORIGIN_REFSPEC`], not origin's configured mapping. Where
+/// that mapping puts another branch on `origin/<X>`, the fixed one would give the run a different base
+/// without a word: refused before anything is sent. Every other mapping is fetched as before, a
+/// single-branch clone's (`main` onto `origin/main`) included, because both agree on `origin/<X>`.
+fn fetch_ado_origin(cwd: &Path, env: &[(&str, &Path)], ado: &AuthFetch) -> Result<(), String> {
+    // `--list` so that no mapping at all (fine) and a config git cannot read (refused) differ.
+    let config = git_string(cwd, &["config", "-z", "--includes", "--list"], env).map_err(|e| {
+        format!("not fetched: git could not read remote.origin.fetch, which decides the base: {e}")
+    })?;
+    if let Some(spec) = config
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"))
+        .find(|spec| remaps_origin(spec))
+    {
+        return Err(format!(
+            "not fetched: remote.origin.fetch is `{spec}`, which puts another branch on origin's name \
+             for it, and the Azure DevOps fetch cannot follow that; see `git config --get-all \
+             remote.origin.fetch`"
+        ));
+    }
+    fetch_origin_with(cwd, env, Some(ado), FETCH_TIMEOUT)
+}
+
+/// Whether a fetch refspec writes `refs/remotes/origin/<X>` from anything but the remote's branch `<X>`.
+fn remaps_origin(spec: &str) -> bool {
+    let spec = spec.trim();
+    // A refspec with no destination writes no branch of origin's; a negative one (`^src`) has none.
+    let Some((src, dst)) = spec.strip_prefix('+').unwrap_or(spec).split_once(':') else {
+        return false;
+    };
+    let Some(name) = dst
+        .strip_prefix("refs/")
+        .unwrap_or(dst)
+        .strip_prefix("remotes/origin/")
+    else {
+        return false;
+    };
+    let src = src.strip_prefix("refs/").unwrap_or(src);
+    src.strip_prefix("heads/").unwrap_or(src) != name
 }
 
 fn fetch_origin_with(
@@ -6412,6 +6453,95 @@ mod tests {
         );
         let err = got.expect_err("the fetch fails loudly");
         assert!(err.contains("remote.origin.fetch"), "{err}");
+    }
+
+    /// (core#1994) Only a mapping that puts another branch on `origin/<X>` changes a run's base.
+    #[test]
+    fn only_another_branch_on_origins_name_counts_as_remapped_1994() {
+        for spec in [
+            ORIGIN_REFSPEC,
+            "refs/heads/*:refs/remotes/origin/*",
+            "+refs/heads/main:refs/remotes/origin/main",
+            "main:refs/remotes/origin/main",
+            "+refs/heads/team/*:refs/remotes/origin/team/*",
+            "+refs/heads/release:refs/remotes/mine/main",
+            "+refs/tags/*:refs/tags/*",
+            "refs/heads/main",
+            "^refs/heads/wip/*",
+        ] {
+            assert!(!remaps_origin(spec), "{spec} keeps the base");
+        }
+        for spec in [
+            "+refs/heads/release:refs/remotes/origin/main",
+            "release:remotes/origin/main",
+            "+refs/heads/team/*:refs/remotes/origin/*",
+            "+refs/tags/main:refs/remotes/origin/main",
+            ":refs/remotes/origin/main",
+        ] {
+            assert!(remaps_origin(spec), "{spec} changes the base");
+        }
+    }
+
+    /// (core#1994) The Azure DevOps fetch refuses such a mapping, and a config git cannot read, before it
+    /// contacts the remote; with no mapping, or a single-branch clone's, it still fetches.
+    #[test]
+    fn the_azure_devops_fetch_refuses_a_mapping_that_changes_the_base_1994() {
+        if crate::test_sandbox::skip(
+            crate::test_sandbox::Need::Loopback,
+            "the_azure_devops_fetch_refuses_a_mapping_that_changes_the_base_1994",
+        ) {
+            return;
+        }
+        let single = "+refs/heads/main:refs/remotes/origin/main";
+        let moved = "+refs/heads/release:refs/remotes/origin/main";
+        for (tag, specs, contacted) in [
+            ("none", &[][..], true),
+            ("single", &[single][..], true),
+            ("moved", &[moved][..], false),
+            ("second", &[single, moved][..], false),
+            ("broken", &[][..], false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = seen.clone();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                for sock in listener.incoming() {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = sock.unwrap().write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+            let dir = scratch(&format!("ado-mapping-1994-{tag}"));
+            run_git(&dir, &["init", "-q"]);
+            for spec in specs {
+                run_git(&dir, &["config", "--add", "remote.origin.fetch", spec]);
+            }
+            if tag == "broken" {
+                std::fs::write(dir.join(".git").join("config"), "[remote \"origin\"\n").unwrap();
+            }
+            let ado = AuthFetch {
+                url: format!("http://127.0.0.1:{port}/org/p/_git/repo"),
+                cred: FetchCred::Header("Basic MINTED".to_string()),
+            };
+            let env = [
+                ("NO_PROXY", Path::new("127.0.0.1")),
+                ("no_proxy", Path::new("127.0.0.1")),
+            ];
+            let err = fetch_ado_origin(&dir, &env, &ado).unwrap_err();
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                contacted,
+                "{tag}: {err}"
+            );
+            assert_eq!(
+                err.contains("remote.origin.fetch"),
+                !contacted,
+                "{tag}: {err}"
+            );
+        }
     }
 
     /// (core#1959) Only an `owner/repo` URL on the GitHub base gets the credential: no other host,

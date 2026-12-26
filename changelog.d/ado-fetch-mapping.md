@@ -1,0 +1,2 @@
+category: fixed
+When Crew's own Azure DevOps credential is in use and a clone's `remote.origin.fetch` puts another branch on `origin/<name>` (for example `release` on `origin/main`), the fetch is now refused with an error that names the setting. Before, it fetched the branch of the same name and could give a run a different base. Other mappings, a single-branch clone's included, are fetched as before. (Fixes #1994)
