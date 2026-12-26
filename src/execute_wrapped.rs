@@ -3512,8 +3512,7 @@ impl WrappedCliStepRunner {
             &binary, &cli_key,
         )
         .and_then(|c| {
-            let posture =
-                crate::write_posture::WritePosture::of(&input.unit, input.workdir.is_some());
+            let posture = launch_write_posture(input);
             if let Some(g) = one_shot_scratch.as_ref().filter(|_| warm.is_none()) {
                 if uses_container_seat(
                     runs_in_seat(input),
@@ -3616,8 +3615,7 @@ impl WrappedCliStepRunner {
         // read-only for an `executes_code: false` evaluator/recon rung, deliverable-roots for a
         // BOUND creator that declared no code (it writes its deliverable into the run's declared
         // write roots, never the tree), no fence for a code phase or an unbound creator.
-        let write_posture =
-            crate::write_posture::WritePosture::of(&input.unit, input.workdir.is_some());
+        let write_posture = launch_write_posture(input);
         // F-433-009 (core#431): a NON-claude seat with NO read-only lever (agy, copilot) carrying
         // a READ-ONLY unit is GUARD-ONLY — nothing at the tool boundary stops a write, only the
         // worktree guard after the fact (which now restores). The one lever such a seat has is its
@@ -7828,6 +7826,29 @@ fn tool_less_host_refusal(binary: &str, claude_governable: bool) -> String {
         "tool-less seat `{binary}` has no verified tool-disabling lever on the host floor; \
          {claude}run it on the container floor (WICKED_SEAT_FLOOR=container) (core#1257)"
     )
+}
+
+/// Whether `binary` has a verified tool-disabling lever of its own, on any floor
+/// ([`apply_tool_less_posture`]).
+pub(crate) fn can_disable_tools(binary: &str) -> bool {
+    binary_is_claude(binary) || known_seat(binary) == Some("pi")
+}
+
+/// The write posture the wrapped carrier launches `input` under: a seat container carries the
+/// tool-less rule for every seat, the host floor only for one that [`can_disable_tools`].
+pub(crate) fn launch_write_posture(input: &StepInput) -> crate::write_posture::WritePosture {
+    let bound = input.workdir.is_some();
+    // Only the risk rating depends on the seat; nothing else pays for the registry read.
+    let tool_off = !input.unit.rates_unbound_risk(bound)
+        || uses_container_seat(
+            runs_in_seat(input),
+            crate::container_floor::container_mode(),
+        )
+        || can_disable_tools(&template_binary(&launch_invocation(
+            &launch_cli_key(input),
+            input.unit.assigned_invocation.clone(),
+        )));
+    crate::write_posture::WritePosture::for_launch(&input.unit, bound, tool_off)
 }
 
 /// Apply the verified tool-disabling levers. Other seats need the container floor, where
@@ -18895,6 +18916,80 @@ mod tests {
         input.unit.role = crate::workflow::PhaseRole::Creator;
         input.unit.catalog = Some("produce".into());
         assert_ne!(WritePosture::of(&input.unit, false), WritePosture::ToolLess);
+    }
+
+    /// On the host floor a codex lead has no tool-off switch: it rates an unbound run's risk
+    /// under its read-only sandbox, and the MCP broker reads the same posture. Claude, which has
+    /// the switch, stays tool-less. Through the real wrapped runner with stand-in binaries.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_floor_codex_rates_unbound_risk_in_its_read_only_sandbox() {
+        use crate::write_posture::WritePosture;
+
+        let _env = ENV_LOCK.write().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-host-risk-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let _snapshot = VarGuard::unset(crate::skills_snapshot::SKILLS_SNAPSHOT_ENV);
+        let _floor = VarGuard::set(crate::container_floor::SEAT_FLOOR_ENV, Path::new("host"));
+        let _config = VarGuard::set(
+            crate::acp_runner::CLAUDE_CONFIG_DIR_ENV,
+            &dir.join("config"),
+        );
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runner = WrappedCliStepRunner::with_tx(tx);
+        for (cli, flags, posture, lever) in [
+            (
+                "claude",
+                "-p {PROMPT}",
+                WritePosture::ToolLess,
+                "[--tools][]",
+            ),
+            (
+                "codex",
+                "exec --sandbox workspace-write {PROMPT}",
+                WritePosture::ReadOnly,
+                // Its workspace is a check scratch, with no other writable root.
+                "[-c][sandbox_workspace_write.writable_roots=[]]",
+            ),
+        ] {
+            let bin = dir.join(cli);
+            crate::test_env::install_stub(
+                &bin,
+                "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\necho\n",
+            );
+            let contract = "Rate the risk. End with RISK and the score.";
+            let mut unit = WorkUnit::pending(
+                "s:pa-scope",
+                "s",
+                1,
+                format!("Write the agenda.\n{contract}"),
+            );
+            unit.role = crate::workflow::PhaseRole::Neutral;
+            unit.catalog = Some("understand".into());
+            unit.structured_description = true;
+            unit.worktree_guarded = true;
+            unit.instructions = Some(contract.into());
+            unit.assigned_cli = Some(cli.to_string());
+            unit.assigned_invocation = Some(format!("{} {flags}", bin.display()));
+            let mut input = parented_judge_input();
+            input.run_id = format!("host-risk-{cli}-{}", std::process::id());
+            input.unit = unit;
+            let out = runner.run_unit(&input);
+            let _ = std::fs::remove_dir_all(sandbox_for(&input));
+            assert_eq!(out.status, StepStatus::Ok, "{cli}: {}", out.output);
+            assert!(out.output.contains("Assess risk only."), "{}", out.output);
+            assert!(out.output.contains(lever), "{cli}: {}", out.output);
+            let mcp = crate::mcp_gate::McpUnit::of(
+                &input,
+                ":memory:",
+                crate::mcp_gate::McpMode::Autonomous,
+            );
+            assert_eq!(mcp.posture, posture, "{cli}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

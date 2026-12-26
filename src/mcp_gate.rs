@@ -319,7 +319,7 @@ impl McpUnit {
             phase_id: input.unit.phase_id().unwrap_or_default().to_string(),
             catalog: input.unit.catalog.clone().unwrap_or_default(),
             role: input.unit.role,
-            posture: WritePosture::of(&input.unit, input.workdir.is_some()),
+            posture: crate::execute_wrapped::launch_write_posture(input),
             seat: input
                 .unit
                 .assigned_cli

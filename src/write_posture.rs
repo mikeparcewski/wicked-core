@@ -28,6 +28,7 @@
 //! |-------------------------------------------|-------------------------|
 //! | `answer_only: true` or `prompt_only: true`, agent               | [`WritePosture::ToolLess`] |
 //! | `executes_code: true`, Tool, prose-planned | [`WritePosture::Full`]  |
+//! | risk rating of an UNBOUND run, on a launch that can disable tools | [`WritePosture::ToolLess`], else by role |
 //! | catalog `walkthrough_plan` (evaluator), BOUND | [`WritePosture::DeliverableRoots`] |
 //! | `executes_code: false`, evaluator/neutral  | [`WritePosture::ReadOnly`] |
 //! | `executes_code: false`, creator, BOUND     | [`WritePosture::DeliverableRoots`] |
@@ -98,6 +99,21 @@ impl WritePosture {
         if Self::prompt_only_answer(unit) || unit.rates_unbound_risk(bound) {
             return WritePosture::ToolLess;
         }
+        Self::by_role(unit, bound)
+    }
+
+    /// [`Self::of`] for one launch. `tool_off` is whether that launch can disable every tool. A
+    /// seat that cannot rates an unbound run's risk under the posture its role gives (read-only)
+    /// instead of being refused; an answer declared prompt-only stays tool-less on every seat.
+    pub(crate) fn for_launch(unit: &WorkUnit, bound: bool, tool_off: bool) -> Self {
+        if !tool_off && unit.rates_unbound_risk(bound) && !Self::prompt_only_answer(unit) {
+            return Self::by_role(unit, bound);
+        }
+        Self::of(unit, bound)
+    }
+
+    /// The posture the unit's role and catalog entry give, before any tool-less rule.
+    fn by_role(unit: &WorkUnit, bound: bool) -> Self {
         // The PA's review of a member's step (DES-TEAMING-002 §8.8) is an evaluator turn whatever
         // the step's own role or phase: its verdict is its output, the tree is the member's, and
         // it gets no write tools (review round 2 on #628, D2).
@@ -466,6 +482,25 @@ mod tests {
         }
         u.tool_cmd = Some(vec!["true".into()]);
         assert_eq!(WritePosture::of(&u, true), WritePosture::Full);
+    }
+
+    /// Only the risk rating yields to a seat with no tool-off switch, and only to read-only; a
+    /// declared prompt-only answer never does.
+    #[test]
+    fn only_the_unbound_risk_rating_depends_on_the_seats_tool_off_switch() {
+        let mut u = unit(PhaseRole::Neutral, false);
+        u.id = format!("{}:{}", u.session_id, crate::plan_gate::SCOPE_STEP_ID);
+        u.catalog = Some("understand".into());
+        u.structured_description = true;
+        u.instructions = Some("Rate the risk.".into());
+        let at = |u: &WorkUnit, tool_off| WritePosture::for_launch(u, false, tool_off);
+        assert_eq!(at(&u, true), WritePosture::ToolLess);
+        assert_eq!(at(&u, false), WritePosture::ReadOnly);
+        u.prompt_only = true;
+        assert_eq!(at(&u, false), WritePosture::ToolLess);
+        u.prompt_only = false;
+        u.answer_only = true;
+        assert_eq!(at(&u, false), WritePosture::ToolLess);
     }
 
     #[test]
