@@ -82,6 +82,8 @@ fn spec(session_id: &str, clis: Vec<AgenticCli>) -> LaunchSpec {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,
@@ -399,6 +401,124 @@ fn a_seat_network_out_of_address_pools_pauses_as_infrastructure_naming_the_netwo
     );
     assert!(!benched, "no bench");
     assert_eq!(seats, vec!["a".to_string()], "no failover");
+}
+
+const ADMISSION_REFUSAL: &str =
+    "(seat 'a' could not run this governed unit: its seat container did not arm — \
+        admission_pending: the seat's pod could not start yet — runtime error: FailedScheduling: \
+        0/1 nodes are available: 1 Insufficient memory.)";
+
+#[test]
+fn a_pod_admission_timeout_pauses_without_benching_the_helper() {
+    let (prompt, seats, benched) = network_gate("runtime-admission-pending", ADMISSION_REFUSAL);
+    assert!(prompt.contains("Kubernetes reported insufficient memory to schedule the worker pod"));
+    assert!(prompt.contains("FailedScheduling: 0/1 nodes are available"));
+    assert!(prompt.contains("approve to retry on the same seat"));
+    assert!(!benched);
+    assert_eq!(seats, vec!["a".to_string()]);
+}
+
+const QUOTA_REFUSAL: &str =
+    "(seat 'a' could not run this governed unit: its seat container did not arm — \
+        admission_pending: the seat's pod could not start yet — runtime error: pods \"seat-a\" is \
+        forbidden: exceeded quota: run-budget, requested: pods=1, used: pods=4, limited: pods=4)";
+
+#[test]
+fn a_quota_refusal_pauses_naming_the_quota() {
+    let (prompt, seats, benched) = network_gate("runtime-admission-quota", QUOTA_REFUSAL);
+    assert!(
+        prompt.contains("exceeded quota: run-budget")
+            && prompt.contains("limited: pods=4")
+            && !prompt.contains("admission window"),
+        "the gate names the cluster's own cause: {prompt}"
+    );
+    assert!(!benched);
+    assert_eq!(seats, vec!["a".to_string()]);
+}
+
+#[test]
+fn a_pod_admission_timeout_preserves_an_authored_gate_without_routine_confirmations() {
+    for (id, gate, expects_retry) in [
+        (
+            "admission-review",
+            r#"{"human_confirm_if":"verdict_not_pass"}"#,
+            true,
+        ),
+        ("admission-autonomous", r#""auto""#, false),
+    ] {
+        let runner = Arc::new(RuntimeDown {
+            fail_first: 1,
+            calls: AtomicU32::new(0),
+            seats: Mutex::new(Vec::new()),
+            text: ADMISSION_REFUSAL,
+        });
+        let core = Core::spawn_with_engine(
+            ":memory:".to_string(),
+            Arc::new(NumericDispatcher),
+            runner.clone(),
+        );
+        core.register_workflow(format!(
+            r#"{{"id":"{id}","phases":[{{"id":"check","kind":"build","gate":{gate}}}]}}"#
+        ))
+        .expect("register workflow");
+        let events = core.subscribe();
+        core.launch_run(LaunchSpec {
+            workflow: Some(id.into()),
+            ..spec(id, vec![cli("a"), cli("b")])
+        })
+        .expect("launch without run-level confirmations");
+        let first = drain(&events, id, true);
+        assert!(!first
+            .iter()
+            .any(|event| matches!(event, CoreEvent::SeatBenched { .. })));
+        if expects_retry {
+            assert!(
+                first.iter().any(|event| matches!(
+                    event,
+                    CoreEvent::StepFailed {
+                        failure_kind: wicked_core::StepFailureKind::EnvironmentRefused,
+                        ..
+                    }
+                )),
+                "{first:?}"
+            );
+            assert!(first.iter().any(|event| matches!(
+                event,
+                CoreEvent::AwaitingHuman { gate_kind, prompt, .. }
+                    if gate_kind == "failure" && prompt.contains("approve to retry on the same seat")
+            )), "{first:?}");
+            core.confirm_gate(
+                id,
+                HumanDecision::Approve {
+                    amend: None,
+                    amend_scope: Default::default(),
+                },
+            )
+            .expect("retry");
+            let after = drain(&events, id, false);
+            assert!(
+                after
+                    .iter()
+                    .any(|event| matches!(event, CoreEvent::SessionCompleted { .. })),
+                "{after:?}"
+            );
+            assert_eq!(*runner.seats.lock().unwrap(), ["a", "a"]);
+        } else {
+            // Nobody to ask: the work moves to the next eligible helper.
+            assert!(
+                first.iter().any(|event| matches!(event,
+                    CoreEvent::StepFailed { detail, .. } if detail.contains("failing over to 'b'"))),
+                "{first:?}"
+            );
+            assert!(
+                first
+                    .iter()
+                    .any(|event| matches!(event, CoreEvent::SessionCompleted { .. })),
+                "{first:?}"
+            );
+            assert_eq!(*runner.seats.lock().unwrap(), ["a", "b"]);
+        }
+    }
 }
 
 #[test]

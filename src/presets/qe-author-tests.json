@@ -3,14 +3,14 @@
   {
    "catalog": "understand",
    "id": "recon",
-   "instructions": "Phase 1/4 PLAN (qe skill, plan action): read the repository and its existing tests, detect the test harness (vitest/jest/pytest/Playwright/node:test and any loopback e2e fixture), map the operator intent to behaviours, and list the coverage gaps — cite file:line for anything you claim is already covered. Analysis only: write no files.",
+   "instructions": "PLAN (qe skill, plan action): read the repository and its existing tests, detect the test harness (vitest/jest/pytest/Playwright/node:test and any loopback e2e fixture), map the operator intent to behaviours, and list the coverage gaps — cite file:line for anything you claim is already covered. Analysis only: write no files.",
    "gate_type": "strategy",
    "skill_ref": "wicked-garden-qe"
   },
   {
    "catalog": "build",
    "id": "author",
-   "instructions": "Phase 2/4 AUTHOR (qe skill, author action): write BEHAVIOUR tests for the planned gaps against the repository's own harness, plus tests/PLAN-<slug>.md recording each test, the exact command that runs it and its observed result. RUN every test you write before claiming it. Never push, never open or edit a pull request — the run's deliver phase does that.",
+   "instructions": "AUTHOR (qe skill, author action): write BEHAVIOUR tests for the planned gaps against the repository's own harness, plus tests/PLAN-<slug>.md recording each test with its file:line citation, the exact command that runs it and its observed result. RUN every test you write before claiming it. Never push, never open or edit a pull request — the run's deliver phase does that.",
    "depends_on": [
     "recon"
    ],
@@ -38,7 +38,7 @@
   {
    "catalog": "review",
    "id": "review",
-   "instructions": "Phase 4/4 REVIEW (qe skill, review action): judge the produced tests independently — behaviour vs implementation coupling, every claim of existing coverage verified at file:line, no sleeps or flaky waits, the PLAN matches what shipped, and the verify phase's QE-VERIFY report shows every produced test executed. A pre-existing-on-base file passes only if each of its failing tests also fails in the base run. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line. Read-only: change nothing.",
+   "instructions": "REVIEW (qe skill, review action): independently check behaviour, no flakiness, file:line citations for every covered plan row, and the QE-VERIFY execution report. Check each base failure against the base run. The acceptance step after this review creates and judges its own evidence. Review the tests, plan and verify report here. Read-only. End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line, findings above it; never quote another VERDICT line.",
    "gate": {
     "human_confirm_if": "verdict_not_pass"
    },
@@ -46,6 +46,12 @@
     "verify"
    ],
    "skill_ref": "wicked-garden-qe"
+  },
+  {
+   "catalog": "test",
+   "id": "acceptance",
+   "depends_on": ["verify", "review"],
+   "instructions": "QE ACCEPTANCE: use the deterministic verify report and the review of the produced tests. Build acceptance evidence for the operator's requested coverage using the repository's existing test harness. Include actual command results and verify the test files and plan match the run scope. Do not edit repository files or deliver."
   }
  ]
 }

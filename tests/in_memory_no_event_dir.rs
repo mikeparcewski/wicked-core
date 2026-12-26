@@ -37,6 +37,8 @@ fn an_in_memory_core_creates_no_event_log_directory() {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

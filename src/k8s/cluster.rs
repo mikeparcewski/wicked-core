@@ -271,18 +271,38 @@ pub(crate) fn engine_kubeconfig(cluster: Value, token: &str) -> Value {
 /// `cluster install`: with the operator's admin context, apply the pinned controller and this
 /// daemon's scoped account, then write the engine's kubeconfig under `home` (mode 0600).
 pub(crate) fn install(admin: &Kube, home: &Path) -> Result<PathBuf, String> {
+    install_controller(admin)?;
+    admin.apply(&install_docs(&admin.owner))?;
+    let staged = stage_credential(admin, home, None)?;
+    let path = super::own_kubeconfig(home);
+    std::fs::rename(&staged.0, &path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The controller half of [`install`]: the pinned agent-sandbox manifest, applied (server-side,
+/// forcing conflicts) and rolled out. Cluster-scoped and shared; only `cluster install` and
+/// `cluster setup --mode new` (controller proven absent) ever call it.
+pub(crate) fn install_controller(admin: &Kube) -> Result<(), String> {
+    write_controller(admin, true)
+}
+
+/// The reviewed setup can only create. Even an object created between
+/// inspection and dispatch cannot be adopted by a server-side apply.
+pub(crate) fn create_controller(admin: &Kube) -> Result<(), String> {
+    write_controller(admin, false)
+}
+
+fn write_controller(admin: &Kube, legacy: bool) -> Result<(), String> {
     check_manifest(AGENT_SANDBOX_MANIFEST)?;
+    let mut args = if legacy {
+        vec!["apply", "--server-side", "--force-conflicts"]
+    } else {
+        vec!["create"]
+    };
+    args.extend(["--field-manager", super::MANAGED_BY, "-f", "-"]);
     let r = admin.call(
         None,
-        &[
-            "apply",
-            "--server-side",
-            "--force-conflicts",
-            "--field-manager",
-            super::MANAGED_BY,
-            "-f",
-            "-",
-        ],
+        &args,
         Some(AGENT_SANDBOX_MANIFEST.as_bytes()),
         Duration::from_secs(180),
     );
@@ -309,9 +329,32 @@ pub(crate) fn install(admin: &Kube, home: &Path) -> Result<PathBuf, String> {
             rollout.err_text()
         ));
     }
-    admin.apply(&install_docs(&admin.owner))?;
+    Ok(())
+}
+
+/// A private, temporary worker credential. Nothing monitors this filename.
+/// It survives only while the caller verifies admission and isolation.
+pub(super) struct StagedCredential(pub(super) PathBuf);
+
+impl Drop for StagedCredential {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl StagedCredential {
+    pub(super) fn publish(self, home: &Path) -> Result<(), String> {
+        // Hard links fail if another process claimed the canonical name.
+        std::fs::hard_link(&self.0, super::own_kubeconfig(home)).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn stage_credential(
+    admin: &Kube,
+    home: &Path,
+    reviewed_target: Option<&str>,
+) -> Result<StagedCredential, String> {
     let ns = daemon_namespace_name(&admin.owner);
-    let token = mint_token(admin, &ns)?;
     let view = admin.call(
         None,
         &[
@@ -339,6 +382,13 @@ pub(crate) fn install(admin: &Kube, home: &Path) -> Result<PathBuf, String> {
     if cluster.get("server").and_then(Value::as_str).is_none() {
         return Err("the admin context's cluster has no server".into());
     }
+    if let Some(target) = reviewed_target {
+        if !super::modes::trusted_transport(&cluster) {
+            return Err("the connection settings changed before credential creation".into());
+        }
+        super::modes::recheck_target(admin, target).map_err(|e| e.detail)?;
+    }
+    let token = mint_token(admin, &ns)?;
     let cfg = engine_kubeconfig(cluster, &token);
     let path = super::own_kubeconfig(home);
     let body = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -349,23 +399,24 @@ pub(crate) fn install(admin: &Kube, home: &Path) -> Result<PathBuf, String> {
         uuid::Uuid::new_v4().simple()
     ));
     write_private(&staging, &body)?;
+    let staged = StagedCredential(staging.clone());
     // The credential is handed over only once the admission policy is seen ENFORCING on it
     // (policy propagation can lag the create, review r1 P2): a foreign write must be refused.
     let engine = Kube {
         kubectl: admin.kubectl.clone(),
         kubeconfig: Some(staging.clone()),
+        desktop_revision: None,
         context: OWN_CONTEXT.to_string(),
         owner: admin.owner.clone(),
     };
+    if let Some(target) = reviewed_target {
+        super::modes::recheck_target(&engine, target).map_err(|e| e.detail)?;
+    }
     let start = std::time::Instant::now();
     loop {
         match admission_enforced(&engine) {
-            Ok(()) => {
-                std::fs::rename(&staging, &path).map_err(|e| e.to_string())?;
-                return Ok(path);
-            }
+            Ok(()) => return Ok(staged),
             Err(e) if start.elapsed() > Duration::from_secs(60) => {
-                let _ = std::fs::remove_file(&staging);
                 return Err(format!(
                     "the engine account's admission policy did not enforce: {e}; no credential written"
                 ));
@@ -558,11 +609,12 @@ fn renew_token_at(engine: &Kube, below_secs: u64, now: u64) -> Result<bool, Stri
     Ok(true)
 }
 
-fn write_private(path: &Path, body: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let dir = path.parent().ok_or("no parent dir")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".kubeconfig-{}", uuid::Uuid::new_v4().simple()));
+    let staging;
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -572,10 +624,11 @@ fn write_private(path: &Path, body: &[u8]) -> Result<(), String> {
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        staging = StagedCredential(tmp);
         f.write_all(body).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    std::fs::rename(&staging.0, path).map_err(|e| e.to_string())
 }
 
 /// `cluster uninstall`: delete every object labelled with this daemon's owner (its run
@@ -1131,6 +1184,17 @@ pub(crate) fn ensure_pids_limited(
     kube: &Kube,
     floor_image: &str,
 ) -> Result<u32, (FloorUnarmed, String)> {
+    probe_limits(kube, floor_image, None)
+}
+
+/// A reviewed setup proves the new profile every time, on the inspected
+/// target, using only exclusive creation. Regular daemon arms can reconcile
+/// policy and reuse a recent result as before.
+pub(super) fn probe_limits(
+    kube: &Kube,
+    floor_image: &str,
+    setup_target: Option<(&str, &mut Vec<String>)>,
+) -> Result<u32, (FloorUnarmed, String)> {
     let mut cache = PIDS_VERDICT.lock().map_err(|_| {
         (
             FloorUnarmed::PolicyRefused,
@@ -1139,59 +1203,42 @@ pub(crate) fn ensure_pids_limited(
     })?;
     let rt = crate::container_floor::runtime().map_err(|w| (w, w.describe().to_string()))?;
     let node = single_node(kube, &rt)?;
-    super::images::ensure_loaded(kube, &rt, &node, &[floor_image])?;
+    if setup_target.is_some() {
+        if node.store != ImageStore::Shared {
+            return Err((
+                FloorUnarmed::ImageUnavailable,
+                "worker image store changed after review".into(),
+            ));
+        }
+    } else {
+        super::images::ensure_loaded(kube, &rt, &node, &[floor_image])?;
+    }
     let key = format!("{}|{}|{}", kube.head(None).join(" "), node.name, node.uid);
     if let Some((k, at, n)) = cache.as_ref() {
-        if *k == key && at.elapsed() < PIDS_PROBE_EVERY {
+        if setup_target.is_none() && *k == key && at.elapsed() < PIDS_PROBE_EVERY {
             return Ok(*n);
         }
     }
     let ns = daemon_namespace_name(&kube.owner);
-    // The probe proves enforcement against its own namespace's deny-all: applied here, so the
-    // first arm on a fresh install (before the gateway applies the daemon's policies) does not
-    // read a namespace with no policy yet as a cluster that enforces none (B-2 live).
-    kube.apply(&[render::default_deny(&ns, &kube.owner)])
-        .map_err(|e| (FloorUnarmed::PolicyRefused, e))?;
     let name = format!("pids-probe-{}", super::boot_id());
+    let pod = render::pids_probe_pod(&ns, &kube.owner, &name, floor_image, &node.name);
     let infra = |e: String| (FloorUnarmed::PolicyRefused, e);
-    let _ = kube.delete_owned(Some(&ns), "pod", &name, true);
-    kube.apply(&[render::pids_probe_pod(
-        &ns,
-        &kube.owner,
-        &name,
-        floor_image,
-        &node.name,
-    )])
-    .map_err(infra)?;
-    let start = std::time::Instant::now();
-    let phase = loop {
-        let pod = kube.get_json(Some(&ns), "pod", &name).map_err(infra)?;
-        let phase = pod
-            .as_ref()
-            .and_then(|p| p.pointer("/status/phase"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if phase == "Succeeded" || phase == "Failed" {
-            break phase;
-        }
-        if start.elapsed() > Duration::from_secs(120) {
-            let _ = kube.delete_owned(Some(&ns), "pod", &name, false);
-            return Err(infra(format!(
-                "the pids-limit probe did not finish (phase {phase:?})"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    let logs = kube.call(Some(&ns), &["logs", &name], None, super::CALL_TIMEOUT);
-    let _ = kube.delete_owned(Some(&ns), "pod", &name, false);
-    if !logs.ok() {
-        return Err(infra(format!(
-            "the pids-limit probe's log could not be read ({phase}): {}",
-            logs.err_text()
-        )));
+    let log = if let Some((target, left)) = setup_target {
+        super::modes::with_setup_probe(kube, target, &pod, left, |uid| {
+            read_limits_probe(kube, &ns, &name, Some(uid))
+        })
+    } else {
+        // On ordinary first arm the daemon's own gateway may not yet have
+        // applied the namespace policy. Reconcile it before measuring.
+        kube.apply(&[render::default_deny(&ns, &kube.owner)])
+            .map_err(infra)?;
+        let _ = kube.delete_owned(Some(&ns), "pod", &name, true);
+        kube.apply(&[pod]).map_err(infra)?;
+        let result = read_limits_probe(kube, &ns, &name, None);
+        let _ = kube.delete_owned(Some(&ns), "pod", &name, false);
+        result
     }
-    let log = String::from_utf8_lossy(&logs.stdout);
+    .map_err(infra)?;
     let n = render::pids_probe_verdict(&log).map_err(|e| {
         let kind = if e.contains("NetworkPolicy") {
             FloorUnarmed::PolicyRefused
@@ -1202,6 +1249,180 @@ pub(crate) fn ensure_pids_limited(
     })?;
     *cache = Some((key, std::time::Instant::now(), n));
     Ok(n)
+}
+
+/// BusyBox ash exits 2 when the pod's PID limit refuses the next child.
+/// Kubernetes calls that a failed pod. Only this specific termination may
+/// supply evidence to the normal network and PID checks in probe_limits.
+fn expected_probe_refusal(pod: &Value, log: &str) -> bool {
+    if pod.pointer("/status/phase").and_then(Value::as_str) != Some("Failed")
+        || pod.pointer("/status/reason").is_some()
+        || pod
+            .pointer("/metadata/deletionTimestamp")
+            .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(containers) = pod
+        .pointer("/status/containerStatuses")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let [probe] = containers.as_slice() else {
+        return false;
+    };
+    let Some(exit) = probe.pointer("/state/terminated") else {
+        return false;
+    };
+    if probe["name"] != "probe"
+        || probe["restartCount"] != 0
+        || exit["reason"] != "Error"
+        || exit["exitCode"] != 2
+        || exit.get("signal").is_some_and(|v| v != 0)
+    {
+        return false;
+    }
+    // stdout and stderr can interleave. Require all counts and a single
+    // refusal, even when the last number arrives after the diagnostic.
+    let mut count = 0;
+    let mut refused = false;
+    for line in log.lines().map(str::trim) {
+        if line == "net=closed" {
+            continue;
+        }
+        if !refused && line.ends_with("can't fork: Resource temporarily unavailable") {
+            refused = true;
+            continue;
+        }
+        if line.parse::<u32>() != Ok(count + 1) {
+            return false;
+        }
+        count += 1;
+    }
+    refused && render::pids_probe_verdict(log).is_ok()
+}
+
+fn read_limits_probe(
+    kube: &Kube,
+    ns: &str,
+    name: &str,
+    created_uid: Option<&str>,
+) -> Result<String, String> {
+    let start = std::time::Instant::now();
+    let (phase, terminal) = loop {
+        let pod = kube.get_json(Some(ns), "pod", name)?;
+        if let Some(uid) = created_uid {
+            if !pod.as_ref().is_some_and(|p| {
+                super::is_owned_by(p, &kube.owner)
+                    && p.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid)
+            }) {
+                return Err("the setup probe was removed or replaced".into());
+            }
+        }
+        let phase = pod
+            .as_ref()
+            .and_then(|p| p.pointer("/status/phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if phase == "Succeeded" || phase == "Failed" {
+            break (phase, pod);
+        }
+        if start.elapsed() > Duration::from_secs(120) {
+            return Err(format!(
+                "the pids-limit probe did not finish (phase {phase:?})"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let logs = kube.call(Some(ns), &["logs", name], None, super::CALL_TIMEOUT);
+    if !logs.ok() {
+        return Err(format!(
+            "the pids-limit probe's log could not be read ({phase}): {}",
+            logs.err_text()
+        ));
+    }
+    let log = String::from_utf8_lossy(&logs.stdout).into_owned();
+    if let Some(uid) = created_uid {
+        // Bind the name-based logs call to the same owned pod on both sides.
+        if !kube
+            .get_json(Some(ns), "pod", name)?
+            .as_ref()
+            .is_some_and(|p| {
+                super::is_owned_by(p, &kube.owner)
+                    && p.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid)
+            })
+        {
+            return Err("the setup probe was removed or replaced".into());
+        }
+        if phase != "Succeeded"
+            && !terminal
+                .as_ref()
+                .is_some_and(|p| expected_probe_refusal(p, &log))
+        {
+            return Err("the setup probe did not show the expected process limit".into());
+        }
+    }
+    Ok(log)
+}
+
+#[cfg(test)]
+mod reviewed_probe_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_bounded_busybox_refusal_is_valid_for_a_failed_setup_probe() {
+        let n = render::POD_PIDS_MAX - 2;
+        let failure = "sh: can't fork: Resource temporarily unavailable";
+        let mut log = "net=closed\n".repeat(3);
+        for i in 1..n {
+            log.push_str(&format!("{i}\n"));
+        }
+        log.push_str(&format!("{failure}\n{n}\n"));
+        let pod = json!({"status":{"phase":"Failed","containerStatuses":[
+            {"name":"probe","restartCount":0,"state":{"terminated":{"reason":"Error","exitCode":2}}}
+        ]}});
+        assert!(expected_probe_refusal(&pod, &log));
+        for (path, value) in [
+            ("/status/phase", json!("Pending")),
+            ("/status/containerStatuses/0/name", json!("other")),
+            ("/status/containerStatuses/0/restartCount", json!(1)),
+            (
+                "/status/containerStatuses/0/state/terminated/reason",
+                json!("OOMKilled"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/exitCode",
+                json!(137),
+            ),
+        ] {
+            let mut bad = pod.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!expected_probe_refusal(&bad, &log), "{path}");
+        }
+        for reason in ["Evicted", "DeadlineExceeded"] {
+            let mut bad = pod.clone();
+            bad["status"]["reason"] = json!(reason);
+            assert!(!expected_probe_refusal(&bad, &log));
+        }
+        let mut killed = pod.clone();
+        killed["status"]["containerStatuses"][0]["state"]["terminated"]["signal"] = json!(9);
+        assert!(!expected_probe_refusal(&killed, &log));
+        for bad in [
+            log.replacen("net=closed", "net=open", 1),
+            log.replacen("net=closed\n", "", 1),
+            log.replacen("12\n", "", 1),
+            log.replace(failure, ""),
+            log.replace(failure, "sh: can't fork: Cannot allocate memory"),
+            format!("{log}{failure}\n"),
+            format!("{log}unbounded\n"),
+            format!("{log}{}\n", n + 1),
+            format!("{}{failure}\n1\n", "net=closed\n".repeat(3)),
+        ] {
+            assert!(!expected_probe_refusal(&pod, &bad));
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1217,6 +1438,7 @@ mod renewal_tests {
         let engine = Kube {
             kubectl: dir.join("unused-kubectl"),
             kubeconfig: Some(path.clone()),
+            desktop_revision: None,
             context: OWN_CONTEXT.into(),
             owner: "test".into(),
         };
@@ -1289,6 +1511,7 @@ mod renewal_tests {
         let engine = Kube {
             kubectl,
             kubeconfig: Some(path.clone()),
+            desktop_revision: None,
             context: OWN_CONTEXT.into(),
             owner: "test".into(),
         };
@@ -1358,6 +1581,7 @@ mod pr_c2_tests {
             let kube = Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "me".into(),
             };

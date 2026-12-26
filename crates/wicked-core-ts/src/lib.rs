@@ -885,6 +885,9 @@ pub struct LaunchOptions {
     /// `false`) and a creator-seat evaluator is refused at distribution (`NoEligibleSeat`) and a gate
     /// whose required judge was skipped holds (`judge_unavailable`).
     pub reduced_assurance: Option<bool>,
+    pub helper_gate_seats: Option<Vec<String>>,
+    /// auto | low | medium | high. Applies to the governed plan's initial rigor.
+    pub rigor_profile: Option<String>,
     /// (DES-STANDIN-001 §3.8, §8) The launcher implements the stand-in choice. Omit (or `false`)
     /// and the run behaves exactly as before, reduced assurance included; `true` with
     /// `reducedAssurance` REJECTS the launch.
@@ -897,6 +900,8 @@ pub struct LaunchOptions {
     /// `{"scope":"job"|"always","by":"<actor>","at":<ms>,"via":"launch"|…}`. `by`/`at` are the
     /// launcher server's, never a request body's. Only with `standInAware`.
     pub stand_in_json: Option<String>,
+    /// Server-read model catalogs for the exact credential instances in this run.
+    pub stand_in_models_json: Option<String>,
     /// (program DES-POWER-MODE) Run in POWER MODE: an intake QE plan sizes the rigor, the `build`
     /// step runs as one multi-turn orchestrator session, and a hand-off NOT-PASS goes back to that
     /// session on its own. Only for a plan or preset launch. Omit (or `false`) for a phased run.
@@ -990,6 +995,13 @@ fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
         .map_err(|e| err(format!("clisJson is not a valid AgenticCli array: {e}")))?;
     let stand_in = wicked_core::LaunchStandIn {
         aware: o.stand_in_aware.unwrap_or(false),
+        review_models: o
+            .stand_in_models_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| err(format!("invalid stand-in model catalogs: {e}")))?
+            .unwrap_or_default(),
         parties: o.parties.unwrap_or_default(),
         consent: o
             .stand_in_json
@@ -1047,6 +1059,12 @@ fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
         evidence_root: o.evidence_root,
         primary: o.primary,
         reduced_assurance: o.reduced_assurance.unwrap_or(false),
+        helper_gate_seats: o.helper_gate_seats.unwrap_or_default(),
+        rigor_profile: o
+            .rigor_profile
+            .map(|value| serde_json::from_value(serde_json::Value::String(value)))
+            .transpose()
+            .map_err(|e| err(format!("rigorProfile: {e}")))?,
         stand_in,
         power: o.power.unwrap_or(false),
         voice: o.voice,
@@ -1252,11 +1270,28 @@ impl Core {
         true
     }
 
+    #[napi]
+    pub fn supports_helper_gates() -> bool {
+        true
+    }
+
+    #[napi]
+    pub fn supports_rigor_profiles() -> bool {
+        true
+    }
+
     /// (J6 C1b) Whether this addon carries a domain-extraction run's scope (`LaunchOptions.scopeJson`).
     /// An older addon drops the field (napi ignores an undeclared one), and its engine runs the old
     /// loop, so the launcher keys on this first.
     #[napi]
     pub fn supports_domain_scope() -> bool {
+        true
+    }
+
+    /// Whether this addon starts a run at a named commit (`baseRef: "commit:<sha>"`). An older addon
+    /// reads the value as a branch name and refuses the run, so the launcher keys on this first.
+    #[napi]
+    pub fn supports_commit_base() -> bool {
         true
     }
 
@@ -2237,6 +2272,7 @@ impl Core {
                 arr.push(serde_json::json!({
                     "session": serde_json::to_value(&v.session).map_err(err)?,
                     "units": serde_json::to_value(&v.units).map_err(err)?,
+                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
                 }));
             }
             serde_json::to_string(&arr).map_err(err)
@@ -2254,6 +2290,7 @@ impl Core {
                 Some(v) => serde_json::json!({
                     "session": serde_json::to_value(&v.session).map_err(err)?,
                     "units": serde_json::to_value(&v.units).map_err(err)?,
+                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
                 }),
                 None => serde_json::Value::Null,
             };

@@ -1606,6 +1606,24 @@ pub mod seat_id {
         key.split_once(STAND_IN_SEP).map_or(key, |(c, _)| c)
     }
 
+    /// A Studio profile has its own routing key and uses its CLI's existing login.
+    pub fn configuration(key: &str) -> &str {
+        let key = credential(key);
+        if let Some((family, suffix)) = key.split_once(SEAT_INSTANCE_SEP) {
+            if matches!(family, "claude" | "codex" | "copilot" | "opencode" | "pi")
+                && suffix.strip_prefix("studio_").is_some_and(|id| {
+                    id.len() == 32
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
+                return family;
+            }
+        }
+        key
+    }
+
     /// Whether `key` has the reserved stand-in syntax (a `~`). Syntax only: whether the engine
     /// minted it, and whether the binding is valid, are its admission's and resolution's checks.
     #[must_use]
@@ -1748,7 +1766,7 @@ fn seat_config_in(
 ) -> anyhow::Result<SeatConfig> {
     // (DES-STANDIN-001 §3.3, rev 3 N1) A stand-in runs on its BASE credential: `codex#2~1`
     // resolves `codex#2`'s home, never `codex`'s, and no `~n` suffix reaches the instance root.
-    let seat_key = seat_id::credential(seat_key);
+    let seat_key = seat_id::configuration(seat_key);
     let Some(name) = cli.root_name() else {
         return Ok(SeatConfig::Isolated {
             cli,
@@ -4203,6 +4221,34 @@ rebase.autosquash\0";
     /// The expected roots are written out literally (`claude` / `claude-2`, …), not read back from
     /// the decision under test: the rule is "the instance suffix names a sibling directory", and a
     /// test that asked the resolver what it resolved would pass however it resolved.
+    #[test]
+    fn a_studio_profile_shares_the_cli_configuration_but_keeps_its_routing_identity() {
+        let key = "codex#studio_0123456789abcdef0123456789abcdef";
+        assert_eq!(seat_id::credential(key), key);
+        assert_eq!(seat_id::family(key), "codex");
+        assert_eq!(seat_id::configuration(key), "codex");
+        assert_eq!(seat_id::configuration(&format!("{key}~1")), "codex");
+        assert_eq!(seat_id::configuration("codex#2~1"), "codex#2");
+        assert_eq!(
+            seat_id::configuration("codex#studio_other"),
+            "codex#studio_other"
+        );
+
+        let base = instance_fixture_base("studio-profile");
+        let config = |key| seat_config_in(|| Ok(base.clone()), SeatCli::Codex, key).unwrap();
+        for profile in [key, "codex#studio_fedcba9876543210fedcba9876543210"] {
+            assert!(matches!(
+                config(profile),
+                SeatConfig::Isolated { root: Some(root), set, .. }
+                    if root == base.join("codex") && set == vec![(CODEX_HOME_ENV, root.clone())]
+            ));
+        }
+        assert!(matches!(
+            config("codex#2"),
+            SeatConfig::Isolated { root: Some(root), .. } if root == base.join("codex-2")
+        ));
+    }
+
     #[test]
     fn two_instances_of_one_cli_get_distinct_config_homes() {
         use std::path::PathBuf;

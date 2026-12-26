@@ -93,8 +93,28 @@ impl ImageStore {
     }
 }
 
+/// Delete the export before releasing its shared lock. A subsequent process
+/// may reclaim abandoned exports only while no process has one in use.
+pub(crate) struct ArchiveDir {
+    directory: RemoveOnDrop,
+    _lease: Option<std::fs::File>,
+}
+
+impl ArchiveDir {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.directory.0
+    }
+}
+
 /// A private, uniquely-created directory. All archives disappear on success and refusal.
-pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
+pub(crate) fn archive_dir() -> Result<ArchiveDir, String> {
+    static SWEPT: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
+    archive_dir_with(&SWEPT)
+}
+
+fn archive_dir_with(
+    seen: &Mutex<Option<HashSet<std::path::PathBuf>>>,
+) -> Result<ArchiveDir, String> {
     // Keep multi-GiB exports off tmpfs when a daemon/worker state home is available.
     let home = super::engine_home();
     // Only the engine's own home is swept: the temp fallback may be shared by other processes.
@@ -102,8 +122,7 @@ pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
     let base = home
         .map(|home| home.join("image-archives"))
         .unwrap_or_else(|| std::env::temp_dir().join("wicked-image-archives"));
-    static SWEPT: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
-    let mut swept = SWEPT.lock().map_err(|_| "image archive lock is poisoned")?;
+    let mut swept = seen.lock().map_err(|_| "image archive lock is poisoned")?;
     let swept = swept.get_or_insert_with(HashSet::new);
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -121,7 +140,26 @@ pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot make image archive directory private: {e}"))?;
     }
-    if sweep && !swept.contains(&base) {
+    // This process's once-only memo cannot tell whether an export belongs to
+    // another running daemon, login or updater. The parent lock survives the
+    // short directory setup and stays shared for the entire export and read.
+    let lease = if sweep {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        Some(
+            options
+                .open(base.join(".active.lock"))
+                .map_err(|e| format!("cannot open image archive lock: {e}"))?,
+        )
+    } else {
+        None
+    };
+    if !swept.contains(&base) && lease.as_ref().is_some_and(|f| f.try_lock().is_ok()) {
         for entry in std::fs::read_dir(&base)
             .map_err(|e| format!("cannot list stale image archives: {e}"))?
         {
@@ -148,13 +186,26 @@ pub(crate) fn archive_dir() -> Result<RemoveOnDrop, String> {
             }
         }
         swept.insert(base.clone());
+        // Unlock before taking the shared lock on platforms without atomic
+        // downgrades. No directory exists yet for another sweep to remove.
+        if let Some(f) = &lease {
+            f.unlock()
+                .map_err(|e| format!("cannot release image archive lock: {e}"))?;
+        }
+    }
+    if let Some(f) = &lease {
+        f.lock_shared()
+            .map_err(|e| format!("cannot protect active image export: {e}"))?;
     }
     let dir = base.join(format!("wicked-image-{}", uuid::Uuid::new_v4().simple()));
     builder
         .recursive(false)
         .create(&dir)
         .map_err(|e| format!("cannot create image archive directory: {e}"))?;
-    Ok(RemoveOnDrop(dir))
+    Ok(ArchiveDir {
+        directory: RemoveOnDrop(dir),
+        _lease: lease,
+    })
 }
 
 /// Serialize imports and remember only successful loads, once per cluster/node incarnation/id.
@@ -210,7 +261,7 @@ pub(crate) fn ensure_loaded(
             continue;
         }
         let dir = archive_dir().map_err(refuse)?;
-        let path = dir.0.join("image.tar");
+        let path = dir.path().join("image.tar");
         let path_arg = path.to_string_lossy().into_owned();
         let mut save = rt.cmd();
         save.args(["save", "-o", &path_arg, tag]);
@@ -312,22 +363,41 @@ mod tests {
         std::fs::write(base.join("wicked-image-file"), b"leftover").unwrap();
         std::fs::write(base.join("keep"), b"keep").unwrap();
         let first = archive_dir().unwrap();
-        assert_eq!(first.0.parent(), Some(base.as_path()));
+        assert_eq!(first.path().parent(), Some(base.as_path()));
         assert!(!base.join("wicked-image-old").exists());
         assert!(!base.join("wicked-image-file").exists());
         assert!(base.join("keep").exists());
         let second = archive_dir().unwrap();
-        assert!(first.0.is_dir() && second.0.is_dir());
+        assert!(first.path().is_dir() && second.path().is_dir());
+        // Each seat-image process starts with a fresh sweep memo. Its first
+        // inspection must never remove an export a different process still owns.
+        let live = first.path().join("seat.tar");
+        std::fs::write(&live, b"still exporting").unwrap();
+        let third = archive_dir_with(&Mutex::new(None)).unwrap();
+        assert!(live.is_file(), "another process removed an active archive");
+        assert!(second.path().is_dir());
+        assert!(third.path().is_dir());
+        drop(third);
+        // Check stale recovery when no other process holds an export.
+        let abandoned = base.join("wicked-image-abandoned");
+        std::fs::create_dir(&abandoned).unwrap();
+        let independent = Mutex::new(None);
+        drop(archive_dir_with(&independent).unwrap());
+        assert!(abandoned.is_dir() && live.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for path in [&base, &first.0] {
+            for path in [base.as_path(), first.path()] {
                 assert_eq!(
                     std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
                     0o700
                 );
             }
         }
+        drop(first);
+        drop(second);
+        drop(archive_dir_with(&independent).unwrap());
+        assert!(!abandoned.exists() && !live.exists());
     }
 
     #[test]
@@ -427,6 +497,7 @@ mod tests {
         let kube = Kube {
             kubectl,
             kubeconfig: None,
+            desktop_revision: None,
             context: dir.display().to_string(),
             owner: "wtest".into(),
         };

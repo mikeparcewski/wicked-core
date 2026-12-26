@@ -156,6 +156,17 @@ impl PersistentStepRunner {
             .unwrap_or_else(|| resolve_invocation(cli_key))
     }
 
+    /// The write posture of a session opened from `invocation`. A PTY always runs on the host, so
+    /// only the seat's own tool-off switch counts.
+    fn session_posture(invocation: &str, input: &StepInput) -> crate::write_posture::WritePosture {
+        let binary = crate::execute_wrapped::template_binary(invocation);
+        crate::write_posture::WritePosture::for_launch(
+            &input.unit,
+            input.workdir.is_some(),
+            crate::execute_wrapped::can_disable_tools(&binary),
+        )
+    }
+
     /// Build the argv for an **interactive** (multi-turn) CLI session from the ONE resolved
     /// `invocation` template (`session_invocation`, resolved once per turn by `exec_turn` and shared
     /// with the prompt's skill form — Copilot, review pass 7: a second resolution could see a
@@ -179,7 +190,7 @@ impl PersistentStepRunner {
             argv.retain(|a| a != "-p" && a != "--print");
             // Inject stream-json (skipped when the template already carries --output-format).
             inject_claude_stream_flags(&mut argv);
-        } else if crate::write_posture::WritePosture::of(&input.unit, input.workdir.is_some())
+        } else if Self::session_posture(invocation, input)
             == crate::write_posture::WritePosture::ReadOnly
             // (wicked-core#881) the QE unit keeps its seat's read-only lever here too (codex r2 on
             // #889): the tree stays protected by the seat on every carrier.
@@ -202,8 +213,7 @@ impl PersistentStepRunner {
                 lever.describe()
             );
         }
-        if crate::write_posture::WritePosture::of(&input.unit, input.workdir.is_some())
-            == crate::write_posture::WritePosture::ToolLess
+        if Self::session_posture(invocation, input) == crate::write_posture::WritePosture::ToolLess
         {
             // PTYs always run on the host; a prior session's tools cannot carry into an
             // answer-only turn, and only verified tool-disabling seats can open (core#1257).
@@ -368,7 +378,7 @@ impl PersistentStepRunner {
         // opens a fresh read-only one; a code phase reaching a read-only session likewise.
         // F-4R2-004: derived from the unit's ROLE and the run's tree — a fenced unit (read-only or
         // deliverable-roots) never shares a session with a write-posture one.
-        let posture = crate::write_posture::WritePosture::of(&input.unit, input.workdir.is_some());
+        let posture = Self::session_posture(&invocation, input);
         let wants_no_code = posture.fences_writes();
         let existing_id = {
             let guard = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -834,6 +844,29 @@ mod tests {
         }
     }
 
+    /// A PTY runs on the host floor: rating an unbound run's risk takes the tool-off switch where
+    /// the seat has one, and codex's read-only sandbox where it does not.
+    #[test]
+    fn unbound_risk_sessions_disable_tools_or_open_read_only() {
+        let mut unit = make_unit("agenda\nRate the risk.", "/opt/bin/codex exec");
+        unit.id = format!("{}:pa-scope", unit.session_id);
+        unit.role = PhaseRole::Neutral;
+        unit.catalog = Some("understand".into());
+        unit.structured_description = true;
+        unit.worktree_guarded = true;
+        unit.instructions = Some("Rate the risk.".into());
+        let mut input = make_input("unbound-risk", 0, unit);
+        input.workdir = None;
+        for (invocation, lever) in [
+            ("/opt/bin/codex exec", ["--sandbox", "read-only"]),
+            ("/opt/bin/pi", ["--no-tools", "--no-mcp"]),
+            ("/opt/bin/claude -p", ["--tools", ""]),
+        ] {
+            let argv = PersistentStepRunner::session_argv(invocation, &input).unwrap();
+            assert!(argv.windows(2).any(|w| w == lever), "{argv:?}");
+        }
+    }
+
     static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn unique_db() -> String {
@@ -856,7 +889,10 @@ mod tests {
             capture_report: None,
             requires_capture_report: false,
             answer_only: false,
+            prompt_only: false,
             rework_on_review_fail: false,
+            auto_rework_on_fail: false,
+            reviewer_seat: None,
             base_skill_ref: None,
             id: "u-test".to_string(),
             session_id: "sess-test".to_string(),

@@ -1425,6 +1425,8 @@ fn the_engine_keeps_the_block_on_the_session_stamps_each_unit_and_survives_a_res
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

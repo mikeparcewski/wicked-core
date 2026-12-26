@@ -13,6 +13,7 @@
 //! byte for byte.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use wicked_apps_core::spawn::seat_id;
 
 /// (§3.1) The independent roles a stand-in can fill. Wire: snake_case tokens.
@@ -102,6 +103,8 @@ impl StandInConsent {
 /// (§3.8) The launch's stand-in facts, as the launcher sent them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchStandIn {
+    /// Models returned by the configured seat's provider, resolved before launch.
+    pub review_models: BTreeMap<String, ReviewModels>,
     /// `standInAware`: the activation switch. Only a launcher that implements the choice sends
     /// it; `false` keeps today's behaviour, reduced assurance included.
     pub aware: bool,
@@ -128,6 +131,21 @@ impl LaunchStandIn {
             return Err(
                 "standIn and parties are honoured only on a standInAware launch".to_string(),
             );
+        }
+        if !self.aware && !self.review_models.is_empty() {
+            return Err("model catalogs belong to a standInAware launch".to_string());
+        }
+        for (seat, models) in &self.review_models {
+            if seat_id::is_stand_in(seat)
+                || !valid_catalog_model_id(&models.default_model)
+                || models.models.len() > 100
+                || models
+                    .models
+                    .iter()
+                    .any(|model| !valid_catalog_model_id(model))
+            {
+                return Err(format!("invalid stand-in model catalog for {seat}"));
+            }
         }
         if let Some(c) = &self.consent {
             c.validate()?;
@@ -157,6 +175,7 @@ impl LaunchStandIn {
             }
             run.parties = parties;
             run.stand_in = self.consent.clone();
+            run.review_models.clone_from(&self.review_models);
             run.roles = Some(Vec::new());
         }
         run
@@ -574,16 +593,96 @@ pub(crate) fn judge_offer(
         Fill::Seats { stand_ins, .. } => {
             let mut b = stand_ins.into_iter().next()?;
             b.display = Some(display_name(roster, &b.base));
-            if let Some(rec) = roster.iter().find(|c| c.key == b.base) {
+            if let Some(rec) = base_record(roster, &[], &b.key) {
                 match choose_model(rec) {
                     Ok(Some(choice)) => note_model(&mut b, &choice),
-                    Ok(None) => {}
+                    Ok(None) => choose_review_model(
+                        run,
+                        &mut b,
+                        &rec.headless_invocation,
+                        unit.assigned_invocation.as_deref(),
+                    ),
                     Err(_) => return None,
                 }
             }
             Some(b)
         }
         Fill::NeedConsent(_) | Fill::NoUsableBase(..) => None,
+    }
+}
+
+/// (rejudge readiness) What the judge's stand-in path would do for `unit` NOW, for the human-facing
+/// re-judge readiness ([`crate::cli_runner::rejudge_seats_for`]): the offer dispatch would mint
+/// ([`judge_offer`], the same call), or — on a stand-in-aware run with no consent yet — the key it
+/// would mint once consent is given, so the readiness can say "consent needed" rather than name
+/// nothing. Pure; writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JudgeStandInReadiness {
+    /// Consented: the stand-in dispatch would offer (its `key`, base and model are the minted ones).
+    Offer(Box<StandInBinding>),
+    /// Aware, the unit has a usable base, and the run has not consented: the key it would take.
+    NeedsConsent { key: String },
+    /// No stand-in applies (unaware, reduced, a tool step, a benched or unknown base).
+    None,
+}
+
+pub(crate) fn judge_readiness(
+    run: &crate::assurance::RunAssurance,
+    unit: &crate::domain::WorkUnit,
+    attempt: u32,
+    roster: &[crate::AgenticCli],
+    run_seats: &[String],
+    benched: &[crate::domain::BenchedSeat],
+) -> JudgeStandInReadiness {
+    if !active(run) || run.reduced() || unit.tool_cmd.is_some() {
+        return JudgeStandInReadiness::None;
+    }
+    if run.stand_in.is_some() {
+        return match judge_offer(run, unit, attempt, roster, run_seats, benched) {
+            Some(b) => JudgeStandInReadiness::Offer(Box::new(b)),
+            None => JudgeStandInReadiness::None,
+        };
+    }
+    let Some(cli) = unit.assigned_cli.as_deref() else {
+        return JudgeStandInReadiness::None;
+    };
+    let base = seat_id::credential(cli).to_string();
+    if benched.iter().any(|b| seat_id::credential(&b.cli) == base) {
+        return JudgeStandInReadiness::None;
+    }
+    let slot = next_slot(run.stand_ins.iter(), &base);
+    JudgeStandInReadiness::NeedsConsent {
+        key: binding_key(&base, slot),
+    }
+}
+
+/// (rejudge readiness) The stand-in step of the re-judge readiness, on a stand-in-AWARE run only:
+/// when no real seat is eligible, dispatch takes the stand-in offer ([`judge_offer`]) — so `eligible`
+/// names its key — or holds for consent, which `missing` says. A real eligible seat always stays
+/// the answer (dispatch tries it first and takes the stand-in only after it). Pure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_judge_stand_in(
+    eligible: &mut Vec<String>,
+    missing: &mut Vec<crate::MissingJudgeSeat>,
+    run: &crate::assurance::RunAssurance,
+    unit: &crate::domain::WorkUnit,
+    attempt: u32,
+    roster: &[crate::AgenticCli],
+    run_seats: &[String],
+    benched: &[crate::domain::BenchedSeat],
+) {
+    if !eligible.is_empty() {
+        return;
+    }
+    match judge_readiness(run, unit, attempt, roster, run_seats, benched) {
+        JudgeStandInReadiness::Offer(b) => eligible.push(b.key),
+        JudgeStandInReadiness::NeedsConsent { key } => missing.push(crate::MissingJudgeSeat {
+            seat: key,
+            reason: "needs your consent to stand in: no other helper can check this work and this \
+                     job has not allowed a stand-in"
+                .to_string(),
+        }),
+        JudgeStandInReadiness::None => {}
     }
 }
 
@@ -789,6 +888,102 @@ pub(crate) fn note_model(binding: &mut StandInBinding, choice: &ModelChoice) {
     binding.builder_model = Some(choice.builder_model.clone());
 }
 
+/// An account's default and callable models at launch time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewModels {
+    pub default_model: String,
+    pub models: Vec<String>,
+}
+
+fn valid_catalog_model_id(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    model.len() <= 128
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+fn model_option(template: &str) -> Option<&str> {
+    let mut words = template.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "--model" | "-m") {
+            return Some(words.next().unwrap_or(""));
+        }
+        if let Some(model) = word
+            .strip_prefix("--model=")
+            .or_else(|| word.strip_prefix("-m="))
+        {
+            return Some(model);
+        }
+    }
+    None
+}
+
+/// Pin only a recognised CLI template. An explicit operator pin or a custom wrapper remains
+/// authoritative. Model IDs are data and may not introduce another argument.
+pub(crate) fn with_review_model(base: &str, template: &str, model: &str) -> Option<String> {
+    let prefix = match seat_id::family(base) {
+        "claude" => "claude ",
+        "codex" => "codex exec ",
+        _ => return None,
+    };
+    let tail = template.strip_prefix(prefix)?;
+    if !valid_catalog_model_id(model) {
+        return None;
+    }
+    if let Some(existing) = model_option(template) {
+        // Studio profiles use this single leading option. Operator-pinned registry
+        // templates continue to be authoritative for both workers and stand-ins.
+        if seat_id::configuration(base) == seat_id::credential(base)
+            || !valid_catalog_model_id(existing)
+        {
+            return None;
+        }
+        let tail = tail
+            .strip_prefix("--model=")?
+            .strip_prefix(existing)?
+            .strip_prefix(' ')?;
+        return Some(format!("{prefix}--model={model} {tail}"));
+    }
+    Some(format!("{prefix}--model={model} {tail}"))
+}
+
+pub(crate) fn choose_review_model(
+    run: &crate::assurance::RunAssurance,
+    binding: &mut StandInBinding,
+    template: &str,
+    work_template: Option<&str>,
+) {
+    let Some(catalog) = run.review_models.get(&binding.base) else {
+        return;
+    };
+    let work_model = work_template
+        .and_then(model_option)
+        .unwrap_or(&catalog.default_model);
+    // An unrecognised alias might resolve to the same model as the alternative.
+    if work_model != catalog.default_model && !catalog.models.iter().any(|m| m == work_model) {
+        return;
+    }
+    if let Some(model) = catalog.models.iter().find(|model| {
+        !model.eq_ignore_ascii_case(work_model)
+            && with_review_model(&binding.base, template, model).is_some()
+    }) {
+        binding.model = Some(model.clone());
+        binding.builder_model = Some(work_model.to_string());
+    }
+}
+
+pub(crate) fn binding_invocation(binding: &StandInBinding, template: &str) -> Option<String> {
+    match binding.model.as_deref() {
+        Some(model) if pinned_model(template).is_some() => with_model(template, model),
+        Some(model) => with_review_model(&binding.base, template, model),
+        None => Some(template.to_string()),
+    }
+}
+
 /// (§3.3, rev 3 N2, R7) The invocation a binding runs: its base's EXACT record on the run roster
 /// (the one the launch admitted), else the registry's exact record, else the family's. `None`
 /// (fail closed) when no record resolves. Only for a `~` key; real seats keep their own
@@ -853,7 +1048,9 @@ pub(crate) fn packet_keeps(label: &str) -> bool {
         "[operator rulings — unit ",
         "[floor record — unit ",
     ];
-    ENGINE_RECORDS.iter().any(|r| label.starts_with(r))
+    label == crate::review_context::SELECTED_REQUIREMENTS_LABEL
+        || label == crate::qe_acceptance::release_record::LABEL
+        || ENGINE_RECORDS.iter().any(|r| label.starts_with(r))
         || [
             crate::repo::REQUIREMENTS_RECORD_LABEL,
             crate::editor_conformance::RECORD_LABEL,
@@ -912,6 +1109,26 @@ pub(crate) fn note_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_invocation_preserves_pins_and_custom_commands() {
+        assert_eq!(
+            with_review_model("codex", "codex exec --json {PROMPT}", "qwen/review-1").as_deref(),
+            Some("codex exec --model=qwen/review-1 --json {PROMPT}")
+        );
+        assert!(with_review_model("claude", "claude -p --model=opus {PROMPT}", "sonnet").is_none());
+        assert!(with_review_model("claude", "./wrapper -p {PROMPT}", "sonnet").is_none());
+        assert!(with_review_model("claude", "claude -p {PROMPT}", "sonnet --other").is_none());
+        assert_eq!(
+            with_review_model(
+                "codex#studio_0123456789abcdef0123456789abcdef",
+                "codex exec --model=gpt-5.4 -c model_reasoning_effort=high {PROMPT}",
+                "gpt-5.3-codex"
+            )
+            .as_deref(),
+            Some("codex exec --model=gpt-5.3-codex -c model_reasoning_effort=high {PROMPT}")
+        );
+    }
 
     fn consent() -> StandInConsent {
         StandInConsent {
@@ -1383,6 +1600,69 @@ mod tests {
         let today = vec![claude_pinned(&[], Some("m1"))];
         let b = judge_offer(&c, &unit, 0, &today, &["claude".to_string()], &[]).expect("an offer");
         assert_eq!((b.model, b.builder_model), (None, None));
+    }
+
+    /// (g23) The readiness helper reports exactly the offer dispatch mints, a consent need when the
+    /// run has not consented, and nothing on an unaware run, a benched base or a tool step.
+    #[test]
+    fn g23_judge_readiness_is_the_dispatch_offer_or_a_consent_need() {
+        let unit = judge_unit();
+        let seats = ["claude".to_string()];
+        let c = consent_run();
+        let mut offer = judge_offer(&c, &unit, 1, &[], &seats, &[]).unwrap();
+        let JudgeStandInReadiness::Offer(said) = judge_readiness(&c, &unit, 1, &[], &seats, &[])
+        else {
+            panic!("a consented aware run reads an offer");
+        };
+        // The invocation id is a fresh uuid per mint; everything else is the offer.
+        offer.invocation = said.invocation.clone();
+        assert_eq!(*said, offer);
+        let mut no_consent = c.clone();
+        no_consent.stand_in = None;
+        assert_eq!(
+            judge_readiness(&no_consent, &unit, 1, &[], &seats, &[]),
+            JudgeStandInReadiness::NeedsConsent {
+                key: "claude~1".into()
+            }
+        );
+        assert_eq!(
+            judge_readiness(
+                &crate::assurance::RunAssurance::default(),
+                &unit,
+                1,
+                &[],
+                &seats,
+                &[]
+            ),
+            JudgeStandInReadiness::None
+        );
+        let benched = [crate::domain::BenchedSeat {
+            cli: "claude".into(),
+            reason: "quota_exhausted".into(),
+            source: "judge".into(),
+            governed_only: false,
+            benched_until: None,
+            strikes: 1,
+            replaced: None,
+        }];
+        assert_eq!(
+            judge_readiness(&c, &unit, 1, &[], &seats, &benched),
+            JudgeStandInReadiness::None
+        );
+        assert_eq!(
+            judge_readiness(&no_consent, &unit, 1, &[], &seats, &benched),
+            JudgeStandInReadiness::None
+        );
+        let mut tool = unit.clone();
+        tool.tool_cmd = Some(vec!["true".into()]);
+        assert_eq!(
+            judge_readiness(&c, &tool, 1, &[], &seats, &[]),
+            JudgeStandInReadiness::None
+        );
+        // A real eligible seat is never replaced by a stand-in.
+        let (mut eligible, mut missing) = (vec!["pi".to_string()], Vec::new());
+        add_judge_stand_in(&mut eligible, &mut missing, &c, &unit, 1, &[], &seats, &[]);
+        assert_eq!((eligible, missing.len()), (vec!["pi".to_string()], 0));
     }
 
     /// A model-distinct stand-in is still a stand-in: its role record is `filled: stand_in`, so the decision is

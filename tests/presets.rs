@@ -164,6 +164,8 @@ fn spec(run: &str, workflow: &str, project_id: Option<&str>) -> LaunchSpec {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,
@@ -622,7 +624,7 @@ fn f_presets_survive_a_restart() {
 /// The built-ins that are new workflows, not migrated consumers: no §11.2 row pins them.
 /// `domain-extraction` left the suite when J6 v3 replaced its migrated steps (C1b); its two host
 /// steps are pinned by `domain_extraction::tests`.
-const NO_MAPPING_ROW: [&str; 32] = [
+const NO_MAPPING_ROW: [&str; 34] = [
     "analyze",
     "analyze-codebase",
     "apps-publish",
@@ -635,6 +637,7 @@ const NO_MAPPING_ROW: [&str; 32] = [
     "docs",
     "domain-extraction",
     "editor-plugin",
+    "infrastructure",
     "interactive-draft-sourced",
     "investigate-incident",
     "learn",
@@ -655,7 +658,48 @@ const NO_MAPPING_ROW: [&str; 32] = [
     "test-analysis",
     "test-plan",
     "validate-docs",
+    "workflow-author",
 ];
+
+/// Infrastructure is a new conversation step. It has no migrated definition.
+#[test]
+fn infrastructure_is_one_tool_free_answer_with_an_unconditional_gate() {
+    let all = wicked_core::builtin_presets();
+    let (_, steps) = all.iter().find(|(n, _)| *n == "infrastructure").unwrap();
+    assert_eq!(steps.len(), 1);
+    let step = serde_json::to_value(&steps[0]).unwrap();
+    assert_eq!(step["catalog"], "understand");
+    assert_eq!(step["id"], "answer");
+    assert_eq!(step["answer_only"], true);
+    assert_eq!(step["prompt_only"], true);
+    assert_eq!(step["gate"]["human_confirm"]["unconditional"], true);
+    assert_ne!(step["executes_code"], true);
+    assert!(step["executor"].is_null());
+    assert!(step["skill_ref"].is_null());
+    assert!(step["allowed_skills"].as_array().is_none_or(Vec::is_empty));
+    assert!(step["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("cannot authorize"));
+}
+
+#[test]
+fn workflow_author_only_proposes_a_draft_with_the_normal_turn_gate() {
+    let all = wicked_core::builtin_presets();
+    let (_, steps) = all.iter().find(|(n, _)| *n == "workflow-author").unwrap();
+    assert_eq!(steps.len(), 1);
+    let step = serde_json::to_value(&steps[0]).unwrap();
+    assert_eq!(step["catalog"], "understand");
+    assert_eq!(step["id"], "answer");
+    assert_eq!(step["answer_only"], true);
+    assert_eq!(step["gate"]["human_confirm"]["unconditional"], true);
+    assert_ne!(step["executes_code"], true);
+    assert!(step["executor"].is_null());
+    assert!(step["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("wicked-workflow"));
+}
 
 /// The built-in `feature` preset's steps ARE C1's §11.2 mapping fixture — the preset cannot drift
 /// from the composition C1(a) pinned against today's def.
@@ -688,6 +732,7 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
             "domain-extraction",
             "editor-plugin",
             "feature",
+            "infrastructure",
             "interactive-chat",
             "interactive-draft",
             "interactive-draft-sourced",
@@ -715,7 +760,8 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
             "suite-health",
             "test-analysis",
             "test-plan",
-            "validate-docs"
+            "validate-docs",
+            "workflow-author"
         ]
     );
     // `demo` (M9b) replaces interactive-demo with the garden demo skill's flow instead of mapping
@@ -733,6 +779,14 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
     {
         let mut want: Vec<PlanStep> = serde_json::from_value(maps[name]["steps"].clone())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Keep the migration fixture historical. Only the capture scope instruction changed.
+        if name == "capture-learnings" {
+            let step = want.iter_mut().find(|s| s.id == "capture").unwrap();
+            step.instructions = Some(step.instructions.as_deref().unwrap().replace(
+                "from the prior churn + hotspot understanding, submit durable learnings as estate proposals through the shim's `propose` per the skill's capture contract — BOTH memories (facts / how-it-works) and policies (enforced conventions), one proposal per item, tagged repo/project.",
+                "Follow the requested proposal types, evidence and quantity limits. For a memory-only request submit only witnessed or explicitly reported experience. If none qualifies, submit zero. Never substitute knowledge or policy. During general onboarding consider knowledge from code, memories from experience and policies for supported conventions. Check for prior submissions before calling the shim's `propose` once per qualifying item, tagged repo/project.",
+            ));
+        }
         // wicked-core#1682: the preset's specialist now supplies the security_review slot.
         if name == "mcp-server" {
             let security = want.iter_mut().find(|s| s.id == "security-review").unwrap();
@@ -753,6 +807,21 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
                 catalog: "draft_render".to_string(),
                 id: "measure-pages".to_string(),
                 depends_on: Some(vec![creator.to_string()]),
+                ..PlanStep::default()
+            });
+        }
+        // Independent acceptance follows both the test report and its review.
+        if name == "qe-author-tests" {
+            want.push(PlanStep {
+                catalog: "test".to_string(),
+                id: "acceptance".to_string(),
+                depends_on: Some(vec!["verify".to_string(), "review".to_string()]),
+                instructions: Some(concat!(
+                    "QE ACCEPTANCE: use the deterministic verify report and the review of the produced tests. ",
+                    "Build acceptance evidence for the operator's requested coverage using the repository's existing test harness. ",
+                    "Include actual command results and verify the test files and plan match the run scope. ",
+                    "Do not edit repository files or deliver."
+                ).to_string()),
                 ..PlanStep::default()
             });
         }
@@ -907,7 +976,8 @@ fn m2_migration_launches_the_preset_with_its_bold_cells() {
 
 /// M10 (DES-TEAMING-002 §14): a launch naming `qe-author-tests` runs the built-in preset: the
 /// author is the code-writing creator, verify the evidence-pinned Tool step, review the evaluator
-/// gate. As a creator plan the PA scopes it first and floor fill applies (§11.3).
+/// gate, and acceptance gates the checked tests after review. As a creator plan the PA scopes it
+/// first and floor fill applies (§11.3).
 #[test]
 fn m10_qe_author_tests_launches_the_preset() {
     let dir = tmp_dir("qe");
@@ -933,6 +1003,7 @@ fn m10_qe_author_tests_launches_the_preset() {
             r("verify", "test", "neutral", "auto", f),
             r("review", "review", "evaluator", hci, f),
             r("security_review", "review", "evaluator", "auto", f),
+            r("acceptance", "test", "evaluator", hci, f),
         ]
     );
     let by = |id: &str| {
@@ -1006,6 +1077,15 @@ fn m7_capture_learnings_launches_the_preset_with_its_capture_report_floor() {
         );
     }
     assert!(by("capture").requires_capture_report);
+    // A user can request only one memory. A missing observation must never
+    // create an unrelated policy or source fact just to fill that request.
+    let directive = by("capture").instructions.as_deref().unwrap();
+    assert!(directive.contains("quantity limits"));
+    assert!(directive.contains("only witnessed or explicitly reported experience"));
+    assert!(directive.contains("If none qualifies, submit zero"));
+    assert!(directive.contains("Never substitute knowledge or policy"));
+    assert!(directive.contains("During general onboarding consider knowledge"));
+    assert!(!directive.contains("BOTH memories"));
     let capture = wicked_core::builtin_presets()
         .into_iter()
         .find(|(n, _)| *n == "capture-learnings")

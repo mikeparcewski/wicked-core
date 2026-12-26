@@ -1311,6 +1311,11 @@ mod tests {
                 "the seat's XDG configuration home",
             ),
             (
+                "container_floor.rs",
+                "settings.json",
+                "the Pi seat's private PI_CODING_AGENT_DIR from write_seat_files",
+            ),
+            (
                 "seat_refresh.rs",
                 "codex/auth.json",
                 "the renewal seat's throwaway home",

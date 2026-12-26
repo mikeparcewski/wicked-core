@@ -171,7 +171,7 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "STEERING inclusion: the phases/tools this rule is selected for (exact token match — the merged Policy.applies_to semantics). OPTIONAL; absent/empty = not phase-scoped."
+          "description": "STEERING inclusion: the phases/tools this rule is selected for (exact token match — the merged Policy.applies_to semantics). A rule with NO effect may also hold FILE GLOBS, matched at review against the job's changed files: root-anchored; '*' is one path segment, '**' spans segments; no regex; case-sensitive; a root file needs the './' prefix (examples: tests/**, ./package.json, **/*.js). An effect-bearing rule with a file glob is refused when written or edited (INV-S5); only a token that is positively a file pattern counts (a '*', a './' prefix, a trailing '/', or a '/' with a file extension), never an 'x:y' namespaced token or a plain phase word. A file-glob hit ignores phase-token excludes. OPTIONAL; absent/empty = not phase-scoped."
         },
         "excludes": {
           "type": "array",
@@ -179,7 +179,7 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "STEERING exclusion twin of applies_to: a phase token listed here withdraws the rule from that phase even when applies_to includes it — exclusion dominates. OPTIONAL."
+          "description": "STEERING exclusion twin of applies_to: a phase token listed here withdraws the rule from that phase even when applies_to includes it — exclusion dominates. On an advisory rule a file glob here only narrows the files a file glob in applies_to selects. OPTIONAL."
         },
         "weight": {
           "type": "number",

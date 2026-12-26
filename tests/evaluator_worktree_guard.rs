@@ -247,7 +247,6 @@ impl StepRunner for ScriptedSeat {
                         }
                     }
                     VerifyBehaviour::ProducesQeEvidenceWithoutASubAgent => {
-                        let root = Path::new(input.unit.qe_ledger_root.as_deref().unwrap());
                         match input.unit.qe_review_session.as_deref() {
                             None => {
                                 // (core#1484) The engine made the attempt's QE run and its dir.
@@ -259,20 +258,9 @@ impl StepRunner for ScriptedSeat {
                                 std::fs::write(dir.join("evidence.json"), "{}\n").unwrap();
                                 output.push_str(&format!("\nQE-EVIDENCE: {}", dir.display()));
                             }
-                            Some(nonce) => {
-                                let verdicts = root.join("verdicts");
-                                std::fs::create_dir_all(&verdicts).unwrap();
-                                std::fs::write(
-                                    verdicts.join("v-review.json"),
-                                    serde_json::json!({
-                                        "id": "v-review", "created_at": iso_now(),
-                                        "run_id": reviewed_run(input),
-                                        "verdict": "PASS", "crew_run_id": input.run_id,
-                                        "review_session": nonce,
-                                    })
-                                    .to_string(),
-                                )
-                                .unwrap();
+                            Some(_) => {
+                                output =
+                                    "Reviewed the scenario and its evidence.\nVERDICT: PASS".into();
                             }
                         }
                     }
@@ -301,32 +289,6 @@ impl StepRunner for ScriptedSeat {
             governed: false,
         }
     }
-}
-
-/// Now, as `Date.prototype.toISOString` writes it (what wicked-ledger stamps `created_at` with).
-fn iso_now() -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
-    // Civil date from days (H. Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rem / 3_600_000,
-        rem / 60_000 % 60,
-        rem / 1000 % 60,
-        rem % 1000
-    )
 }
 
 fn cli(key: &str) -> AgenticCli {
@@ -502,6 +464,8 @@ fn bug_run(session_id: &str, repo_ref: &str) -> LaunchSpec {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,
@@ -1718,8 +1682,8 @@ fn the_qe_unit_records_its_verdict_under_the_run_qe_ledger_root_without_tripping
 /// A bound run that requires QE acceptance, on three seats, whose QE unit lands on a seat with NO
 /// sub-agent. The executor turn produces evidence only; the ENGINE runs the isolated reviewer as
 /// its own fresh worker session on the run's third seat (neither the creator's nor the
-/// executor's), handed only the evidence path — no prior outputs, no executor directive — and the
-/// verdict it recorded, stamped with that session's nonce, binds and the QE unit's gate passes.
+/// executor's), with the evidence path and only the engine's floor record. The engine
+/// stamps the reviewer's final reply with the session nonce and binds it as the QE verdict.
 #[test]
 fn qe_acceptance_on_a_seat_without_a_sub_agent_is_reviewed_by_the_engine_in_isolation() {
     let repo = make_git_repo("qe-every-seat", None);
@@ -1783,10 +1747,26 @@ fn qe_acceptance_on_a_seat_without_a_sub_agent_is_reviewed_by_the_engine_in_isol
         "the reviewer runs on a run seat distinct from the creator ({fix_seat}) and the executor \
          ({executor_seat}), not {reviewer_seat}"
     );
-    assert!(
-        reviewer.prior_outputs.is_empty(),
-        "the reviewer is handed no prior context"
+    assert_eq!(
+        reviewer
+            .prior_outputs
+            .iter()
+            .map(|output| output.label.as_str())
+            .collect::<Vec<_>>(),
+        ["[floor record — unit 3]", "[engine changed paths]"],
+        "only engine evidence reaches the reviewer, without earlier worker outputs"
     );
+    let paths: serde_json::Value =
+        serde_json::from_str(&reviewer.prior_outputs[1].output).expect("structured changed paths");
+    assert_eq!(
+        paths["base_commit"].as_str(),
+        reviewer.base_commit.as_deref(),
+        "the path record starts at the run's base"
+    );
+    assert!(paths["reviewed_tree"]
+        .as_str()
+        .is_some_and(|tree| !tree.is_empty()));
+    assert!(paths["paths"].is_array() && paths["truncated"].is_boolean());
     assert!(
         reviewer.unit.qe_acceptance.is_none(),
         "and no executor directive"
@@ -1831,6 +1811,19 @@ fn qe_acceptance_on_a_seat_without_a_sub_agent_is_reviewed_by_the_engine_in_isol
     assert_eq!(review.attempts.len(), 1);
     assert_eq!(review.attempts[0].seat, reviewer_seat);
     assert_eq!(review.attempts[0].basis, "distinct");
+    let ledger = Path::new(reviewer.unit.qe_ledger_root.as_deref().unwrap());
+    let mut verdicts = std::fs::read_dir(ledger.join("verdicts")).unwrap();
+    let entry = verdicts.next().expect("one reviewer verdict").unwrap();
+    assert!(verdicts.next().is_none());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+    assert_eq!(record["recorded_by"], "wicked-core");
+    assert_eq!(record["reviewer_seat"], reviewer_seat);
+    assert_eq!(
+        record["review_session"],
+        reviewer.unit.qe_review_session.as_deref().unwrap()
+    );
+    assert_eq!(record["run_id"], review.qe_run_id.unwrap());
     let _ = core.cancel_run("r-qe-every-seat");
     rm_repo(&repo);
     let _ = std::fs::remove_dir_all(&evidence);
@@ -2170,19 +2163,6 @@ fn a_read_only_understand_step_that_changes_the_tree_is_still_discarded() {
         "the read-only step's write was DISCARDED"
     );
     rm_repo(&repo);
-}
-
-/// (core#1484) The QE run the engine made for this attempt, read off the reviewer's brief
-/// (`… --evidence <dir>. …`): the reviewer records its verdict on that run.
-fn reviewed_run(input: &StepInput) -> String {
-    input
-        .unit
-        .description
-        .split_once("--evidence ")
-        .and_then(|(_, rest)| rest.split_once(". "))
-        .and_then(|(dir, _)| std::path::Path::new(dir).file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .expect("the reviewer brief names the evidence dir")
 }
 
 /// The folder beside the checkout `repo` that holds its run trees (core#1109).

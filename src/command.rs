@@ -96,7 +96,8 @@ pub(crate) enum Command {
     /// Internal: worktree creation failed off-thread; actor marks the run Failed.
     /// Posted by the worktree-creation worker spawned by `LaunchRun` on error.
     /// `cleaned`: the worker already removed what it minted (a refused domain launch), so the
-    /// actor schedules no second, asynchronous removal that could race a same-id relaunch.
+    /// actor schedules no second, asynchronous removal that could race a same-id relaunch. Also set
+    /// when it minted nothing and the tree in place is an earlier run's (`PinnedReuseRefused`).
     WorktreeFailed {
         run_id: String,
         error: String,

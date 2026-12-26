@@ -125,6 +125,8 @@ fn a_revision_keeps_a_retained_units_observation_reset() {
 #[derive(Default)]
 struct Turn {
     output: String,
+    /// Run the real governance fold for this scripted result.
+    governed: bool,
     /// The paths the supervisor would report for this attempt's settled diff (`None` = none).
     diff: Option<Vec<String>>,
     /// Raise one HIGH finding on the attempt (an unresolved HIGH pauses `team_dispute`).
@@ -262,7 +264,7 @@ impl StepRunner for Worker {
             usage: None,
             files: Vec::new(),
             tools: Vec::new(),
-            governed: false,
+            governed: t.governed,
         }
     }
 }
@@ -358,6 +360,8 @@ fn launch_on(e: &Engine, run: &str, hc: HumanConfirm, p: PlanSteps, seats: &[&st
             evidence_root: None,
             primary: seats.first().map(|k| k.to_string()), // (ASK-K1a) the PA is the roster's first,
             reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
             stand_in: Default::default(),
             power: false,
             voice: None,
@@ -1748,6 +1752,8 @@ fn t8_r3_the_preview_scores_against_the_launch_repo_graph() {
             evidence_root: None,
             primary: Some("a".into()), // (ASK-K1a) the test reads the PA as `a`,
             reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
             stand_in: Default::default(),
             power: false,
             voice: None,

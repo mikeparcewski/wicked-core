@@ -17,7 +17,7 @@ use crate::container_floor::output_within;
 #[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: wicked-core seat-login <argv|ingest|status|sign-out|refresh|abandon> <claude|codex|pi|opencode|copilot|agy>\n  Set WICKED_SEAT_GATEWAY_DIR to the daemon's absolute gateway directory.";
+const USAGE: &str = "usage: wicked-core seat-login <argv|ingest|status|sign-out|refresh|abandon> <claude|codex|pi|opencode|copilot|agy>\n       wicked-core seat-login google-reply agy < prompt.txt\n  Set WICKED_SEAT_GATEWAY_DIR to the daemon's absolute gateway directory.";
 const GATEWAY_DIR_ENV: &str = "WICKED_SEAT_GATEWAY_DIR";
 #[cfg(unix)]
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -171,6 +171,7 @@ fn host_login_hint(cli: &str) -> &'static str {
 /// The first `x.y.z` in a `--version` answer.
 fn parse_version(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || c == 'v' || c == ',')
+        .map(|v| v.strip_suffix('.').unwrap_or(v))
         .find(|w| {
             let parts: Vec<&str> = w.split('.').collect();
             parts.len() == 3
@@ -191,9 +192,7 @@ fn pinned_version(cli: &str) -> Option<&'static str> {
 /// another shape is refused there by name, never half-imported.
 fn host_login_banner(cli: &str, host: &str, pinned: Option<&str>) -> String {
     let check = match pinned {
-        Some(p) if p != host => format!(
-            "WARNING: the seats run {cli} {p}; if the sign-in is refused, install {cli} {p} on this host"
-        ),
+        Some(p) if p != host => format!("the worker runs {cli} {p}. Sign-in is checked separately"),
         Some(_) => "the version the seats run".to_string(),
         None => "the seat image is the operator's own".to_string(),
     };
@@ -273,6 +272,12 @@ pub(crate) fn login_command(cli: &str) -> &'static [&'static str] {
 
 /// Where agy's login leaves the Gemini API key the operator pasted.
 const AGY_API_KEY_PATH: &str = "agy/wicked-gemini-key";
+const AGY_GOOGLE_UNLOCK_PATH: &str = "agy-google/keyring-unlock";
+const AGY_GOOGLE_KEYRING_PATH: &str = "agy-google/home/.local/share/keyrings/login.keyring";
+const AGY_GOOGLE_SESSION_PATH: &str = "agy-google/home/.gemini/antigravity-unified-session";
+const AGY_GOOGLE_CLI_TOKEN_PATH: &str =
+    "agy-google/home/.gemini/antigravity-cli/antigravity-oauth-token-unified";
+const AGY_GOOGLE_ARCHIVE_FILE: &str = "agy.google-profile.json";
 
 /// agy's API-key sign-in (the API-key path; its Google-account sign-in is agy's own login): the
 /// operator pastes a Gemini API key (Google AI Studio) at a prompt that does not echo it, and it
@@ -281,7 +286,7 @@ const AGY_API_KEY_PATH: &str = "agy/wicked-gemini-key";
 /// echoed when it came first, found by the live test). It needs no network: the login container
 /// gets none.
 const AGY_API_KEY_LOGIN: &str = "trap 'stty echo 2>/dev/null' EXIT; trap 'exit 1' HUP INT TERM; \
-printf '%s\\n' 'wicked: agy signs in with a Gemini API key (Google AI Studio, API keys).'; \
+printf '%s\\n' 'wicked: open https://aistudio.google.com/apikey in your browser, sign in with Google, and create or copy a Gemini API key.'; \
 stty -echo 2>/dev/null; printf '%s' 'wicked: paste the key here (it is not shown) and press Enter: '; \
 IFS= read -r k; r=$?; stty echo 2>/dev/null; printf '\\n'; \
 [ \"$r\" -eq 0 ] && [ -n \"$k\" ] || { echo 'wicked: no key was pasted; sign agy in again' >&2; exit 1; }; \
@@ -881,7 +886,13 @@ fn credential_paths(cli: &str) -> &'static [&'static str] {
         "opencode" => &["data/opencode/wicked-auth.json"],
         // Written only because the init helper seeds `storeTokenPlaintext` (no keychain here).
         "copilot" => &["copilot/config.json"],
-        "agy" => &[AGY_API_KEY_PATH],
+        "agy" => &[
+            AGY_API_KEY_PATH,
+            AGY_GOOGLE_UNLOCK_PATH,
+            AGY_GOOGLE_KEYRING_PATH,
+            AGY_GOOGLE_SESSION_PATH,
+            AGY_GOOGLE_CLI_TOKEN_PATH,
+        ],
         _ => &[],
     }
 }
@@ -926,8 +937,10 @@ pub(crate) fn broker_files(cli: &str) -> Result<&'static [&'static str], String>
             crate::copilot_account::HOST_FILE,
             crate::copilot_account::MODELS_FILE,
         ]),
-        // The Gemini API key its route serves.
-        "agy" => Ok(&[crate::seat_gateway::GEMINI_KEY_FILE]),
+        "agy" => Ok(&[
+            crate::seat_gateway::GEMINI_KEY_FILE,
+            AGY_GOOGLE_ARCHIVE_FILE,
+        ]),
         _ => Err("unsupported login CLI".into()),
     }
 }
@@ -1060,7 +1073,15 @@ pub(crate) fn extract_tokens(
         "opencode" => extract_opencode(files),
         "copilot" => extract_copilot(files),
         "agy" => {
-            let bytes = input_file(cli, files, AGY_API_KEY_PATH)?.ok_or_else(|| {
+            let key = input_file(cli, files, AGY_API_KEY_PATH)?;
+            let google = agy_google_archive(files)?;
+            if let Some(archive) = google {
+                if key.is_some() {
+                    return Err("agy: the login volume contains two sign-in methods".into());
+                }
+                return Ok(vec![(AGY_GOOGLE_ARCHIVE_FILE.into(), archive)]);
+            }
+            let bytes = key.ok_or_else(|| {
                 missing(
                     cli,
                     "the Gemini API key (none was pasted); sign agy in again",
@@ -1073,6 +1094,46 @@ pub(crate) fn extract_tokens(
         }
         _ => Err("unsupported login CLI".into()),
     }
+}
+
+// The terminal helper atomically publishes agy-google only after the CLI reports successful
+// sign-in. Retain the fixed credential entries in the broker's own journal and sign-out flow.
+// No runtime config, plug-ins, arbitrary path or session output becomes a broker record.
+fn agy_google_archive(files: &[(String, Vec<u8>)]) -> Result<Option<Vec<u8>>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let cli = "agy";
+    let unlock = input_file(cli, files, AGY_GOOGLE_UNLOCK_PATH)?;
+    let keyring = input_file(cli, files, AGY_GOOGLE_KEYRING_PATH)?;
+    let session = input_file(cli, files, AGY_GOOGLE_SESSION_PATH)?;
+    let cli_token = input_file(cli, files, AGY_GOOGLE_CLI_TOKEN_PATH)?;
+    if unlock.is_none() && keyring.is_none() && session.is_none() && cli_token.is_none() {
+        return Ok(None);
+    }
+    let unlock = unlock.ok_or("agy: the Google profile has no keyring unlock record")?;
+    let keyring = keyring
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or("agy: the Google profile has no keyring")?;
+    if unlock.len() != 45
+        || !unlock
+            .strip_suffix(b"\n")
+            .is_some_and(|value| STANDARD.decode(value).is_ok_and(|key| key.len() == 32))
+    {
+        return Err("agy: the Google profile has an invalid keyring unlock record".into());
+    }
+    let archive = serde_json::json!({
+        "version": 1,
+        "unlock": STANDARD.encode(unlock),
+        "keyring": STANDARD.encode(keyring),
+        "session": session.map(|bytes| STANDARD.encode(bytes)),
+        "cliToken": cli_token.map(|bytes| STANDARD.encode(bytes)),
+    });
+    let encoded =
+        serde_json::to_vec(&archive).map_err(|_| "agy: the Google profile could not be encoded")?;
+    // The published record must fit the same bounded transport after journal escaping.
+    if encoded.len() > MAX_FILE_BYTES - 1024 {
+        return Err("agy: the Google profile exceeds the broker's size limit".into());
+    }
+    Ok(Some(encoded))
 }
 
 /// pi's provider ids the broker serves, and the subscription each OAuth sign-in rides.
@@ -1595,6 +1656,7 @@ pub(crate) enum BrokerStatus {
         expires_at: Option<u64>,
     },
     SignedOut,
+    GoogleProfile,
     Expired,
     /// Signed in, but the broker's last refresh failed (DES §6: "Refresh failing").
     RefreshFailing {
@@ -1695,6 +1757,9 @@ pub(crate) fn status_from_files(cli: &str, files: &[(String, Vec<u8>)], now: u64
         _ => false,
     };
     if !active {
+        if cli == "agy" && present(AGY_GOOGLE_ARCHIVE_FILE) {
+            return BrokerStatus::GoogleProfile;
+        }
         return BrokerStatus::SignedOut;
     }
     // An API key does not inherit an obsolete OAuth record's expiry.
@@ -2147,6 +2212,9 @@ pub(crate) fn seat_sign_in(
                 .ok_or_else(|| format!("{cli}: the broker holds no usable sign-in"))
         }
         BrokerStatus::SignedOut => Err(not_signed_in(cli)),
+        BrokerStatus::GoogleProfile => {
+            Err("Antigravity's Google profile is available for text-only replies".into())
+        }
         BrokerStatus::Expired => Err(format!("{cli}'s sign-in has expired")),
         BrokerStatus::Unknown(why) => Err(format!("{cli}'s sign-in could not be read: {why}")),
     }
@@ -2831,10 +2899,10 @@ fn write_session_state(dir: &Path, cli: &str, volume: &str, committed: bool) -> 
 
 fn parse_args(args: &[String]) -> Result<(&str, &str), String> {
     if args.len() == 2
-        && matches!(
+        && (matches!(
             args[0].as_str(),
             "argv" | "ingest" | "status" | "sign-out" | "refresh" | "abandon"
-        )
+        ) || (args[0] == "google-reply" && args[1] == "agy"))
         && supported_cli(&args[1])
     {
         Ok((&args[0], &args[1]))
@@ -2964,7 +3032,13 @@ fn prepare_host_login_argv(
     daemon_env: &[(String, String)],
 ) -> Result<Vec<String>, String> {
     broker_files(cli).map_err(|e| format!("{cli} cannot sign in for container seats yet: {e}"))?;
-    let pinned = seat_pin(cli, crate::container_floor::image_override(cli));
+    let operator_image = crate::container_floor::image_override(cli);
+    let active = if operator_image.is_none() {
+        crate::container_floor::compatibility::active_version(cli)
+    } else {
+        None
+    };
+    let pinned = active.as_deref().or_else(|| seat_pin(cli, operator_image));
     let path = daemon_env
         .iter()
         .find(|(k, _)| k == "PATH")
@@ -2998,10 +3072,58 @@ fn prepare_host_login_argv(
 }
 
 #[cfg(unix)]
+const AGY_GOOGLE_PROMPT_LIMIT: usize = 64 * 1024;
+
+#[cfg(unix)]
+pub(crate) fn managed_agy_google_reply(
+    dir: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Option<String>, String> {
+    if std::env::var("WICKED_AGY_MANAGED_GOOGLE_LOGIN").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    // This path uses an online login pod, bypassing the usual seat network configuration.
+    if crate::container_floor::offline_seats() {
+        return Err("Antigravity cannot send a Google reply while seats are offline.".into());
+    }
+    let io = crate::k8s::login::K8sIo::for_dir(dir, false)?;
+    let profile = {
+        let _lock = crate::seat_refresh::mutation_lock(dir)?;
+        settle_broker(&io, dir, "agy")?;
+        let Some(body) = read_broker_record(&io, AGY_GOOGLE_ARCHIVE_FILE)? else {
+            return Ok(None);
+        };
+        parse_json("agy", &body)?
+    };
+    if prompt.trim().is_empty() || prompt.len() > AGY_GOOGLE_PROMPT_LIMIT || prompt.contains('\0') {
+        return Err("the Antigravity prompt must contain 1–65536 bytes of text without NUL".into());
+    }
+    let request = serde_json::to_vec(&serde_json::json!({
+        "profile": profile, "prompt": prompt, "model": model, "effort": effort
+    }))
+    .map_err(|_| "could not encode the Antigravity request")?;
+    io.answer_agy_google(&request).map(Some)
+}
+
+#[cfg(unix)]
 fn dispatch(verb: &str, cli: &str) -> Result<i32, String> {
     let dir = std::env::var_os(GATEWAY_DIR_ENV).map(std::path::PathBuf::from);
     gateway_for_dir(dir.as_deref())?;
     let dir = dir.as_deref().expect("validated by gateway_for_dir");
+    if verb == "google-reply" {
+        use std::io::Read;
+        let mut prompt = String::new();
+        std::io::stdin()
+            .take((AGY_GOOGLE_PROMPT_LIMIT + 1) as u64)
+            .read_to_string(&mut prompt)
+            .map_err(|_| "could not read the Antigravity prompt as UTF-8")?;
+        let reply = managed_agy_google_reply(dir, &prompt, None, None)?
+            .ok_or("no managed Antigravity Google profile is available")?;
+        println!("{reply}");
+        return Ok(0);
+    }
     // The seats run on the daemon's cluster (k8s-swap): so do their sign-ins. A status read never
     // starts anything; every other verb may provision the gateway's storage on a first sign-in,
     // never taking the daemon's ownership (`k8s::gw::attach`).
@@ -3050,10 +3172,17 @@ fn dispatch(verb: &str, cli: &str) -> Result<i32, String> {
             Ok(0)
         }
         "status" => {
-            let status = with_last_refresh(
+            let mut status = with_last_refresh(
                 broker_status(io, cli),
                 crate::seat_refresh::last_refresh(dir, cli),
             );
+            if status == BrokerStatus::GoogleProfile
+                && std::env::var("WICKED_AGY_MANAGED_GOOGLE_LOGIN").as_deref() != Ok("1")
+            {
+                status = BrokerStatus::Unknown(
+                    "the managed Antigravity Google carrier is disabled".into(),
+                );
+            }
             let status = publication_status(dir, cli, status);
             let rc = if matches!(status, BrokerStatus::Unknown(_)) {
                 1
@@ -5150,7 +5279,13 @@ mod tests {
             "{same}"
         );
         let skew = host_login_banner("pi", "1.3.0", Some("1.1.0"));
-        assert!(skew.contains("WARNING: the seats run pi 1.1.0"), "{skew}");
+        assert!(skew.contains("the worker runs pi 1.1.0"), "{skew}");
+        assert!(!skew.contains("install pi"));
+        assert_eq!(
+            parse_version("GitHub Copilot CLI 1.0.129.\n"),
+            Some("1.0.129".into())
+        );
+        assert_eq!(parse_version("opencode v2.6.6-beta"), None);
         assert!(skew.contains("/login"));
         assert!(host_login_banner("opencode", "2.0.25", None).contains("Codex browser (legacy)"));
         for cli in ["claude", "copilot"] {
@@ -5317,7 +5452,10 @@ mod tests {
         assert_eq!(argv.last().unwrap(), "cli_auth_credentials_store=\"file\"");
         let banner = &argv[argv.iter().position(|a| a == "wicked-login").unwrap() + 1];
         assert!(
-            banner.contains("codex 9.9.9") && banner.contains("WARNING"),
+            banner.contains("codex 9.9.9")
+                && banner.contains("the worker runs codex")
+                && banner.contains("Sign-in is checked separately")
+                && !banner.contains("WARNING"),
             "{banner}"
         );
         // The version probe ran isolated, in a home of its own that is already gone.

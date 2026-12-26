@@ -148,6 +148,8 @@ fn spec(sid: &str, workflow: &str, reduced: bool) -> LaunchSpec {
         evidence_root: None,
         primary: None,
         reduced_assurance: reduced,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,
@@ -381,4 +383,122 @@ fn a_required_judge_that_was_not_due_is_on_the_receipt_with_its_reason() {
             .any(|s| s["instrument"] == "judge");
         assert!(judged || skipped, "gate {}: {a}", g["ord"]);
     }
+}
+
+/// Two helpers: the first fails the build, or (`hold`) works on it until the test releases it. The
+/// second answers everything, a review included.
+struct FirstHelperFails {
+    hold: Option<(
+        std::sync::mpsc::Sender<()>,
+        std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    )>,
+}
+impl StepRunner for FirstHelperFails {
+    fn run_unit(&self, i: &StepInput) -> StepOutput {
+        let mut out = OkRunner.run_unit(i);
+        if i.unit.ord == 1 && i.unit.assigned_cli.as_deref() == Some("helper-a") {
+            if let Some((started, release)) = &self.hold {
+                let _ = started.send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            out.output = "(cli `helper-a` exited 1) boom".into();
+            out.status = StepStatus::Failed;
+        }
+        out
+    }
+}
+
+fn two_helpers(sid: &str) -> LaunchSpec {
+    let mut s = spec(sid, "assurance-build-review", false);
+    s.clis = vec![cli("helper-a"), cli("helper-b")];
+    s
+}
+
+/// The build ran on `helper-b` after `helper-a`, so both are authors: with confirmations off the
+/// run pauses at the review, no author's verdict passes it, no author can be given it, and an
+/// approve pauses again instead of completing.
+fn assert_build_taken_over_and_review_waits(
+    core: &Core,
+    ev: &std::sync::mpsc::Receiver<CoreEvent>,
+    sid: &str,
+) {
+    let mut evs = collect_until(ev, Duration::from_secs(30), ends(sid));
+    let built = json_of(&evs, "gateEvaluated")
+        .into_iter()
+        .find(|g| g["ord"] == 1)
+        .unwrap_or_else(|| panic!("the build finished on the second helper: {evs:?}"));
+    assert_eq!(built["combined"], true, "{built}");
+    for round in 0..2 {
+        assert!(
+            matches!(evs.last(), Some(CoreEvent::AwaitingHuman { ord: 2, gate_kind, .. })
+                if gate_kind == "escalation"),
+            "round {round}: the run waits at the review: {evs:?}"
+        );
+        let review = json_of(&evs, "gateEvaluated")
+            .into_iter()
+            .find(|g| g["ord"] == 2)
+            .unwrap_or_else(|| panic!("the review was judged: {evs:?}"));
+        assert_eq!(review["combined"], false, "{review}");
+        assert_eq!(
+            review["denial"]["source"], "same_seat_evaluator",
+            "{review}"
+        );
+        for author in ["helper-a", "helper-b"] {
+            assert!(
+                core.reassign_unit(sid, 2, Some(author.into())).is_err(),
+                "{author} wrote the work"
+            );
+        }
+        if round == 0 {
+            core.confirm_gate(
+                sid,
+                HumanDecision::Approve {
+                    amend: None,
+                    amend_scope: Default::default(),
+                },
+            )
+            .expect("approve");
+            evs = collect_until(ev, Duration::from_secs(30), ends(sid));
+        }
+    }
+}
+
+/// Automatic takeover, two helpers, confirmations off.
+#[test]
+fn a_failed_build_is_taken_over_and_the_later_review_waits_for_a_decision() {
+    let sid = "assure-takeover-auto";
+    let core = Core::spawn_with_engine(
+        db_path("takeover-auto"),
+        Arc::new(NoBallots),
+        Arc::new(FirstHelperFails { hold: None }),
+    );
+    core.register_workflow(BUILD_REVIEW).expect("register");
+    let ev = core.subscribe();
+    core.launch_run(two_helpers(sid)).expect("launch");
+    assert_build_taken_over_and_review_waits(&core, &ev, sid);
+}
+
+/// The same run, the build moved by hand while the first helper is still working on it.
+#[test]
+fn a_build_reassigned_by_hand_leaves_the_later_review_waiting_for_a_decision() {
+    let sid = "assure-takeover-hand";
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let core = Core::spawn_with_engine(
+        db_path("takeover-hand"),
+        Arc::new(NoBallots),
+        Arc::new(FirstHelperFails {
+            hold: Some((started_tx, std::sync::Mutex::new(release_rx))),
+        }),
+    );
+    core.register_workflow(BUILD_REVIEW).expect("register");
+    let ev = core.subscribe();
+    core.launch_run(two_helpers(sid)).expect("launch");
+    started
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the first helper starts the build");
+    core.reassign_unit(sid, 1, Some("helper-b".into()))
+        .expect("a person may move the build to the only other helper");
+    release.send(()).unwrap();
+    assert_build_taken_over_and_review_waits(&core, &ev, sid);
 }

@@ -522,7 +522,11 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
         !line.contains(EVIDENCE_MARKER),
         "no marker is asked for: {line}"
     );
-    assert!(line.contains("never in a dir of your own"), "{line}");
+    assert!(line.contains("run brief and prior steps"), "{line}");
+    assert!(line.contains("evidence only in that dir"), "{line}");
+    assert!(line.contains("parent is outside worker scope"), "{line}");
+    assert!(line.contains("Use file tools for evidence.json"), "{line}");
+    assert!(line.contains("Never retry denials"), "{line}");
     // (core#2228) The QE name is a SKILL: a seat told to "run" it in a shell got exit 127.
     assert!(
         line.contains("use the wicked-garden-qe skill (a skill, not a shell command)"),
@@ -559,18 +563,18 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
     let mut bare = qe_unit("pi", ledger);
     bare.qe_ledger_root = None;
     assert!(super::super::unit_directive(&bare, "q").contains("accept (writer, executor, isolated"));
-    // (core#2161) The inline line keeps the brief one short line (core#928 budgeted 700 for the
-    // scratch line it replaces).
+    // The brief fits the reviewer prompt's PTY line budget.
     assert!(reviewer_brief("/d").len() < 700);
     // (xreview codex r1) A dir with no plan is still judged: the brief says how.
     assert!(reviewer_brief("/d").contains("no plan: judge the scenario's assertions"));
-    // (core#2161, rig run 3bb4a318 seq 880-885) The reviewer records inline: a read-only seat's
-    // file tools are refused (copilot's `--deny-tool write`), so the brief never sends it to stage
-    // a helper file. No `cd` either: the shell fence refuses one to a variable (see below).
+    // A read-only reviewer can finish using its reply alone. A denied ledger write does not
+    // make the observed checks inconclusive.
     let b = reviewer_brief("/d");
     assert!(
-        b.contains("node --input-type=module -e")
-            && b.contains(&format!("${}", crate::qe_acceptance::LEDGER_DIR_ENV))
+        b.contains("Core records that line in the QE ledger for this session")
+            && b.contains("ledger untouched")
+            && b.contains("only when a required check has no reviewable result")
+            && !b.contains("node --input-type=module -e")
             && !b.contains("cd "),
         "{b}"
     );
@@ -578,27 +582,21 @@ fn the_executor_directive_is_evidence_only_and_resumes_a_same_tree_run() {
         !b.contains("Stage any helper file") && !b.contains("helper file"),
         "{b}"
     );
+    assert!(b.contains("End with your own `VERDICT: <token>`"), "{b}");
 }
 
-/// (core#2161, xreview codex r1) The brief's inline record, as a governed reviewer runs it from its
-/// worktree, passes the shell fence: the boundary and the QE unit's own phase scope. The same call
-/// after `cd "$WICKED_QE_LEDGER_DIR"` (the brief's first wording) is refused, as the fence cannot
-/// resolve the variable; garden's resolver reads it itself, so the brief names no `cd`.
+/// Older reviewers can still record directly where their shell and worktree posture permit it.
+/// The phase scope still refuses a directory change to an unresolved ledger variable.
 #[cfg(unix)]
 #[test]
-fn the_briefs_inline_record_passes_the_shell_fence() {
+fn legacy_inline_execution_keeps_its_shell_fence_checks() {
     let base = std::env::temp_dir().join(format!("wicked-2161-fence-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let wt = base.join("wt");
     let ledger = base.join("evidence").join(".wicked-qe");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::create_dir_all(&ledger).unwrap();
-    let b = reviewer_brief("/d");
-    let inline = b
-        .split('`')
-        .find(|s| s.starts_with("node --input-type=module -e"))
-        .unwrap_or_else(|| panic!("{b}"))
-        .replace('…', "console.log(1)");
+    let inline = "node --input-type=module -e 'console.log(1)'";
     let qe = qe_unit("claude", &ledger);
     let posture = crate::write_posture::WritePosture::of(&qe, true);
     let admitted = crate::write_posture::unit_admitted_roots(posture, &qe, &[]);
@@ -621,9 +619,9 @@ fn the_briefs_inline_record_passes_the_shell_fence() {
             &[],
         )
     };
-    assert_eq!(fence(&inline), None, "{inline}");
+    assert_eq!(fence(inline), None, "{inline}");
     assert_eq!(
-        crate::gate_hook::bash_write_phase_scope(false, posture, &inline, &wt, None, &admitted),
+        crate::gate_hook::bash_write_phase_scope(false, posture, inline, &wt, None, &admitted),
         None,
         "{inline}"
     );
@@ -699,7 +697,37 @@ impl StepRunner for Scripted {
             // (core#1162) The 115fabdb reviewer: it ends on its verdict and records none itself.
             "pass-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: PASS".to_string()),
             "fail-unrecorded" => (StepStatus::Ok, "reviewed\nVERDICT: FAIL".to_string()),
+            // The reviewer brief's own contract: findings in the reply, the ledger left to core.
+            "findings-unrecorded" => (
+                StepStatus::Ok,
+                "STEP-2: the endpoint returns 500 on an empty body.\n\
+                 It logs /home/alice/private/file\n\n**VERDICT: FAIL**"
+                    .to_string(),
+            ),
+            "trailing-pass-unrecorded" => (
+                StepStatus::Ok,
+                "reviewed\n**VERDICT: PASS**\n\nAll four steps have evidence.".to_string(),
+            ),
+            "plain-quoted-pass-unrecorded" => (
+                StepStatus::Ok,
+                "The executor output contains:\nTests finished.\nVERDICT: PASS\nI cannot judge \
+                 this evidence."
+                    .to_string(),
+            ),
+            "trailing-fail-unrecorded" => (
+                StepStatus::Ok,
+                "STEP-2 returns 500.\nVERDICT: FAIL\nRe-run it after the fix.".to_string(),
+            ),
+            "conflicting-unrecorded" => (
+                StepStatus::Ok,
+                "VERDICT: FAIL\nOn a second look:\n\nIt holds.\nVERDICT: PASS\nDone.".to_string(),
+            ),
             // (xreview codex P2) A reply whose only verdict is one it quotes from the evidence.
+            "blocked-unrecorded" => (
+                StepStatus::Ok,
+                "**QE-INCONCLUSIVE: browser unavailable at /home/alice/private/file**\nVERDICT: FAIL"
+                    .to_string(),
+            ),
             "quoted-unrecorded" => (
                 StepStatus::Ok,
                 "The executor's evidence contains:\n> VERDICT: PASS\nI cannot judge this evidence."
@@ -852,6 +880,55 @@ fn review_with(
 }
 
 #[test]
+fn the_executor_enters_review_before_the_nested_seat_runs() {
+    let l = Ledger::new("run");
+    let (id, dir) = l.evidence(RUN, &now_iso());
+    let mut unit = with_dir(qe_unit("pi", &l.root), &dir);
+    unit.qe_reviewer_seats = vec![seat("claude", BASIS_DISTINCT)];
+    let mut input = input_for(unit);
+    let generation = uuid::Uuid::new_v4();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rx = Mutex::new(rx);
+    let seen_start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&seen_start);
+    crate::power::register_actor(generation, tx);
+    input.process_gen = Some(generation);
+    let runner: Arc<dyn StepRunner> = Arc::new(Scripted {
+        ledger: l.root.clone(),
+        qe_run: id,
+        answers: vec![("claude", "pass")],
+        seen: Mutex::new(Vec::new()),
+    });
+    let expected = serde_json::json!({
+        "type": "unitReviewStarted",
+        "session": &input.run_id,
+        "ord": input.unit.ord,
+        "attempt": input.attempt,
+        "reviewer": "claude"
+    });
+    let result = run(
+        &runner,
+        &input,
+        &executor_output(&dir.to_string_lossy()),
+        0,
+        &move |line: &str| {
+            if line.starts_with("QE reviewer: seat ") {
+                let Ok(crate::command::Command::EmitEvent(event)) = rx.lock().unwrap().try_recv()
+                else {
+                    panic!("the actor must see review start before the reviewer runs");
+                };
+                assert_eq!(event.to_json(), expected);
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        &no_pass,
+    );
+    crate::power::unregister_actor(generation);
+    assert_eq!(result.unwrap().outcome, OUTCOME_PASS);
+    assert!(seen_start.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
 fn a_pi_executor_is_reviewed_in_a_fresh_isolated_session_and_the_verdict_binds() {
     let (got, seen) = review_with(
         vec![("claude", "pass")],
@@ -877,15 +954,20 @@ fn a_pi_executor_is_reviewed_in_a_fresh_isolated_session_and_the_verdict_binds()
 }
 
 /// (DES-EDITOR-CONFORMANCE-HOST) The isolated reviewer still sees nothing of the executor's context, except
-/// the engine's own editor conformance record (engine-labelled; no seat can run those cases), and its brief
-/// says to cite it. The record never replaces the reviewer's verdict: the QE PASS stays its own.
+/// the engine's editor conformance and delivery records. These records support independent
+/// review without replacing its verdict.
 #[test]
-fn the_reviewer_keeps_only_the_engines_conformance_record() {
+fn the_reviewer_keeps_only_the_engines_editor_records() {
     let l = Ledger::new("run");
     let mut input = input_for(qe_unit("pi", &l.root));
     input.prior_outputs.push(PriorUnitOutput {
         label: "[editor conformance record — unit 5]".into(),
         output: "The engine ran the editor conformance cases itself on this host: PASSED".into(),
+    });
+    let delivery_label = crate::qe_acceptance::release_record::EDITOR_DELIVERY_LABEL;
+    input.prior_outputs.push(PriorUnitOutput {
+        label: delivery_label.into(),
+        output: "0 delivery-lift events through event #30".into(),
     });
     input.prior_outputs.push(PriorUnitOutput {
         label: "[review checklist — unit 6]".into(),
@@ -893,7 +975,11 @@ fn the_reviewer_keeps_only_the_engines_conformance_record() {
     });
     let r = reviewer_input(&input, &seat("claude", BASIS_DISTINCT), "/l/ev", "n-1");
     let labels: Vec<&str> = r.prior_outputs.iter().map(|p| p.label.as_str()).collect();
-    assert_eq!(labels, ["[editor conformance record — unit 5]"]);
+    assert_eq!(
+        labels,
+        ["[editor conformance record — unit 5]", delivery_label]
+    );
+    assert!(r.unit.description.contains(delivery_label));
     assert!(
         r.unit
             .description
@@ -917,6 +1003,39 @@ fn the_reviewer_keeps_only_the_engines_conformance_record() {
 }
 
 #[test]
+fn the_isolated_reviewer_receives_only_the_floor_record_on_its_reviewed_tree() {
+    let l = Ledger::new("floor");
+    let mut input = input_for(qe_unit("pi", &l.root));
+    input.prior_outputs = vec![
+        PriorUnitOutput {
+            label: "[floor record — unit 1]".into(),
+            output: "The engine ran the repository's checks itself after unit 1, tree old: PASSED — stale checks".into(),
+        },
+        PriorUnitOutput {
+            label: "[floor record — unit 2]".into(),
+            output: "The engine ran the repository's checks itself after unit 2, tree t1: PASSED — test: exit 0".into(),
+        },
+        PriorUnitOutput {
+            label: "[floor record — unit 3]".into(),
+            output: "The engine ran the repository's checks itself after unit 3: PASSED — unbound checks".into(),
+        },
+        PriorUnitOutput {
+            label: "creator — unit 2".into(),
+            output: "The engine ran the repository's checks itself after unit 2, tree t1: PASSED — creator's claim".into(),
+        },
+    ];
+    let r = reviewer_input(&input, &seat("claude", BASIS_DISTINCT), "/l/ev", "n-1");
+    assert_eq!(r.prior_outputs.len(), 1);
+    assert_eq!(r.prior_outputs[0].label, "[floor record — unit 2]");
+    assert!(r.prior_outputs[0].output.contains("test: exit 0"));
+    assert!(r.unit.description.contains("cite the [floor record]"));
+    input.unit.worktree_baseline = None;
+    let unbound = reviewer_input(&input, &seat("claude", BASIS_DISTINCT), "/l/ev", "n-2");
+    assert!(unbound.prior_outputs.is_empty());
+    assert!(!unbound.unit.description.contains("cite the [floor record]"));
+}
+
+#[test]
 fn a_reviewer_fail_binds_as_fail() {
     let (got, _) = review_with(
         vec![("claude", "fail")],
@@ -926,6 +1045,66 @@ fn a_reviewer_fail_binds_as_fail() {
     assert_eq!(got.outcome, OUTCOME_FAIL);
     let d = denial(&got).unwrap();
     assert_eq!(d.source, DENIAL_SOURCE_QE_REVIEW);
+}
+
+#[test]
+fn the_isolated_reviewer_receives_changed_paths_from_its_pinned_tree() {
+    use wicked_apps_core::HardenedCommand;
+
+    let ledger = Ledger::new("changed-paths");
+    let repo = ledger.base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .hardened()
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("totals.js"), "old").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    let base = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("totals.js"), "new").unwrap();
+    std::fs::write(repo.join("totals.test.js"), "regression").unwrap();
+    git(&["add", "."]);
+    let tree = git(&["write-tree"]);
+    std::fs::write(repo.join("later.txt"), "not in the reviewed tree").unwrap();
+
+    let mut input = input_for(qe_unit("pi", &ledger.root));
+    input.workdir = Some(repo.clone());
+    input.base_commit = Some(base.clone());
+    let mut pinned = baseline(&tree);
+    pinned.git_dir = Some(repo.join(".git").to_string_lossy().into_owned());
+    input.unit.worktree_baseline = Some(pinned);
+    let reviewer = reviewer_input(&input, &seat("claude", BASIS_DISTINCT), "/l/ev", "n-1");
+    let record = reviewer
+        .prior_outputs
+        .iter()
+        .find(|record| record.label == "[engine changed paths]")
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_str(&record.output).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "base_commit": base, "reviewed_tree": tree, "paths": ["totals.js", "totals.test.js"],
+            "truncated": false,
+        })
+    );
+    input.base_commit = Some("HEAD".into());
+    assert!(changed_paths_record(&input).is_none());
 }
 
 /// (j4-gates) The reviewer's own "inconclusive" — the engine's marker line, or garden's
@@ -957,6 +1136,18 @@ fn an_inconclusive_reply_names_what_could_not_run() {
             "reason: inconclusive — reviewer not isolated\nVERDICT: FAIL",
             "inconclusive — reviewer not isolated",
         ),
+        (
+            "**QE-INCONCLUSIVE: no browser on this host**\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
+        (
+            "- **QE-INCONCLUSIVE:** no browser on this host\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
+        (
+            "`QE-INCONCLUSIVE: no browser on this host`\nVERDICT: FAIL",
+            "no browser on this host",
+        ),
     ] {
         assert_eq!(parse_inconclusive(reply).as_deref(), Some(want), "{reply}");
     }
@@ -965,11 +1156,29 @@ fn an_inconclusive_reply_names_what_could_not_run() {
         "The result is not inconclusive: STEP-2 fails.\nVERDICT: FAIL",
         "FAILED inconclusive\nVERDICT: FAIL",
         "inconclusively worded, but it fails\nVERDICT: FAIL",
+        "I recorded FAIL on the checklist bugs and did not emit a QE-INCONCLUSIVE: line.\nVERDICT: FAIL",
+        "The example shows `QE-INCONCLUSIVE: case c1 defective` as syntax.\nVERDICT: FAIL",
         "QE-INCONCLUSIVE:\nVERDICT: FAIL",
+        "**QE-INCONCLUSIVE:**\nVERDICT: FAIL",
+        "> QE-INCONCLUSIVE: the executor's own words\nVERDICT: FAIL",
     ] {
         assert_eq!(parse_inconclusive(reply), None, "{reply}");
     }
     // A long account is capped.
+    // A quoted value at the end of the line is cut whole before its closing quote is trimmed.
+    for (reply, what) in [
+        (
+            "QE-INCONCLUSIVE: login refused with password=\"two words\"\nVERDICT: FAIL",
+            "login refused with password=***",
+        ),
+        (
+            "**QE-INCONCLUSIVE: login refused, db_password: 'two words'**\nVERDICT: FAIL",
+            "login refused, db_password: ***",
+        ),
+    ] {
+        assert_eq!(parse_inconclusive(reply).as_deref(), Some(what), "{reply}");
+        assert!(!reply_findings(reply).contains("two words"), "{reply}");
+    }
     let long = format!("QE-INCONCLUSIVE: {}", "x".repeat(900));
     assert!(parse_inconclusive(&long).unwrap().chars().count() <= INCONCLUSIVE_WHAT_MAX + 1);
 }
@@ -1621,6 +1830,57 @@ fn a_reused_qe_run_refuses_on_a_fail_after_an_earlier_pass() {
     }
 }
 
+/// A reviewer that leaves the ledger to core still tells the builder what failed: its reply's
+/// findings, redacted, are in the ledger record and in the denial the rework starts from.
+#[test]
+fn a_reply_only_fail_carries_its_findings_to_the_ledger_and_the_builder() {
+    let (got, l, id) = resumed_review("PASS", "2026-10-28T02:26:40.485Z", "findings-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+    let found = "STEP-2: the endpoint returns 500 on an empty body.";
+    let record = newest(&l, &id);
+    assert_eq!(field(&record, "recorded_by"), Some("wicked-core"));
+    let denied = denial(&got).unwrap();
+    for text in [field(&record, "reason").unwrap(), denied.reason.as_str()] {
+        assert!(text.contains(found), "{text}");
+        assert!(!text.contains("/home/alice"), "{text}");
+        assert!(!text.contains("VERDICT: FAIL"), "{text}");
+    }
+    assert!(
+        got.reason
+            .ends_with("(the engine recorded the reviewer's reply)"),
+        "{}",
+        got.reason
+    );
+}
+
+/// What a reviewer could not run is redacted before it reaches the ledger and the denial.
+#[test]
+fn a_reply_only_blocker_is_redacted_in_the_ledger_and_the_denial() {
+    let (got, l, id) = resumed_review("PASS", "2026-10-28T02:26:40.485Z", "blocked-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_INCONCLUSIVE, "{got:?}");
+    let record = newest(&l, &id);
+    let denied = denial(&got).unwrap();
+    for text in [field(&record, "reason").unwrap(), denied.reason.as_str()] {
+        assert!(text.contains("browser unavailable at"), "{text}");
+        assert!(!text.contains("/home/alice"), "{text}");
+    }
+}
+
+/// A long reply keeps the end, where the reviewer states its judgment; a verdict alone has none.
+#[test]
+fn reply_findings_are_one_redacted_line_that_keeps_the_end() {
+    let long = format!(
+        "narration {}\ntoken=sk-{}\nSTEP-9 fails\nVERDICT: FAIL",
+        "界".repeat(2100),
+        "a".repeat(40)
+    );
+    let got = reply_findings(&long);
+    assert_eq!(got.chars().count(), QE_REASON_MAX);
+    assert!(got.starts_with('…') && got.ends_with("STEP-9 fails"));
+    assert!(!got.contains(&"a".repeat(40)));
+    assert_eq!(reply_findings("\n**VERDICT: FAIL**\n"), "");
+}
+
 /// (core#1162) An earlier attempt's verdict never outranks the latest attempt's: not one stamped
 /// later than the host clock (a skewed seat clock), whether the reviewer recorded its own verdict
 /// (xreview agy P3: the engine re-states it) or not, and (xreview codex P2) not one written
@@ -1665,6 +1925,63 @@ fn a_quoted_verdict_is_never_recorded_for_the_reviewer() {
     assert_eq!(terminal_verdict("VERDICT: PASS\nthen more"), None);
 }
 
+/// A reviewer that adds text after its one clear FAIL keeps it: core records and binds it.
+#[test]
+fn text_after_one_clear_fail_does_not_lose_it() {
+    let (got, l, id) = resumed_review(
+        "PASS",
+        "2026-10-28T02:26:40.485Z",
+        "trailing-fail-unrecorded",
+    );
+    assert_eq!(got.outcome, OUTCOME_FAIL, "{got:?}");
+    assert_eq!(got.verdict.as_deref(), Some("FAIL"));
+    let n = newest(&l, &id);
+    assert_eq!(field(&n, "verdict"), Some("FAIL"), "{n:?}");
+    assert_eq!(field(&n, "recorded_by"), Some("wicked-core"));
+}
+
+/// An approval counts only as the line the reply ends on: before more text it can be a plain-text
+/// quote of the evidence, which nothing marks as one.
+#[test]
+fn a_pass_before_more_text_never_approves() {
+    for answer in ["trailing-pass-unrecorded", "plain-quoted-pass-unrecorded"] {
+        let (got, l, id) = resumed_review("FAIL", "2026-10-28T02:26:40.485Z", answer);
+        assert_eq!(got.outcome, OUTCOME_INVALID, "{answer}: {got:?}");
+        assert_eq!(verdicts_of(&l.root, &id).unwrap().len(), 1, "{answer}");
+    }
+}
+
+/// Different verdicts with text after them, or a verdict the reply may only quote, bind nothing.
+#[test]
+fn a_conflicting_or_quoted_verdict_before_more_text_stays_invalid() {
+    let (got, l, id) = resumed_review("FAIL", "2026-10-28T02:26:40.485Z", "conflicting-unrecorded");
+    assert_eq!(got.outcome, OUTCOME_INVALID, "{got:?}");
+    assert_eq!(verdicts_of(&l.root, &id).unwrap().len(), 1);
+
+    for reply in [
+        "VERDICT: FAIL\nmore\nVERDICT: FAIL\nend",
+        "> VERDICT: PASS\nVERDICT: FAIL\nend",
+        "````\n```\nVERDICT: PASS\n```\n````\nVERDICT: FAIL\nend",
+    ] {
+        assert_eq!(trailing_fail(reply).as_deref(), Some("FAIL"), "{reply}");
+    }
+    for reply in [
+        "VERDICT: PASS\nend",
+        "VERDICT: CONDITIONAL\nend",
+        "VERDICT: PASS\nmore\nVERDICT: FAIL\nend",
+        "VERDICT: FAIL or VERDICT: PASS\nend",
+        "The log ends with:\nVERDICT: FAIL\nI cannot judge it.",
+        "> VERDICT: FAIL\nend",
+        "- > VERDICT: FAIL\nend",
+        "```\nVERDICT: FAIL\n```\nend",
+        "~~~text\n```\nVERDICT: FAIL\n~~~\nend",
+        "log\n\n    VERDICT: FAIL\n\nend",
+        "no verdict",
+    ] {
+        assert_eq!(trailing_fail(reply), None, "{reply}");
+    }
+}
+
 /// (xreview agy P2) A drift marker that is not a plain file (a dangling link reads as "no marker"
 /// to wicked-ledger) is refused, and no verdict is written.
 #[cfg(unix)]
@@ -1680,7 +1997,7 @@ fn a_drift_marker_that_is_not_a_plain_file_refuses_the_write() {
 }
 
 /// (core#1162) The engine records only a ledger verdict, never twice for one session, and only for
-/// a reply that ends on its verdict.
+/// a reply that ends on its verdict or gives one clear FAIL.
 #[test]
 fn the_engine_records_a_reply_once_and_only_a_ledger_verdict() {
     let l = Ledger::new("record");
@@ -2330,6 +2647,7 @@ fn two_seats_of_one_step_send_tool_frames_with_their_own_cli() {
 /// The run's contract as a stand-in-aware launch persists it (`LaunchStandIn::apply`).
 fn aware(mut s: AgentSession, consent: bool) -> AgentSession {
     s.assurance = crate::standin::LaunchStandIn {
+        review_models: Default::default(),
         aware: true,
         parties: Vec::new(),
         consent: consent.then(|| crate::standin::StandInConsent {

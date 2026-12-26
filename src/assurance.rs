@@ -431,6 +431,14 @@ pub struct RunAssurance {
     /// (§3.8) The human consent to stand-ins, from the launch or a mid-run grant.
     #[serde(default, rename = "standIn", skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<crate::standin::StandInConsent>,
+    /// Account-specific alternatives as observed at launch. Stand-ins never acquire independence
+    /// from these model choices.
+    #[serde(
+        default,
+        rename = "reviewModels",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub review_models: std::collections::BTreeMap<String, crate::standin::ReviewModels>,
     /// (§3.3) Every binding the run reserved, in reservation order: the only place a stand-in
     /// exists. Durable: the fold and the receipts read a stand-in only from here.
     #[serde(default, rename = "standIns", skip_serializing_if = "Vec::is_empty")]
@@ -738,6 +746,7 @@ impl RunAssurance {
             stand_in_aware: false,
             parties: Vec::new(),
             stand_in: None,
+            review_models: Default::default(),
             stand_ins: Vec::new(),
             roles: None,
             stand_in_label: None,

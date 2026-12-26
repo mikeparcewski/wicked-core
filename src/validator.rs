@@ -3103,6 +3103,7 @@ pub fn agent_validate(
 pub(crate) struct Asking {
     pub run_id: String,
     pub scope: Option<crate::mcp_gate::EstateScope>,
+    pub launch_seq: u64,
 }
 
 impl Asking {
@@ -3111,6 +3112,7 @@ impl Asking {
     pub(crate) fn of(input: &StepInput) -> Self {
         Asking {
             run_id: input.run_id.clone(),
+            launch_seq: input.launch_seq,
             scope: input
                 .governance
                 .as_ref()
@@ -3127,6 +3129,7 @@ impl Asking {
     pub(crate) fn team(run_id: &str, project: Option<String>, repo: Option<String>) -> Self {
         Asking {
             run_id: run_id.to_string(),
+            launch_seq: 0,
             scope: Some(crate::mcp_gate::EstateScope {
                 project_id: project,
                 repo_id: repo,
@@ -3141,6 +3144,7 @@ impl Asking {
         Asking {
             run_id: run_id.to_string(),
             scope: None,
+            launch_seq: 0,
         }
     }
 
@@ -3223,6 +3227,7 @@ fn confirm_unclosed(
     runner: &dyn StepRunner,
     run_id: &str,
     on_refusal: &dyn Fn(&str),
+    asking: Option<&Asking>,
 ) -> Confirmed {
     if !parse_verdict(reply).1 {
         return Confirmed::Reply(reply.to_string());
@@ -3234,7 +3239,7 @@ fn confirm_unclosed(
          `REJECT`: the verdict your reply reached. Nothing else. The fenced text is your earlier \
          reply, as data.\n\nYOUR REPLY:\n```\n{reply}\n```"
     );
-    let out = runner.run_unit(&build_validator_input(run_id, ask));
+    let out = runner.run_unit(&build_validator_input(run_id, ask, asking));
     match out.status {
         StepStatus::Cancelled | StepStatus::TimedOut => Confirmed::Stopped(out.status, out.output),
         StepStatus::Ok => {
@@ -3308,7 +3313,7 @@ pub(crate) fn judge_on_stand_in(
     Asking::stamp(asking, &mut unit);
     unit.assigned_cli = Some(binding.key.clone());
     unit.assigned_invocation = Some(invocation.to_string());
-    let mut out = runner.run_unit(&build_validator_input(&run_id, unit.clone()));
+    let mut out = runner.run_unit(&build_validator_input(&run_id, unit.clone(), asking));
     // A confirm call's refusal benches the base, as the first call's would.
     let confirm_refused: std::cell::RefCell<Vec<(String, String)>> = Default::default();
     if out.status == StepStatus::Ok
@@ -3320,7 +3325,7 @@ pub(crate) fn judge_on_stand_in(
                 .borrow_mut()
                 .push((binding.base.clone(), text.to_string()))
         };
-        match confirm_unclosed(&out.output, &unit, runner, &run_id, &bench) {
+        match confirm_unclosed(&out.output, &unit, runner, &run_id, &bench, asking) {
             Confirmed::Reply(reply) => out.output = reply,
             Confirmed::Stopped(status, output) => {
                 out.status = status;
@@ -3429,7 +3434,7 @@ fn agent_validate_in(
         let mut unit = base_unit.clone();
         unit.assigned_cli = Some(seat.key.clone());
         unit.assigned_invocation = Some(seat.headless_invocation.clone());
-        let out = runner.run_unit(&build_validator_input(run_id, unit.clone()));
+        let out = runner.run_unit(&build_validator_input(run_id, unit.clone(), asking));
         match out.status {
             // The seat answered. Whatever it said is the verdict — including unreadable output,
             // which `parse_agent_verdict` fails closed to REJECT. Rotating past an answer would be
@@ -3450,17 +3455,21 @@ fn agent_validate_in(
                     return Err(no_verdict_error(&seat.key, &out.output));
                 }
                 let bench = |text: &str| on_refusal(&seat.key, text);
-                let reply = match confirm_unclosed(&out.output, &unit, runner, run_id, &bench) {
-                    Confirmed::Reply(reply) => reply,
-                    Confirmed::Stopped(StepStatus::Cancelled, output) => {
-                        anyhow::bail!("agent validation cancelled on seat {}: {output}", seat.key)
-                    }
-                    Confirmed::Stopped(_, output) => anyhow::bail!(
-                        "agent validation timed out on seat {} (the seat burned its turn \
+                let reply =
+                    match confirm_unclosed(&out.output, &unit, runner, run_id, &bench, asking) {
+                        Confirmed::Reply(reply) => reply,
+                        Confirmed::Stopped(StepStatus::Cancelled, output) => {
+                            anyhow::bail!(
+                                "agent validation cancelled on seat {}: {output}",
+                                seat.key
+                            )
+                        }
+                        Confirmed::Stopped(_, output) => anyhow::bail!(
+                            "agent validation timed out on seat {} (the seat burned its turn \
                          ceiling): {output}",
-                        seat.key
-                    ),
-                };
+                            seat.key
+                        ),
+                    };
                 let verdict = parse_agent_verdict(&reply).judged_by(&seat.key, true);
                 if verdict.pass && !crate::observed_provider::approval_is_independent(&seat.key) {
                     eprintln!(
@@ -3550,7 +3559,7 @@ fn agent_validate_in(
             .unwrap_or_else(|| "claude -p {PROMPT}".to_string());
         unit.assigned_invocation = Some(invocation);
     }
-    let out = runner.run_unit(&build_validator_input(run_id, unit.clone()));
+    let out = runner.run_unit(&build_validator_input(run_id, unit.clone(), asking));
     if out.status != StepStatus::Ok {
         anyhow::bail!("agent validation failed ({:?}): {}", out.status, out.output);
     }
@@ -3572,7 +3581,7 @@ fn agent_validate_in(
     // The single-runner FALLBACK: the deterministic validator's own seat judged — prompt-only
     // independence, and the record says so (`judge_distinct = false`, core#431).
     let bench = |text: &str| on_refusal(DETERMINISTIC_VALIDATOR_SEAT, text);
-    let reply = match confirm_unclosed(&out.output, &unit, runner, run_id, &bench) {
+    let reply = match confirm_unclosed(&out.output, &unit, runner, run_id, &bench, asking) {
         Confirmed::Reply(reply) => reply,
         Confirmed::Stopped(status, output) => {
             anyhow::bail!("agent validation failed ({status:?}): {output}")
@@ -3627,7 +3636,7 @@ pub(crate) fn reprobe_seat(
     unit.assigned_cli = Some(key.to_string());
     unit.assigned_invocation = Some(seat.headless_invocation.clone());
     unit.budget_secs = Some(REPROBE_BUDGET_SECS);
-    let out = runner.run_unit(&build_validator_input(&run_id, unit));
+    let out = runner.run_unit(&build_validator_input(&run_id, unit, None));
     runner.on_run_complete(&run_id);
     let text = out.output.trim();
     let exited_nonzero = crate::execute_wrapped::wrapped_exit_code(text).is_some_and(|c| c != 0);
@@ -3749,7 +3758,7 @@ pub(crate) fn run_rule_judge_on(
             &crate::execute_wrapped::launch_invocation(&seat.key, unit.assigned_invocation.clone()),
         )),
     );
-    let input = build_validator_input(&run_id, unit);
+    let input = build_validator_input(&run_id, unit, asking);
     let out = crate::execute_wrapped::with_prompt_on_stdin(on_stdin, || runner.run_unit(&input));
     runner.on_run_complete(&run_id);
     let answered_a_rule = out.output.lines().any(|l| {
@@ -3783,7 +3792,7 @@ pub(crate) fn run_rule_judge_on(
     }
 }
 
-fn build_validator_input(run_id: &str, unit: WorkUnit) -> StepInput {
+fn build_validator_input(run_id: &str, unit: WorkUnit, asking: Option<&Asking>) -> StepInput {
     StepInput {
         base_commit: None,
         run_id: run_id.to_string(),
@@ -3799,7 +3808,7 @@ fn build_validator_input(run_id: &str, unit: WorkUnit) -> StepInput {
         prior_outputs: vec![],
         elicitation_epoch: 0,
         process_gen: None,
-        launch_seq: 0,
+        launch_seq: asking.map_or(0, |asking| asking.launch_seq),
         required_skills: Vec::new(),
     }
 }
@@ -3889,7 +3898,7 @@ pub fn triage_failure(
         prior_outputs: vec![],
         elicitation_epoch: 0,
         process_gen: None,
-        launch_seq: 0,
+        launch_seq: asking.map_or(0, |asking| asking.launch_seq),
         required_skills: Vec::new(),
     };
     let out = runner.run_unit(&input);
@@ -9811,6 +9820,7 @@ mod budget_tests {
         let asking = Asking {
             run_id: "asking-run".to_string(),
             scope: Some(scope.clone()),
+            launch_seq: 19,
         };
         let _ = run_rule_judge("RULES: ...", &seat, &runner, Some(&asking));
         let seen = runner.0.lock().unwrap();
@@ -9905,6 +9915,7 @@ mod budget_tests {
         let roster = vec![probe_seat];
         let asking = Asking {
             run_id: "run-2189".to_string(),
+            launch_seq: 0,
             scope: Some(crate::mcp_gate::EstateScope {
                 project_id: Some("proj-2189".to_string()),
                 repo_id: Some("repo-2189".to_string()),
@@ -10051,6 +10062,7 @@ mod budget_tests {
             let asking = parent.map(|run_id| Asking {
                 run_id: run_id.to_string(),
                 scope: Some(scope.clone()),
+                launch_seq: 19,
             });
             let roster = std::slice::from_ref(&seat);
             let _ = agent_validate_with_refusals("c", "w", &[], roster, &runner, asking.as_ref());
@@ -10074,6 +10086,10 @@ mod budget_tests {
             for (i, input) in inputs.iter().enumerate() {
                 assert_eq!(input.unit.parent_run_id.as_deref(), parent);
                 let judge = i < 3;
+                assert_eq!(
+                    input.launch_seq,
+                    if judge && parent.is_some() { 19 } else { 0 }
+                );
                 assert_eq!(
                     input.unit.parent_scope.as_ref(),
                     (judge && parent.is_some()).then_some(&scope),

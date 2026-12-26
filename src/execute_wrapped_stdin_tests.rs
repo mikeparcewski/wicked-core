@@ -145,8 +145,10 @@ fn a_stdin_prompt_leaves_opencode_run_with_no_message_argument() {
     );
 }
 
-/// A stand-in seat: it writes each argument over 4 KB to `<dir>/<cli>.argv-prompt` (printing
-/// `[<long>]` in its place) and its stdin, when that is a pipe, to `<dir>/<cli>.stdin`, then prints
+/// The stand-in recognizes the synthetic task from `prompt_of` even in a short argument.
+/// `--disallowedTools` can itself exceed 4 KB with a long scratch path. Keep its exact
+/// bytes in the argv comparison instead of mistaking it for the prompt.
+/// Write the prompt to `<dir>/<cli>.argv-prompt` and piped stdin to `<dir>/<cli>.stdin`, then print
 /// its argv as `ARGV [a][b]…` and `STDIN pipe|none`.
 #[cfg(unix)]
 fn stand_in(dir: &Path, cli: &str) -> String {
@@ -155,8 +157,9 @@ fn stand_in(dir: &Path, cli: &str) -> String {
 d='{d}'
 out=""
 for a in "$@"; do
-  n=$(printf '%s' "$a" | wc -c | tr -d ' ')
-  if [ "$n" -gt 4096 ]; then printf '%s' "$a" > "$d/{cli}.argv-prompt"; a="<long>"; fi
+  case "$a" in
+    *"WS-OVERTIME."*) printf '%s' "$a" > "$d/{cli}.argv-prompt"; a="<task>";;
+  esac
   out="$out[$a]"
 done
 if [ -p /dev/stdin ]; then cat > "$d/{cli}.stdin"; i=pipe; else i=none; fi
@@ -243,7 +246,7 @@ fn a_150_kb_prompt_reaches_a_tool_less_claude_and_a_read_only_codex_on_stdin_byt
         crate::acp_runner::CLAUDE_CONFIG_DIR_ENV,
         Some(dir.join("config").as_os_str()),
     );
-    // One launch: (its printed answer, the long argv argument, its stdin), both read back and
+    // One launch: (its printed answer, the prompt argument, its stdin), both read back and
     // removed.
     let run = |cli: &str, task: &str, on_stdin: bool| {
         let bin = dir.join(cli);
@@ -313,7 +316,7 @@ fn a_150_kb_prompt_reaches_a_tool_less_claude_and_a_read_only_codex_on_stdin_byt
         assert_eq!(line(&out_a, "STDIN "), "none", "{cli}");
         assert!(
             no_arg.is_none(),
-            "{cli}: a stdin launch kept a long argument"
+            "{cli}: a stdin launch kept the task in an argument"
         );
         assert_eq!(line(&out_b, "STDIN "), "pipe", "{cli}");
         let fed = fed.unwrap_or_else(|| panic!("{cli}: nothing on stdin"));
@@ -329,8 +332,8 @@ fn a_150_kb_prompt_reaches_a_tool_less_claude_and_a_read_only_codex_on_stdin_byt
         }
         let (argv_a, argv_b) = (line(&out_a, "ARGV "), line(&out_b, "ARGV "));
         let expected = match cli {
-            "claude" => argv_a.replace("[<long>]", ""),
-            _ => argv_a.replace("[<long>]", "[-]"),
+            "claude" => argv_a.replace("[<task>]", ""),
+            _ => argv_a.replace("[<task>]", "[-]"),
         };
         assert_eq!(
             unclocked(argv_b.as_bytes()),
@@ -670,6 +673,7 @@ fn a_150_kb_prompt_rides_a_seat_pods_exec_stdin_byte_exact() {
     let kube = crate::k8s::Kube {
         kubectl: kubectl.clone(),
         kubeconfig: None,
+        desktop_revision: None,
         context: "t".into(),
         owner: "o".into(),
     };

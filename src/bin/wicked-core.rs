@@ -211,6 +211,9 @@ const SUBCOMMAND_USAGE: &[(&str, &str)] = &[
         "wicked-core seat-image build [--layers <ids>|detect:<dir>|--repo <id> [--db <path>]] \
          [<cli>...|all] | seat-image status [--json] [--layers <ids>|detect:<dir>|--repo <id> \
          [--db <path>]] [<cli>...]\n  \
+         wicked-core seat-image <inspect|check|fetch|update> [--json] [<cli>...|all]\n  \
+         Inspect cached compatibility, force an offline check, stage a stable release, or \
+         check and activate it. Operator-provided images are never replaced.\n  \
          Build or report the images governed seats use in Kubernetes pods. The container CLI \
          (docker, podman, nerdctl) builds images into the store shared with the local cluster \
          (imagePullPolicy: Never). A missing WICKED_SEAT_BASE_IMAGE is rebuilt from \
@@ -225,15 +228,19 @@ const SUBCOMMAND_USAGE: &[(&str, &str)] = &[
     (
         "seat-login",
         "wicked-core seat-login <argv|ingest|status|sign-out|refresh|abandon> <cli>\n  \
+         wicked-core seat-login google-reply agy < prompt.txt\n  \
          Open a throwaway container login via crew's PTY, ingest credentials into the broker, \
          report broker status as JSON, sign out, or abandon the open sign-in (its login pod and \
          store go; the broker's credential stays). Set WICKED_SEAT_GATEWAY_DIR to the daemon's \
-         absolute gateway directory. Needs a container runtime (Unix host).",
+         absolute gateway directory. The opt-in google-reply runs one text-only turn with a saved \
+         managed Antigravity Google profile. Needs a container runtime (Unix host).",
     ),
     (
         "cluster",
         "wicked-core cluster install --admin-context <ctx> [--home <dir>] | cluster uninstall \
-         --admin-context <ctx> [--home <dir>] [--controller] | cluster status [--json] [--home <dir>]\n  \
+         --admin-context <ctx> [--home <dir>] [--controller] | cluster status [--json] [--home <dir>] \
+         | cluster inspect --admin-context <ctx> --home <dir> | cluster setup --mode new|existing \
+         --admin-context <ctx> --home <dir> --target sha256:<hex>\n  \
          Install the pinned agent-sandbox controller and this daemon's scoped engine account on a \
          local Kubernetes cluster (the governed seats, the checks floor and the model gateway run \
          there), refusing a cluster without a pod pids limit or enforced NetworkPolicy; remove \
@@ -713,6 +720,8 @@ fn main() {
                 evidence_root: None,
                 primary: None,
                 reduced_assurance: false,
+                helper_gate_seats: Vec::new(),
+                rigor_profile: None,
                 stand_in: Default::default(),
                 power: false,
                 voice: None,
@@ -1000,6 +1009,8 @@ fn run_interactive(core: &Core, args: &[String]) {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

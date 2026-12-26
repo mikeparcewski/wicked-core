@@ -18,6 +18,28 @@
 //! passes no `steps` and step scopes decide nothing; at launch there is no diff either, so facets and triggers decide
 //! nothing. An unreadable trigger regex rules nothing out. So "not applicable" is only ever a fact.
 //!
+//! **File scopes.** A scope token that is a file glob (see `is_file_scope`: positively a file pattern, never a
+//! namespaced `x:y` token: `tests/**`,
+//! `src/*.rs`, `docs/`) is, once the job's steps are known, a path pattern over the job's changed files
+//! (`JobFacts::paths`), beside the literal step-token match (which is unchanged: a step carrying that very token
+//! still selects). `*` is any run of characters inside one path segment, `**` as a whole segment is any number of
+//! segments (a trailing `**`, or a trailing `/`, needs at least one), everything else is literal and case-sensitive,
+//! and the pattern is anchored at the repository root (no regex, no `?`, no classes). Paths and patterns are
+//! normalised (`\` is `/`, `.` and empty segments dropped); one that is absolute outside `repo_root`, or has a
+//! `..` segment, is never matched. Changed files not known (`paths` is `None`), a path or a pattern that cannot be
+//! evaluated safely, and no steps yet, each leave the rule *may apply*: a file scope never drops a rule on
+//! evidence it could not read. A rule whose project is another's stays not applicable whatever its files.
+//! A glob hit or an open glob is fact kind `scope` (a selector, like `phase`: it says the rule must be checked, and alone
+//! it does not establish the rule's subject); a changed file the rule's statement NAMES stays kind `path`.
+//! A file-glob hit ignores phase-token `excludes` (it widens: a rule excluded from the `review` phase but selected
+//! by a changed file still applies). A bare `**` is every file; a bare `*` is every file at the repository root. Matching is byte-exact: no case
+//! folding and no Unicode normalisation, so a differently-cased or differently-composed name is a miss, not a
+//! hit. A path deeper than 256 segments is not placed (may apply). File globs in `excludes` only narrow what a
+//! file glob in `applies_to` selects; they never withdraw a rule a step token selected, so a file scope can only
+//! widen what this match applies, never turn an applicable rule into not applicable. File globs belong to rules
+//! WITHOUT an effect: the gate-time selector (`select_any`) has no changed-file set and compares tokens
+//! literally, so `ConformanceRule::validate` refuses a file glob on an effect-bearing rule (INV-S5).
+//!
 //! Pure and deterministic: no store, no model. The order is the order a reader needs: applies, may apply, not
 //! applicable; within each, rules whose steering type the job's kinds name first (`build` names `development`,
 //! `test` names `testing`), then severity (critical first), then id.
@@ -27,6 +49,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::conformance::{ConfSeverity, ConformanceRule};
+use crate::domain::Effect;
 
 /// The three statuses (wire: snake_case).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -127,6 +150,11 @@ pub struct MatchRule {
     /// The wire's own `provenance` (crew sends whole rules): its `ref` stands in for `source_ref`.
     #[serde(default, skip_serializing)]
     pub provenance: Option<MatchProvenance>,
+    /// The rule's effect (`deny`, `allow`, ...), when it enforces something. Its file scopes stay inert here: the
+    /// gate cannot evaluate them, authoring refuses them (INV-S5), and a rule stored before that refusal must not
+    /// start to select work it never selected.
+    #[serde(default, skip_serializing)]
+    pub effect: Option<Effect>,
 }
 
 /// A rule's `provenance`, as far as the match reads it.
@@ -172,6 +200,7 @@ impl Default for MatchRule {
             statement: String::new(),
             source_ref: None,
             provenance: None,
+            effect: None,
         }
     }
 }
@@ -201,6 +230,7 @@ impl From<&ConformanceRule> for MatchRule {
                 .clone()
                 .filter(|x| !x.trim().is_empty()),
             provenance: None,
+            effect: r.effect,
         }
     }
 }
@@ -293,6 +323,227 @@ fn names_token(text: &str, token: &str) -> bool {
     false
 }
 
+/// A scope token that POSITIVELY names files. Direction: when in doubt it is NOT a file scope (a phase or tool
+/// token is never refused or reinterpreted). Every token with a `:` is a namespaced token (the gates emit
+/// `mcp:server/tool`, `mcp-mode:`, `editor:id@v#sha/perm`, `editor-perm:`, `plugin:id/observe:topic`,
+/// `plugin-topic:wicked.run.unit.*`, `tool:Bash`, ...) and is never a file scope, nor is a bare tool word
+/// (`mcp`, `editor`). Otherwise a token is a file scope when it holds a `*`, starts with `./`, ends with `/`, or
+/// holds a `/` and its last segment has an extension (`src/a.rs`). A directory is `dir/**`; a root file is
+/// `./package.json`; `docs/guide` (a `/`, no extension, no `*`) stays a phase-style token.
+pub(crate) fn is_file_scope(t: &str) -> bool {
+    if t.contains(':') || tool_token(t) {
+        return false;
+    }
+    t.contains('*')
+        || t.starts_with("./")
+        || t.ends_with('/')
+        || (t.contains('/') && t.rsplit('/').next().is_some_and(|last| last.contains('.')))
+}
+
+const MAX_GLOB_SEGMENTS: usize = 64;
+/// A path deeper than this is not placed (the rule is checked, never ruled out on it).
+const MAX_PATH_SEGMENTS: usize = 256;
+/// How many matching files a hit fact names (the fact rides the judge prompt).
+const MAX_LISTED_FILES: usize = 5;
+const MAX_GLOB_DOUBLE_STARS: usize = 4;
+
+/// A path, normalised to its repository-relative segments: `\` is `/`, empty and `.` segments are dropped. `None`
+/// (never matched): empty, a NUL, a `..` segment, or an absolute path that is not under `root` (a Windows drive
+/// path counts as absolute).
+fn rel_segments(raw: &str, root: Option<&str>) -> Option<Vec<String>> {
+    let s = raw.trim().replace('\\', "/");
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let b = s.as_bytes();
+    let absolute =
+        s.starts_with('/') || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic());
+    let rest = if absolute {
+        let root = root?.trim().replace('\\', "/");
+        let root = root.trim_end_matches('/');
+        if root.is_empty() {
+            return None;
+        }
+        s.strip_prefix(root)?.strip_prefix('/')?.to_string()
+    } else {
+        s.clone()
+    };
+    let segs: Vec<String> = rest
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .map(str::to_string)
+        .collect();
+    (!segs.is_empty() && segs.len() <= MAX_PATH_SEGMENTS && !segs.iter().any(|p| p == ".."))
+        .then_some(segs)
+}
+
+/// A file-scope token as path segments; `None` when it cannot be evaluated safely (absolute, `..`, too long).
+fn glob_segments(token: &str) -> Option<Vec<String>> {
+    let mut t = token.trim().replace('\\', "/");
+    if t.ends_with('/') {
+        t.push_str("**");
+    }
+    let mut segs = rel_segments(&t, None)?;
+    segs.dedup_by(|a, b| a == "**" && b == "**");
+    (segs.len() <= MAX_GLOB_SEGMENTS
+        && segs.iter().filter(|s| *s == "**").count() <= MAX_GLOB_DOUBLE_STARS)
+        .then_some(segs)
+}
+
+/// One segment against one pattern segment: `*` is any run of characters, the rest is literal.
+fn segment_match(pat: &str, seg: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), seg.chars().collect());
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut mark) = (None::<usize>, 0);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// A normalised pattern against a normalised path; a `**` segment is any number of segments, a trailing one at
+/// least one. Memoised on (pattern index, path index): at most 64 x 256 states, each tried once, so the cost is
+/// bounded whatever the pattern or the path.
+fn glob_match(pat: &[String], path: &[String]) -> bool {
+    fn go(
+        pat: &[String],
+        path: &[String],
+        pi: usize,
+        si: usize,
+        memo: &mut [u8],
+        w: usize,
+    ) -> bool {
+        let slot = pi * w + si;
+        if memo[slot] != 0 {
+            return memo[slot] == 1;
+        }
+        let ok = match pat.get(pi) {
+            None => si == path.len(),
+            Some(p) if p == "**" => {
+                if pi + 1 == pat.len() {
+                    si < path.len()
+                } else {
+                    (si..=path.len()).any(|k| go(pat, path, pi + 1, k, memo, w))
+                }
+            }
+            Some(p) => {
+                si < path.len()
+                    && segment_match(p, &path[si])
+                    && go(pat, path, pi + 1, si + 1, memo, w)
+            }
+        };
+        memo[slot] = if ok { 1 } else { 2 };
+        ok
+    }
+    let w = path.len() + 1;
+    let mut memo = vec![0u8; (pat.len() + 1) * w];
+    go(pat, path, 0, 0, &mut memo, w)
+}
+
+/// The file scopes among `tokens`: the patterns that can be evaluated, and how many cannot.
+fn compile_globs(tokens: &[String]) -> (Vec<Vec<String>>, usize) {
+    let mut ok = Vec::new();
+    let mut bad = 0;
+    for t in tokens.iter().filter(|t| is_file_scope(t)) {
+        match glob_segments(t) {
+            Some(g) => ok.push(g),
+            None => bad += 1,
+        }
+    }
+    (ok, bad)
+}
+
+/// What a rule's file scopes decide against the job's changed files, for a rule no step token selected.
+enum FileScope {
+    /// No file scope in `applies_to`: the step scope alone decides.
+    NoGlobs,
+    Hit(String),
+    Open(String),
+    Miss(String),
+}
+
+fn file_scope(rule: &MatchRule, job: &JobFacts) -> FileScope {
+    // Only an advisory rule is selected by files. The token stays in `applies_to`, so the rule keeps its own
+    // step scope: dropping it could empty the list, and an empty list applies everywhere.
+    if rule.effect.is_some() {
+        return FileScope::NoGlobs;
+    }
+    let globs: Vec<&str> = rule
+        .applies_to
+        .iter()
+        .map(String::as_str)
+        .filter(|t| is_file_scope(t))
+        .collect();
+    if globs.is_empty() {
+        return FileScope::NoGlobs;
+    }
+    let named = globs.join(", ");
+    let Some(paths) = job.paths.as_ref() else {
+        return FileScope::Open(format!(
+            "selected for files {named}; this job's changed files are not known yet, so the review decides"
+        ));
+    };
+    let (pats, bad) = compile_globs(&rule.applies_to);
+    let (exs, _) = compile_globs(&rule.excludes);
+    let root = job.repo_root.as_deref();
+    let mut hit: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut unusable = 0;
+    for p in paths {
+        match rel_segments(p, root) {
+            None => unusable += 1,
+            Some(segs) => {
+                if pats.iter().any(|g| glob_match(g, &segs))
+                    && !exs.iter().any(|g| glob_match(g, &segs))
+                {
+                    hit.insert(segs.join("/"));
+                }
+            }
+        }
+    }
+    if !hit.is_empty() {
+        FileScope::Hit(format!(
+            "selected for files {named}; this job changes {}{}",
+            hit.iter()
+                .take(MAX_LISTED_FILES)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            match hit.len().saturating_sub(MAX_LISTED_FILES) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            }
+        ))
+    } else if unusable > 0 || bad > 0 {
+        FileScope::Open(format!(
+            "selected for files {named}; a changed path or a pattern cannot be placed under the repository root, so the review decides"
+        ))
+    } else if paths.is_empty() {
+        FileScope::Miss(format!(
+            "selected for files {named}; this job changes no files"
+        ))
+    } else {
+        FileScope::Miss(format!(
+            "selected for files {named}; none of this job's changed files match"
+        ))
+    }
+}
+
 /// Match ONE rule against the job.
 pub fn match_rule(rule: &MatchRule, job: &JobFacts) -> RuleMatch {
     let mut na: Vec<MatchFact> = Vec::new();
@@ -376,10 +627,27 @@ pub fn match_rule(rule: &MatchRule, job: &JobFacts) -> RuleMatch {
                     });
                 } else {
                     let all: Vec<String> = steps.iter().filter_map(step_name).collect();
-                    na.push(MatchFact {
+                    let phase_na = |extra: &str| MatchFact {
                         kind: "phase".into(),
-                        detail: format!("{}; this job's steps are {}", scope_words(), list(&all)),
-                    });
+                        detail: format!(
+                            "{}; this job's steps are {}{extra}",
+                            scope_words(),
+                            list(&all)
+                        ),
+                    };
+                    // A file glob is judged against the changed files, never against a step token.
+                    match file_scope(rule, job) {
+                        FileScope::NoGlobs => na.push(phase_na("")),
+                        FileScope::Hit(detail) => yes.push(MatchFact {
+                            kind: "scope".into(),
+                            detail,
+                        }),
+                        FileScope::Open(detail) => open.push(MatchFact {
+                            kind: "scope".into(),
+                            detail,
+                        }),
+                        FileScope::Miss(detail) => na.push(phase_na(&format!("; {detail}"))),
+                    }
                 }
             }
             None => open.push(MatchFact {
@@ -1100,5 +1368,502 @@ mod tests {
             match_rules(&[tool], &job)[0].status,
             MatchStatus::NotApplicable
         );
+    }
+
+    // ---- file-glob scopes (`tests/**`): judged against the changed files once the steps are known ----
+
+    fn glob_rule(applies: &[&str]) -> MatchRule {
+        MatchRule {
+            id: "PAT-639079".into(),
+            severity: ConfSeverity::Error,
+            steering_type: Some("testing".into()),
+            applies_to: applies.iter().map(|s| s.to_string()).collect(),
+            statement: "Always compare snapshot results to independent expected values.".into(),
+            targets: MatchTargets {
+                project: Some("proj-a".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A review whose test step carries the three tokens a plan stamps, with these changed files.
+    fn glob_review(paths: Option<&[&str]>) -> JobFacts {
+        JobFacts {
+            project: Some("proj-a".into()),
+            steps: Some(vec![JobStep {
+                tokens: vec!["unit-2".into(), "test".into(), "test_plan".into()],
+                kind: Some("test".into()),
+            }]),
+            paths: paths.map(|p| p.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn scope_status(rule: &MatchRule, job: &JobFacts) -> MatchStatus {
+        match_rules(std::slice::from_ref(rule), job)[0].status
+    }
+
+    #[test]
+    fn a_file_glob_scope_stays_may_apply_before_the_steps_are_known() {
+        let job = JobFacts {
+            project: Some("proj-a".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scope_status(&glob_rule(&["tests/**"]), &job),
+            MatchStatus::MayApply
+        );
+        // Even with files known: the steps decide nothing yet, so nor does the scope.
+        let with_files = JobFacts {
+            paths: Some(vec!["docs/a.md".into()]),
+            ..job
+        };
+        assert_eq!(
+            scope_status(&glob_rule(&["tests/**"]), &with_files),
+            MatchStatus::MayApply
+        );
+    }
+
+    /// A rule stored before authoring refused a file scope beside an effect: its glob never selected anything, and
+    /// must not start to. Its step scope still decides, and a glob-only rule never becomes a rule for everything.
+    #[test]
+    fn a_stored_effect_rule_is_never_selected_by_its_file_glob() {
+        let touched = glob_review(Some(&["tests/a.rs"]));
+        for applies in [&["deploy", "tests/**"][..], &["tests/**"][..]] {
+            assert_eq!(
+                scope_status(&glob_rule(applies), &touched),
+                MatchStatus::Applies,
+                "advisory {applies:?}"
+            );
+            for effect in [Effect::Deny, Effect::Allow] {
+                let stored = MatchRule {
+                    effect: Some(effect),
+                    ..glob_rule(applies)
+                };
+                for paths in [Some(&["tests/a.rs"][..]), Some(&[][..]), None] {
+                    assert_eq!(
+                        scope_status(&stored, &glob_review(paths)),
+                        MatchStatus::NotApplicable,
+                        "{applies:?} {paths:?}"
+                    );
+                }
+            }
+        }
+        let by_step = MatchRule {
+            effect: Some(Effect::Deny),
+            ..glob_rule(&["test", "docs/**"])
+        };
+        assert_eq!(scope_status(&by_step, &touched), MatchStatus::Applies);
+        // The wire carries the whole rule: the effect is read there too.
+        let out = match_rules_json(
+            &serde_json::json!({
+                "rules": [{"id": "R", "applies_to": ["deploy", "tests/**"], "effect": "deny"}],
+                "job": {"steps": [{"tokens": ["build"]}], "paths": ["tests/a.rs"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(out.contains("not_applicable"), "{out}");
+    }
+
+    #[test]
+    fn a_file_glob_scope_is_judged_against_the_changed_files_once_steps_are_known() {
+        let rule = glob_rule(&["tests/**"]);
+        // C79: the matching file applies (it was not_applicable against the step tokens).
+        let hit = match_rules(
+            std::slice::from_ref(&rule),
+            &glob_review(Some(&["tests/snapshot.test.js"])),
+        );
+        assert_eq!(hit[0].status, MatchStatus::Applies);
+        assert!(hit[0]
+            .facts
+            .iter()
+            .any(|f| f.kind == "scope" && f.detail.contains("tests/snapshot.test.js")));
+        // Another file, a lookalike directory and the bare directory name do not match.
+        for other in [
+            "docs/test.md",
+            "src/tests/a.js",
+            "tests",
+            "tests-extra/a.js",
+            "mytests/a.js",
+        ] {
+            assert_eq!(
+                scope_status(&rule, &glob_review(Some(&[other]))),
+                MatchStatus::NotApplicable,
+                "{other}"
+            );
+        }
+        // One matching file among others is enough.
+        assert_eq!(
+            scope_status(
+                &rule,
+                &glob_review(Some(&["docs/a.md", "tests/deep/er/a.js"]))
+            ),
+            MatchStatus::Applies
+        );
+    }
+
+    #[test]
+    fn a_literal_path_scope_matches_that_file_only() {
+        let rule = glob_rule(&["tests/snapshot.test.js"]);
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["tests/snapshot.test.js"]))),
+            MatchStatus::Applies
+        );
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["tests/other.test.js"]))),
+            MatchStatus::NotApplicable
+        );
+        // `./` and `\` spell the same file.
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["./tests\\snapshot.test.js"]))),
+            MatchStatus::Applies
+        );
+    }
+
+    #[test]
+    fn star_and_double_star_have_fixed_glob_semantics() {
+        let hit = |glob: &str, path: &str| {
+            scope_status(&glob_rule(&[glob]), &glob_review(Some(&[path]))) == MatchStatus::Applies
+        };
+        assert!(hit("src/*.rs", "src/lib.rs"));
+        assert!(
+            !hit("src/*.rs", "src/a/lib.rs"),
+            "* stays inside one segment"
+        );
+        assert!(!hit("src/*.rs", "lib.rs"), "anchored at the root");
+        assert!(hit("**/*.rs", "lib.rs"));
+        assert!(hit("**/*.rs", "a/b/lib.rs"));
+        assert!(
+            hit("src/**/mod.rs", "src/mod.rs"),
+            "** may be no segment in the middle"
+        );
+        assert!(hit("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(
+            hit("tests/", "tests/a.js"),
+            "a trailing / is the directory's files"
+        );
+        assert!(!hit("a*b", "a/b"));
+        assert!(hit("test*/**", "tests/a.js"));
+        assert!(!hit("TESTS/**", "tests/a.js"), "case-sensitive");
+        // No regex: its metacharacters are literal.
+        assert!(!hit("tests/.+", "tests/a.js"));
+        assert!(hit("tests/a.js", "tests/a.js"));
+        assert!(!hit("tests/a.js", "tests/aXjs"));
+        assert!(hit("tests/(a|b).js", "tests/(a|b).js"));
+        assert!(!hit("tests/(a|b).js", "tests/a.js"));
+        assert!(!hit("tests/a?.js", "tests/ab.js"), "? is a literal");
+    }
+
+    #[test]
+    fn a_step_token_scope_is_unchanged() {
+        // C79 control: a phase scope still selects its step, and still rules the others out.
+        let job = glob_review(Some(&["docs/test.md"]));
+        assert_eq!(
+            scope_status(&glob_rule(&["test"]), &job),
+            MatchStatus::Applies
+        );
+        assert_eq!(
+            scope_status(&glob_rule(&["build"]), &job),
+            MatchStatus::NotApplicable
+        );
+        // A step carrying the glob's very text still selects, as before.
+        let mut literal = glob_review(Some(&["docs/test.md"]));
+        literal.steps.as_mut().unwrap()[0].tokens = vec!["tests/**".into()];
+        assert_eq!(
+            scope_status(&glob_rule(&["tests/**"]), &literal),
+            MatchStatus::Applies
+        );
+        // Tool tokens with a `/` are still tool tokens.
+        let tool = glob_rule(&["mcp:srv/tool"]);
+        assert_eq!(scope_status(&tool, &job), MatchStatus::NotApplicable);
+        // No scope change when no file is named: the file facts are never read.
+        let phase_only = match_rules(&[glob_rule(&["build"])], &glob_review(None));
+        assert_eq!(phase_only[0].status, MatchStatus::NotApplicable);
+    }
+
+    #[test]
+    fn mixed_phase_and_file_scopes_select_by_either() {
+        let rule = glob_rule(&["build", "tests/**"]);
+        // The test step is not a `build` step, but the changed file matches.
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["tests/a.js"]))),
+            MatchStatus::Applies
+        );
+        // Neither matches.
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["docs/a.md"]))),
+            MatchStatus::NotApplicable
+        );
+        // The phase half still selects with no file in scope.
+        let mut build = glob_review(Some(&["docs/a.md"]));
+        build.steps = Some(vec![JobStep {
+            tokens: vec!["unit-1".into(), "build".into()],
+            kind: Some("build".into()),
+        }]);
+        assert_eq!(scope_status(&rule, &build), MatchStatus::Applies);
+    }
+
+    #[test]
+    fn file_excludes_narrow_the_files_a_glob_selects_and_never_withdraw_a_step_selected_rule() {
+        let mut rule = glob_rule(&["tests/**"]);
+        rule.excludes = vec!["tests/fixtures/**".into()];
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["tests/fixtures/a.json"]))),
+            MatchStatus::NotApplicable
+        );
+        assert_eq!(
+            scope_status(
+                &rule,
+                &glob_review(Some(&["tests/fixtures/a.json", "tests/a.js"]))
+            ),
+            MatchStatus::Applies
+        );
+        // A phase scope with file excludes is exactly as before: the step selects it, whatever the files.
+        let mut phase = glob_rule(&["test"]);
+        phase.excludes = vec!["docs/**".into()];
+        for files in [
+            Some(&["docs/a.md"][..]),
+            Some(&["docs/a.md", "src/a.rs"][..]),
+            None,
+        ] {
+            assert_eq!(
+                scope_status(&phase, &glob_review(files)),
+                MatchStatus::Applies
+            );
+        }
+        // Excludes-only file scope (no applies_to): unchanged, the rule applies to the job's steps.
+        let mut only = glob_rule(&[]);
+        only.excludes = vec!["docs/**".into()];
+        for files in [Some(&["docs/a.md"][..]), None] {
+            assert_eq!(
+                scope_status(&only, &glob_review(files)),
+                MatchStatus::Applies
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_glob_never_matches_across_projects() {
+        let mut job = glob_review(Some(&["tests/a.js"]));
+        job.project = Some("proj-b".into());
+        let m = match_rules(&[glob_rule(&["tests/**"])], &job);
+        assert_eq!(m[0].status, MatchStatus::NotApplicable);
+        assert!(m[0].facts.iter().all(|f| f.kind == "project"));
+        job.project = None;
+        assert_eq!(
+            scope_status(&glob_rule(&["tests/**"]), &job),
+            MatchStatus::NotApplicable
+        );
+    }
+
+    #[test]
+    fn absolute_and_traversal_paths_never_match_and_never_drop_the_rule() {
+        let rule = glob_rule(&["tests/**"]);
+        for bad in [
+            "../tests/a.js",
+            "tests/../../etc/passwd",
+            "/etc/tests/a.js",
+            "/other-repo/tests/a.js",
+            "C:\\other\\tests\\a.js",
+            "",
+        ] {
+            // Not matched (so not `applies`), and not ruled out on a path it could not place: checked.
+            assert_eq!(
+                scope_status(&rule, &glob_review(Some(&[bad]))),
+                MatchStatus::MayApply,
+                "{bad:?}"
+            );
+        }
+        // A usable matching file still decides, whatever else was unplaceable.
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&["../x", "tests/a.js"]))),
+            MatchStatus::Applies
+        );
+        // An absolute path under the job's own repository root is that repository's file.
+        let mut rooted = glob_review(Some(&["/work/repo/tests/a.js", "/work/repo-2/tests/b.js"]));
+        rooted.repo_root = Some("/work/repo".into());
+        assert_eq!(scope_status(&rule, &rooted), MatchStatus::Applies);
+        rooted.paths = Some(vec!["/work/repo-2/tests/b.js".into()]);
+        assert_eq!(
+            scope_status(&rule, &rooted),
+            MatchStatus::MayApply,
+            "a sibling root is not this root"
+        );
+        // A pattern that reaches out of the root is not evaluated: the rule is checked, never dropped.
+        for glob in ["../tests/**", "/tests/**", "tests/../../x/**"] {
+            assert_eq!(
+                scope_status(&glob_rule(&[glob]), &glob_review(Some(&["docs/a.md"]))),
+                MatchStatus::MayApply,
+                "{glob}"
+            );
+        }
+        // A pathological pattern is refused, not run.
+        let many = ["**/a"; 12].join("/");
+        assert_eq!(
+            scope_status(&glob_rule(&[&many]), &glob_review(Some(&["docs/a.md"]))),
+            MatchStatus::MayApply
+        );
+    }
+
+    #[test]
+    fn unknown_and_empty_changed_files_are_told_apart() {
+        let rule = glob_rule(&["tests/**"]);
+        // Not known (the job's files were not read): checked, with what is open.
+        let open = match_rules(std::slice::from_ref(&rule), &glob_review(None));
+        assert_eq!(open[0].status, MatchStatus::MayApply);
+        assert!(open[0].facts.iter().any(|f| f.kind == "scope"));
+        // Known to be none: nothing for the scope to select.
+        let none = match_rules(std::slice::from_ref(&rule), &glob_review(Some(&[])));
+        assert_eq!(none[0].status, MatchStatus::NotApplicable);
+        assert!(none[0].facts[0].detail.contains("changes no files"));
+    }
+
+    #[test]
+    fn file_glob_matching_is_deterministic_and_never_drops_a_rule() {
+        let rules = vec![glob_rule(&["tests/**"]), {
+            let mut r = glob_rule(&["src/*.rs"]);
+            r.id = "PAT-2".into();
+            r
+        }];
+        let job = glob_review(Some(&["tests/a.js", "src/b.rs"]));
+        let a = match_rules(&rules, &job);
+        assert_eq!(a, match_rules(&rules, &job));
+        assert_eq!(a.len(), rules.len());
+        assert!(a.iter().all(|m| m.status == MatchStatus::Applies));
+    }
+
+    #[test]
+    fn matching_cost_is_bounded_for_deep_paths_and_many_double_stars() {
+        let deep: String = (0..200).map(|i| format!("d{i}/")).collect::<String>() + "x.rs";
+        let rule = glob_rule(&["**/a/**/a/**/a/**/b"]);
+        let t = std::time::Instant::now();
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&[deep.as_str()]))),
+            MatchStatus::NotApplicable
+        );
+        // A path of identical segments is the worst case for an unmemoised matcher.
+        let same: String = vec!["a"; 255].join("/");
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&[same.as_str()]))),
+            MatchStatus::NotApplicable
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        // Deeper than the cap: not placed, so the rule is checked, never dropped.
+        let too_deep: String = vec!["a"; 300].join("/");
+        assert_eq!(
+            scope_status(
+                &glob_rule(&["**/*.rs"]),
+                &glob_review(Some(&[too_deep.as_str()]))
+            ),
+            MatchStatus::MayApply
+        );
+        // More `**` than the cap: refused (checked), not run.
+        let many = ["**"; 9].join("/a/");
+        assert_eq!(
+            scope_status(&glob_rule(&[many.as_str()]), &glob_review(Some(&["a/b"]))),
+            MatchStatus::MayApply
+        );
+    }
+
+    #[test]
+    fn many_paths_and_a_huge_hit_list_are_bounded_and_deterministic() {
+        let files: Vec<String> = (0..5000).map(|i| format!("tests/t{i}.js")).collect();
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let m = match_rules(&[glob_rule(&["tests/**"])], &glob_review(Some(&refs)));
+        assert_eq!(m[0].status, MatchStatus::Applies);
+        let detail = &m[0]
+            .facts
+            .iter()
+            .find(|f| f.kind == "scope")
+            .unwrap()
+            .detail;
+        assert!(detail.contains("and 4995 more"), "{detail}");
+        assert!(
+            detail.len() < 400,
+            "the hit fact stays short: {}",
+            detail.len()
+        );
+        // Duplicates count once; the same input gives the same words.
+        let again = match_rules(&[glob_rule(&["tests/**"])], &glob_review(Some(&refs)));
+        assert_eq!(m, again);
+    }
+
+    #[test]
+    fn spelling_variants_double_slashes_bare_stars_unicode_and_case() {
+        let hit = |glob: &str, path: &str| {
+            scope_status(&glob_rule(&[glob]), &glob_review(Some(&[path]))) == MatchStatus::Applies
+        };
+        assert!(hit("tests/**", "tests//a.js"), "// collapses");
+        assert!(hit("tests//**", "tests/a.js"));
+        assert!(hit("./package.json", "package.json"));
+        assert!(hit("./package.json", "./package.json"));
+        assert!(hit("**", "a/b/c.rs"), "bare ** is every file");
+        assert!(hit("*", "package.json"), "bare * is a root file");
+        assert!(!hit("*", "src/a.rs"));
+        // Byte-exact: no case folding, no Unicode normalisation (a miss is not applicable, documented).
+        assert!(!hit("Tests/**", "tests/a.js"));
+        assert!(hit("tests/caf\u{e9}.js", "tests/caf\u{e9}.js"));
+        assert!(!hit("tests/caf\u{e9}.js", "tests/cafe\u{301}.js"));
+        assert!(hit("tests/*\u{e9}.js", "tests/caf\u{e9}.js"));
+    }
+
+    #[test]
+    fn the_path_depth_boundary_is_256_segments() {
+        let depth = |n: usize| vec!["a"; n].join("/");
+        let rule = glob_rule(&["**/*.rs"]);
+        let ok = format!("{}/x.rs", depth(255));
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&[ok.as_str()]))),
+            MatchStatus::Applies,
+            "256 segments are placed"
+        );
+        let over = format!("{}/x.rs", depth(256));
+        assert_eq!(
+            scope_status(&rule, &glob_review(Some(&[over.as_str()]))),
+            MatchStatus::MayApply,
+            "257 segments are not placed: checked, never dropped"
+        );
+    }
+
+    #[test]
+    fn only_positive_file_patterns_are_file_scopes() {
+        for yes in [
+            "tests/**",
+            "./package.json",
+            "**/*.js",
+            "*",
+            "src/*.rs",
+            "src/a.rs",
+            "tests/",
+            "**",
+        ] {
+            assert!(is_file_scope(yes), "{yes}");
+        }
+        for no in [
+            "build",
+            "plan.compose",
+            "docs/guide",
+            "ship/it",
+            "mcp",
+            "editor",
+            "mcp:srv/tool",
+            "mcp:srv/*",
+            "mcp-mode:ask",
+            "editor:id@1.0.0#abc/artifact.write",
+            "editor-perm:checks.read",
+            "plugin:acme/observe:topic",
+            "plugin:acme@1.0.0#sha/observe:wicked.run.unit.*",
+            "plugin-topic:wicked.run.unit.*",
+            "tool:Bash",
+            "tool:mcp__srv__x.y",
+        ] {
+            assert!(!is_file_scope(no), "{no}");
+        }
     }
 }

@@ -239,6 +239,8 @@ const HAND_AUTHORED = `${BEGIN}
  * engine, its seat process group reaped), except what the reap does not reach (see
  * {@link SupersededWorkerExitedEventJson}). Once per reassign, possibly after the run's terminal
  * frame; never for a worker that does not return or one superseded before a daemon restart.
+ * \`unitReviewStarted\` {session, ord, attempt, reviewer}: the executor returned and the
+ * engine is starting isolated QE. The attempt stays active until the review and gate fold settle.
  */
 export interface CoreEventJson {
   type: string

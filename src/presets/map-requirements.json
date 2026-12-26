@@ -28,7 +28,7 @@
     "trace"
    ],
    "skill_ref": "wicked-garden-qe-semantic-reviewer",
-   "instructions": "Phase 3/3 CHECK (semantic reviewer): report the traceability matrix: each requirement id, its status, the code and the tests at file:line, and what is missing; then the code no requirement explains. PASS only when every row holds at file:line."
+   "instructions": "Phase 3/3 CHECK (semantic reviewer): independently compare each row with the selected requirement record supplied as source data in the run brief. Give the repository id and requirement key and quote the relevant record text. For implementation, tests, and documented intent, cite repository-relative file:line. Report each requirement's status, what is missing, and what code no selected requirement explains. Mark unverifiable claims explicitly. PASS only when the row matches the selected source record and its code and test claims hold at the cited lines."
   }
  ]
 }
