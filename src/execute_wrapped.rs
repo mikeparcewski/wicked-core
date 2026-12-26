@@ -2901,8 +2901,8 @@ pub(crate) fn inject_claude_stream_flags(argv: &mut Vec<String>) {
 #[derive(Default)]
 pub struct WrappedCliStepRunner {
     /// Cancellation tokens for in-flight wrapped workers. A run-wide cancellation kills every
-    /// token (crew#277); reassign must kill only the superseded `(epoch, launch_seq)` worker, so
-    /// a fresh attempt may write its worktree without its predecessor still mutating it.
+    /// token (crew#277); reassign cancels the superseded launch and its dependent workers so a
+    /// fresh attempt can use its worktree without interference.
     cancel_tokens: std::sync::Arc<std::sync::Mutex<WrappedCancelRegistry>>,
     /// The engine's OWN operational state home — the canonical parent of the database it was
     /// spawned on (codex round 8) — fenced on every launch this runner makes, snapshot or not.
@@ -2919,14 +2919,13 @@ pub struct WrappedCliStepRunner {
 
 type CancelToken = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
-/// The identity of one actor-dispatched wrapped turn. `launch_seq` is the authoritative
-/// supersession coordinate; epoch keeps the fallback aligned with ACP's elicitation lifetime.
+/// The identity of a wrapped worker's dispatch. The actor's launch sequence outlives the
+/// elicitation epoch, which can end before a QE reviewer or other follow-on worker returns.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct WrappedWorkerKey {
     run_id: String,
     // (core#1278) The run that asked for this internal session.
     parent: Option<String>,
-    epoch: u64,
     launch_seq: u64,
 }
 
@@ -2955,10 +2954,14 @@ impl WrappedCancelRegistry {
                 .ended
                 .get(&key.run_id)
                 .is_some_and(|&bound| key.launch_seq <= bound)
-            || key
-                .parent
-                .as_ref()
-                .is_some_and(|parent| self.ended.get(parent) == Some(&u64::MAX))
+            || key.parent.as_deref().is_some_and(|parent| {
+                self.ended.get(parent).is_some_and(|&bound| {
+                    bound == u64::MAX || (key.launch_seq > 0 && key.launch_seq <= bound)
+                }) || (key.launch_seq > 0
+                    && self.reassigned.iter().any(|launch| {
+                        launch.run_id == parent && launch.launch_seq == key.launch_seq
+                    }))
+            })
     }
 }
 
@@ -3021,7 +3024,6 @@ impl WrappedCliStepRunner {
         WrappedWorkerKey {
             run_id: input.run_id.clone(),
             parent: input.unit.parent_run_id.clone(),
-            epoch: input.elicitation_epoch,
             launch_seq: input.launch_seq,
         }
     }
@@ -3110,20 +3112,31 @@ impl WrappedCliStepRunner {
         }
     }
 
-    /// Kill exactly the wrapped worker superseded by `ReassignUnit`. This is deliberately not a
-    /// run-wide cancel: the replacement's different launch sequence must remain live. The
-    /// tombstone closes the dispatch-to-registration race described on [`WrappedCancelRegistry`].
-    pub(crate) fn cancel_reassigned_worker(&self, run_id: &str, epoch: u64, launch_seq: u64) {
+    /// Cancel the superseded worker and any one-shot judge launched for that attempt.
+    /// The replacement has a different launch sequence. The tombstone also stops late launches.
+    pub(crate) fn cancel_reassigned_worker(&self, run_id: &str, launch_seq: u64) {
+        if launch_seq == 0 {
+            return;
+        }
         let key = WrappedWorkerKey {
             run_id: run_id.to_string(),
             parent: None,
-            epoch,
             launch_seq,
         };
         let tokens = {
             let mut guard = self.cancel_tokens.lock().unwrap_or_else(|p| p.into_inner());
-            guard.reassigned.insert(key.clone());
-            guard.tokens.get(&key).cloned().unwrap_or_default()
+            let tokens: Vec<_> = guard
+                .tokens
+                .iter()
+                .filter(|(worker, _)| {
+                    **worker == key
+                        || (worker.parent.as_deref() == Some(run_id)
+                            && worker.launch_seq == launch_seq)
+                })
+                .flat_map(|(_, tokens)| tokens.iter().cloned())
+                .collect();
+            guard.reassigned.insert(key);
+            tokens
         };
         for token in tokens {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3290,8 +3303,8 @@ impl StepRunner for WrappedCliStepRunner {
         self.cancel_all_workers();
     }
 
-    fn cancel_reassigned_worker(&self, run_id: &str, epoch: u64, launch_seq: u64) {
-        Self::cancel_reassigned_worker(self, run_id, epoch, launch_seq);
+    fn cancel_reassigned_worker(&self, run_id: &str, _epoch: u64, launch_seq: u64) {
+        Self::cancel_reassigned_worker(self, run_id, launch_seq);
     }
 }
 
@@ -11499,7 +11512,7 @@ mod tests {
     }
 
     /// core#358: ReassignUnit must reach a one-shot wrapped child too. Unlike ACP, this path has
-    /// no process kill handle; its token is keyed by the old epoch + launch sequence. The fixture
+    /// no process kill handle; its token is keyed by the old launch sequence. The fixture
     /// writes continuously in the unit worktree, so joining with `Cancelled` and observing a
     /// stable file proves the superseded child cannot keep mutating alongside its replacement.
     #[cfg(unix)]
@@ -11562,7 +11575,7 @@ mod tests {
             "the wrapped fixture must be writing before reassign"
         );
 
-        runner.cancel_reassigned_worker(&input.run_id, input.elicitation_epoch, input.launch_seq);
+        runner.cancel_reassigned_worker(&input.run_id, input.launch_seq);
         let output = handle.join().expect("wrapped worker thread must not panic");
         assert_eq!(
             output.status,
@@ -11580,11 +11593,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A reassign tombstone must be exact: an older turn is killed, a replacement with a new
-    /// sequence (or a different epoch) is not. It also covers reassign arriving before fallback
-    /// token registration, the narrow race that otherwise starts a zombie after reassignment.
+    /// A reassign tombstone must be exact: an older launch is killed even after its elicitation
+    /// epoch exited, and a replacement with a new sequence is kept. It also covers reassign
+    /// arriving before fallback token registration, which can otherwise start a stale worker.
     #[test]
-    fn reassign_cancellation_is_epoch_and_launch_sequence_scoped() {
+    fn reassign_cancellation_outlives_the_elicitation_epoch() {
         let runner = WrappedCliStepRunner::default();
         let make_input = |epoch, launch_seq| StepInput {
             base_commit: None,
@@ -11602,28 +11615,64 @@ mod tests {
             launch_seq,
             required_skills: Vec::new(),
         };
-        let old = make_input(4, 10);
-        let replacement = make_input(5, 11);
+        let mut lifecycle = crate::acp_runner::ElicitationMaps::new();
+        let old_epoch = lifecycle.next_epoch("same-run");
+        let old = make_input(old_epoch, 10);
+        let replacement = make_input(old_epoch, 11);
         let old_token = runner.register_token(&old);
         let replacement_token = runner.register_token(&replacement);
+        let judge_input = |id: &str, parent: &str, seq| {
+            let mut input = make_input(0, seq);
+            input.run_id = id.to_string();
+            input.unit.parent_run_id = Some(parent.to_string());
+            input
+        };
+        let old_judge = judge_input("validator-old", "same-run", 10);
+        let new_judge = judge_input("validator-new", "same-run", 11);
+        let other_judge = judge_input("validator-other", "other-run", 10);
+        let old_judge_token = runner.register_token(&old_judge);
+        let new_judge_token = runner.register_token(&new_judge);
+        let other_judge_token = runner.register_token(&other_judge);
 
-        runner.cancel_reassigned_worker("same-run", 4, 10);
+        // The executor's turn drops the epoch entry before its fresh QE reviewer runs with the
+        // same launch sequence. The actor can still identify that launch even with no active epoch.
+        lifecycle.cleanup_run("same-run", old_epoch, 10);
+        assert_eq!(lifecycle.current_epoch("same-run"), 0);
+        StepRunner::cancel_reassigned_worker(
+            &runner,
+            "same-run",
+            lifecycle.current_epoch("same-run"),
+            10,
+        );
         assert!(old_token.load(std::sync::atomic::Ordering::Relaxed));
+        let late_old_token = runner.register_token(&old);
+        assert!(late_old_token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(old_judge_token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!new_judge_token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!other_judge_token.load(std::sync::atomic::Ordering::Relaxed));
+        let late_judge = judge_input("validator-late", "same-run", 10);
+        let late_judge_token = runner.register_token(&late_judge);
+        assert!(late_judge_token.load(std::sync::atomic::Ordering::Relaxed));
         assert!(
             !replacement_token.load(std::sync::atomic::Ordering::Relaxed),
             "the fresh attempt must survive cancellation of the old coordinate"
         );
 
         let late = make_input(6, 12);
-        runner.cancel_reassigned_worker("same-run", 6, 12);
+        runner.cancel_reassigned_worker("same-run", 12);
         let late_token = runner.register_token(&late);
         assert!(
             late_token.load(std::sync::atomic::Ordering::Relaxed),
             "a worker registering after reassign must be born cancelled"
         );
         runner.unregister_token(&old, &old_token);
+        runner.unregister_token(&old, &late_old_token);
         runner.unregister_token(&replacement, &replacement_token);
         runner.unregister_token(&late, &late_token);
+        runner.unregister_token(&old_judge, &old_judge_token);
+        runner.unregister_token(&new_judge, &new_judge_token);
+        runner.unregister_token(&other_judge, &other_judge_token);
+        runner.unregister_token(&late_judge, &late_judge_token);
     }
 
     /// (C5, codex c5-r1) A launch of a run that ENDED while it was still preparing registers late
