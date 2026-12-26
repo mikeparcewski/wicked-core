@@ -6948,6 +6948,10 @@ esac
 
     #[test]
     fn a_missing_seat_base_is_rebuilt_from_its_recipe_before_the_seat_image() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let recipe = dir.join("base.Dockerfile");
         std::fs::write(&recipe, "FROM node:22-trixie-slim\n").unwrap();
@@ -6985,6 +6989,10 @@ esac
     #[cfg(unix)]
     #[test]
     fn a_nerdctl_operator_base_is_built_from_its_digest_never_a_local_pin_1919() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let digest = format!("sha256:{}", "c".repeat(64));
         // The id the separate `{{.Id}}` inspection reports, and the one reported with the digests.
         let (listed_id, snapshot_id) = (
@@ -7153,6 +7161,10 @@ esac
     /// it. There is no registry fallback: a present one is not rebuilt.
     #[test]
     fn the_default_seat_base_is_the_checks_image_ensured_before_the_seat_build() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let checks = crate::checks_container::image_tag();
         assert_eq!(default_base(), checks);
         assert_eq!(SeatBase::from_env().image, checks);
@@ -7193,6 +7205,10 @@ esac
     /// set gets a new tag, whatever the layer order.
     #[test]
     fn a_seat_tag_without_layers_is_unchanged_and_layers_key_it() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let go = crate::seat_layers::parse("go").unwrap();
         let both = crate::seat_layers::parse("python,go").unwrap();
         let base = default_base();
@@ -7230,6 +7246,10 @@ esac
     /// base's image id, so a base rebuilt under the same name is a new seat image (finding 3).
     #[test]
     fn layers_compose_on_the_default_base_and_an_operator_base_is_keyed_by_its_id() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(
             SEAT_DOCKERFILE.lines().filter(|l| *l == "ARG CLI").count(),
             1
@@ -7346,6 +7366,10 @@ esac
     /// retry with the layers; a later unit does not rebuild the failed set.
     #[test]
     fn a_layer_that_fails_to_build_falls_back_to_the_plain_seat_image_with_a_note() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let checks = crate::checks_container::image_tag();
         let dir = tmp("layer-fails");
         let rt = Runtime::answering(layer_stub(&dir, &[checks.as_str()], &[]));
@@ -7397,6 +7421,10 @@ esac
     /// and other CLIs are not.
     #[test]
     fn a_new_layered_build_reclaims_the_superseded_images_of_its_layer_set() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let checks = crate::checks_container::image_tag();
         let dir = tmp("layer-reclaim");
         let layers = crate::seat_layers::parse("python").unwrap();
@@ -7456,6 +7484,10 @@ esac
 
     #[test]
     fn a_present_seat_base_is_not_rebuilt() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let recipe = dir.join("base.Dockerfile");
         std::fs::write(&recipe, "FROM node:22-trixie-slim\n").unwrap();
@@ -7481,6 +7513,10 @@ esac
     /// not produce it, the seat build is refused too. The default base is the engine's own recipe.
     #[test]
     fn a_missing_operator_base_is_refused_before_any_build_and_never_pulled() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let log = dir.join("calls.log");
         let rt = dir.join("runtime");
@@ -7537,6 +7573,10 @@ esac
     /// `no_seat_image`, never a claim that the base is missing.
     #[test]
     fn an_operator_base_the_runtime_cannot_answer_for_keeps_the_build_path() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let log = dir.join("calls.log");
         let fail = dir.join("fail-builds");
@@ -7578,6 +7618,10 @@ esac
     /// said as it is, under `no_seat_image`.
     #[test]
     fn a_failed_default_base_build_is_no_seat_image_said_as_it_is() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let rt = dir.join("runtime");
         crate::test_env::install_stub(
@@ -7602,6 +7646,10 @@ esac
 
     #[test]
     fn status_reads_present_and_missing_images_in_one_listing() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let rt = dir.join("docker");
         let claude = seat_image_tag("claude", &default_base(), None, &[]).unwrap();
@@ -7675,6 +7723,10 @@ esac
 
     #[test]
     fn a_missing_seat_image_is_built_and_says_so_and_a_present_one_is_not() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = c4_temp();
         let rt = Runtime::answering(image_stub(&dir, &[]));
         let base = SeatBase {
@@ -8680,6 +8732,10 @@ esac
 
     #[test]
     fn every_seat_cli_has_a_package_on_the_one_oss_seat_image_and_a_stable_hashed_tag() {
+        // The seat tag reads the worker home from the environment.
+        let _env = crate::test_env::ENV_LOCK
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         assert!(SEAT_DOCKERFILE.contains("FROM ${BASE}"));
         assert!(SEAT_DOCKERFILE.contains("wicked.seat.cli=${CLI}"));
         assert!(SEAT_DOCKERFILE.contains("ENTRYPOINT []"));
