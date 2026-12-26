@@ -399,6 +399,75 @@ fn a_commit_review_launch_uses_the_pin_and_holds_before_review() {
     rm_repo(&repo);
 }
 
+/// A review of another commit under a used run id is refused, and the earlier run keeps its record and
+/// its worktree, with or without uncommitted files.
+#[test]
+fn a_refused_commit_review_leaves_the_earlier_run_alone() {
+    let repo = make_git_repo("review-reuse");
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_string()
+    };
+    let (core, _) = core_for("review-reuse");
+    let project = core.project_create("Reused review", None).unwrap();
+    let plan: PlanSteps =
+        serde_json::from_str(r#"{"steps":[{"catalog":"understand","id":"diff"}]}"#).unwrap();
+    core.put_preset(PresetSpec {
+        name: "review-change".into(),
+        project_id: Some(project.id.clone()),
+        steps: plan.steps,
+        created_by: "test".into(),
+    })
+    .unwrap();
+    let entry = core
+        .register_repo(RepoSpec {
+            name: "reuse-fixture".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 0,
+            git_url: None,
+            repo_key: None,
+        })
+        .unwrap();
+    let run = "used-review-id";
+    core.launch_run(spec(run, Some(entry.id.clone()))).unwrap();
+    assert!(wait_status(&core, run, SessionStatus::Completed));
+    let tree = run_tree(&repo, run);
+    let leftover = tree.join("unit-1.txt");
+    assert!(leftover.is_file());
+
+    std::fs::write(repo.join("README.md"), "another commit").unwrap();
+    git(&["commit", "-qam", "another commit"]);
+    let other = format!("commit:{}", git(&["rev-parse", "HEAD"]));
+    let refuse = |base: &str| {
+        let mut review = spec(run, Some(entry.id.clone()));
+        review.base_ref = Some(base.into());
+        review.workflow = Some("review-change".into());
+        review.project_id = Some(project.id.clone());
+        review.human_confirm = HumanConfirm::Before(1);
+        review.clis = vec![cli("a"), cli("b"), cli("c")];
+        let refused = core.launch_run(review);
+        let views = core.sessions_detail().unwrap();
+        let view = views.iter().find(|view| view.session.id == run).unwrap();
+        assert_eq!(view.session.status, SessionStatus::Completed, "{base}");
+        assert!(tree.join("README.md").is_file(), "{base}");
+        refused.unwrap_err().to_string()
+    };
+    assert!(refuse(&other).contains("new run id"));
+    assert!(refuse("commit:0000000").contains("unavailable"));
+    assert_eq!(std::fs::read_to_string(&leftover).unwrap(), "done");
+    std::fs::remove_file(&leftover).unwrap();
+    assert!(refuse(&other).contains("new run id"));
+    drop(core);
+    assert!(tree.join("README.md").is_file(), "a clean tree stays too");
+    rm_repo(&repo);
+}
+
 /// (core#1434) Wait until `run_id`'s cancel cleanup has ended. The bound only fails a reap that
 /// never ends.
 fn wait_cleanup_settled(core: &Core, run_id: &str) {

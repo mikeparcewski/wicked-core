@@ -3041,7 +3041,8 @@ pub fn create_worktree_based(
                     wt.display()
                 );
             }
-            require_pinned_commit(repo_root, run_id, base_ref, &wt.to_string_lossy(), "HEAD")?;
+            require_pinned_commit(repo_root, run_id, base_ref, &wt.to_string_lossy(), "HEAD")
+                .map_err(|e| PinnedReuseRefused(e.to_string()))?;
             return Ok((wt, None)); // genuine resume — reuse it
         }
         // Not a worktree. Recoverable only while it holds nothing: an empty shell can be cleared and
@@ -3151,6 +3152,42 @@ fn require_pinned_commit(
         if ok { &kept[..kept.len().min(10)] } else { "unknown" },
         &wanted[..wanted.len().min(10)],
     )
+}
+
+/// A live worktree of an earlier run that a commit base may not reuse, for whatever reason the check
+/// gave. Typed so the launch's failure cleanup, which force-removes a half-made tree, leaves it alone.
+#[derive(Debug)]
+pub(crate) struct PinnedReuseRefused(String);
+impl std::fmt::Display for PinnedReuseRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PinnedReuseRefused {}
+
+/// [`require_pinned_commit`] ahead of a launch, against the tree or else the branch an earlier run kept
+/// under `run_id`. It only reads. Nothing kept, a base that is not a commit, or a tree that is not this
+/// run's (refused by [`create_worktree_based`]) passes.
+pub(crate) fn check_pinned_reuse(
+    repo_root: &str,
+    run_id: &str,
+    base_ref: Option<&str>,
+) -> anyhow::Result<()> {
+    if !base_ref.is_some_and(|base| base.trim().starts_with("commit:")) {
+        return Ok(());
+    }
+    let wt = worktree_path(repo_root, run_id);
+    if is_live_worktree(&wt) {
+        if !may_touch_worktree(&wt, run_id) {
+            return Ok(());
+        }
+        return require_pinned_commit(repo_root, run_id, base_ref, &wt.to_string_lossy(), "HEAD");
+    }
+    let branch = format!("refs/heads/{}", worktree_branch(run_id));
+    if git(repo_root, &["rev-parse", "--verify", "-q", &branch])?.0 {
+        require_pinned_commit(repo_root, run_id, base_ref, repo_root, &branch)?;
+    }
+    Ok(())
 }
 
 /// (core#1860) `create_dir_all(dir)`, then proof that this computer's user can create an entry
@@ -6105,15 +6142,23 @@ mod tests {
         // The same id and commit is a resume. Another commit is refused, from the kept tree and from the kept
         // branch once the tree is reaped, and the first review's copy stays where it was.
         let other = format!("commit:{baseline}");
+        assert!(check_pinned_reuse(path, "review-pin", Some(&requested)).is_ok());
         assert!(create_worktree_based(path, "review-pin", Some(&requested)).is_ok());
         let err = create_worktree_based(path, "review-pin", Some(&other)).unwrap_err();
         assert!(err.to_string().contains("new run id"), "{err}");
+        // Typed for either reason, so the launch's cleanup never removes the kept tree.
+        assert!(err.is::<PinnedReuseRefused>());
+        let err = create_worktree_based(path, "review-pin", Some("commit:0000000")).unwrap_err();
+        assert!(err.is::<PinnedReuseRefused>(), "{err}");
         assert_eq!(git(worktree, &["rev-parse", "HEAD"]).unwrap().1, target);
         assert!(
             git(path, &["worktree", "remove", "--force", worktree])
                 .unwrap()
                 .0
         );
+        assert!(check_pinned_reuse(path, "review-pin", Some(&requested)).is_ok());
+        assert!(check_pinned_reuse(path, "review-pin", Some(&other)).is_err());
+        assert!(check_pinned_reuse(path, "review-new", Some(&other)).is_ok());
         let err = create_worktree_based(path, "review-pin", Some(&other)).unwrap_err();
         assert!(err.to_string().contains("new run id"), "{err}");
         let (_, kept, _) = git(path, &["rev-parse", &worktree_branch("review-pin")]).unwrap();

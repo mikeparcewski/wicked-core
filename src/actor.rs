@@ -2037,6 +2037,18 @@ pub(crate) fn run(
                             .into());
                         }
                     }
+                    // A commit base that an earlier run's kept copy under this id does not match is
+                    // refused here, before that run's record or worktree is touched. Only such a
+                    // launch asks git (a few local lookups, no fetch).
+                    if let Some(repo_id) = &spec.repo_ref {
+                        if let Some(repo) = crate::repo::get_repo(&store, repo_id)? {
+                            crate::repo::check_pinned_reuse(
+                                &repo.root_path,
+                                &run_id,
+                                spec.base_ref.as_deref(),
+                            )?;
+                        }
+                    }
                     // (core#1390) A probe of an earlier, ended life of this run id is never
                     // this launch's.
                     dispatch_probe::forget(&run_id);
@@ -2561,7 +2573,8 @@ pub(crate) fn run(
                                     Command::WorktreeFailed {
                                         run_id: rid,
                                         error: e.to_string(),
-                                        cleaned: false,
+                                        // The earlier run's tree is not this launch's to remove.
+                                        cleaned: e.is::<crate::repo::PinnedReuseRefused>(),
                                     }
                                 }
                             };
