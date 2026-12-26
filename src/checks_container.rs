@@ -4320,7 +4320,8 @@ pub(crate) fn seat_provisioned(
     let mut claims: Vec<(String, String)> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    let (mut filled, mut failed) = (false, false);
+    let mut filled = false;
+    let mut failed = Vec::new();
     for (dir, nm) in t.packages {
         let at = if dir.is_empty() {
             "the root package".to_string()
@@ -4366,12 +4367,12 @@ pub(crate) fn seat_provisioned(
             SeatNm::Skip(why) if single => problems.push(why),
             SeatNm::Skip(why) => problems.push(format!("{at} not filled ({why})")),
             SeatNm::Failed(log) => {
-                failed = true;
                 problems.push(if single {
                     log
                 } else {
                     format!("{at} install failed ({log})")
                 });
+                failed.push(at);
             }
         }
     }
@@ -4385,20 +4386,34 @@ pub(crate) fn seat_provisioned(
     if claims.is_empty() {
         let why = problems.join("; ");
         return (
-            if failed {
-                Provisioned::Failed(why)
-            } else {
+            if failed.is_empty() {
                 Provisioned::Skipped(why)
+            } else {
+                Provisioned::Failed(why)
             },
             Vec::new(),
         );
     }
-    // A package whose install failed is said as a failure, whatever else was filled (round 1):
-    // the claims that were filled are still mounted, as a failed root install leaves the seat
-    // to run (as before).
-    if failed {
+    if !failed.is_empty() {
         problems.extend(parts);
-        return (Provisioned::Failed(problems.join("; ")), claims);
+        let mounted = claims
+            .iter()
+            .map(|(dir, _)| {
+                if dir.is_empty() {
+                    "the root package's node_modules".to_string()
+                } else {
+                    format!("{dir}/node_modules")
+                }
+            })
+            .collect();
+        return (
+            Provisioned::PartialFailure {
+                why: problems.join("; "),
+                mounted,
+                failed,
+            },
+            claims,
+        );
     }
     if !claims[0].0.is_empty() {
         parts.insert(0, "linux pods".into());
