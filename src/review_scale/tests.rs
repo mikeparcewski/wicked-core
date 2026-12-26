@@ -1162,7 +1162,12 @@ fn every_destructive_family_member_summons_the_top_band() {
         assert_eq!(assess(&s, ready(&store), None).plan, PLAN_MOST, "{line:?}");
     }
     let lower: Vec<String> = fixtures.iter().map(|l| l.to_ascii_lowercase()).collect();
-    for m in THRESHOLDS.destructive_line_markers {
+    for m in [
+        THRESHOLDS.file_removal_markers,
+        THRESHOLDS.destructive_line_markers,
+    ]
+    .concat()
+    {
         assert!(
             lower.iter().any(|l| l.contains(m)),
             "marker {m:?} has no fixture line"
@@ -1214,6 +1219,166 @@ fn guard_change_around_context_line_destructive_call_is_destructive() {
     assert!(s.destructive, "remove_dir on a context line: {s:?}");
     let store = graph(&[], &[]);
     assert_eq!(assess(&s, ready(&store), None).plan, PLAN_MOST);
+}
+
+// core#2225: an ordinary fix that wires its new test into package.json paused a power run as
+// destructive, because a script line it did not write, or its test's own clean-up, had a marker.
+#[test]
+fn test_and_data_files_count_only_the_destructive_commands_a_change_adds() {
+    let script = |old: &str, new: &str| {
+        format!("@@ -1,2 +1,2 @@\n   \"scripts\": {{\n-    {old}\n+    {new}\n")
+    };
+    let ordinary = [
+        (
+            "package.json",
+            "@@ -1,3 +1,3 @@\n     \"clean\": \"rm -rf dist\",\n-    \"test\": \"node --test a.js\"\n+    \"test\": \"node --test a.js b.js\"\n   },\n".to_string(),
+        ),
+        (
+            "package.json",
+            script(
+                r#""test": "rimraf tmp && node --test a.js""#,
+                r#""test": "rimraf tmp && node --test a.js b.js""#,
+            ),
+        ),
+        // The last script gains a comma when another one follows it.
+        (
+            "package.json",
+            script(r#""clean": "rm -rf dist""#, r#""clean": "rm -rf dist","#),
+        ),
+        (
+            "test/fix.test.js",
+            "@@ -0,0 +1 @@\n+after(() => fs.rmSync(dir, { recursive: true }));\n".to_string(),
+        ),
+        (
+            "tests/fix.rs",
+            "@@ -1,2 +1,3 @@\n fn t() {\n+    std::fs::remove_dir_all(&dir).unwrap();\n }\n".to_string(),
+        ),
+        (
+            "tests/db.py",
+            "@@ -1,2 +1,3 @@\n db.run('DELETE FROM runs')\n+assert db.count() == 0\n".to_string(),
+        ),
+    ];
+    for (path, hunk) in ordinary {
+        let s = signals_from_diff(&file_diff(path, &hunk));
+        assert!(s.behavioural() && !s.destructive, "{path} {hunk}: {s:?}");
+    }
+
+    let destructive = [
+        (
+            "package.json",
+            script(r#""a": "x""#, r#""postinstall": "rm -rf dist""#),
+        ),
+        // A new target, a new script name, a dropped guard, a second command, a forced delete.
+        (
+            "package.json",
+            script(r#""clean": "rm -rf dist""#, r#""clean": "rm -rf ..""#),
+        ),
+        (
+            "package.json",
+            script(r#""clean": "rm -rf dist""#, r#""prepare": "rm -rf dist""#),
+        ),
+        (
+            "package.json",
+            script(
+                r#""clean": "node ask.js && rm -rf data""#,
+                r#""clean": "rm -rf data""#,
+            ),
+        ),
+        (
+            "package.json",
+            script(
+                r#""clean": "rm -rf dist""#,
+                r#""clean": "rm -rf dist && rm -rf data""#,
+            ),
+        ),
+        (
+            "package.json",
+            script(
+                r#""prune": "git branch -d old""#,
+                r#""prune": "git branch -D old""#,
+            ),
+        ),
+        // The target's own pipe does not end the command.
+        (
+            "package.json",
+            script(
+                r#""clean": "rm -rf $(ls | grep tmp)""#,
+                r#""clean": "rm -rf $(ls | grep .)""#,
+            ),
+        ),
+        (
+            "package.json",
+            script(
+                r#""clean": "rm -rf `ls | grep tmp`""#,
+                r#""clean": "rm -rf `ls | grep .`""#,
+            ),
+        ),
+        // The removed command goes on past a context line.
+        (
+            "tasks.toml",
+            "@@ -1,2 +1,3 @@\n   rm -rf dist \\\n+    data \\\n     tmp\n".to_string(),
+        ),
+        (
+            "tests/db.py",
+            "@@ -1 +1,2 @@\n import db\n+db.run('DROP TABLE runs')\n".to_string(),
+        ),
+        // A script in a dot folder is code: its context lines still count.
+        (
+            ".github/scripts/sweep.sh",
+            "@@ -1,2 +1,2 @@\n-if confirmed; then\n+if true; then\n   rm -rf data\n".to_string(),
+        ),
+    ];
+    for (path, hunk) in destructive {
+        let s = signals_from_diff(&file_diff(path, &hunk));
+        assert!(s.destructive, "{path} {hunk}: {s:?}");
+    }
+
+    // Shell and YAML keep the code rule wherever they are: the command itself is unchanged, and
+    // what guards it, feeds it or places it is not.
+    let guard = "@@ -1,2 +1,2 @@\n-if confirmed; then\n+if true; then\n   rm -rf \"$DIR\"\n";
+    let own = "@@ -1 +1,2 @@\n set -e\n+rm -rf \"$DIR\"\n";
+    let shebang = |line: &str| format!("@@ -1,2 +1,3 @@\n {line}\n+DIR=/\n rm -rf \"$DIR\"\n");
+    for (path, hunk) in [
+        ("test/cleanup.sh", guard.to_string()),
+        ("test/cleanup.sh", own.to_string()),
+        ("scripts/test.sh", guard.to_string()),
+        ("infra/test/deploy.sh", own.to_string()),
+        ("test/cleanup.ps1", own.to_string()),
+        ("test/cleanup.bat", own.to_string()),
+        (
+            "scripts/test.cmd",
+            "@@ -1 +1,2 @@\n @echo off\n+rmdir /s /q %DIR%\n".to_string(),
+        ),
+        ("test/cleanup", shebang("#!/bin/sh -e")),
+        ("test/cleanup", shebang("#!/usr/bin/env bash")),
+        (
+            ".github/workflows/ci.yml",
+            "@@ -1,2 +1,2 @@\n-      if: github.ref == 'x'\n+      if: always()\n       run: rm -rf data\n".to_string(),
+        ),
+        (
+            "ci/job.yaml",
+            "@@ -1,2 +1,2 @@\n-  working-directory: build\n+  working-directory: /\n   run: rm -rf data\n".to_string(),
+        ),
+        // Moved to another job: the same line removed and added.
+        (
+            "ci/job.yml",
+            "@@ -1,3 +1,3 @@\n a:\n-  - run: rm -rf data\n b:\n+  - run: rm -rf data\n".to_string(),
+        ),
+        (
+            "test/fixtures/job.yml",
+            "@@ -1,2 +1,2 @@\n-  if: a\n+  if: b\n   run: rm -rf data\n".to_string(),
+        ),
+    ] {
+        let s = signals_from_diff(&file_diff(path, &hunk));
+        assert!(s.destructive, "{path} {hunk}: {s:?}");
+    }
+    // Another program's `#!` line does not make a test file a shell file.
+    let node = signals_from_diff(&file_diff("test/fix", &shebang("#!/usr/bin/env node")));
+    assert!(!node.destructive, "{node:?}");
+
+    // Code moved into a test folder keeps the code rule.
+    let moved = "diff --git a/src/sweep.rs b/tests/sweep.rs\n--- a/src/sweep.rs\n+++ b/tests/sweep.rs\n@@ -1,2 +1,2 @@\n-if confirmed {\n+if true {\n     std::fs::remove_dir(path)?;\n";
+    assert!(signals_from_diff(moved).destructive);
 }
 
 // ── T2 (DES-TEAMING-002 §8.5): the floor table, the high-risk rule, the intent score ─────────
