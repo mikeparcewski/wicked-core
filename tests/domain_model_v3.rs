@@ -474,6 +474,34 @@ fn rulings_settle_what_they_name_and_the_target_follows() {
     validates(&doc);
 }
 
+/// (garden#1767) The writer names the claim a value belongs to as one number; the document carries it as
+/// the list its schema asks for, 0 included. A list stays as it is, and the statement's key, which a
+/// ruling rests on, stays the one of the stored row.
+#[test]
+fn a_value_claim_that_names_one_claim_is_valid_1767() {
+    for (written, carried) in [(json!(0), json!([0])), (json!([0, 1]), json!([0, 1]))] {
+        let f = fixture("mini-cobol", "of");
+        let mut key = String::new();
+        rewrite(&f, &rule_key(0), |v| {
+            let claims = v["contract"]["claims"].as_array_mut().unwrap();
+            claims.push(
+                json!({"i": 9, "type": "value", "text": "`1.5`", "of": written,
+                               "lines": [format!("{PROG}:25")]}),
+            );
+            key = statement_key(&v["contract"]);
+            if v.get("statement_key").is_some() {
+                v["statement_key"] = json!(key);
+            }
+        });
+        let doc = build(&f);
+        validates(&doc);
+        let rs = rules(&doc);
+        let claims = rs[&sid(0)]["claims"].as_array().unwrap();
+        assert_eq!(claims.last().unwrap()["of"], carried);
+        assert_eq!(rs[&sid(0)]["statement_key"], json!(key));
+    }
+}
+
 /// R04: the key includes each claim's index, so swapping which claim a guard points at is a
 /// different statement, and a ruling made on the old one no longer applies.
 #[test]

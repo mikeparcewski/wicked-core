@@ -551,12 +551,14 @@ fn range_of(r: &str) -> Option<Value> {
 }
 
 /// A claim as the doc carries it: the writer's fields, with `lines` and `guards` normalized to
-/// `ranges` / `guard_ranges` (R22: inclusive, 1-based).
+/// `ranges` / `guard_ranges` (R22: inclusive, 1-based), and `of` to a list.
 fn claim_view(c: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for k in ["i", "type", "text", "when", "unless", "of"] {
         if let Some(v) = c.get(k).filter(|v| !v.is_null()) {
-            out.insert(k.into(), v.clone());
+            // The writer names a value's claim as one number; the schema has a list (garden#1767).
+            let one = k == "of" && v.is_number();
+            out.insert(k.into(), if one { json!([v]) } else { v.clone() });
         }
     }
     for (src, dst) in [("lines", "ranges"), ("guards", "guard_ranges")] {

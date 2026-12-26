@@ -62,7 +62,9 @@ function emit(obj, code) {
   });
 }
 const failNow = reason => emit({ ok: false, reason: String(reason).replace(/\s+/g, ' ').slice(0, 160) }, 1);
-hardTimer = setTimeout(() => failNow('hard timeout (47s budget)'), HARD_MS);
+// Out of time: a required check that failed before it is the answer, never the time.
+const ranOut = why => failNow(failed.length ? failed[0][0] : why);
+hardTimer = setTimeout(() => ranOut('hard timeout (47s budget)'), HARD_MS);
 process.on('uncaughtException', e => failNow('uncaught: ' + (e && e.message)));
 process.on('unhandledRejection', e => failNow('unhandled: ' + (e && e.message)));
 for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => failNow('signal ' + s));
@@ -71,7 +73,8 @@ for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => failNow('si
 const passed = [];
 const failed = []; // [name, detail]
 const unsupported = [];
-function req(name, ok, detail) { if (ok) passed.push(name); else { failed.push([name, detail || '']); note('FAIL(required)', name, detail || ''); } }
+// `late`: the step was stopped at its own time limit and showed nothing wrong. The probe then ends here.
+function req(name, ok, detail, late) { if (ok) passed.push(name); else if (late) { note('LATE(required)', name, detail || ''); throw { late: name + ' timeout' }; } else { failed.push([name, detail || '']); note('FAIL(required)', name, detail || ''); } }
 function info(name, ok, detail) { if (ok) passed.push(name); else { unsupported.push(name); note('UNSUPPORTED(informational)', name, detail || ''); } }
 
 // ---------------------------------------------------------------- helpers
@@ -286,6 +289,7 @@ async function startServe(label, content, extraCfg) {
     if (rootAt && a.status === 503) first503 = true;
     await sleep(40);
   }
+  srv.late = !apiAt && proc.exitCode === null && proc.signalCode === null; // still starting at READY_MS
   srv.ready = apiAt > 0; srv.rootAt = rootAt; srv.apiAt = apiAt; srv.sawServiceStarting = first503;
   note('serve', label, 'port=' + port, 'root200@' + rootAt + 'ms', 'api200@' + apiAt + 'ms', first503 ? 'api-503-after-root-200' : '');
   return srv;
@@ -338,10 +342,11 @@ async function main() {
   let version = '';
   {
     const c = track(OC, ['--version'], { env: { PATH: process.env.PATH, HOME, TMPDIR: '/tmp' }, cwd: WORK });
-    const t = setTimeout(() => killGroup(c), 8000);
+    let late = false;
+    const t = setTimeout(() => { late = true; killGroup(c); }, 8000);
     const x = await c.exited; clearTimeout(t);
     version = c.out.trim().slice(0, 40);
-    req('binary_found', x.code === 0 && /\d+\.\d+\.\d+/.test(version), 'version cmd exit=' + x.code);
+    req('binary_found', x.code === 0 && /\d+\.\d+\.\d+/.test(version), 'version cmd exit=' + x.code, late);
   }
   note('binary', OC, 'version', version);
 
@@ -352,7 +357,7 @@ async function main() {
 
   // 2-7 on the main server
   const s1 = await startServe('main');
-  req('serve_ready', s1.ready, 'serve did not answer authenticated /api/location within ' + READY_MS + 'ms');
+  req('serve_ready', s1.ready, 'serve did not answer authenticated /api/location within ' + READY_MS + 'ms', s1.late);
   if (!s1.ready) return finish(version);
 
   // 3. negative control
@@ -377,7 +382,7 @@ async function main() {
     const outcome = sid1 ? await sessionOutcome(s1, sid1) : undefined;
     const stubSaw = modelLog.some(m => m.sc === 'ok' && !m.isTitle && m.stream);
     req('run_json_events', r.code === 0 && !r.timedOut && r.bad.length === 0 && r.events.length > 0 && /^ses_[A-Za-z0-9]+$/.test(sid1 || '') && r.ids.length === 1 && !!text && !errEv && stubSaw,
-      `exit=${r.code} timedOut=${r.timedOut} bad=${r.bad.length} events=${r.types.join(',')} sid=${sid1} text=${!!text} err=${!!errEv} stubSaw=${stubSaw}`);
+      `exit=${r.code} timedOut=${r.timedOut} bad=${r.bad.length} events=${r.types.join(',')} sid=${sid1} text=${!!text} err=${!!errEv} stubSaw=${stubSaw}`, r.timedOut && !errEv);
     // "completed": clean exit, no error event, and the server's own verdict for the session
     req('run_completed', r.code === 0 && !errEv && outcome === 'succeeded', `exit=${r.code} outcome=${outcome}`);
     // Core's tap says opencode has no end-of-turn event; newer versions emit step_finish(reason=stop).
@@ -393,7 +398,7 @@ async function main() {
     const n = list && Array.isArray(list.data) ? list.data.filter(s => s.id === sid1).length : -1;
     const total = list && Array.isArray(list.data) ? list.data.length : -1;
     req('session_continuity', r.code === 0 && r.ids.length === 1 && r.sid === sid1 && sawHistory && n === 1 && total === 1,
-      `exit=${r.code} ids=${r.ids.join('|')} same=${r.sid === sid1} history=${sawHistory} listed=${n}/${total}`);
+      `exit=${r.code} ids=${r.ids.join('|')} same=${r.sid === sid1} history=${sawHistory} listed=${n}/${total}`, r.timedOut);
   } else req('session_continuity', false, 'no session id from first run');
 
   // 6. failure control
@@ -402,7 +407,7 @@ async function main() {
     const errEv = r.events.find(e => e.type === 'error');
     const outcome = r.sid ? await sessionOutcome(s1, r.sid) : undefined;
     req('failure_is_distinct', !r.timedOut && typeof r.code === 'number' && r.code !== 0 && !!errEv && r.bad.length === 0 && outcome !== 'succeeded' && r.ms < 12000,
-      `exit=${r.code} timedOut=${r.timedOut} ms=${r.ms} err=${!!errEv} outcome=${outcome}`);
+      `exit=${r.code} timedOut=${r.timedOut} ms=${r.ms} err=${!!errEv} outcome=${outcome}`, r.timedOut && !lastModelCall('err')); // a hang after the error is a failure
   }
 
   // 7a. MCP through the serve API (the mechanism Core uses: PUT + connect, remote, codemode off)
@@ -415,7 +420,7 @@ async function main() {
     const te = toolEvent(r, 'probemcp_echo');
     req('mcp_api_registered_tool_offered_and_called',
       reg.put === 204 && reg.connect === 204 && reg.state === 'connected' && offered && !!te && te.part.state && te.part.state.status === 'completed' && mcpHttp.calls.length === before + 1 && r.code === 0,
-      `put=${reg.put} connect=${reg.connect} listed=${reg.state} offered=${offered} tool_use=${te ? te.part.state && te.part.state.status : 'none'} mcpcalls=${mcpHttp.calls.length - before} exit=${r.code}`);
+      `put=${reg.put} connect=${reg.connect} listed=${reg.state} offered=${offered} tool_use=${te ? te.part.state && te.part.state.status : 'none'} mcpcalls=${mcpHttp.calls.length - before} exit=${r.code}`, r.timedOut);
   }
   // 7b. stdio MCP through the API (informational)
   {
@@ -449,8 +454,8 @@ async function main() {
     if (sAllow.ready) {
       const r = await ocRun(sAllow, ['SCENARIO:bash-allow run it']);
       const te = toolEvent(r, 'shell');
-      req('permission_allow_runs_tool', r.code === 0 && !!te && te.part.state.status === 'completed' && fs.existsSync(markers('bash-allow')), `exit=${r.code} tool=${te ? te.part.state.status : 'none'} marker=${fs.existsSync(markers('bash-allow'))}`);
-    } else req('permission_allow_runs_tool', false, 'serve not ready');
+      req('permission_allow_runs_tool', r.code === 0 && !!te && te.part.state.status === 'completed' && fs.existsSync(markers('bash-allow')), `exit=${r.code} tool=${te ? te.part.state.status : 'none'} marker=${fs.existsSync(markers('bash-allow'))}`, r.timedOut);
+    } else req('permission_allow_runs_tool', false, 'serve not ready', sAllow.late);
     await stopServe(sAllow);
 
     const sDeny = await startServe('perm-deny', { permission: { bash: 'deny' } });
@@ -458,16 +463,16 @@ async function main() {
       const r = await ocRun(sDeny, ['SCENARIO:bash-deny run it']);
       const call = lastModelCall('bash-deny');
       const hidden = !!(call && !call.tools.includes('shell') && call.tools.length > 0);
-      req('permission_deny_blocks_tool', r.code === 0 && hidden && !toolEvent(r, 'shell') && !fs.existsSync(markers('bash-deny')), `exit=${r.code} toolHidden=${hidden} marker=${fs.existsSync(markers('bash-deny'))}`);
-    } else req('permission_deny_blocks_tool', false, 'serve not ready');
+      req('permission_deny_blocks_tool', r.code === 0 && hidden && !toolEvent(r, 'shell') && !fs.existsSync(markers('bash-deny')), `exit=${r.code} toolHidden=${hidden} marker=${fs.existsSync(markers('bash-deny'))}`, r.timedOut && (!call || hidden) && !fs.existsSync(markers('bash-deny')));
+    } else req('permission_deny_blocks_tool', false, 'serve not ready', sDeny.late);
     await stopServe(sDeny);
 
     const sAsk = await startServe('perm-ask', { permission: { bash: 'ask' } });
     if (sAsk.ready) {
       const r = await ocRun(sAsk, ['SCENARIO:bash-ask run it'], 12000);
       const te = toolEvent(r, 'shell');
-      req('permission_ask_rejected_headless', !r.timedOut && r.code === 0 && !!te && te.part.state.status === 'error' && !fs.existsSync(markers('bash-ask')), `exit=${r.code} timedOut=${r.timedOut} tool=${te ? te.part.state.status : 'none'} marker=${fs.existsSync(markers('bash-ask'))}`);
-    } else req('permission_ask_rejected_headless', false, 'serve not ready');
+      req('permission_ask_rejected_headless', !r.timedOut && r.code === 0 && !!te && te.part.state.status === 'error' && !fs.existsSync(markers('bash-ask')), `exit=${r.code} timedOut=${r.timedOut} tool=${te ? te.part.state.status : 'none'} marker=${fs.existsSync(markers('bash-ask'))}`, r.timedOut && !lastModelCall('bash-ask')); // a hang after the model asked is a failure
+    } else req('permission_ask_rejected_headless', false, 'serve not ready', sAsk.late);
     await stopServe(sAsk);
   }
 
@@ -475,17 +480,18 @@ async function main() {
   for (const mode of ['deny', 'admit']) {
     const name = mode === 'deny' ? 'mcp_governance_deny_hides_tools' : 'mcp_governance_exact_admit';
     const s = await startServe('gov-' + mode, governance({ read: 'allow' }, mode === 'admit' ? ['probemcp_echo'] : []));
-    if (!s.ready) { req(name, false, 'serve not ready'); await stopServe(s); continue; }
+    if (!s.ready) { req(name, false, 'serve not ready', s.late); await stopServe(s); continue; }
     const reg = await registerMcp(s, 'probemcp', { type: 'remote', url: 'http://127.0.0.1:' + mcp.port + '/mcp', codemode: false });
     const before = mcpHttp.calls.length;
+    const seen = modelLog.length;
     const r = await ocRun(s, ['SCENARIO:mcp use the tool']);
     const call = lastModelCall('mcp');
     const offered = !!(call && call.tools.includes('probemcp_echo'));
     const called = mcpHttp.calls.length - before;
     const common = reg.put === 204 && reg.connect === 204 && reg.state === 'connected' && r.code === 0;
     const detail = `put=${reg.put} connect=${reg.connect} state=${reg.state} exit=${r.code} offered=${offered} mcpcalls=${called} types=${r.types.join(',')}`;
-    if (mode === 'deny') req(name, common && !!call && !offered && called === 0, detail);
-    else req(name, common && offered && called === 1 && !!toolEvent(r, 'probemcp_echo'), detail);
+    if (mode === 'deny') req(name, common && !!call && !offered && called === 0, detail, r.timedOut && called === 0 && !modelLog.slice(seen).some(m => m.tools.includes('probemcp_echo')));
+    else req(name, common && offered && called === 1 && !!toolEvent(r, 'probemcp_echo'), detail, r.timedOut);
     await stopServe(s);
   }
 
@@ -503,4 +509,4 @@ function finish(version) {
   emit(out, 0);
 }
 
-main().catch(e => failNow('probe error: ' + (e && e.message)));
+main().catch(e => (e && e.late ? ranOut(e.late) : failNow('probe error: ' + (e && e.message))));
