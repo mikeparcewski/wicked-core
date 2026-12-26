@@ -368,6 +368,8 @@ fn spec(
         evidence_root: None,
         primary: None,
         reduced_assurance: true,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

@@ -656,7 +656,9 @@ pub struct LaunchSpec {
     /// and recorded on `runBaseResolved` (`baseRef: "origin/<x>"`, `lifted: false`); a ref that
     /// does not resolve fails the launch loudly (`WorktreeFailed` → `sessionFailed`) naming it —
     /// never a silent fall-back to the default branch, which would push a duplicate PR. The run
-    /// still lives on its own `wicked/<run>` branch; only the base commit changes. When the PR's
+    /// still lives on its own `wicked/<run>` branch; only the base commit changes. A read-only
+    /// `review-change` run can use `commit:<hex-id>` for a locally resolved immutable commit.
+    /// When the PR's
     /// head lacks the default branch's tip, the base is the engine's merge of that tip into the
     /// head, conflict markers and all, so the run can resolve a conflict with main (core#2098).
     /// `None` (an absent wire field) ⇒ today's resolution: the remote default tip when the clone
@@ -747,6 +749,10 @@ pub struct LaunchSpec {
     /// on every receipt (`mode: "reduced"`). `false` (the default; an absent wire field) refuses a
     /// creator-seat evaluator at distribution and holds a gate whose required judge was skipped.
     pub reduced_assurance: bool,
+    /// Independent CLI reviewers chosen by the person when starting a governed job.
+    pub helper_gate_seats: Vec<String>,
+    /// An operator's requested starting rigor for a governed plan.
+    pub rigor_profile: Option<power::RigorProfile>,
     /// (X-MIG M9, core#649) The run's DECLARED DELIVERABLES on a plan or preset launch: absolute
     /// paths (inside a declared write root) or worktree-relative paths the run must write. They
     /// join the `required_deliverables` of the plan's LAST creator step (TightenOnly: a list may

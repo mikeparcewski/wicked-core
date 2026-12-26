@@ -885,6 +885,9 @@ pub struct LaunchOptions {
     /// `false`) and a creator-seat evaluator is refused at distribution (`NoEligibleSeat`) and a gate
     /// whose required judge was skipped holds (`judge_unavailable`).
     pub reduced_assurance: Option<bool>,
+    pub helper_gate_seats: Option<Vec<String>>,
+    /// auto | low | medium | high. Applies to the governed plan's initial rigor.
+    pub rigor_profile: Option<String>,
     /// (DES-STANDIN-001 §3.8, §8) The launcher implements the stand-in choice. Omit (or `false`)
     /// and the run behaves exactly as before, reduced assurance included; `true` with
     /// `reducedAssurance` REJECTS the launch.
@@ -1047,6 +1050,12 @@ fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
         evidence_root: o.evidence_root,
         primary: o.primary,
         reduced_assurance: o.reduced_assurance.unwrap_or(false),
+        helper_gate_seats: o.helper_gate_seats.unwrap_or_default(),
+        rigor_profile: o
+            .rigor_profile
+            .map(|value| serde_json::from_value(serde_json::Value::String(value)))
+            .transpose()
+            .map_err(|e| err(format!("rigorProfile: {e}")))?,
         stand_in,
         power: o.power.unwrap_or(false),
         voice: o.voice,

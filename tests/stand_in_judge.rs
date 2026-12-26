@@ -216,6 +216,8 @@ fn spec(sid: &str, repo_ref: &str, def: &str, consent: Option<StandInConsent>) -
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: LaunchStandIn {
             aware: true,
             parties: Vec::new(),

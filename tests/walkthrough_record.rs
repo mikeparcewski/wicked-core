@@ -184,6 +184,8 @@ fn run(name: &str, mode: Option<&str>) -> Run {
         evidence_root: Some(evidence.to_string_lossy().into_owned()),
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

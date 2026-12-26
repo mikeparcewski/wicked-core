@@ -273,6 +273,8 @@ fn spec(run: &str, clis: Vec<AgenticCli>, primary: Option<&str>) -> LaunchSpec {
         evidence_root: None,
         primary: primary.map(str::to_string),
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

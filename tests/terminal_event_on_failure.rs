@@ -148,6 +148,8 @@ fn a_pre_dispatch_failure_emits_a_terminal_session_failed() {
             evidence_root: None,
             primary: None,
             reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
             stand_in: Default::default(),
             power: false,
             voice: None,

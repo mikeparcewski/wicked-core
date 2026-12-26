@@ -1892,6 +1892,8 @@ fn publish_spec(
         evidence_root: Some("/ev".into()),
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: crate::standin::LaunchStandIn {
             aware,
             parties: Vec::new(),
