@@ -8872,9 +8872,21 @@ fn apply_step_result(
     // With an operator present the unit pauses at a `failure` gate that names the runtime
     // (`stepFailed.failureKind: environmentRefused`: another seat meets the same runtime, so no
     // reassign is offered); Approve re-dispatches it on the same seat. Autonomous runs fail.
+    //
+    // A pod the cluster did not admit (quota, memory) takes this arm only where a person decides:
+    // routine run confirmations, or a decision the workflow authored on this unit. With neither it
+    // goes on to the failover ladder below, like any other seat that could not start.
     let admission = output.status == crate::workflow::StepStatus::Failed
         && unit.tool_cmd.is_none()
-        && crate::runtime_wait::is_floor_admission_refusal(&output.output);
+        && crate::runtime_wait::is_floor_admission_refusal(&output.output)
+        && (!matches!(session.human_confirm, crate::domain::HumanConfirm::None)
+            || matches!(
+                unit_gate,
+                crate::workflow::GateSpec::HumanConfirm { .. }
+                    | crate::workflow::GateSpec::HumanConfirmIf(
+                        crate::workflow::GateCond::VerdictNotPass
+                    )
+            ));
     if output.status == crate::workflow::StepStatus::Failed
         && unit.tool_cmd.is_none()
         && (crate::runtime_wait::is_runtime_unavailable(&output.output)
@@ -8887,17 +8899,18 @@ fn apply_step_result(
             || admission
             || crate::runtime_wait::is_floor_repository_refusal(&output.output))
     {
-        // A workflow-authored decision still has an operator when routine run confirmations
-        // are disabled. Preserve that review boundary if the scheduler cannot launch its worker.
-        let human_present = !matches!(session.human_confirm, crate::domain::HumanConfirm::None)
-            || (admission
-                && matches!(
-                    unit_gate,
-                    crate::workflow::GateSpec::HumanConfirm { .. }
-                        | crate::workflow::GateSpec::HumanConfirmIf(
-                            crate::workflow::GateCond::VerdictNotPass
-                        )
-                ));
+        let human_present =
+            admission || !matches!(session.human_confirm, crate::domain::HumanConfirm::None);
+        if admission {
+            // The helper never started: it is not an author of the work.
+            retract_failed_author(
+                store,
+                &session,
+                unit,
+                output.attempt,
+                post_failure_tree.as_ref(),
+            )?;
+        }
         let cli = unit
             .assigned_cli
             .clone()
@@ -8925,9 +8938,19 @@ fn apply_step_result(
             {
                 "Kubernetes reported insufficient memory to schedule the worker pod"
             } else {
-                "the worker pod could not start within the Kubernetes admission window"
+                "the cluster could not start the worker pod yet"
             };
-            format!("Unit {ord} ({cli}) did not run: {detail}")
+            // The cluster's own words (a quota, a retired claim, the scheduler's event) ride after.
+            let cause = cause
+                .map(|c| {
+                    let c = wicked_apps_core::emit::redact_paths(&c);
+                    format!(
+                        " ({})",
+                        bounded_excerpt(&c, FAILURE_EXCERPT_HEAD, FAILURE_EXCERPT_TAIL)
+                    )
+                })
+                .unwrap_or_default();
+            format!("Unit {ord} ({cli}) did not run: {detail}{cause}")
         } else if network {
             // The runtime's own error (the network's name and cause) rides after the kind's words.
             let cause = crate::runtime_wait::floor_network_cause(&output.output)
@@ -8970,7 +8993,7 @@ fn apply_step_result(
                  remote.<name>.partialclonefilter`, then `git fetch --refetch <name>`), or clone \
                  it again without --filter"
             } else if admission {
-                "Check the cluster's pending pods in Nerve Center → Infra. Wait for resources to become available or address the scheduler's refusal"
+                "Check the cluster's quota and pending pods in Nerve Center → Infra. Wait for resources to become available or address the cluster's refusal"
             } else if pools {
                 "Free the runtime's address pools: list its networks (`docker network ls`) and \
                  remove the unused ones (`docker network rm <name>`)"
@@ -9186,45 +9209,13 @@ fn apply_step_result(
         // Judged FIRST, before every arm below can return or re-dispatch — triage, a refusal gate,
         // the failover — so no path keeps an unproductive stamp (codex review on #1135). An
         // unreadable tree keeps the stamp.
-        let failed_cli = unit
-            .assigned_cli
-            .clone()
-            .unwrap_or_else(|| "claude".to_string());
-        let probe_git_dir = unit
-            .author_probe
-            .as_ref()
-            .filter(|p| p.seat == failed_cli && p.attempt == output.attempt)
-            .map(|p| p.git_dir.clone());
-        if let Some(git_dir) = probe_git_dir {
-            let tree_now = match post_failure_tree.as_ref().filter(|t| t.git_dir == git_dir) {
-                Some(read) => read.tree.clone(),
-                None => session.workdir.as_deref().and_then(|wd| {
-                    crate::worktree_guard::snapshot_through(
-                        std::path::Path::new(wd),
-                        std::path::Path::new(&git_dir),
-                    )
-                    .ok()
-                    .map(|snap| snap.tree)
-                }),
-            };
-            let had = unit.authored_by.contains(&failed_cli);
-            if crate::domain::retract_unproductive_author(
-                unit,
-                &failed_cli,
-                output.attempt,
-                tree_now.as_deref(),
-            ) {
-                if had && !unit.authored_by.contains(&failed_cli) {
-                    eprintln!(
-                        "wicked-core: unit {ord} of run {run_id}: '{failed_cli}' failed attempt \
-                         {} without changing the tree; it is not an author of the work \
-                         (PRODUCT-WORKS J6)",
-                        output.attempt
-                    );
-                }
-                put_node(store, unit.to_node())?;
-            }
-        }
+        retract_failed_author(
+            store,
+            &session,
+            unit,
+            output.attempt,
+            post_failure_tree.as_ref(),
+        )?;
         // (DES-L9 F1 arm, BC-58; crew #549 / #550, the crew#432 class) A DELIVER refusal is
         // deterministic: the crew-composed `deliver` Tool script printed WHY it would not push
         // (an identity mismatch, a moved PR head, nothing to deliver, a moved verified base, a
@@ -15141,6 +15132,53 @@ pub(crate) fn post_step_reads(
                 .map(|snap| snap.tree),
         });
     (Some(clean), tree)
+}
+
+/// (PRODUCT-WORKS J6) Take a failed attempt's seat back out of the unit's authors when the attempt
+/// left the tree as it found it (`domain::retract_unproductive_author`). `post_failure_tree` is the
+/// worker thread's read; without one for the probe's git dir the tree is read here.
+fn retract_failed_author(
+    store: &mut dyn GraphStore,
+    session: &AgentSession,
+    unit: &mut crate::domain::WorkUnit,
+    attempt: u32,
+    post_failure_tree: Option<&crate::workflow::PostStepTree>,
+) -> anyhow::Result<()> {
+    let failed_cli = unit
+        .assigned_cli
+        .clone()
+        .unwrap_or_else(|| "claude".to_string());
+    let Some(git_dir) = unit
+        .author_probe
+        .as_ref()
+        .filter(|p| p.seat == failed_cli && p.attempt == attempt)
+        .map(|p| p.git_dir.clone())
+    else {
+        return Ok(());
+    };
+    let tree_now = match post_failure_tree.filter(|t| t.git_dir == git_dir) {
+        Some(read) => read.tree.clone(),
+        None => session.workdir.as_deref().and_then(|wd| {
+            crate::worktree_guard::snapshot_through(
+                std::path::Path::new(wd),
+                std::path::Path::new(&git_dir),
+            )
+            .ok()
+            .map(|snap| snap.tree)
+        }),
+    };
+    let had = unit.authored_by.contains(&failed_cli);
+    if crate::domain::retract_unproductive_author(unit, &failed_cli, attempt, tree_now.as_deref()) {
+        if had && !unit.authored_by.contains(&failed_cli) {
+            eprintln!(
+                "wicked-core: unit {} of run {}: '{failed_cli}' failed attempt {attempt} without \
+                 changing the tree; it is not an author of the work (PRODUCT-WORKS J6)",
+                unit.ord, session.id
+            );
+        }
+        put_node(store, unit.to_node())?;
+    }
+    Ok(())
 }
 
 /// (core#1390) What this dispatch must read of the run's worktree, handed to the probe thread; `None`
@@ -43900,10 +43938,16 @@ mod seat_failover_tests {
         }
         // (codex review on #1135) …on attempt 0 with an operator present too, where an unclassified
         // failure goes to TRIAGE before any failover: the retraction runs before that arm.
+        // …and on a pod the cluster did not admit, which pauses before both.
+        let not_admitted = crate::worker_sandbox::floor_refusal_text(
+            "codex",
+            crate::worker_sandbox::FloorUnarmed::AdmissionPending,
+        );
         for (tag, edit, attempt, human) in [
             ("unchanged", false, 3u32, false),
             ("edited", true, 3, false),
             ("triage-unchanged", false, 0, true),
+            ("admission-unchanged", false, 0, true),
         ] {
             let run_id = format!("j6-author-{tag}-{}", std::process::id());
             let base = std::env::temp_dir().join(format!("wicked-{run_id}"));
@@ -43967,7 +44011,9 @@ mod seat_failover_tests {
             }
             // The triage variant's failure is unclassified (not a worker crash): it takes the
             // triage arm, never reaching the failover.
-            let text = if human {
+            let text = if tag == "admission-unchanged" {
+                not_admitted.as_str()
+            } else if human {
                 "something odd happened"
             } else {
                 "(cli `codex` exited 1) boom"
@@ -43978,6 +44024,11 @@ mod seat_failover_tests {
                 assert!(
                     !authors.contains(&"codex".to_string()),
                     "{tag}: {authors:?}"
+                );
+                assert_eq!(
+                    matches!(applied, StepApplied::Paused),
+                    tag == "admission-unchanged",
+                    "{tag}"
                 );
                 let _ = std::fs::remove_dir_all(&base);
                 continue;

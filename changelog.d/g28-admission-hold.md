@@ -1,2 +1,2 @@
 category: fixed
-When the cluster refuses to start a worker and a person must confirm the next step, the run waits at the intended gate and offers a recovery action. With confirmations off and an automatic gate, the first refusal fails the run. You can resume it.
+When the cluster cannot start a worker yet, for example because of a quota or a lack of memory, and the run has human confirmations on or the step has a human gate, the run now pauses instead of moving to another helper by itself. The pause names the cluster's own reason, and you can retry the same helper or stop the run. Without either, the run still moves to the next eligible helper.

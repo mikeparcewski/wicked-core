@@ -412,7 +412,26 @@ const ADMISSION_REFUSAL: &str =
 fn a_pod_admission_timeout_pauses_without_benching_the_helper() {
     let (prompt, seats, benched) = network_gate("runtime-admission-pending", ADMISSION_REFUSAL);
     assert!(prompt.contains("Kubernetes reported insufficient memory to schedule the worker pod"));
+    assert!(prompt.contains("FailedScheduling: 0/1 nodes are available"));
     assert!(prompt.contains("approve to retry on the same seat"));
+    assert!(!benched);
+    assert_eq!(seats, vec!["a".to_string()]);
+}
+
+const QUOTA_REFUSAL: &str =
+    "(seat 'a' could not run this governed unit: its seat container did not arm — \
+        admission_pending: the seat's pod could not start yet — runtime error: pods \"seat-a\" is \
+        forbidden: exceeded quota: run-budget, requested: pods=1, used: pods=4, limited: pods=4)";
+
+#[test]
+fn a_quota_refusal_pauses_naming_the_quota() {
+    let (prompt, seats, benched) = network_gate("runtime-admission-quota", QUOTA_REFUSAL);
+    assert!(
+        prompt.contains("exceeded quota: run-budget")
+            && prompt.contains("limited: pods=4")
+            && !prompt.contains("admission window"),
+        "the gate names the cluster's own cause: {prompt}"
+    );
     assert!(!benched);
     assert_eq!(seats, vec!["a".to_string()]);
 }
@@ -449,20 +468,20 @@ fn a_pod_admission_timeout_preserves_an_authored_gate_without_routine_confirmati
         })
         .expect("launch without run-level confirmations");
         let first = drain(&events, id, true);
-        assert!(
-            first.iter().any(|event| matches!(
-                event,
-                CoreEvent::StepFailed {
-                    failure_kind: wicked_core::StepFailureKind::EnvironmentRefused,
-                    ..
-                }
-            )),
-            "{first:?}"
-        );
         assert!(!first
             .iter()
             .any(|event| matches!(event, CoreEvent::SeatBenched { .. })));
         if expects_retry {
+            assert!(
+                first.iter().any(|event| matches!(
+                    event,
+                    CoreEvent::StepFailed {
+                        failure_kind: wicked_core::StepFailureKind::EnvironmentRefused,
+                        ..
+                    }
+                )),
+                "{first:?}"
+            );
             assert!(first.iter().any(|event| matches!(
                 event,
                 CoreEvent::AwaitingHuman { gate_kind, prompt, .. }
@@ -485,13 +504,19 @@ fn a_pod_admission_timeout_preserves_an_authored_gate_without_routine_confirmati
             );
             assert_eq!(*runner.seats.lock().unwrap(), ["a", "a"]);
         } else {
+            // Nobody to ask: the work moves to the next eligible helper.
+            assert!(
+                first.iter().any(|event| matches!(event,
+                    CoreEvent::StepFailed { detail, .. } if detail.contains("failing over to 'b'"))),
+                "{first:?}"
+            );
             assert!(
                 first
                     .iter()
-                    .any(|event| matches!(event, CoreEvent::SessionFailed { .. })),
+                    .any(|event| matches!(event, CoreEvent::SessionCompleted { .. })),
                 "{first:?}"
             );
-            assert_eq!(*runner.seats.lock().unwrap(), ["a"]);
+            assert_eq!(*runner.seats.lock().unwrap(), ["a", "b"]);
         }
     }
 }
