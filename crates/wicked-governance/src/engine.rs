@@ -193,6 +193,12 @@ pub fn select(
 /// prototype/hot-path signature; the fast lane keys on the phase tokens only (overlay/memory
 /// enrichment is the deferred slow lane, ARCHITECTURE §2.1).
 ///
+/// Tokens are compared LITERALLY. A file glob in `applies_to` / `excludes` is NOT evaluated here:
+/// the gate contexts carry no changed-file set (only the pre-tool hook sees one file per call, the
+/// execute / output / eval / MCP / editor gates see none), so an effect-bearing rule with a file glob
+/// is refused when it is written (`ConformanceRule::validate`, INV-S5) rather than registered dead.
+/// File globs on advisory rules are judged by `rule_match` at review.
+///
 /// Callers pass BOTH the synthetic execution phase (`unit-<ord>`, [`crate`]-external
 /// `scope::unit_phase`) and the workflow PHASE ID the operator actually sees in the API
 /// (`<session>:<phase_id>` → `phase_id`). Matching only the former made every policy authored
