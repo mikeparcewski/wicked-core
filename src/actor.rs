@@ -1999,6 +1999,19 @@ pub(crate) fn run(
                 let run_id = spec.session_id.clone();
                 let res: anyhow::Result<String> = (|| {
                     validate_session_id(&run_id)?;
+                    if spec
+                        .base_ref
+                        .as_deref()
+                        .is_some_and(|base| base.starts_with("commit:"))
+                        && (spec.workflow.as_deref() != Some("review-change")
+                            || spec.repo_ref.is_none()
+                            || spec.auto_deliver
+                            || spec.deliver_step.is_some())
+                    {
+                        anyhow::bail!(
+                            "an explicit commit base requires a review-change run with a repository and no delivery"
+                        );
+                    }
                     if in_flight.contains(&run_id) {
                         return Err(RunBusy(run_id.clone()).into());
                     }
@@ -2735,7 +2748,7 @@ pub(crate) fn run(
                             .base_ref
                             .as_deref()
                             .map(str::trim)
-                            .filter(|r| !r.is_empty())
+                            .filter(|r| !r.is_empty() && !r.starts_with("commit:"))
                             .map(str::to_string);
                         if base_commit.is_some() || revision.is_some() {
                             s.revision_of = revision;

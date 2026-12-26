@@ -14,8 +14,8 @@ use wicked_council::types::{Category, Confidence, Dispatcher, InputMode, Vote};
 use wicked_council::{AgenticCli, CouncilTask};
 
 use wicked_core::{
-    Core, HumanConfirm, LaunchSpec, RepoSpec, SessionStatus, StepInput, StepOutput, StepRunner,
-    StepStatus,
+    Core, HumanConfirm, LaunchSpec, PlanSteps, PresetSpec, RepoSpec, SessionStatus, StepInput,
+    StepOutput, StepRunner, StepStatus,
 };
 
 struct StubDispatcher;
@@ -290,6 +290,111 @@ fn launch_in_repo_creates_worktree_and_passes_workdir() {
     let v = views.iter().find(|v| v.session.id == "run1").unwrap();
     assert_eq!(v.session.workdir.as_deref(), expected_wt.to_str());
     assert_eq!(v.session.repo_ref.as_deref(), Some(entry.id.as_str()));
+}
+
+#[test]
+fn a_commit_review_launch_uses_the_pin_and_holds_before_review() {
+    let repo = make_git_repo("review-pin");
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_string()
+    };
+    let parent = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-qc", "review-target"]);
+    std::fs::write(repo.join("README.md"), "review this change").unwrap();
+    git(&["commit", "-qam", "candidate"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "--detach", &parent]);
+
+    let (core, seen) = core_for("review-pin");
+    let project = core.project_create("Pinned review", None).unwrap();
+    let plan: PlanSteps =
+        serde_json::from_str(r#"{"steps":[{"catalog":"understand","id":"diff"}]}"#).unwrap();
+    core.put_preset(PresetSpec {
+        name: "review-change".into(),
+        project_id: Some(project.id.clone()),
+        steps: plan.steps,
+        created_by: "test".into(),
+    })
+    .unwrap();
+    let entry = core
+        .register_repo(RepoSpec {
+            name: "review-fixture".into(),
+            root_path: repo.to_str().unwrap().into(),
+            registered_at: 0,
+            git_url: None,
+            repo_key: None,
+        })
+        .unwrap();
+    let pin = format!("commit:{head}");
+    let mut other_workflow = spec("unrelated-pin", Some(entry.id.clone()));
+    other_workflow.base_ref = Some(pin.clone());
+    assert!(core
+        .launch_run(other_workflow)
+        .unwrap_err()
+        .to_string()
+        .contains("review-change"));
+
+    let run = "commit-review-pin";
+    let mut review = spec(run, Some(entry.id.clone()));
+    review.base_ref = Some(pin.clone());
+    review.workflow = Some("review-change".into());
+    review.auto_deliver = true;
+    assert!(core
+        .launch_run(review)
+        .unwrap_err()
+        .to_string()
+        .contains("no delivery"));
+
+    let mut review = spec(run, Some(entry.id));
+    review.base_ref = Some(pin);
+    review.workflow = Some("review-change".into());
+    review.project_id = Some(project.id);
+    review.human_confirm = HumanConfirm::Before(1);
+    review.clis = vec![cli("a"), cli("b"), cli("c")];
+    let events = core.subscribe();
+    core.launch_run(review)
+        .expect("launch the read-only review");
+    let deadline = Instant::now() + WAIT_BUDGET;
+    loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("review plan decision");
+        match event {
+            wicked_core::CoreEvent::AwaitingHuman {
+                session, gate_kind, ..
+            } if session == run => {
+                assert_eq!(gate_kind, "plan_approval");
+                break;
+            }
+            wicked_core::CoreEvent::Error { session, message }
+                if session.as_deref() == Some(run) =>
+            {
+                panic!("review launch failed: {message}");
+            }
+            _ => {}
+        }
+    }
+    let views = core.sessions_detail().unwrap();
+    let view = views.iter().find(|view| view.session.id == run).unwrap();
+    assert_eq!(view.session.base_commit.as_deref(), Some(head.as_str()));
+    assert!(view.session.revision_of.is_none());
+    assert!(!view.session.auto_deliver);
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(run_tree(&repo, run).join("README.md")).unwrap(),
+        "review this change"
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), parent);
+    assert_eq!(core.cancel_run(run).unwrap(), SessionStatus::Cancelled);
+    wait_cleanup_settled(&core, run);
+    rm_repo(&repo);
 }
 
 /// (core#1434) Wait until `run_id`'s cancel cleanup has ended. The bound only fails a reap that

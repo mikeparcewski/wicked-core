@@ -1260,6 +1260,13 @@ impl Core {
         true
     }
 
+    /// Whether this addon starts a run at a named commit (`baseRef: "commit:<sha>"`). An older addon
+    /// reads the value as a branch name and refuses the run, so the launcher keys on this first.
+    #[napi]
+    pub fn supports_commit_base() -> bool {
+        true
+    }
+
     /// What this process's engine knows about its connection to the bus file at `path`
     /// (DES-TEAMING-002 T0 connection rule: one connection per bus file per process, opened by a bus
     /// thread, never closed): the JSON `{ "opens": <connections opened>, "opener": "<thread name>" }`,
