@@ -333,6 +333,8 @@ export declare class Core {
    * ignores `power` (napi drops an undeclared field), so a launcher keys on this first.
    */
   static supportsPowerMode(): boolean
+  static supportsHelperGates(): boolean
+  static supportsRigorProfiles(): boolean
   /**
    * (J6 C1b) Whether this addon carries a domain-extraction run's scope (`LaunchOptions.scopeJson`).
    * An older addon drops the field (napi ignores an undeclared one), and its engine runs the old

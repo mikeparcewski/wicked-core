@@ -331,6 +331,9 @@ pub struct PreflightContract {
     /// no review step, whose default floor convenes a judge only when the unit changes the
     /// worktree tree. The judge is conditional.
     pub planless: bool,
+    /// Every step in a resolved, nonempty plan is neutral. Unknown plans keep the
+    /// ordinary separation of reviewer and judge.
+    pub neutral_plan: bool,
     /// (core#1954) A team run's monitor target at its launch score (`monitor_target` over the
     /// band of `intent_score_for_run`, with the plan's own ask). The preflight reads no code graph,
     /// so a code touch set scores as an unbound launch's does (fail-closed, the top band) where the
@@ -372,6 +375,17 @@ pub(crate) fn preflight_contract(
     )?;
     let team = launch.is_some();
     let planless = launch.is_none() && shape.workflow.is_none();
+    // Use the catalog roles assigned by composition. A caller-supplied role cannot
+    // remove a review, and a neutral step that runs code can still be a creator.
+    let neutral_plan = launch.as_ref().is_some_and(|(plan, _)| {
+        let catalog = crate::catalog::catalog();
+        !plan.steps.is_empty()
+            && plan.steps.iter().all(|step| {
+                catalog.iter().any(|entry| {
+                    entry.id == step.catalog && entry.role == crate::workflow::PhaseRole::Neutral
+                }) && !crate::plan::is_creator_step(catalog, step)
+            })
+    });
     // The monitor target the launch's plan starts at (`actor.rs`: a plan the PA scopes waits for
     // its scope step; else `intent_score_for_run`, its band `review_scale::floor_for`). The
     // preflight reads no code graph, so a behavioural touch set fails closed high, as an
@@ -429,6 +443,7 @@ pub(crate) fn preflight_contract(
         rules,
         contained: false,
         planless,
+        neutral_plan,
         monitors,
     })
 }
@@ -711,22 +726,42 @@ pub(crate) fn independence_preflight_in(
                     )
             })
             .collect();
-        // The expected shape (DES §2.2, §2.4, §3.9): the first reviewer also judges when it can, so
-        // a council's parties are the launch's parties, the author and that reviewer (plus the
-        // judge when the reviewer cannot judge).
+        // A team council excludes the creator and the party raising the issue.
+        // This predicts the common two-party case. Any corroborators are known
+        // and excluded at runtime (team::supervisor). A separate gate judge
+        // does not become a party to a monitor finding by judging the work.
         let reviewer = if contract.evaluator {
             evaluators.first().map(|c| c.key.clone())
         } else {
             None
         };
-        let judge = match &reviewer {
-            _ if !contract.judge => None,
-            Some(r) if judges.contains(r) => Some(r.clone()),
-            _ => judges.first().cloned(),
+        // On a planned repo-bound review, the gate excludes the evaluator's own
+        // seat as well as the work's authors. Surface that shortage before launch.
+        let judge_apart_from_reviewer = shape.repo_bound
+            && contract.evaluator
+            && contract.judge
+            && !contract.planless
+            && !contract.neutral_plan;
+        let judges_before = judges.len();
+        let judges: Vec<String> = match (&reviewer, judge_apart_from_reviewer) {
+            (Some(r), true) => judges
+                .into_iter()
+                .filter(|j| {
+                    use wicked_apps_core::spawn::seat_id::family;
+                    family(j) != family(r)
+                        && crate::validator::excluded_identity(j, &records)
+                            != crate::validator::excluded_identity(r, &records)
+                })
+                .collect(),
+            _ => judges,
         };
+        let judge_lost_to_reviewer = judges_before > 0 && judges.is_empty();
         let mut seated: Vec<String> = author.map(|a| a.key.clone()).into_iter().collect();
-        seated.extend(reviewer.clone());
-        seated.extend(judge);
+        if let Some(r) = &reviewer {
+            seated.push(r.clone());
+        } else if contract.judge {
+            seated.extend(judges.first().cloned());
+        }
         // The team council (`team::supervisor::team_council_seats`, by key and identity) over the
         // voters, its parties the launch's plus the expected shape's.
         let mut team_parties = party_keys.clone();
@@ -879,6 +914,15 @@ pub(crate) fn independence_preflight_in(
         }
         if !parties.keys.is_empty() {
             push("party_excluded", 1, non_party_workers, &work_base, false);
+        }
+        // Say why, in words: the judge exists but is the reviewer (a third CLI is the fix).
+        if judge_lost_to_reviewer {
+            if let Some(j) = roles.iter_mut().find(|r| r.role == "judge") {
+                j.why = Some(
+                    "This job needs a third helper to judge the work independently of the builder and reviewer. Sign in to another CLI."
+                        .to_string(),
+                );
+            }
         }
         roles
     };
@@ -1314,6 +1358,7 @@ mod tests {
                 rules: true,
                 contained: true,
                 planless: false,
+                neutral_plan: false,
                 monitors: None,
             },
             "a bug launch is a team run under the full contract, its score pending the PA's scope"
@@ -1524,11 +1569,17 @@ mod tests {
                 "monitor"
             ]
         );
-        for name in ["evaluator", "judge", "qe_reviewer", "rule_judge"] {
+        for name in ["evaluator", "qe_reviewer", "rule_judge"] {
             let r = role(&p, name);
             assert_eq!(r.real, ["tr22-codex"], "{name}");
             assert_eq!((r.short_by, r.why.as_deref()), (0, None), "{name}");
         }
+        // (judge starvation) On a bound plan the first reviewer does not also judge: the gate's
+        // judge excludes the evaluator unit's own seat, so Codex reviews and NO one judges.
+        let judge = role(&p, "judge");
+        assert!(judge.real.is_empty(), "{:?}", judge.real);
+        assert_eq!((judge.short_by, judge.conditional), (1, false));
+        assert!(judge.can_stand_in, "the stand-in choice card is offered");
         for name in ["council", "rule_council"] {
             let r = role(&p, name);
             assert!(r.real.is_empty() && r.conditional, "{name}");
@@ -1538,14 +1589,154 @@ mod tests {
         let monitor = role(&p, "monitor");
         assert_eq!(monitor.real, ["tr22-codex"]);
         assert_eq!(monitor.short_by, target - 1);
+        // The first short role in order is now the judge (need 1), not the council (need 3).
         assert_eq!(
             p.reason_data,
             Some(ShortReason::HelpersShort {
                 signed_in: 2,
-                need: 3,
+                need: 1,
                 have: 0
             })
         );
+    }
+
+    /// The four shapes whose evaluator unit takes a judge (bug, feature, write-tests, plan-tests):
+    /// two DIFFERENT CLIs are short of a judge at launch, three are not, a second instance of a CLI
+    /// is not a third one, an unbound launch needs no judge, and a launch with no judge, no
+    /// evaluator, reduced assurance or a planless prose unit is unchanged.
+    #[test]
+    fn bound_neutral_plans_do_not_need_a_third_seat() {
+        let two = [roster_seat("jsa", "claude"), roster_seat("jsa", "codex")];
+        for workflow in ["domain-extraction", "analyze"] {
+            let shape = PreflightShape {
+                workflow: Some(workflow.into()),
+                primary: Some("jsa-claude".into()),
+                repo_bound: true,
+                council_size: Some(3),
+                ..PreflightShape::default()
+            };
+            let contract = contract_for(&shape, false);
+            assert!(
+                contract.team && contract.judge && contract.evaluator,
+                "{workflow}"
+            );
+            assert!(contract.neutral_plan, "{workflow}");
+            let p = preflight(&two, &shape, contract);
+            // A conditional council can still be short. Crew asks to supply
+            // stand-ins only when an unconditional role is short.
+            assert!(
+                p.roles.iter().all(|r| r.conditional || r.short_by == 0),
+                "{workflow}: {:?}",
+                p.roles
+            );
+            assert_eq!(role(&p, "judge").short_by, 0, "{workflow}");
+        }
+    }
+
+    #[test]
+    fn a_bound_plan_needs_a_judge_distinct_from_author_and_reviewer() {
+        let shapes = [
+            "bug",
+            "feature",
+            "qe-author-tests",
+            "test-plan",
+            "sourced-report",
+        ];
+        let bound = |wf: &str| PreflightShape {
+            workflow: Some(wf.into()),
+            primary: Some("jsa-claude".into()),
+            repo_bound: true,
+            council_size: Some(3),
+            ..PreflightShape::default()
+        };
+        let two = [roster_seat("jsa", "claude"), roster_seat("jsa", "codex")];
+        let three = [
+            roster_seat("jsa", "claude"),
+            roster_seat("jsa", "codex"),
+            roster_seat("jsa", "opencode"),
+        ];
+        let mut second_codex = roster_seat("jsa", "codex");
+        second_codex.key = "jsa-codex#2".into();
+        let repeated = [
+            roster_seat("jsa", "claude"),
+            roster_seat("jsa", "codex"),
+            second_codex,
+        ];
+        for wf in shapes {
+            let shape = bound(wf);
+            let contract = contract_for(&shape, false);
+            assert!(contract.evaluator && contract.judge, "{wf}");
+            // 2 different CLIs: judge short, reported through the ordinary short/stand-in channel.
+            let p = preflight(&two, &shape, contract);
+            let j = role(&p, "judge");
+            assert_eq!((j.real.len(), j.short_by), (0, 1), "{wf}: {:?}", p.roles);
+            assert!(p.short && j.can_stand_in, "{wf}");
+            assert!(j.why.as_deref().unwrap().contains("third helper"), "{wf}");
+            assert_eq!(role(&p, "evaluator").short_by, 0, "{wf}");
+            // 3 different CLIs: a judge exists and it is not the reviewer.
+            let p = preflight(&three, &shape, contract);
+            let j = role(&p, "judge");
+            assert_eq!(j.short_by, 0, "{wf}");
+            assert_eq!(j.real, ["jsa-opencode"], "{wf}");
+            // claude + codex + a second codex = 2 distinct CLIs: still short.
+            let p = preflight(&repeated, &shape, contract);
+            assert_eq!(
+                role(&p, "judge").short_by,
+                1,
+                "{wf}: {:?}",
+                role(&p, "judge")
+            );
+            // Unbound: no judge is required of the review, so today's answer stands.
+            let unbound = PreflightShape {
+                repo_bound: false,
+                ..shape.clone()
+            };
+            let p = preflight(&two, &unbound, contract_for(&unbound, false));
+            assert_eq!(role(&p, "judge").short_by, 0, "{wf} unbound");
+            // Reduced assurance: the judge is waived, the role is not asked.
+            let reduced = PreflightShape {
+                reduced_assurance: true,
+                ..shape.clone()
+            };
+            let rc = contract_for(&reduced, false);
+            assert!(!rc.judge, "{wf}");
+            assert!(
+                !role_names(&preflight(&two, &reduced, rc)).contains(&"judge"),
+                "{wf}"
+            );
+        }
+        // No evaluator: the first-reviewer expectation is unchanged (a judge may be the only seat).
+        let shape = bound("bug");
+        let no_evaluator = PreflightContract {
+            evaluator: false,
+            ..contract_for(&shape, false)
+        };
+        let p = preflight(&two, &shape, no_evaluator);
+        assert_eq!(role(&p, "judge").real, ["jsa-codex"]);
+        // No judge: no judge role at all.
+        let no_judge = PreflightContract {
+            judge: false,
+            ..contract_for(&shape, false)
+        };
+        assert!(!role_names(&preflight(&two, &shape, no_judge)).contains(&"judge"));
+        // Planless: still a conditional judge with today's answer (no review step seats a reviewer).
+        let planless = PreflightShape {
+            repo_bound: true,
+            ..PreflightShape::default()
+        };
+        let p = preflight(&two, &planless, contract_for(&planless, false));
+        assert_eq!(role(&p, "judge").real, ["jsa-codex"]);
+        // One CLI: short for every role today and still (OnlyOneHelper), unchanged.
+        let p = preflight(&two[..1], &shape, contract_for(&shape, false));
+        assert_eq!(
+            p.reason_data,
+            Some(ShortReason::OnlyOneHelper {
+                cli: "Claude Code".into()
+            })
+        );
+        // The caller's consent is not read here: the preflight only reports; crew's
+        // `preflightRefusal` offers the stand-in choice when there is none (unchanged).
+        assert!(preflight(&two, &shape, contract_for(&shape, false)).short);
     }
 
     /// core#1847: a `claude` + `claude#2` roster has a real evaluator (the second instance, as
@@ -1593,6 +1784,9 @@ mod tests {
         let shape = bug_shape();
         let p = preflight(&clis, &shape, contract_for(&shape, true));
         assert!(!p.short, "{:#?}", p.roles);
+        // The independent verifier is eligible to vote on a separate monitor dispute.
+        assert_eq!(role(&p, "council").real.len(), 3);
+        assert_eq!(role(&p, "judge").real.len(), 3);
         assert_eq!((p.reason, p.reason_data), (None, None));
     }
 

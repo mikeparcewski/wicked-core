@@ -466,6 +466,7 @@ pub(crate) fn adjudication_prompt(
     ord: u32,
     creator_ord: u32,
     rounds: &[crate::domain::ReviewRound],
+    sent_back: usize,
     attempt: u32,
     verdict: &str,
     note: &str,
@@ -494,8 +495,8 @@ pub(crate) fn adjudication_prompt(
          tree is accepted as it stands, the FAIL items are recorded as carried on unit {ord} and \
          the run moves on. Request changes = ONE MORE ROUND: the review goes back to unit \
          {creator_ord} once more (the next NOT PASS returns here). Reject = STOP the run{note}",
-        rounds.len(),
-        sent_back_count(rounds),
+        rounds.len().max(sent_back + 1),
+        sent_back,
     )
 }
 
@@ -592,6 +593,18 @@ pub(crate) fn evaluator_brief(
     // 1. The checklist and the answer contract.
     let items = done_when_items(intent);
     let mut c = format!("Round {round} of this review (unit {ord}).\n");
+    if units
+        .iter()
+        .any(|other| other.ord != ord && other.reviewer_seat.is_some() && other.auto_rework_on_fail)
+    {
+        c.push_str(
+            "A separate named helper gate owns its step-specific criteria. Judge this step's \
+             approved requirements and instructions. A finding carried from another helper gate \
+             is context for this review. It can fail this step only if the same issue independently \
+             violates one of this step's approved requirements. Leave the other gate's finding \
+             open there for its named reviewer.\n",
+        );
+    }
     if items.is_empty() {
         c.push_str(
             "The intent names no Done-when list. Number the intent's own requirements 1..n in \
@@ -958,7 +971,7 @@ mod tests {
         assert_eq!(t.new, vec!["ITEM 3: FAIL — c".to_string()]);
         assert_eq!(t.ruled, vec!["ITEM 2: RULED — gate 6".to_string()]);
         assert_eq!(sent_back_count(&rounds), 2);
-        let p = adjudication_prompt(7, 6, &rounds, 2, verdict, "");
+        let p = adjudication_prompt(7, 6, &rounds, sent_back_count(&rounds), 2, verdict, "");
         assert!(
             p.starts_with(
                 "Unit 7 verdict is NOT PASS again — round 3, after 2 send-backs to unit 6"
@@ -1108,6 +1121,40 @@ mod tests {
             attempt: 0,
             at,
         }
+    }
+
+    #[test]
+    fn named_helper_feedback_does_not_add_criteria_to_ordinary_verification() {
+        use crate::workflow::PhaseRole;
+        let intent = "Fix the calculation.\n## Done when\n- all repository tests pass\n";
+        let creator = unit(1, PhaseRole::Creator);
+        let verify = unit(2, PhaseRole::Evaluator);
+        let mut helper = unit(3, PhaseRole::Evaluator);
+        helper.reviewer_seat = Some("codex".into());
+        helper.auto_rework_on_fail = true;
+        helper.instructions = Some("Require an existing human QA sign-off.".into());
+        helper.review_rounds.push(crate::domain::ReviewRound {
+            attempt: 1,
+            findings: "The human QA sign-off is missing.".into(),
+            outcome: Some(crate::domain::REVIEW_SENT_BACK.into()),
+        });
+        let units = [creator, verify.clone(), helper.clone()];
+
+        let baseline = evaluator_brief(intent, &[], &units[..2], &verify, None, None);
+        let ordinary = evaluator_brief(intent, &[], &units, &verify, None, None);
+        assert!(!baseline[0].2.contains("separate named helper gate"));
+        assert!(ordinary[0].2.contains("this step's approved requirements"));
+        assert!(ordinary[0].2.contains("all repository tests pass"));
+        assert!(!ordinary
+            .iter()
+            .any(|(_, _, text)| text.contains("QA sign-off")));
+
+        let named = evaluator_brief(intent, &[], &units, &helper, None, None);
+        assert!(!named[0].2.contains("separate named helper gate"));
+        assert!(named.iter().any(|(_, label, text)| {
+            label == "[prior verdicts — unit 3]"
+                && text.contains("The human QA sign-off is missing.")
+        }));
     }
 
     /// The brief's text: the numbered checklist and the PASS / FAIL / RULED contract with its two

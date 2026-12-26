@@ -808,6 +808,152 @@ pub(crate) fn check_deliver_step(step: &PlanStep) -> Result<(), String> {
     }
 }
 
+fn with_helper_gates(plan: &PlanSteps, reviewers: &[String]) -> Result<PlanSteps, String> {
+    const REVIEW: &str = "Review the produced work against the approved plan. If it fails, give concrete findings and explain what needs to change before approval.";
+    const CRITERIA: &str = "\n\nAdditional review criteria from the approved plan:\n";
+    if reviewers.is_empty() {
+        return Ok(plan.clone());
+    }
+    if !plan.has_creator() {
+        return Err("Helpers as gates needs a step that produces work".into());
+    }
+    let input_steps = &plan.steps;
+    let mut plan = plan.clone();
+    let ids: Vec<_> = (1..=reviewers.len())
+        .map(|i| format!("helper-gate-{i}"))
+        .collect();
+    // A replan can rename a named review while adding criteria. Fold a plain
+    // check into the launch-owned reviewer step when its existing prerequisites
+    // can still hold there. Preserve reviews with their own controls or ordering.
+    let aliases: Vec<_> = input_steps
+        .iter()
+        .filter(|step| {
+            if step.id.starts_with("helper-gate-")
+                || step.catalog != "critique"
+                || !step
+                    .reviewer_seat
+                    .as_ref()
+                    .is_some_and(|seat| reviewers.contains(seat))
+                || input_steps.iter().any(|other| {
+                    other.catalog != "deliver"
+                        && other
+                            .depends_on
+                            .as_ref()
+                            .is_some_and(|deps| deps.contains(&step.id))
+                })
+            {
+                return false;
+            }
+            let mut rest = (*step).clone();
+            rest.catalog.clear();
+            rest.id.clear();
+            rest.instructions = None;
+            rest.reviewer_seat = None;
+            // Helpers as gates always uses the launch's automatic send-back policy.
+            rest.auto_rework_on_fail = None;
+            if rest.gate == Some(crate::workflow::GateSpec::Auto) {
+                rest.gate = None;
+            }
+            let before_delivery = input_steps.iter().take_while(|s| s.catalog != "deliver");
+            let deps_ok = rest.depends_on.take().is_none_or(|deps| {
+                deps.iter().all(|id| {
+                    before_delivery
+                        .clone()
+                        .any(|s| &s.id == id && s.reviewer_seat.is_none())
+                })
+            });
+            deps_ok && rest == PlanStep::default()
+        })
+        .collect();
+    let old_ids: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|step| {
+            step.id.starts_with("helper-gate-") || aliases.iter().any(|alias| alias.id == step.id)
+        })
+        .map(|step| step.id.clone())
+        .collect();
+    plan.steps.retain(|step| !old_ids.contains(&step.id));
+    for step in &mut plan.steps {
+        if let Some(deps) = &mut step.depends_on {
+            deps.retain(|dep| !old_ids.contains(dep));
+        }
+    }
+    let at = plan
+        .steps
+        .iter()
+        .position(|step| step.catalog == "deliver")
+        .unwrap_or(plan.steps.len());
+    let producers = plan.steps[..at]
+        .iter()
+        .filter(|step| crate::plan::is_creator_step(crate::catalog::catalog(), step))
+        .map(|step| step.id.clone())
+        .collect::<Vec<_>>();
+    if producers.is_empty() {
+        return Err("Helpers as gates needs a producer before delivery".into());
+    }
+    let preceding = at
+        .checked_sub(1)
+        .and_then(|i| plan.steps.get(i))
+        .map(|step| step.id.clone());
+    if let Some(deliver) = plan.steps.get_mut(at) {
+        deliver
+            .depends_on
+            .get_or_insert_with(|| preceding.into_iter().collect())
+            .extend(ids.iter().cloned());
+    }
+    let steps: Vec<_> = ids
+        .iter()
+        .zip(reviewers)
+        .enumerate()
+        .map(|(i, (id, reviewer))| {
+            let mut dependencies = producers.clone();
+            if i > 0 {
+                dependencies.push(ids[i - 1].clone());
+            }
+            // The plan can refine the check, while the launch still owns the seat, dependencies,
+            // catalog gate, and send-back policy. Recomposition must not repeat earlier instructions.
+            let mut criteria = Vec::new();
+            for step in input_steps.iter().filter(|step| {
+                step.catalog == "critique"
+                    && step.reviewer_seat.as_deref() == Some(reviewer.as_str())
+                    && (step.id == *id || aliases.contains(step))
+            }) {
+                let authored = step.instructions.as_deref().unwrap_or(REVIEW);
+                let authored = authored.strip_prefix(REVIEW).unwrap_or(authored);
+                let authored = authored.strip_prefix(CRITERIA).unwrap_or(authored).trim();
+                if !authored.is_empty() && !criteria.contains(&authored) {
+                    criteria.push(authored);
+                }
+                for dep in step.depends_on.iter().flatten() {
+                    if !dependencies.contains(dep)
+                        && (ids[..i].contains(dep)
+                            || plan.steps[..at].iter().any(|prior| &prior.id == dep))
+                    {
+                        dependencies.push(dep.clone());
+                    }
+                }
+            }
+            let instructions = if criteria.is_empty() {
+                REVIEW.to_string()
+            } else {
+                format!("{REVIEW}{CRITERIA}{}", criteria.join("\n\n"))
+            };
+            PlanStep {
+                catalog: "critique".into(),
+                id: id.clone(),
+                instructions: Some(instructions),
+                depends_on: Some(dependencies),
+                reviewer_seat: Some(reviewer.clone()),
+                auto_rework_on_fail: Some(true),
+                ..Default::default()
+            }
+        })
+        .collect();
+    plan.steps.splice(at..at, steps);
+    Ok(plan)
+}
+
 /// `plan` with the run's `deliver` step added (codex round 6 on #622): ONE source of the
 /// deliver step. A delivering launch whose plan also authors a `deliver` step is refused, never
 /// silently resolved to one of them. A plan with no creator step takes no deliver step
@@ -1094,6 +1240,13 @@ pub(crate) fn decide(
             Err(e) => (plan, Some(format!("{e:#}"))),
         },
     };
+    let (plan, deliver_refusal) = match deliver_refusal {
+        Some(why) => (plan, Some(why)),
+        None => match with_helper_gates(&plan, &prior.helper_gate_seats) {
+            Ok(plan) => (plan, None),
+            Err(why) => (plan, Some(why)),
+        },
+    };
     // The floor gets the run's deliver command whenever the plan has a creator: it decides itself
     // whether a mapping plan delivers (only when it adds a creator, wicked-core#1338).
     let deliver = deliver_cmd(prior.deliver_step.as_ref().filter(|_| plan.has_creator()));
@@ -1125,7 +1278,21 @@ pub(crate) fn decide(
         return refuse(events, why);
     }
     // §8.5 ratchet: the floor band is the maximum any score of the run has reached.
-    let max_score = prior.max_score.max(scored.assessment.score);
+    let profile_score = prior
+        .rigor_profile
+        .and_then(crate::power::RigorProfile::minimum)
+        .filter(|_| plan.has_creator())
+        .map_or(0, crate::power::Rigor::min_score);
+    let max_score = prior
+        .max_score
+        .max(scored.assessment.score)
+        .max(profile_score);
+    let mut band_reasons = band_why(scored, &plan, prior.max_score);
+    if profile_score > scored.assessment.score.max(prior.max_score) {
+        band_reasons.push(format!(
+            "the starting rigor sets a minimum score of {profile_score}"
+        ));
+    }
     let destructive = prior.destructive || scored.destructive;
     // (WT-C3, DES-walkthrough-proof §4.12) The testing rules, read at compose against the
     // engine-derived context of this proposal.
@@ -1269,7 +1436,7 @@ pub(crate) fn decide(
                 touch_source: Some(touch_source_of(&proposal.source)),
                 rules,
                 done: Vec::new(),
-                band_why: band_why(scored, &plan, prior.max_score),
+                band_why: band_reasons,
             });
             Ok(Decided {
                 state,
@@ -1998,6 +2165,109 @@ mod tests {
     use crate::team::events::{TeamBody, PATH_SCORED, PLAN_ACCEPTED, PLAN_PROPOSED};
     use serde_json::json;
 
+    #[test]
+    fn helper_gates_keep_workflow_checks_and_survive_replanning() {
+        let original = plan(serde_json::json!({"steps": [
+            {"catalog": "build", "id": "build"},
+            {"catalog": "test", "id": "test"},
+            {"catalog": "deliver", "id": "deliver", "depends_on": ["test"]}
+        ]}));
+        let reviewers = vec!["codex".to_string(), "pi".to_string()];
+        let with_gates = with_helper_gates(&original, &reviewers).unwrap();
+        let steps = &with_gates.steps;
+        assert_eq!(
+            steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["build", "test", "helper-gate-1", "helper-gate-2", "deliver"]
+        );
+        assert_eq!(steps[2].reviewer_seat.as_deref(), Some("codex"));
+        assert_eq!(steps[3].reviewer_seat.as_deref(), Some("pi"));
+        assert_eq!(steps[3].auto_rework_on_fail, Some(true));
+        assert_eq!(
+            steps[4].depends_on.as_ref().unwrap(),
+            &["test", "helper-gate-1", "helper-gate-2"]
+        );
+        assert_eq!(
+            with_helper_gates(&with_gates, &reviewers).unwrap(),
+            with_gates
+        );
+    }
+
+    #[test]
+    fn helper_gate_replanning_keeps_criteria_on_the_assigned_reviewer() {
+        let revised = plan(json!({"steps": [
+            {"catalog": "build", "id": "build"},
+            {"catalog": "test", "id": "test"},
+            {"catalog": "critique", "id": "helper-gate-1", "reviewer_seat": "codex",
+             "instructions": "Require QA-APPROVAL.md to contain APPROVED.", "auto_rework_on_fail": false},
+            {"catalog": "critique", "id": "helper-gate-2", "reviewer_seat": "claude",
+             "instructions": "Do not carry criteria from a different reviewer."},
+            {"catalog": "deliver", "id": "deliver", "depends_on": ["test"]}
+        ]}));
+        let reviewers = ["codex".into(), "pi".into()];
+        let out = with_helper_gates(&revised, &reviewers).unwrap();
+        let steps = &out.steps;
+        assert_eq!(steps[2].reviewer_seat.as_deref(), Some("codex"));
+        assert!(steps[2]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("Require QA-APPROVAL.md"));
+        assert_eq!(steps[2].auto_rework_on_fail, Some(true));
+        assert_eq!(steps[3].reviewer_seat.as_deref(), Some("pi"));
+        assert!(!steps[3]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("different reviewer"));
+        assert_eq!(
+            steps[4].depends_on.as_ref().unwrap(),
+            &["test", "helper-gate-1", "helper-gate-2"]
+        );
+        assert_eq!(with_helper_gates(&out, &reviewers).unwrap(), out);
+    }
+
+    #[test]
+    fn helper_gate_replanning_consolidates_a_renamed_check_after_workflow_verification() {
+        let revised = plan(json!({"steps": [
+            {"catalog": "build", "id": "fix"},
+            {"catalog": "test", "id": "verify", "depends_on": ["fix"]},
+            {"catalog": "critique", "id": "qa-approval-gate", "reviewer_seat": "codex",
+             "depends_on": ["fix", "verify"], "auto_rework_on_fail": false,
+             "instructions": "Require the existing human QA sign-off."},
+            {"catalog": "critique", "id": "helper-gate-1", "reviewer_seat": "codex",
+             "instructions": "Review the diff."},
+            {"catalog": "deliver", "id": "deliver", "depends_on": ["qa-approval-gate"]}
+        ]}));
+        let reviewers = ["codex".into()];
+        let out = with_helper_gates(&revised, &reviewers).unwrap();
+        assert_eq!(
+            out.steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fix", "verify", "helper-gate-1", "deliver"]
+        );
+        let gate = &out.steps[2];
+        assert_eq!(gate.reviewer_seat.as_deref(), Some("codex"));
+        assert_eq!(gate.depends_on.as_deref().unwrap(), &["fix", "verify"]);
+        assert_eq!(gate.auto_rework_on_fail, Some(true));
+        let criteria = gate.instructions.as_deref().unwrap();
+        assert!(criteria.contains("Require the existing human QA sign-off."));
+        assert!(criteria.contains("Review the diff."));
+        assert_eq!(
+            out.steps[3].depends_on.as_deref().unwrap(),
+            &["helper-gate-1"]
+        );
+        assert_eq!(with_helper_gates(&out, &reviewers).unwrap(), out);
+
+        let mut with_floor = revised;
+        with_floor.steps[2].gate = Some(crate::workflow::GateSpec::HumanConfirm {
+            unconditional: true,
+        });
+        let separate = with_helper_gates(&with_floor, &reviewers).unwrap();
+        assert_eq!(separate.steps[2], with_floor.steps[2]);
+    }
+
     fn plan(v: serde_json::Value) -> PlanSteps {
         serde_json::from_value(v).unwrap()
     }
@@ -2204,6 +2474,84 @@ mod tests {
 
     fn scored_for(p: &PlanSteps) -> Scored {
         intent_score(p, Graph::Unavailable("no repo".into()))
+    }
+
+    #[test]
+    fn selected_rigor_changes_the_plan_without_lowering_required_floors() {
+        use crate::power::RigorProfile;
+
+        let decide_with = |profile, score, destructive| {
+            let scored = Scored {
+                assessment: Assessment {
+                    deterministic: score,
+                    score,
+                    reasons: vec![],
+                    model: None,
+                    signals: None,
+                    plan: crate::review_scale::plan_for(score),
+                },
+                destructive,
+            };
+            decide(
+                "r1",
+                Proposal {
+                    by: "human".into(),
+                    source: ProposalSource::Launch {
+                        session_id: "r1".into(),
+                    },
+                    kind: ProposalKind::Initial,
+                    preset: None,
+                    plan: plan(json!({"steps": [{"catalog": "build"}]})),
+                    reviewing_ord: None,
+                    approved_by_human: false,
+                },
+                &TeamPlanState {
+                    rigor_profile: Some(profile),
+                    requires_qe: true,
+                    ..Default::default()
+                },
+                &HumanConfirm::All,
+                &scored,
+                &NoRules,
+                1,
+            )
+            .unwrap()
+        };
+        let auto = decide_with(RigorProfile::Auto, 5, false);
+        let low = decide_with(RigorProfile::Low, 5, false);
+        let medium = decide_with(RigorProfile::Medium, 5, false);
+        let high = decide_with(RigorProfile::High, 5, false);
+        assert_eq!(auto.state.max_score, 5);
+        assert_eq!(low.state.max_score, 5);
+        assert_eq!(medium.state.max_score, 20);
+        assert_eq!(high.state.max_score, 40);
+
+        let steps = |d: &Decided| {
+            d.filled
+                .as_ref()
+                .unwrap()
+                .steps
+                .steps
+                .iter()
+                .map(|step| step.catalog.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(&auto), steps(&low));
+        assert_ne!(steps(&low), steps(&high));
+        assert!(steps(&low).iter().any(|step| step == "test"));
+        assert!(steps(&high).iter().any(|step| step == "test"));
+        assert!(high
+            .state
+            .pending
+            .unwrap()
+            .band_why
+            .iter()
+            .any(|why| why.contains("minimum score of 40")));
+
+        let destructive = decide_with(RigorProfile::Low, 85, true);
+        assert_eq!(destructive.state.max_score, 85);
+        assert!(destructive.state.destructive);
+        assert!(destructive.filled.unwrap().high_risk);
     }
 
     /// (core#1382) A plan gate held on a reach-based band says what put the plan there: the
