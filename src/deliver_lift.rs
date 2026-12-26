@@ -418,10 +418,15 @@ fn fetch_origin_at(
 ) -> Result<(), String> {
     // crew#933: an Azure DevOps origin is fetched with the daemon's own credential, as the deliver
     // script does, rather than failing for want of a credential helper and skipping the lift.
+    // (core#1994) The mapping comes first, for every Azure DevOps origin and whoever holds a credential:
+    // crew's deliver script fetches one with the fixed mapping too.
+    if ado_origin(cwd, env).is_some() {
+        refuse_remapped(cwd, env)?;
+    }
     let ado = ado_fetch_for(cwd, env)
         .map_err(|e| format!("could not mint the Azure DevOps credential for the fetch: {e}"))?;
-    if let Some(ado) = &ado {
-        return fetch_ado_origin(cwd, env, ado);
+    if ado.is_some() {
+        return fetch_origin_with(cwd, env, ado.as_ref(), FETCH_TIMEOUT);
     }
     // (core#1959) A GitHub origin the plain fetch could not read (a private repo, no git
     // credential helper) is fetched once more with the credential the deliver script pushes with,
@@ -453,7 +458,7 @@ fn fetch_origin_at(
     }
 }
 
-/// How [`fetch_ado_origin`] begins its refusal of a mapping: the lift stops the delivery on it.
+/// How [`refuse_remapped`] begins its refusal of a mapping: the lift stops the delivery on it.
 const MAPPING_REFUSED: &str = "not fetched because of the clone's branch mapping";
 
 /// Whether a failed [`fetch_origin`] was refused for the clone's mapping. A run is then not started: what
@@ -462,12 +467,13 @@ pub(crate) fn is_mapping_refusal(e: &str) -> bool {
     e.starts_with(MAPPING_REFUSED)
 }
 
-/// (core#1994) The Azure DevOps fetch uses [`ORIGIN_REFSPEC`], not origin's configured mapping. Where
-/// that mapping fills the default branch's `origin/<name>`, the base a run starts from, with something
-/// else, the fixed one would change the base without a word: refused before the remote is contacted.
-/// Every other mapping is fetched as before: a single-branch clone's (`main` onto `origin/main`), and
-/// extras such as pull requests or tags kept under `origin/`.
-fn fetch_ado_origin(cwd: &Path, env: &[(&str, &Path)], ado: &AuthFetch) -> Result<(), String> {
+/// (core#1994) An Azure DevOps origin is fetched with [`ORIGIN_REFSPEC`], not origin's configured mapping,
+/// by the engine's own credential and by the deliver script. Where that mapping fills the default
+/// branch's `origin/<name>`, the base a run starts from, with something else, the two would disagree on
+/// the base without a word: refused, before a token is asked for and before the remote is contacted.
+/// Every other mapping is fine: a single-branch clone's (`main` onto `origin/main`), and extras such as
+/// pull requests or tags kept under `origin/`.
+fn refuse_remapped(cwd: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
     // `--list` so that no mapping at all (fine) and a config git cannot read (refused) differ.
     let config = git_string(cwd, &["config", "-z", "--includes", "--list"], env).map_err(|e| {
         format!("not fetched: git could not read remote.origin.fetch, which decides the base: {e}")
@@ -483,12 +489,12 @@ fn fetch_ado_origin(cwd: &Path, env: &[(&str, &Path)], ado: &AuthFetch) -> Resul
         if let Some(name) = defaults.iter().find(|name| remaps_branch(spec, name)) {
             return Err(format!(
                 "{MAPPING_REFUSED}: remote.origin.fetch is `{spec}`, which fills origin/{name} with \
-                 something other than the remote's {name}, and the Azure DevOps fetch cannot follow \
-                 that; see `git config --get-all remote.origin.fetch`"
+                 something other than the remote's {name}, so a run could start from the wrong \
+                 branch; see `git config --get-all remote.origin.fetch`"
             ));
         }
     }
-    fetch_origin_with(cwd, env, Some(ado), FETCH_TIMEOUT)
+    Ok(())
 }
 
 /// Whether a fetch refspec writes `refs/remotes/origin/<branch>` from anything but the remote's `<branch>`.
@@ -2756,7 +2762,7 @@ pub(crate) fn lift_and_reverify(
             return Err(format!(
                 "deliver: {}. Nothing was lifted or pushed, and the worktree is untouched. This run may \
                  have started from the other branch: correct remote.origin.fetch in the registered \
-                 clone and start a new run; do not retry this one.",
+                 clone, run `git fetch origin` there and start a new run; do not retry this one.",
                 report.note.as_deref().unwrap_or("no reason recorded")
             )
             .into())
@@ -3728,13 +3734,15 @@ fn gh_token(env: &[(&str, &Path)]) -> Result<String, String> {
     Ok(token.to_string())
 }
 
+/// The canonical URL of `origin` when it is an Azure DevOps remote.
+fn ado_origin(cwd: &Path, env: &[(&str, &Path)]) -> Option<String> {
+    ado_canonical_url(&git_string(cwd, &["remote", "get-url", "origin"], env).ok()?)
+}
+
 /// `Some` when `origin` is an Azure DevOps remote AND the daemon holds a credential for it;
 /// `Err` when it does but minting failed (disclosed by the caller like a failed fetch).
 fn ado_fetch_for(cwd: &Path, env: &[(&str, &Path)]) -> Result<Option<AuthFetch>, String> {
-    let Ok(raw) = git_string(cwd, &["remote", "get-url", "origin"], env) else {
-        return Ok(None);
-    };
-    let Some(url) = ado_canonical_url(&raw) else {
+    let Some(url) = ado_origin(cwd, env) else {
         return Ok(None);
     };
     match ado_auth_header("https://login.microsoftonline.com")? {
@@ -6596,7 +6604,9 @@ mod tests {
                 ("NO_PROXY", Path::new("127.0.0.1")),
                 ("no_proxy", Path::new("127.0.0.1")),
             ];
-            let err = fetch_ado_origin(&dir, &env, &ado).unwrap_err();
+            let err = refuse_remapped(&dir, &env)
+                .and_then(|()| fetch_origin_with(&dir, &env, Some(&ado), FETCH_TIMEOUT))
+                .unwrap_err();
             // A refused mapping stops the delivery; any other failed fetch leaves it to the script.
             let refused = tag == "moved" || tag == "second";
             assert_eq!(
