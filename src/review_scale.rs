@@ -279,6 +279,9 @@ pub(crate) struct Thresholds {
     /// Substrings (lowercased) of a hunk line (changed or context) in a non-docs file that mark a
     /// destructive path.
     pub destructive_line_markers: &'static [&'static str],
+    /// Markers of a file or folder removal. Destructive like the markers above, but not in a test
+    /// file that is not shell or YAML: a test clears its own temp folder.
+    pub file_removal_markers: &'static [&'static str],
     /// Path-token prefixes that make a whole file destructive.
     pub destructive_path_markers: &'static [&'static str],
     /// Substrings (lowercased) of a touched path that is a published surface.
@@ -470,7 +473,7 @@ pub(crate) const THRESHOLDS: Thresholds = Thresholds {
     // `std::fs::remove_dir(path)?` through). Matched as lowercase substrings, so one entry covers
     // its longer forms: `remove_dir` covers `remove_dir_all`, `unlink` covers `unlinkSync` and
     // `os.unlink`, `rmdir` covers `fs.rmdir` and `os.rmdir`, `rm -r` covers `rm -rf`.
-    destructive_line_markers: &[
+    file_removal_markers: &[
         // Rust std::fs
         "remove_dir",
         "remove_file",
@@ -486,6 +489,8 @@ pub(crate) const THRESHOLDS: Thresholds = Thresholds {
         // shell
         "rm -r",
         "rm -f",
+    ],
+    destructive_line_markers: &[
         // git
         "git clean",
         "branch -d",
@@ -1039,9 +1044,10 @@ enum Kind {
 ///
 /// Fails closed: a file is behavioural if EITHER side is (a rename from `src/memory.rs` to
 /// `docs/memory.md` moves code out of a critical subsystem), a block that names no path counts
-/// as code, and destructive markers are read from a behavioural hunk's context lines as well as
-/// its `+`/`-` lines (a guard change around an existing destructive call). Only `+`/`-` lines
-/// count toward `lines_added`/`lines_removed`.
+/// as code, and destructive markers are read from a code hunk's context lines as well as its
+/// `+`/`-` lines (a guard change around an existing destructive call). In a test file or a data
+/// file (`package.json`) only a destructive command the change ADDS counts (core#2225), and a test
+/// file may remove files; a shell or YAML file is read as code wherever it is. Only `+`/`-` lines count toward `lines_added`/`lines_removed`.
 pub(crate) fn signals_from_diff(diff: &str) -> ChangeSignals {
     let mut s = ChangeSignals::default();
     // Split into per-file blocks. Lines before the first header form a headerless block.
@@ -1189,6 +1195,33 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
             old_lines: BTreeSet::new(),
         });
     }
+    // (core#2225) A test or data file counts only the destructive commands its `+` lines add. Both
+    // sides of a rename must be of that kind. Shell and YAML (workflows) run commands under guards,
+    // variables and folders set on other lines, so they keep the code rule, also under a test path.
+    let ext = |p: &str| {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        name.rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
+    };
+    let runs_commands = sides.iter().any(|p| {
+        let ext = ext(p);
+        SHELL_NAMES.contains(&ext.as_str()) || matches!(ext.as_str(), "yml" | "yaml")
+    }) || lines[hunks..]
+        .iter()
+        .any(|l| is_shell_shebang(l.get(1..).unwrap_or("")));
+    let both = |f: &dyn Fn(&str) -> bool| {
+        named && !runs_commands && sides.iter().all(|p| p.is_empty() || f(p))
+    };
+    let test_file = both(&|p| classify(p) == Kind::Test);
+    let data_file =
+        both(&|p| classify(p) == Kind::Config && t.config_exts.contains(&ext(p).as_str()));
+    let added_only = test_file || data_file;
+    let markers = if test_file {
+        t.destructive_line_markers.to_vec()
+    } else {
+        [t.file_removal_markers, t.destructive_line_markers].concat()
+    };
+    let (mut danger_added, mut danger_removed) = (BTreeSet::new(), BTreeSet::new());
     // Base-side line number of the next old line in the current hunk.
     let mut old_next: u32 = 0;
     // (QE waiver) The novelty keys each side of the file declares: dependency keys of a manifest
@@ -1259,11 +1292,20 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
                 }
             }
         }
-        // Context lines are scanned too (review on #600: a change that only loosens the guard
-        // around an existing destructive call leaves the call itself on a context line).
         if behavioural && (added || removed || context) {
-            let text = line.get(1..).unwrap_or("").to_ascii_lowercase();
-            s.destructive |= t.destructive_line_markers.iter().any(|m| text.contains(m));
+            let found = destructive_commands(body, &markers);
+            if !added_only {
+                // Context lines are scanned too (review on #600: a change that only loosens the
+                // guard around an existing destructive call leaves the call on a context line).
+                s.destructive |= !found.is_empty();
+            } else if added {
+                danger_added.extend(found);
+            } else if removed {
+                danger_removed.extend(found);
+            } else {
+                // A command that goes on past this line may be given a new target below it.
+                s.destructive |= !found.is_empty() && body.trim_end().ends_with('\\');
+            }
             // A copy's hunk lines are offsets into the unchanged source: nothing to look up.
             if let Some(f) = s.touched.last_mut().filter(|_| !copied) {
                 if removed {
@@ -1282,10 +1324,48 @@ fn file_block(lines: &[&str], s: &mut ChangeSignals) {
             old_next += 1;
         }
     }
+    s.destructive |= !danger_added.is_subset(&danger_removed);
     s.new_dependencies
         .extend(deps_added.difference(&deps_removed).cloned());
     s.new_public_symbols
         .extend(pub_added.difference(&pub_removed).cloned());
+}
+
+/// Shells and command scripts, as a file extension and as a `#!` line's program.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "ksh", "dash", "fish", "bats", "ps1", "cmd", "bat",
+];
+
+/// `#!/bin/sh -e`, `#!/usr/bin/env bash`.
+fn is_shell_shebang(line: &str) -> bool {
+    line.strip_prefix("#!").is_some_and(|r| {
+        r.split(|c: char| c == '/' || c.is_whitespace())
+            .any(|w| SHELL_NAMES.contains(&w))
+    })
+}
+
+/// The destructive commands on one line, each as the line's text from its start to the command's end
+/// (`&`, `|`, `;` or the end of the line). What runs before a command (a script's name, a guard) is
+/// part of it; what follows it is not, nor are a closing quote and comma. On a line with a command
+/// substitution the command runs to the end of the line: a `|` there may sit inside its target.
+fn destructive_commands(line: &str, markers: &[&str]) -> Vec<String> {
+    let lower = line.to_ascii_lowercase();
+    let substitutes = line.contains("$(") || line.contains('`');
+    let ends = line
+        .match_indices(['&', '|', ';'])
+        .map(|(i, _)| i)
+        .filter(|_| !substitutes);
+    let mut start = 0;
+    let mut found = Vec::new();
+    for end in ends.chain([line.len()]) {
+        if markers.iter().any(|m| lower[start..end].contains(m)) {
+            let command = line[..end].trim_start();
+            let command = command.trim_end_matches([' ', '\t', '"', '\'', ',']);
+            found.push(command.to_string());
+        }
+        start = end + 1;
+    }
+    found
 }
 
 /// A dependency manifest or lockfile, by file name.
