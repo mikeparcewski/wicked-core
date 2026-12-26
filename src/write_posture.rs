@@ -26,7 +26,7 @@
 //!
 //! | phase                                     | posture                 |
 //! |-------------------------------------------|-------------------------|
-//! | `answer_only: true`, agent               | [`WritePosture::ToolLess`] |
+//! | `answer_only: true` or `prompt_only: true`, agent               | [`WritePosture::ToolLess`] |
 //! | `executes_code: true`, Tool, prose-planned | [`WritePosture::Full`]  |
 //! | catalog `walkthrough_plan` (evaluator), BOUND | [`WritePosture::DeliverableRoots`] |
 //! | `executes_code: false`, evaluator/neutral  | [`WritePosture::ReadOnly`] |
@@ -83,12 +83,19 @@ pub(crate) enum WritePosture {
 }
 
 impl WritePosture {
+    /// No skill or other tool can run on a prompt-only answer, even in a bound tree.
+    pub(crate) fn prompt_only_answer(unit: &WorkUnit) -> bool {
+        (unit.answer_only || unit.prompt_only) && unit.tool_cmd.is_none()
+    }
+
     /// Derive the posture for `unit`. `bound` is whether the run has a worktree (`StepInput::workdir`
     /// / `AgentSession::workdir` is `Some`): the tree the guard protects and the creator fence
     /// excludes. Read off the unit's plan-time markers, never guessed from the prompt.
     pub(crate) fn of(unit: &WorkUnit, bound: bool) -> Self {
         // Answer-only is stricter than every role or catalog exception (core#1257).
-        if unit.answer_only && unit.tool_cmd.is_none() {
+        // A content-risk score must never execute the embedded brief or elicit a duplicate
+        // answer. Keep the normal scope verdict checks, independent of answer_only.
+        if Self::prompt_only_answer(unit) || unit.rates_unbound_risk(bound) {
             return WritePosture::ToolLess;
         }
         // The PA's review of a member's step (DES-TEAMING-002 §8.8) is an evaluator turn whatever

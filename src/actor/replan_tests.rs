@@ -125,6 +125,8 @@ fn a_revision_keeps_a_retained_units_observation_reset() {
 #[derive(Default)]
 struct Turn {
     output: String,
+    /// Run the real governance fold for this scripted result.
+    governed: bool,
     /// The paths the supervisor would report for this attempt's settled diff (`None` = none).
     diff: Option<Vec<String>>,
     /// Raise one HIGH finding on the attempt (an unresolved HIGH pauses `team_dispute`).
@@ -262,7 +264,7 @@ impl StepRunner for Worker {
             usage: None,
             files: Vec::new(),
             tools: Vec::new(),
-            governed: false,
+            governed: t.governed,
         }
     }
 }

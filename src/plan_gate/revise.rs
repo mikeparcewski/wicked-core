@@ -872,7 +872,14 @@ fn amended(held: &PlanStep, edit: &PlanStep) -> PlanStep {
         verified_evidence: or(&edit.verified_evidence, &held.verified_evidence),
         requires_capture_report: or(&edit.requires_capture_report, &held.requires_capture_report),
         answer_only: or(&edit.answer_only, &held.answer_only),
+        prompt_only: if held.prompt_only == Some(true) {
+            Some(true)
+        } else {
+            or(&edit.prompt_only, &held.prompt_only)
+        },
         rework_on_review_fail: or(&edit.rework_on_review_fail, &held.rework_on_review_fail),
+        auto_rework_on_fail: or(&edit.auto_rework_on_fail, &held.auto_rework_on_fail),
+        reviewer_seat: or(&edit.reviewer_seat, &held.reviewer_seat),
         budget_secs: or(&edit.budget_secs, &held.budget_secs),
         pool: or(&edit.pool, &held.pool),
         skill_ref: or(&edit.skill_ref, &held.skill_ref),
@@ -922,7 +929,10 @@ fn known_field_words(key: &str) -> Option<&'static str> {
         "verified_evidence" => "evidence check",
         "requires_capture_report" => "capture report",
         "answer_only" => "answer-only setting",
+        "prompt_only" => "prompt-only tool restriction",
         "rework_on_review_fail" => "rework-on-review-FAIL setting",
+        "auto_rework_on_fail" => "automatic rework after review",
+        "reviewer_seat" => "reviewer CLI",
         "budget_secs" => "time budget",
         "pool" => "worker pool",
         "skill_ref" => "skill",
