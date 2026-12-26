@@ -1,2 +1,2 @@
 category: added
-Added a helper that compares repository graph locations while ignoring user information in the connection address.
+Added a helper that compares the addresses of Postgres repository graphs without the user information before the host. Nothing uses it yet.
