@@ -419,6 +419,14 @@
         "note": "optional"
       },
       {
+        "action": "reassign",
+        "intent": "reseat_and_retry",
+        "note": "optional",
+        "seats": [
+          "codex"
+        ]
+      },
+      {
         "action": "reject",
         "intent": "stop",
         "note": "none"
