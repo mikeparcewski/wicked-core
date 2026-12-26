@@ -3737,6 +3737,26 @@ impl CoreEvent {
                 | CoreEvent::TerminalExited { .. }
         ) {
             crate::tool_activity::redact_json_except(&mut value, EVENT_DATA_KEYS);
+            // These fields carry Markdown and source excerpts. Match credentials with the
+            // same redactor, preserving source line breaks only when nothing was cut.
+            match self {
+                CoreEvent::UnitReworkAmended {
+                    amendment,
+                    updated_description,
+                    ..
+                } => {
+                    value["amendment"] = json!(crate::tool_activity::redact_evidence(amendment));
+                    value["updatedDescription"] =
+                        json!(crate::tool_activity::redact_evidence(updated_description));
+                }
+                CoreEvent::CliOutputDelta { chunk, .. } => {
+                    value["chunk"] = json!(crate::tool_activity::redact_evidence(chunk));
+                }
+                CoreEvent::UnitOutputDelta { text, .. } => {
+                    value["text"] = json!(crate::tool_activity::redact_evidence(text));
+                }
+                _ => {}
+            }
         }
         value
     }
@@ -3795,6 +3815,33 @@ mod tests {
         .to_json();
         assert_eq!(delta["chunk"], "I used *** to push");
         assert!(!delta.to_string().contains(&token));
+    }
+
+    #[test]
+    fn evidence_events_preserve_source_lines_without_exposing_credentials() {
+        let example = "#define EXAMPLE(x) \\\n    ((x) + 1)\n";
+        let credential = "NAME_TOKEN=\\\nSyntheticValue12345";
+        let event = CoreEvent::UnitReworkAmended {
+            session: "s".into(),
+            ord: 1,
+            amendment: example.into(),
+            updated_description: credential.into(),
+            scope: "request_changes".into(),
+        }
+        .to_json();
+        assert_eq!(event["amendment"], example);
+        assert_eq!(
+            event["updatedDescription"],
+            crate::tool_activity::redact(credential)
+        );
+        let delta = CoreEvent::UnitOutputDelta {
+            session: "s".into(),
+            ord: 1,
+            attempt: 2,
+            text: example.into(),
+        }
+        .to_json();
+        assert_eq!(delta["text"], example);
     }
 
     #[test]
