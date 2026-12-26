@@ -419,8 +419,15 @@ fn fetch_origin_at(
     // crew#933: an Azure DevOps origin is fetched with the daemon's own credential, as the deliver
     // script does, rather than failing for want of a credential helper and skipping the lift.
     // (core#1994) The mapping comes first, for every Azure DevOps origin and whoever holds a credential:
-    // crew's deliver script fetches one with the fixed mapping too.
-    if ado_origin(cwd, env).is_some() {
+    // crew's deliver script fetches one with the fixed mapping too. (core#2318) So for the GitHub and
+    // GitLab origins below, and for their SSH addresses, which that script reads as the same project.
+    // Only origin's fetch URL counts, not a push URL set beside it.
+    let origin = git_string(cwd, &["remote", "get-url", "origin"], env).unwrap_or_default();
+    let web = ssh_as_https(&origin).unwrap_or_else(|| origin.clone());
+    if ado_canonical_url(&origin).is_some()
+        || github_canonical_url(&web, github).is_some()
+        || gitlab_canonical_url(&web, gitlab).is_some()
+    {
         refuse_remapped(cwd, env)?;
     }
     let ado = ado_fetch_for(cwd, env)
@@ -431,7 +438,8 @@ fn fetch_origin_at(
     // (core#1959) A GitHub origin the plain fetch could not read (a private repo, no git
     // credential helper) is fetched once more with the credential the deliver script pushes with,
     // so the run's base and the lift see the remote's tip. The plain fetch goes first: a setup that
-    // reads origin today is never changed. A fetch that ran out of time is not tried again.
+    // reads origin today, with a mapping that keeps the base, is never changed. A fetch that ran out
+    // of time is not tried again.
     let started = Instant::now();
     let Err(first) = fetch_origin_with(cwd, env, None, FETCH_TIMEOUT) else {
         return Ok(());
@@ -467,9 +475,9 @@ pub(crate) fn is_mapping_refusal(e: &str) -> bool {
     e.starts_with(MAPPING_REFUSED)
 }
 
-/// (core#1994) An Azure DevOps origin is fetched with [`ORIGIN_REFSPEC`], not origin's configured mapping,
-/// by the engine's own credential and by the deliver script. Where that mapping fills the default
-/// branch's `origin/<name>`, the base a run starts from, with something else, the two would disagree on
+/// (core#1994, core#2318) An Azure DevOps, GitHub or GitLab origin is fetched with [`ORIGIN_REFSPEC`], not
+/// origin's configured mapping, by the engine's own credential and by the deliver script. Where that
+/// mapping fills the default branch's `origin/<name>`, the base a run starts from, with something else, the two would disagree on
 /// the base without a word: refused, before a token is asked for and before the remote is contacted.
 /// Every other mapping is fine: a single-branch clone's (`main` onto `origin/main`), and extras such as
 /// pull requests or tags kept under `origin/`.
@@ -3455,6 +3463,30 @@ fn gitlab_canonical_url(raw: &str, base: &str) -> Option<String> {
     Some(format!("{site}/{}/{name}.git", segs.join("/")))
 }
 
+/// (core#2318) An SSH address (`[user@]host:path`, `ssh://[user@]host[:port]/path`) as the `https` one of
+/// the same project, for the mapping check only: a fetch over SSH is never tried again with a token.
+/// `ssh.github.com` is GitHub's SSH over port 443. `None` for anything else.
+fn ssh_as_https(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (authority, path) = match s.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("ssh") => {
+            let (authority, path) = rest.split_once('/')?;
+            (
+                authority.split_once(':').map_or(authority, |(a, _)| a),
+                path,
+            )
+        }
+        Some(_) => return None,
+        None => s.split_once(':').filter(|(a, _)| !a.contains('/'))?,
+    };
+    let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+    let host = match host.as_str() {
+        "ssh.github.com" => "github.com",
+        other => other,
+    };
+    Some(format!("https://{host}/{}", path.trim_start_matches('/')))
+}
+
 /// `origin`'s URL as `base`'s `scheme://host` and its path segments, when it is on `base`:
 /// userinfo dropped, scheme and host compared without case, a trailing `/` dropped, every segment
 /// `[A-Za-z0-9._-]` and not starting with `.` (no `.` or `..`). `None` for anything else.
@@ -3734,15 +3766,13 @@ fn gh_token(env: &[(&str, &Path)]) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-/// The canonical URL of `origin` when it is an Azure DevOps remote.
-fn ado_origin(cwd: &Path, env: &[(&str, &Path)]) -> Option<String> {
-    ado_canonical_url(&git_string(cwd, &["remote", "get-url", "origin"], env).ok()?)
-}
-
 /// `Some` when `origin` is an Azure DevOps remote AND the daemon holds a credential for it;
 /// `Err` when it does but minting failed (disclosed by the caller like a failed fetch).
 fn ado_fetch_for(cwd: &Path, env: &[(&str, &Path)]) -> Result<Option<AuthFetch>, String> {
-    let Some(url) = ado_origin(cwd, env) else {
+    let Ok(raw) = git_string(cwd, &["remote", "get-url", "origin"], env) else {
+        return Ok(None);
+    };
+    let Some(url) = ado_canonical_url(&raw) else {
         return Ok(None);
     };
     match ado_auth_header("https://login.microsoftonline.com")? {
@@ -6516,6 +6546,27 @@ mod tests {
         );
         let err = got.expect_err("the fetch fails loudly");
         assert!(err.contains("remote.origin.fetch"), "{err}");
+        // (core#2318) A refused mapping starts no run and stops a delivery, on GitLab too.
+        assert!(is_mapping_refusal(&err), "{err}");
+        assert_eq!(LiftReport::not_fetched(&err).outcome, LiftOutcome::Failed);
+        let server = format!("http://127.0.0.1:{port}/");
+        let err = fetch_origin_at(&clone, &env, GITHUB_BASE, &server).unwrap_err();
+        assert!(is_mapping_refusal(&err), "{err}");
+        // A clone's extra mapping is no refusal: the run starts from what the clone has, as before.
+        let pulls = "+refs/pull/*/merge:refs/remotes/origin/pr/*";
+        for args in [
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                ORIGIN_REFSPEC,
+            ][..],
+            &["config", "--add", "remote.origin.fetch", pulls],
+        ] {
+            run_git(&clone, args);
+        }
+        let err = fetch_origin_at(&clone, &env, &server, GITLAB_BASE).unwrap_err();
+        assert!(!is_mapping_refusal(&err), "{err}");
     }
 
     /// (core#1994) Only a mapping that fills the default branch's name with something else counts.
@@ -6659,6 +6710,36 @@ mod tests {
             "/srv/git/private.git",
         ] {
             assert_eq!(ok(raw), None, "{raw}");
+        }
+    }
+
+    /// (core#2318) Only a whole SSH host is read as the forge's; an alias, a look-alike or a local path is
+    /// not, and neither is any other scheme.
+    #[test]
+    fn an_ssh_address_is_read_as_its_forges_project_only_2318() {
+        let forge = |raw: &str| {
+            let web = ssh_as_https(raw).unwrap_or_default();
+            github_canonical_url(&web, GITHUB_BASE)
+                .or_else(|| gitlab_canonical_url(&web, GITLAB_BASE))
+        };
+        let gh = Some("https://github.com/acme/r.git".to_string());
+        assert_eq!(forge("git@GitHub.com:acme/r.git"), gh);
+        assert_eq!(forge("github.com:/acme/r.git"), gh);
+        assert_eq!(forge("ssh://git@ssh.github.com:443/acme/r.git"), gh);
+        assert_eq!(
+            forge("ssh://git@gitlab.com:22/a/b/r.git"),
+            Some("https://gitlab.com/a/b/r.git".into())
+        );
+        for raw in [
+            "git@github-work:acme/r.git",
+            "git@github.com.evil.example:acme/r.git",
+            "ssh://github.com@evil.example/acme/r.git",
+            "/srv/git@github.com:acme/r.git",
+            "git@ssh.dev.azure.com:v3/org/p/r",
+            "git@github.com:acme",
+            "https://github.com/acme/r.git",
+        ] {
+            assert_eq!(forge(raw), None, "{raw}");
         }
     }
 

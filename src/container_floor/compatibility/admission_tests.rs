@@ -97,6 +97,13 @@ run)
     touch "$S/ids/${ri#sha256:}"
     printf '%s %s\n' "$rt" "$ri" > "$S/tags/$(safe "$rt")"
   fi
+  if [ -f "$S/once.json" ]; then cat "$S/once.json"; rm "$S/once.json"; exit 1; fi
+  if [ -f "$S/stall" ]; then
+    cat "$S/stall"
+    if [ -f "$S/stall-once" ]; then rm "$S/stall" "$S/stall-once"; fi
+    exec sleep 600
+  fi
+  if [ -f "$S/flood" ]; then head -c 40000 /dev/zero; exit 0; fi
   if [ -f "$S/fail-proof" ]; then echo '{"ok":false,"reason":"probe failed"}'; exit 1; fi
   cat "$S/probe.json";;
 *) exit 98;;
@@ -669,4 +676,231 @@ fn fetch_stages_a_candidate_and_never_moves_the_active_tag() {
         Some(id('2'))
     );
     assert_eq!(rig.selection().unwrap().proof.image_id, id('1'));
+}
+
+/// How a check of a managed image runs out of time: core's own limit, the exercise's (with the step
+/// it was in), and the opencode exercise's.
+const OUT_OF_TIME: [Option<&str>; 3] = [
+    None,
+    Some("first turn timeout"),
+    Some("hard timeout (47s budget)"),
+];
+
+/// Sets the rig up so that the next check, or every check, runs out of time the given way.
+fn run_out_of_time(rig: &Rig, how: Option<&str>, once: bool) {
+    match how {
+        None => {
+            fs::write(rig.s.join("stall"), "").unwrap();
+            rig.flag("stall-once", once);
+            CHECK_LIMIT.set(Some(Duration::from_secs(3)));
+        }
+        Some(reason) => fs::write(
+            rig.s.join(if once { "once.json" } else { "probe.json" }),
+            json!({"ok":false,"reason":reason}).to_string(),
+        )
+        .unwrap(),
+    }
+}
+
+/// Clears [`CHECK_LIMIT`] when a test ends, also when it fails.
+struct PlainLimit;
+impl Drop for PlainLimit {
+    fn drop(&mut self) {
+        CHECK_LIMIT.set(None);
+    }
+}
+
+fn exercises(rig: &Rig) -> usize {
+    rig.calls().matches("--entrypoint=node").count()
+}
+
+/// (core#2315) A check that ran out of time is run once more, and only a pass admits the image: a
+/// daily check, an explicit one and an update's.
+#[test]
+fn a_check_that_ran_out_of_time_is_run_once_more_2315() {
+    let _plain = PlainLimit;
+    for how in OUT_OF_TIME {
+        for case in ["job", "explicit", "update"] {
+            let rig = Rig::new();
+            let r = rig.release();
+            let tag = rig.active(&r);
+            rig.seed(&r, &tag, '1', MAX_AGE + 60);
+            run_out_of_time(&rig, how, true);
+            match case {
+                "job" => assert_eq!(rig.arm_note(&tag), None, "{how:?}"),
+                "explicit" => drop(prove_image(&rig.rt, CLI, &tag, true).unwrap()),
+                _ => rig.update(&r, false).0.unwrap(),
+            }
+            assert_eq!(exercises(&rig), 2, "{case} {how:?}");
+            let saved: Proof = read(&receipt_path(CLI, &id('1')).unwrap()).unwrap();
+            assert!(fresh(&saved, CLI, &id('1'), now()), "{case} {how:?}");
+            CHECK_LIMIT.set(None);
+        }
+    }
+}
+
+/// (core#2315) Out of time twice: no third attempt, a result past its day never serves the job, and the
+/// refusal says what to do. The next job checks again.
+#[test]
+fn a_check_that_ran_out_of_time_twice_refuses_and_says_what_to_do_2315() {
+    let _plain = PlainLimit;
+    for how in OUT_OF_TIME {
+        let rig = Rig::new();
+        let r = rig.release();
+        let tag = rig.active(&r);
+        rig.seed(&r, &tag, '1', MAX_AGE + 1);
+        run_out_of_time(&rig, how, false);
+        let (why, detail) = rig.arm(&tag).unwrap_err();
+        assert_eq!(why, FloorUnarmed::SeatImageCheckFailed, "{how:?}");
+        assert_eq!(exercises(&rig), 2, "{how:?}");
+        assert!(
+            detail.contains("ran out of time twice"),
+            "{how:?}: {detail}"
+        );
+        assert!(detail.contains("busy"), "{detail}");
+        assert!(detail.contains("seat-image check claude"), "{detail}");
+        CHECK_LIMIT.set(None);
+        rig.flag("stall", false);
+        rig.probe();
+        assert_eq!(rig.arm(&tag).unwrap().id, id('1'), "{how:?}");
+    }
+}
+
+/// (core#2315) A check that failed, also one that failed and then hung or one that floods its output, is
+/// not repeated: it deletes the result and refuses the job. So does a failure in the second attempt.
+#[test]
+fn a_failed_check_is_not_repeated_2315() {
+    let _plain = PlainLimit;
+    for case in [
+        "fail-proof",
+        "flood",
+        "failed and hung",
+        "late, then failed",
+    ] {
+        let rig = Rig::new();
+        let r = rig.release();
+        let tag = rig.active(&r);
+        rig.seed(&r, &tag, '1', MAX_AGE + 60);
+        let mut attempts = 1;
+        match case {
+            "failed and hung" => {
+                fs::write(rig.s.join("stall"), r#"{"ok":false,"reason":"version"}"#).unwrap();
+                // Long enough for the stand-in to answer first on a busy computer.
+                CHECK_LIMIT.set(Some(Duration::from_secs(5)));
+            }
+            "late, then failed" => {
+                run_out_of_time(&rig, Some("first turn timeout"), true);
+                rig.flag("fail-proof", true);
+                attempts = 2;
+            }
+            flag => rig.flag(flag, true),
+        }
+        let (why, detail) = rig.arm(&tag).unwrap_err();
+        assert_eq!(why, FloorUnarmed::SeatImageCheckFailed, "{case}: {detail}");
+        assert!(!detail.contains("ran out of time"), "{case}: {detail}");
+        assert_eq!(exercises(&rig), attempts, "{case}");
+        assert!(!receipt_path(CLI, &id('1')).unwrap().exists(), "{case}");
+        CHECK_LIMIT.set(None);
+    }
+}
+
+/// (core#2315) The operator's own image is used without a pass, so its check is not repeated.
+#[test]
+fn an_operator_image_whose_check_ran_out_of_time_is_checked_once_2315() {
+    let rig = Rig::new();
+    std::env::set_var("WICKED_SEAT_IMAGE_CLAUDE", "own:3");
+    rig.set_tag("own:3", 'c');
+    run_out_of_time(&rig, Some("first turn timeout"), false);
+    let note = rig.arm_note("own:3").unwrap();
+    assert!(note.contains("timed out"), "{note}");
+    assert_eq!(exercises(&rig), 1);
+}
+
+/// An `opencode` stand-in for the exercise: `@MODE@` says what it does wrong; every `run` hangs.
+const FAKE_OPENCODE: &str = r#"#!/usr/bin/env node
+const mode = '@MODE@', [cmd, ...rest] = process.argv.slice(2);
+const hang = () => setInterval(() => {}, 1000);
+if (cmd === '--version') { if (mode === 'version hangs') hang(); else console.log('opencode v1.2.3'); }
+else if (cmd === 'serve' && mode === 'serve exits') process.exit(3);
+else if (cmd === 'serve' && mode !== 'serve hangs') require('http').createServer((q, r) => {
+  const open = q.url === '/' || mode === 'open API';
+  const want = 'Basic ' + Buffer.from('opencode:' + process.env.OPENCODE_PASSWORD).toString('base64');
+  r.writeHead(open || q.headers.authorization === want ? 200 : 401).end('{}');
+}).listen(Number(rest[rest.indexOf('--port') + 1]), '127.0.0.1');
+else hang();
+"#;
+
+/// (core#2315) The opencode exercise names a required check that failed also when its time then ends, and
+/// tells a step that only ran out of time apart from one that failed.
+#[test]
+fn the_opencode_exercise_tells_out_of_time_from_a_failed_check_2315() {
+    if crate::test_sandbox::skip(
+        crate::test_sandbox::Need::Loopback,
+        "the_opencode_exercise_tells_out_of_time_from_a_failed_check_2315",
+    ) {
+        return;
+    }
+    // spawn-audit: test-only — the exercise's own interpreter.
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: no node on this computer");
+        return;
+    }
+    let (hard, run) = ("HARD_MS = 47000", "RUN_MS = 15000");
+    for (mode, limit, short, reason) in [
+        // The failed security check wins over the whole exercise's limit and over a step's.
+        ("open API", hard, "HARD_MS = 9000", "auth_negative_control"),
+        ("open API", run, "RUN_MS = 500", "auth_negative_control"),
+        ("run hangs", run, "RUN_MS = 500", "run_json_events timeout"),
+        (
+            "serve hangs",
+            hard,
+            "HARD_MS = 2000",
+            "hard timeout (47s budget)",
+        ),
+        (
+            "serve hangs",
+            "READY_MS = 12000",
+            "READY_MS = 1000",
+            "serve_ready timeout",
+        ),
+        ("serve exits", run, run, "serve_ready"),
+        (
+            "version hangs",
+            "killGroup(c); }, 8000)",
+            "killGroup(c); }, 500)",
+            "binary_found timeout",
+        ),
+    ] {
+        let dir = super::super::RemoveOnDrop(
+            std::env::temp_dir().join(format!("opencode-{}", uuid::Uuid::new_v4().simple())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
+        crate::test_env::install_stub(
+            &dir.0.join("opencode"),
+            &FAKE_OPENCODE.replace("@MODE@", mode),
+        );
+        assert!(OPENCODE.contains(limit), "{limit}");
+        let mut path = std::ffi::OsString::from(&dir.0);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        // spawn-audit: test-only — the exercise as the container runs it, on a stand-in CLI.
+        let mut c = Command::new("node");
+        c.args(["-", "opencode"])
+            .env("PATH", path)
+            .env("HOME", &dir.0);
+        let source = OPENCODE.replace(limit, short);
+        let out = crate::k8s::run_capped(
+            c,
+            Some(source.as_bytes()),
+            Duration::from_secs(60),
+            MAX_RECEIPT,
+        );
+        let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            got,
+            json!({"ok":false,"reason":reason}),
+            "{mode} with {short}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

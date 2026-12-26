@@ -19,11 +19,16 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wicked_apps_core::HardenedCommand;
 
 const MAX_AGE: u64 = 24 * 60 * 60;
+/// [`run_image_test`]'s answer when the exercise ran out of time, which says nothing about the image.
+const TIMED_OUT: &str = "The isolated worker check timed out. Try again.";
+/// (core#2315) The refusal when the second attempt of a managed image's check ran out of time too.
+const TIMED_OUT_TWICE: &str = "The isolated worker check ran out of time twice, which can happen \
+    on a busy computer. Try again when it has less to do.";
 const MAX_RECEIPT: u64 = 32 * 1024;
 const PROBE: &str = include_str!("probe.cjs");
 const OPENCODE: &str = include_str!("opencode.cjs");
@@ -452,6 +457,24 @@ fn cannot_start(rt: &Runtime, cli: &str, id: &str) -> bool {
     out.code == Some(127)
 }
 
+const COULD_NOT_RUN: &str =
+    "The isolated check could not run. Check the container runtime and the worker image.";
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own short [`check_limit`], for a stand-in that stalls on purpose.
+    static CHECK_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long one exercise of an image may take.
+fn check_limit(rt: &Runtime) -> Duration {
+    #[cfg(test)]
+    if let Some(short) = CHECK_LIMIT.get() {
+        return short;
+    }
+    rt.bound(Duration::from_secs(58))
+}
+
 fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exercise, String> {
     if super::valid_image_id(id).is_none() || package_name(cli).is_none() {
         return Err("Invalid worker identity.".into());
@@ -461,22 +484,32 @@ fn run_image_test(rt: &Runtime, cli: &str, id: &str, source: &str) -> Result<Exe
     let name = format!("wicked-check-{}", uuid::Uuid::new_v4().simple());
     let mut c = isolated(rt, &name, "node", id);
     c.args(["-", cli]);
-    let out = crate::k8s::run_capped(
-        c,
-        Some(source.as_bytes()),
-        rt.bound(Duration::from_secs(58)),
-        MAX_RECEIPT,
-    );
+    let limit = check_limit(rt);
+    let started = Instant::now();
+    let out = crate::k8s::run_capped(c, Some(source.as_bytes()), limit, MAX_RECEIPT);
     if out.code.is_none() {
         let mut remove = rt.cmd();
         remove.args(["rm", "-f", &name]);
         crate::k8s::run_bounded(remove, None, Duration::from_secs(5));
-        return Err("The isolated worker check timed out. Try again.".into());
+        // Stopped before the limit (it could not start, or flooded its output), or after it already
+        // answered: not a check that only ran out of time.
+        if started.elapsed() < limit || !out.stdout.is_empty() {
+            return Err(COULD_NOT_RUN.into());
+        }
+        return Err(TIMED_OUT.into());
     }
-    let mut test: Exercise = serde_json::from_slice(&out.stdout).map_err(|_| {
-        "The isolated check could not run. Check the container runtime and the worker image."
-            .to_string()
-    })?;
+    let mut test: Exercise =
+        serde_json::from_slice(&out.stdout).map_err(|_| COULD_NOT_RUN.to_string())?;
+    // The exercises end themselves before the limit above: with `<step> timeout`, or opencode.cjs
+    // with its own words for its whole budget. Neither says so after a required check failed.
+    if !test.ok
+        && test
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.ends_with(" timeout") || r == "hard timeout (47s budget)")
+    {
+        return Err(TIMED_OUT.into());
+    }
     if !out.ok() || !test.ok || test.checks.is_empty() {
         // Treat the worker's output as untrusted. Never display stderr,
         // provider data, paths, or arbitrary CLI diagnostics in the roster.
@@ -521,15 +554,29 @@ fn verify(rt: &Runtime, cli: &str, id: &str, force: bool) -> Result<Proof, Strin
     if let Some(saved) = known() {
         return saved;
     }
+    // (core#2315) Out of time says nothing about the image: the exercise is run once more, once per
+    // check. A failed one never is, nor one of the operator's own image, which is used without a pass.
+    let managed = image_override(cli).is_none();
+    let mut again = managed;
+    let mut exercise = |source| loop {
+        match run_image_test(rt, cli, id, source) {
+            Err(e) if managed && e == TIMED_OUT => {
+                if !std::mem::take(&mut again) {
+                    return Err(TIMED_OUT_TWICE.to_string());
+                }
+            }
+            done => return done,
+        }
+    };
     let result = (|| {
-        let test = run_image_test(rt, cli, id, PROBE)?;
+        let test = exercise(PROBE)?;
         let version = test
             .version
             .filter(|v| stable_version(v).is_some())
             .ok_or("The worker did not identify its installed version.")?;
         let mut checks = test.checks;
         if cli == "opencode" {
-            let exercised = run_image_test(rt, cli, id, OPENCODE)?;
+            let exercised = exercise(OPENCODE)?;
             if exercised.version.as_deref() != Some(&version) {
                 return Err("The worker reported inconsistent binary versions.".to_string());
             }

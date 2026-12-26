@@ -1,0 +1,2 @@
+category: fixed
+A run is no longer started on a GitHub or GitLab clone (an `https` or SSH address on github.com or gitlab.com) whose `remote.origin.fetch` can fill the default branch's name with another branch, also when git can sign in by itself. The error names the setting: correct it, run `git fetch origin`, then start a new run. A run that exists already stops at its delivery step with the same reason. Before, a run could start from the other branch. An SSH host alias from your own SSH settings is not covered. (Fixes #2318)

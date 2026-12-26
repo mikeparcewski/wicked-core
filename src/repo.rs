@@ -2716,10 +2716,10 @@ pub(crate) fn resolve_run_base(
     let root = Path::new(repo_root);
     let (fetched, fetch_note) = match crate::deliver_lift::fetch_origin(root) {
         Ok(()) => (true, None),
-        // (core#1994) The clone's own mapping fills the default branch's name with something else, so what it
-        // already has there is no base to fall back to: the run does not start.
+        // (core#1994, core#2318) The clone's own mapping fills the default branch's name with
+        // something else, so what it already has there is no base to fall back to: the run does not start.
         Err(e) if crate::deliver_lift::is_mapping_refusal(&e) => anyhow::bail!(
-            "the run was not started: {e}. Correct remote.origin.fetch in {repo_root}, run `git fetch origin` there, then start it again"
+            "the run was not started: {e}. Correct remote.origin.fetch in {repo_root}, run `git fetch origin` there, then start a new run"
         ),
         Err(e) => (false, Some(format!("`git fetch origin` failed ({e})"))),
     };
@@ -6546,30 +6546,35 @@ mod tests {
         rm_repo(&base);
     }
 
-    /// (core#1994) An Azure DevOps clone that maps another branch onto `origin/main` starts no run, with a
-    /// credential of the engine's own or without, and nothing is made for it; an ordinary clone starts as
-    /// before, from what it has when the remote does not answer. The remote is never reached: the clone's
-    /// proxy is a port nothing listens on.
+    /// (core#1994, core#2318) An Azure DevOps, GitHub or GitLab clone that maps another branch onto
+    /// `origin/main` starts no run, with a credential of the engine's own or without, and nothing is made
+    /// for it; an ordinary clone starts as before, from what it has when the remote does not answer. The
+    /// remote is never reached: the clone's proxy is a port nothing listens on, its ssh is `false`, and
+    /// such a clone's GitHub or GitLab sign-in is not asked for.
     #[test]
     fn a_clone_that_maps_another_branch_onto_the_default_starts_no_run_1994() {
         const PAT: &str = "AZURE_DEVOPS_EXT_PAT";
-        struct Restore(Option<std::ffi::OsString>);
+        const SSH: &str = "GIT_SSH_COMMAND";
+        struct Restore(&'static str, Option<std::ffi::OsString>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(PAT, v),
-                    None => std::env::remove_var(PAT),
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
                 }
             }
         }
         let _env = crate::code_graph::REPO_GRAPH_ROOT_ENV_LOCK
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let _restore = Restore(std::env::var_os(PAT));
+        let _restore = [PAT, SSH].map(|k| Restore(k, std::env::var_os(k)));
+        std::env::set_var(SSH, "false");
 
         let root = git_repo("ado-mapping-1994");
         let p = root.to_str().unwrap();
         let url = "https://dev.azure.com/org/p/_git/r";
+        let github = "https://github.com/acme/private.git";
+        let gitlab = "https://gitlab.com/acme/platform/shop.git";
         for args in [
             &["remote", "add", "origin", url][..],
             &["config", "http.proxy", "http://127.0.0.1:9"],
@@ -6583,7 +6588,26 @@ mod tests {
             let args = ["config", "--replace-all", "remote.origin.fetch", spec];
             assert!(git(p, &args).unwrap().0, "{spec}");
         };
-        for (tag, pat) in [("own", Some("made-up-for-the-1994-test")), ("none", None)] {
+        for (tag, url, pat) in [
+            ("own", url, Some("made-up-for-the-1994-test")),
+            ("none", url, None),
+            ("github", github, None),
+            ("gitlab", gitlab, None),
+            ("github-ssh", "git@github.com:acme/private.git", None),
+            ("github-ssh-url", "ssh://git@github.com/acme/private", None),
+            (
+                "github-ssh-443",
+                "ssh://git@ssh.github.com:443/acme/private.git",
+                None,
+            ),
+            ("gitlab-ssh", "git@gitlab.com:acme/platform/shop.git", None),
+            (
+                "gitlab-ssh-url",
+                "ssh://git@gitlab.com/acme/platform/shop.git",
+                None,
+            ),
+        ] {
+            assert!(git(p, &["remote", "set-url", "origin", url]).unwrap().0);
             match pat {
                 Some(v) => std::env::set_var(PAT, v),
                 None => std::env::remove_var(PAT),
@@ -6600,6 +6624,8 @@ mod tests {
             let err = err.to_string();
             assert!(err.contains("the run was not started"), "{tag}: {err}");
             assert!(err.contains("remote.origin.fetch"), "{tag}: {err}");
+            assert!(err.contains("run `git fetch origin` there"), "{tag}: {err}");
+            assert!(err.ends_with("start a new run"), "{tag}: {err}");
             assert!(!worktree_path(p, &moved).exists(), "{tag}");
         }
         rm_repo(&root);
