@@ -1413,6 +1413,32 @@ pub fn redact(cmd: &str) -> String {
     redact_text(&continuation().replace_all(cmd, ""))
 }
 
+/// A bare key whose name says secret with a quoted value, as YAML writes it (`password: "v"`). The
+/// header rule in [`redactors`] stops at a quote. A quote left open is cut to the end of its line.
+pub(crate) fn redact_quoted_fields(text: &str) -> String {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r#"(\b{SECRET_NAME}:[ \t]*)(?:"(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?)"#
+        ))
+        .expect("redaction pattern")
+    })
+    .replace_all(text, "${1}***")
+    .into_owned()
+}
+
+/// Preserve the original line breaks in displayed evidence when the full shell-aware
+/// matcher finds nothing to cut. If it cuts anything, use the same result as `redact`.
+pub(crate) fn redact_evidence(text: &str) -> String {
+    let joined = continuation().replace_all(text, "");
+    let redacted = redact_text(&joined);
+    if redacted == joined {
+        text.to_owned()
+    } else {
+        redacted
+    }
+}
+
 /// (core#1717) [`redact`] for prose (a CLI's stderr), whose line framing the refusal classifiers
 /// read: each line is redacted on its own, so no pattern reaches into the next line
 /// (`Authorization:` then `Not logged in`). A line ending in a continuation is redacted with the
@@ -1521,7 +1547,7 @@ impl RedactStream {
                 .find_iter(&self.pending)
                 .any(|m| m.end() == end)
         {
-            return redact(&std::mem::take(&mut self.pending));
+            return redact_evidence(&std::mem::take(&mut self.pending));
         }
         let Some(limit) = self.pending.len().checked_sub(LIVE_REDACT_LOOKAHEAD) else {
             return String::new();
@@ -1553,7 +1579,7 @@ impl RedactStream {
         });
         match cut {
             Some(s) => {
-                let released = redact(&self.pending[..s]);
+                let released = redact_evidence(&self.pending[..s]);
                 self.pending = self.pending[s..].to_string();
                 released
             }
@@ -1563,7 +1589,7 @@ impl RedactStream {
 
     /// Return the whole tail, redacted, when the stream ends at a step result or cancel.
     pub(crate) fn finish(self) -> String {
-        redact(&self.pending)
+        redact_evidence(&self.pending)
     }
 }
 
@@ -1899,6 +1925,50 @@ mod tests {
             }
             out.push_str(&stream.finish());
             assert_eq!(out, expected, "three chunks: {case}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_after_a_bare_secret_key_is_cut_from_log_text() {
+        for (text, expected) in [
+            ("db_password: \"two words\"", "db_password: ***"),
+            (
+                "  api_key: 'synthetic value'\nport: 1",
+                "  api_key: ***\nport: 1",
+            ),
+            (
+                "{secret: \"a\\\"b\", name: \"kept\"}",
+                "{secret: ***, name: \"kept\"}",
+            ),
+            (
+                "password: \"open value\nnext line",
+                "password: ***\nnext line",
+            ),
+            ("title: \"kept as it is\"", "title: \"kept as it is\""),
+        ] {
+            assert_eq!(crate::deliver_lift::redact_log_text(text), expected);
+        }
+    }
+
+    #[test]
+    fn evidence_keeps_source_continuations_and_cuts_continued_credentials() {
+        let source = "#define EXAMPLE(x) \\\n    ((x) + 1)\n";
+        let diagnostic = "NAME_TOKEN=\\\nSyntheticValue12345\n";
+        assert_eq!(redact_evidence(source), source);
+        assert_eq!(redact_evidence(diagnostic), redact(diagnostic));
+        assert!(!redact_evidence(diagnostic).contains("SyntheticValue12345"));
+
+        for (text, expected) in [
+            (source, source.to_owned()),
+            (diagnostic, redact(diagnostic)),
+        ] {
+            for split in 0..=text.len() {
+                let mut stream = RedactStream::default();
+                let mut displayed = stream.push(&text[..split]);
+                displayed.push_str(&stream.push(&text[split..]));
+                displayed.push_str(&stream.finish());
+                assert_eq!(displayed, expected, "split at {split}");
+            }
         }
     }
 

@@ -1,0 +1,16 @@
+{
+  "steps": [
+    {
+      "catalog": "understand",
+      "id": "answer",
+      "answer_only": true,
+      "prompt_only": true,
+      "gate": {
+        "human_confirm": {
+          "unconditional": true
+        }
+      },
+      "instructions": "Help plan infrastructure in this conversation. Ask one focused question when the target or goal is unclear. Stay within the supplied facts and any selected guidance. Do not use tools, inspect credentials, run commands, change permissions, install resources or perform the underlying work. Never request keys, tokens, raw configuration files, private endpoints or account identifiers. Separate observed facts from assumptions, call out unsupported cases, and describe the shortest next step with its cost, permissions, checks and recovery. Distinguish a new local runtime from a connection to a compatible existing one. Studio setup requires a dedicated single-node Kubernetes target, local worker images, a pod process limit and enforced network policy. Managed cloud environments are planning only. A setup change needs a separate review of a checked target in Seats. A chat reply or approval cannot authorize it. Never report a check or change as completed unless the evidence is supplied."
+    }
+  ]
+}

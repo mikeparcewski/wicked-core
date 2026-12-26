@@ -399,6 +399,8 @@ fn a_step_cannot_replace_what_its_entry_already_fixes() {
 fn every_step_field_is_classified_and_every_loosening_is_refused() {
     use wicked_core::{FieldRule, PhaseDef, STEP_FIELD_RULES};
     let entries: Vec<PhaseDef> = serde_json::from_value(json!([
+        {"id": "understand", "kind": "recon", "role": "neutral", "executes_code": false,
+         "gate": {"human_confirm": {"unconditional": true}}, "prompt_only": true},
         {"id": "full", "kind": "build", "role": "creator", "instructions": "own",
          "gate_type": "execution", "gate": {"human_confirm": {"unconditional": false}},
          "executes_code": true, "verified_evidence": true, "requires_capture_report": true, "budget_secs": 600, "pool": 3, "required_deliverables": ["r.json"],
@@ -411,7 +413,8 @@ fn every_step_field_is_classified_and_every_loosening_is_refused() {
     let full_step = json!({"catalog": "full", "id": "x", "instructions": "own", "gate": "auto",
         "gate_type": "value", "validator_pin": "p", "executes_code": true,
         "writes_nothing": true, "verified_evidence": true, "requires_capture_report": true,
-        "answer_only": true, "rework_on_review_fail": true, "budget_secs": 1,
+        "answer_only": true, "prompt_only": true, "rework_on_review_fail": true, "budget_secs": 1,
+        "auto_rework_on_fail": true, "reviewer_seat": "codex",
         "pool": 1, "skill_ref": "s",
         "allowed_skills": [], "required_deliverables": [], "depends_on": [],
         "executor": {"type": "agent"}, "owner": "team", "kind": "build", "role": "creator",
@@ -534,6 +537,17 @@ fn every_step_field_is_classified_and_every_loosening_is_refused() {
                     "verified_evidence_lowered",
                 )],
                 ("full", json!({"verified_evidence": true})),
+            ),
+        ),
+        (
+            "prompt_only",
+            (
+                vec![(
+                    "understand",
+                    json!({"prompt_only": false}),
+                    "prompt_only_lowered",
+                )],
+                ("understand", json!({"prompt_only": true})),
             ),
         ),
         (
@@ -687,6 +701,56 @@ fn every_step_field_is_classified_and_every_loosening_is_refused() {
                 .unwrap();
                 let def = compose(catalog(), &plan).unwrap_or_else(|e| panic!("{field}: {e}"));
                 assert!(def.phases[0].rework_on_review_fail, "{field}");
+            }
+            // A helper may return failed work to its producer. A reviewer can
+            // only be selected on a real evaluator, never on the creator.
+            FieldRule::OutputDeclaration
+                if matches!(field, "auto_rework_on_fail" | "reviewer_seat") =>
+            {
+                let value = if field == "auto_rework_on_fail" {
+                    json!(true)
+                } else {
+                    json!("codex")
+                };
+                let bad = compose_one("full", json!({(field): value})).expect_err("creator");
+                assert_eq!(bad.reason(), "invalid_def", "{bad}");
+                let tool = compose_one(
+                    "tool",
+                    json!({"executor": {"type": "tool", "cmd": ["true"]}, (field): value}),
+                )
+                .expect_err("tool");
+                assert_eq!(tool.reason(), "invalid_def", "{tool}");
+                let pair = |review: Value| {
+                    let plan: PlanSteps = serde_json::from_value(json!({"steps": [
+                        {"catalog": "produce", "id": "work"}, review
+                    ]}))
+                    .unwrap();
+                    compose(catalog(), &plan)
+                };
+                let def =
+                    pair(json!({"catalog": "critique", "id": "review", (field): value})).unwrap();
+                let review = &def.phases[1];
+                if field == "auto_rework_on_fail" {
+                    assert!(review.auto_rework_on_fail);
+                    let alone: PlanSteps = serde_json::from_value(json!({"steps": [
+                        {"catalog": "critique", "id": "review", (field): true}
+                    ]}))
+                    .unwrap();
+                    assert_eq!(
+                        compose(catalog(), &alone).unwrap_err().reason(),
+                        "invalid_def"
+                    );
+                } else {
+                    assert_eq!(review.reviewer_seat.as_deref(), Some("codex"));
+                    for empty in ["", " codex"] {
+                        assert_eq!(
+                            pair(json!({"catalog": "critique", "id": "review", (field): empty}))
+                                .unwrap_err()
+                                .reason(),
+                            "invalid_def"
+                        );
+                    }
+                }
             }
             // (crew#1311) An output declaration: the composed def's validation refuses it on a
             // code phase and on a Tool phase, and it lands on a read-only agent step of the real

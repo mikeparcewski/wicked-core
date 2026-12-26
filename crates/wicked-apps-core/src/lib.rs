@@ -809,6 +809,36 @@ pub fn without_password(spec: &str) -> String {
     out
 }
 
+/// (core#2185) Whether `arg` and `own` name one repo graph and differ at most in their userinfo:
+/// both are Postgres specs whose schema is a repo graph's, and they are equal in scheme, host,
+/// port, database, schema and every other parameter once the userinfo (the part before the
+/// authority's last `@`) is dropped. The store masks a long role name in a persisted record
+/// (`REDACTEDREDA`); this is what lets the engine tell that mask from another graph. It decides
+/// nothing about credentials: the caller replaces `arg` with its own handle, never with `arg`.
+pub fn same_graph_but_user(arg: &str, own: &str) -> bool {
+    fn key(spec: &str) -> Option<String> {
+        if !is_pg_spec(spec)
+            || spec.contains('#')
+            || spec.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let (_, schema) = wicked_estate_store::split_pg_spec(spec).ok()?;
+        if !schema.name().starts_with(&repo_graph_schema_prefix()) {
+            return None;
+        }
+        let (scheme, rest) = spec.split_once("://")?;
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        if tail.contains('@') {
+            return None;
+        }
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        Some(format!("{}://{host}{tail}", scheme.to_ascii_lowercase()))
+    }
+    matches!((key(arg), key(own)), (Some(a), Some(b)) if a == b)
+}
+
 /// (core#2173) Whether a graph handle is a Postgres spec rather than a file path (in any letter
 /// case, after any leading whitespace).
 pub fn is_pg_spec(spec: &str) -> bool {

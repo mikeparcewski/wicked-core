@@ -1,0 +1,2 @@
+category: changed
+Judges of review reports can see operator decisions and Core’s check and quality results. API clients can follow isolated quality reviews through `unitReviewStarted`. Core can record the verdict from a reviewer’s reply and return redacted findings to the builder on failure. Reviewers should end with their verdict. A clear FAIL can still count before a closing remark. When Core relies on the reply alone, a PASS must appear on the final nonblank line.

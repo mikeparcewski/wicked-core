@@ -211,6 +211,7 @@ pub fn builtin_presets() -> Vec<(&'static str, Vec<PlanStep>)> {
         ("domain-extraction", domain_extraction_preset()),
         ("editor-plugin", editor_plugin_preset()),
         ("feature", feature_preset()),
+        ("infrastructure", infrastructure_preset()),
         (
             "interactive-chat",
             interactive_preset(
@@ -329,13 +330,15 @@ pub fn builtin_presets() -> Vec<(&'static str, Vec<PlanStep>)> {
             "validate-docs",
             interactive_preset(include_str!("presets/validate-docs.json"), "validate-docs"),
         ),
+        ("workflow-author", workflow_author_preset()),
     ]
 }
 
 /// (QE acceptance, operator ruling 2026-10-10) The instruments a run of a BUILT-IN preset
 /// requires, as a workflow's `required_instruments` declares them: the presets that make
 /// application changes (`feature`, `bug`, `editor-plugin`, `mcp-server`, `migration`) and the Apps
-/// publish (`apps-publish`, DES-APPS-001 §9.3) require `qe_acceptance` on top of the defaults. `None` ⇒ the defaults. Code data beside [`builtin_presets`], so a re-seed never drops it.
+/// publish (`apps-publish`, DES-APPS-001 §9.3) require `qe_acceptance` on top of the defaults.
+/// Test authoring also requires the ledger verdict at delivery. `None` uses the defaults.
 pub fn builtin_preset_instruments(name: &str) -> Option<Vec<String>> {
     // (DES-APPS-001 §9.2) An Apps turn has no QE unit: its instrument is the review on a seat
     // distinct from the builder ("apps-turn requires the distinct evaluator"). `judge` is not
@@ -365,6 +368,7 @@ pub fn builtin_preset_instruments(name: &str) -> Option<Vec<String>> {
             | "refactor"
             | "release"
             | "scaffold"
+            | "qe-author-tests"
     )
     .then(|| {
         [
@@ -500,6 +504,15 @@ pub fn builtin_preset_descriptor(name: &str) -> Option<PresetDescriptor> {
                 "a change that needs a design and tests",
             ],
         ),
+        "infrastructure" => (
+            "Set up infrastructure",
+            "Check what a new or existing runtime needs. Review a plan before making changes.",
+            &[
+                "set up a Kubernetes runtime",
+                "connect my existing cluster",
+                "plan cloud infrastructure",
+            ],
+        ),
         "interactive-chat" => (
             "Discuss a document",
             "Talk a document through and revise it from the conversation.",
@@ -594,6 +607,14 @@ pub fn builtin_preset_descriptor(name: &str) -> Option<PresetDescriptor> {
             &[
                 "decide what to test before building",
                 "a test strategy for a feature or release",
+            ],
+        ),
+        "workflow-author" => (
+            "Create a workflow",
+            "Describe a repeatable task and review the suggested steps before saving a reusable workflow.",
+            &[
+                "turn this conversation into a workflow",
+                "create a reusable process for weekly briefs",
             ],
         ),
         "validate-docs" => (
@@ -785,6 +806,24 @@ pub(crate) fn builtin_preset(name: &str) -> Option<Vec<PlanStep>> {
 fn analyze_preset() -> Vec<PlanStep> {
     let plan: crate::plan::PlanSteps = serde_json::from_str(include_str!("presets/analyze.json"))
         .expect("src/presets/analyze.json is a valid plan");
+    plan.steps
+}
+
+/// A plan is separate from site administration. No text supplied to the
+/// conversation (including an answer at the gate) grants cluster authority.
+fn infrastructure_preset() -> Vec<PlanStep> {
+    let plan: crate::plan::PlanSteps =
+        serde_json::from_str(include_str!("presets/infrastructure.json"))
+            .expect("src/presets/infrastructure.json is a valid plan");
+    plan.steps
+}
+
+/// Draft a reusable workflow in an answer. There is no save, execution or
+/// delivery step. Studio opens the proposal in the regular editor for review.
+fn workflow_author_preset() -> Vec<PlanStep> {
+    let plan: crate::plan::PlanSteps =
+        serde_json::from_str(include_str!("presets/workflow-author.json"))
+            .expect("src/presets/workflow-author.json is a valid plan");
     plan.steps
 }
 
@@ -1037,10 +1076,10 @@ fn bug_preset() -> Vec<PlanStep> {
 
 /// The repo-learn skill every capture-learnings step runs (wicked-garden).
 const REPO_LEARN_SKILL: &str = "wicked-garden-repo-learn";
-/// capture-learnings' three phase instructions, moved verbatim from crew's def (M7).
+/// Churn and hotspots come from the M7 definition. Capture respects the caller's scope.
 const CAPTURE_CHURN_INSTRUCTIONS: &str = "Phase 1/3 CHURN: produce a ranked list of this repo's most actively-changed files and directories over the last ~12 months, plus the repo's real name (manifest or git remote) and parent project. Use the skill's bounded/sampled git-churn method — never stream the whole history. Do not read code deeply yet; the next phase targets these areas.";
 const CAPTURE_HOTSPOTS_INSTRUCTIONS: &str = "Phase 2/3 HOTSPOTS: cross-reference the prior churn ranking with wicked-estate hotspot / blast-radius signals to find the load-bearing code, then READ it through the estate shim (`wicked-garden run scripts/_estate_client.py --readonly call …`, the skill's grounding path) to build a real technical understanding of how the system fits together — not a file listing. Reuse wicked-garden-search for the hotspot signals; follow the skill.";
-const CAPTURE_CAPTURE_INSTRUCTIONS: &str = "Phase 3/3 CAPTURE: from the prior churn + hotspot understanding, submit durable learnings as estate proposals through the shim's `propose` per the skill's capture contract — BOTH memories (facts / how-it-works) and policies (enforced conventions), one proposal per item, tagged repo/project. Each is inert until human review; never include secrets or personal data. END with `wicked-capture-report {\"derived\": N, \"submitted\": M, \"failed\": K}` — always, even on a degrade or a legitimate 0 (which is acceptable).";
+const CAPTURE_CAPTURE_INSTRUCTIONS: &str = "Phase 3/3 CAPTURE: Follow the requested proposal types, evidence and quantity limits. For a memory-only request submit only witnessed or explicitly reported experience. If none qualifies, submit zero. Never substitute knowledge or policy. During general onboarding consider knowledge from code, memories from experience and policies for supported conventions. Check for prior submissions before calling the shim's `propose` once per qualifying item, tagged repo/project. Each is inert until human review; never include secrets or personal data. END with `wicked-capture-report {\"derived\": N, \"submitted\": M, \"failed\": K}` — always, even on a degrade or a legitimate 0 (which is acceptable).";
 
 /// `capture-learnings` (M7): §11.2's row. churn, hotspots → `understand`; capture → `produce`, the
 /// creator, which keeps the capture-report floor (`requires_capture_report`, BC-80) so a run whose
@@ -1260,7 +1299,8 @@ fn learn_preset() -> Vec<PlanStep> {
 /// (gate type strategy, the QE skill's plan action); author → `build` (the creator that writes
 /// behaviour tests, skill `wicked-garden-qe`); verify → `run`, the deterministic Tool step that
 /// runs every produced test under the repository's own harness, with the evidence-floor pin
-/// ADDED; review → `review` (gate raised to `human_confirm_if`). The verify script is long and
+/// ADDED; review → `review` (gate raised to `human_confirm_if`); acceptance → `test` records
+/// the independent QE ledger verdict that the delivery gate requires. The verify script is long and
 /// lives in the data file, not in Rust string literals.
 fn qe_author_tests_preset() -> Vec<PlanStep> {
     let plan: crate::plan::PlanSteps =
@@ -1271,7 +1311,7 @@ fn qe_author_tests_preset() -> Vec<PlanStep> {
 
 /// steering-author's two phase instructions, moved verbatim from crew's def (M8).
 const STEERING_ANALYZE_INSTRUCTIONS: &str = "Read the operator intent and every file or directory listed in the problem statement. Identify candidate steering rules: durable, prescriptive statements a coding agent must follow, each classified into one steering type (architecture, development, security, testing, operations, compliance, design-ux). For each candidate note the statement, steering type, severity, and the evidence in the source material. Analysis only — do not write any rule to any store, and do not emit final rule JSON yet.";
-const STEERING_PROPOSE_INSTRUCTIONS: &str = "From the prior analysis, emit the PROPOSED steering rules as one JSON array. Each entry is a conformance-rule object: id (PAT-<digits> for rule_type \"pattern\", POL-<digits> for \"policy\"), rule_type, statement, severity (info|warn|error|critical), confidence (a NUMBER 0..1), steering_type (default to the type named in the problem statement), provenance {\"source\":\"chat\"}, and — only where the source material supports them — the enforcement fields applies_to (array of phase tokens or globs), excludes, weight, obligations (array of strings), criteria (ONE string, never a list). Omit targets, effect and trigger unless you can express them in the store schema exactly: targets is a {language, layer, framework} facet OBJECT (never a file list — files belong in applies_to), and trigger is a structured condition object (never prose). Put that JSON array in your reply, ONCE, as a single ```json fenced block (the whole array, valid JSON): your reply IS the proposal — crew reads the array from it when the human approves. Do not write it to any file and do not create files for it. This output is a PROPOSAL for the human gate: rules land in the governance store only after approval, written crew-side — do not write any rule to any store yourself.";
+const STEERING_PROPOSE_INSTRUCTIONS: &str = "From the prior analysis, emit the PROPOSED steering rules as one JSON array. Each entry is a conformance-rule object: id (PAT-<digits> for rule_type \"pattern\", POL-<digits> for \"policy\"), rule_type, statement, severity (info|warn|error|critical), confidence (a NUMBER 0..1), steering_type (default to the type named in the problem statement), provenance {\"source\":\"chat\"}, and — only where the source material supports them — the enforcement fields applies_to (array of phase tokens; a rule WITHOUT an effect may also hold file globs such as tests/**, ./package.json or **/*.js, which are root-anchored, where * is one path segment and ** spans segments, with no regex, case-sensitive, and a root file needs the ./ prefix; a rule WITH an effect takes phase and tool tokens only and a file glob there is refused), excludes, weight, obligations (array of strings), criteria (ONE string, never a list). Omit targets, effect and trigger unless you can express them in the store schema exactly: targets is a {language, layer, framework, project} facet OBJECT (never a file list — file globs go in applies_to of a rule without an effect), and trigger is a structured condition object (never prose). When the requested rule is limited to a project, set targets.project to its exact registered project ID. If the ID is not available, report the missing scope instead of proposing a global version of the rule. Put that JSON array in your reply, ONCE, as a single ```json fenced block (the whole array, valid JSON): your reply IS the proposal — crew reads the array from it when the human approves. Do not write it to any file and do not create files for it. This output is a PROPOSAL for the human gate: rules land in the governance store only after approval, written crew-side — do not write any rule to any store yourself.";
 
 /// `steering-author` (M8): §11.2's row. analyze → `understand`; propose → `produce` (the bold
 /// cell: kind recon → build), keeping its UNCONDITIONAL human gate. That gate is the TH-12
@@ -1532,7 +1572,10 @@ fn entry(
         write_set: Vec::new(),
         requires_capture_report: false,
         answer_only: false,
+        prompt_only: false,
         rework_on_review_fail: false,
+        auto_rework_on_fail: false,
+        reviewer_seat: None,
         id: id.to_string(),
         kind,
         instructions: None,
@@ -1820,6 +1863,29 @@ mod tests {
             other => panic!("verify is a Tool step, got {other:?}"),
         }
         assert_eq!(by("review").role, PhaseRole::Evaluator);
+        let acceptance = by("acceptance");
+        assert!(acceptance.verified_evidence);
+        assert_eq!(acceptance.role, PhaseRole::Evaluator);
+        assert!(matches!(acceptance.executor, PhaseExecutor::Agent));
+        assert_eq!(acceptance.depends_on, ["verify", "review"]);
+    }
+
+    #[test]
+    fn analyze_overview_reviews_the_supplied_map_without_requiring_revision_history() {
+        let def = composed("analyze-codebase");
+        let check = def.phases.iter().find(|phase| phase.id == "check").unwrap();
+        assert_eq!(check.depends_on, ["map"]);
+        assert_eq!(check.role, PhaseRole::Evaluator);
+        assert_eq!(check.rubric.as_deref(), Some(crate::rubric::CITED_FINDINGS));
+        assert_eq!(
+            check.gate,
+            GateSpec::HumanConfirmIf(GateCond::VerdictNotPass)
+        );
+        let instructions = check.instructions.as_deref().unwrap();
+        assert!(instructions.contains("preceding MAP step in this attempt"));
+        assert!(instructions.contains("If you find none, say so."));
+        assert!(instructions.contains("only for claims about changes between versions"));
+        assert!(instructions.contains("every finding holds at its cited source"));
     }
 
     /// (e2e F30) The shipped verify script, run for real on a node:test repository whose main
@@ -2778,6 +2844,20 @@ chmod +x node_modules/.bin/vitest
         );
         assert!(gather.contains("Never answer from memory"), "{gather}");
         assert!(synthesize.contains("report_check.py check"), "{synthesize}");
+        // A valid packet can still fail fidelity when the prose omits source
+        // limits or cites only the last of several factual sentences.
+        for required in [
+            "web.reason",
+            "not-picked",
+            "unavailable",
+            "[C1]",
+            "each factual sentence",
+        ] {
+            assert!(
+                synthesize.contains(required),
+                "{required} missing from the report instructions"
+            );
+        }
         assert!(check.contains("report_check.py check"), "{check}");
         assert!(
             check.ends_with("otherwise VERDICT: FAIL.")
@@ -3065,11 +3145,10 @@ chmod +x node_modules/.bin/vitest
         assert_eq!(sourced.phases.last().unwrap().id, "check");
     }
 
-    /// (DES-CATALOG-002 §5.1) QE acceptance is required by exactly the application-changing
-    /// presets: today's five, the Apps publish, and the catalog's refactor, release, scaffold and
-    /// modernize. Every other built-in runs on the defaults.
+    /// (DES-CATALOG-002 §5.1) Only the listed application-changing and test-authoring
+    /// presets require QE acceptance. Other built-ins use the defaults.
     #[test]
-    fn qe_acceptance_rides_exactly_the_application_changing_presets() {
+    fn qe_acceptance_rides_application_changing_and_test_authoring_presets() {
         let mut qe: Vec<&str> = builtin_presets()
             .into_iter()
             .map(|(n, _)| n)
@@ -3089,6 +3168,7 @@ chmod +x node_modules/.bin/vitest
                 "mcp-server",
                 "migration",
                 "modernize",
+                "qe-author-tests",
                 "refactor",
                 "release",
                 "scaffold"
@@ -3170,7 +3250,7 @@ chmod +x node_modules/.bin/vitest
     #[test]
     fn validate_docs_test_analysis_and_docs_keep_their_criteria_gates_and_posture() {
         use crate::workflow::{GateCond, GateSpec};
-        let cite = "Every claim cites its file and line relative to the repository root";
+        let cite = "file and line relative to the repository root";
         let verdict =
             "End with one plain-text line VERDICT: PASS or VERDICT: FAIL as the last line";
         let cases: [(&str, &str, &[&str], GateSpec); 3] = [
@@ -3202,6 +3282,10 @@ chmod +x node_modules/.bin/vitest
                 "check",
                 &[
                     "List EVERY change the run made",
+                    "git diff --name-status BASE HEAD --",
+                    "git diff --cached --name-status --",
+                    "git diff --name-status --",
+                    "including correct claims and the details in code examples",
                     "FAIL on any other change",
                     "PASS only when every checkable claim holds and only allowed outputs changed; \
                      an unverifiable claim is a FAIL",
@@ -3231,6 +3315,26 @@ chmod +x node_modules/.bin/vitest
         }
     }
 
+    #[test]
+    fn an_independent_report_failure_returns_to_synthesis_and_keeps_the_input() {
+        let def = composed("sourced-report");
+        let mut units = crate::plan::plan_from_def(&def, "read a document", "r");
+        units[0].status = crate::domain::UnitStatus::Done;
+        units[1].status = crate::domain::UnitStatus::Done;
+        units[2].status = crate::domain::UnitStatus::Rejected;
+        assert!(!units[0].rework_on_review_fail);
+        assert!(!units[2].auto_rework_on_fail);
+        let target = crate::pipeline::send_back_target(&units, &units[2])
+            .expect("the report author needs the reviewer's findings");
+        assert_eq!(target.id, "r:synthesize");
+        assert_eq!(target.role, crate::workflow::PhaseRole::Neutral);
+        assert!(!target.executes_code);
+        assert!(target.tool_cmd.is_none());
+        assert!(crate::pipeline::send_back_target(&units, &units[1]).is_none());
+        let gather = units[0].instructions.as_deref().unwrap();
+        assert!(gather.contains("section boundaries") && gather.contains("blank lines"));
+    }
+
     /// (core#2145) `rework_on_review_fail` is declared on exactly the producers whose following
     /// review grades their OWN output (a FAIL there is the producer's error, which a re-run with
     /// the findings repairs), and nowhere a FAIL is the job's answer or the review grades itself.
@@ -3242,6 +3346,7 @@ chmod +x node_modules/.bin/vitest
             ("map-requirements", "trace"),
             ("plan", "plan"),
             ("run-cost", "model"),
+            ("sourced-report", "synthesize"),
         ];
         for name in READ_ONLY_PRESETS
             .iter()

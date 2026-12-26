@@ -51,8 +51,11 @@ fn a_pasted_gemini_api_key_is_validated_and_never_repeated() {
 /// back as an API-key sign-in with no expiry, and as signed out when the file is empty.
 #[test]
 fn an_agy_sign_in_is_its_gemini_api_key_in_the_broker() {
-    assert_eq!(broker_files("agy").unwrap(), &[GEMINI_KEY_FILE]);
-    assert_eq!(credential_paths("agy"), &[AGY_API_KEY_PATH]);
+    assert_eq!(
+        broker_files("agy").unwrap(),
+        &[GEMINI_KEY_FILE, AGY_GOOGLE_ARCHIVE_FILE]
+    );
+    assert_eq!(credential_paths("agy").first(), Some(&AGY_API_KEY_PATH));
     let tokens = extract_tokens(
         "agy",
         &[(
@@ -96,6 +99,105 @@ fn an_agy_sign_in_is_its_gemini_api_key_in_the_broker() {
     assert!(supported_cli("agy") && !host_login("agy"));
     // An API key is never renewed.
     assert!(!crate::seat_refresh::REFRESHABLE.contains(&"agy"));
+}
+
+#[test]
+fn offline_seats_block_managed_agy_replies() {
+    use wicked_apps_core::HardenedCommand;
+
+    const CHILD: &str = "WICKED_TEST_AGY_REPLY_OFFLINE";
+    const TEST: &str = "seat_login::agy_tests::offline_seats_block_managed_agy_replies";
+    if let Ok(opt_in) = std::env::var(CHILD) {
+        // A relative directory would fail immediately on any attempt to reach the broker.
+        let reply = managed_agy_google_reply(Path::new("relative"), "test", None, None);
+        if opt_in == "1" {
+            assert_eq!(
+                reply.unwrap_err(),
+                "Antigravity cannot send a Google reply while seats are offline."
+            );
+        } else {
+            assert_eq!(reply, Ok(None));
+        }
+        println!("checked managed reply");
+        return;
+    }
+
+    // Exercise the actual environment flags without changing another test's seat policy.
+    for opt_in in ["0", "1"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .hardened()
+            .env(CHILD, opt_in)
+            .env("WICKED_AGY_MANAGED_GOOGLE_LOGIN", opt_in)
+            .env("WICKED_SEAT_NETWORK", "none")
+            .args(["--exact", TEST, "--nocapture"]);
+        let out = crate::k8s::run_capped(child, None, Duration::from_secs(20), 64 * 1024);
+        assert!(out.ok(), "{opt_in}: {}", out.err_text());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("checked managed reply"));
+    }
+}
+
+#[test]
+fn agy_google_profile_is_private_and_follows_broker_ingest_and_sign_out() {
+    use super::io_tests::MemIo;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let dir = std::env::temp_dir().join(format!("wicked-agy-broker-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    crate::seat_gateway::configure_gateway(&dir, &crate::seat_gateway::GatewayConfig::default())
+        .unwrap();
+    let io = MemIo::default();
+    io.seed_broker(GEMINI_KEY_FILE, FAKE_KEY);
+    new_session(&io, &dir, "agy").unwrap();
+    io.seed_login(&dir, "agy", AGY_GOOGLE_UNLOCK_PATH, "bad fixture unlock");
+    io.seed_login(&dir, "agy", AGY_GOOGLE_KEYRING_PATH, b"FAKE-binary\x00\xff");
+    io.seed_login(&dir, "agy", AGY_GOOGLE_SESSION_PATH, b"FAKE-session");
+    io.seed_login(&dir, "agy", AGY_GOOGLE_CLI_TOKEN_PATH, b"FAKE-cli-state");
+    io.seed_login(
+        &dir,
+        "agy",
+        "agy-google/home/.gemini/settings.json",
+        b"ignore this",
+    );
+    assert!(ingest_and_route(&io, &dir, "agy").is_err());
+    assert_eq!(io.broker_text(GEMINI_KEY_FILE).as_deref(), Some(FAKE_KEY));
+    assert!(io.broker_file(AGY_GOOGLE_ARCHIVE_FILE).is_none());
+
+    let unlock = format!("{}\n", STANDARD.encode([42; 32]));
+    io.seed_login(&dir, "agy", AGY_GOOGLE_UNLOCK_PATH, &unlock);
+    let report = ingest_and_route(&io, &dir, "agy").unwrap();
+    assert_eq!(report.files, [AGY_GOOGLE_ARCHIVE_FILE]);
+    assert_eq!(io.broker_text(GEMINI_KEY_FILE).as_deref(), Some(""));
+    let archive = io.broker_file(AGY_GOOGLE_ARCHIVE_FILE).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&archive).unwrap();
+    assert_eq!(value["version"], 1);
+    assert_eq!(
+        STANDARD.decode(value["keyring"].as_str().unwrap()).unwrap(),
+        b"FAKE-binary\x00\xff"
+    );
+    assert_eq!(
+        STANDARD.decode(value["session"].as_str().unwrap()).unwrap(),
+        b"FAKE-session"
+    );
+    assert_eq!(
+        STANDARD
+            .decode(value["cliToken"].as_str().unwrap())
+            .unwrap(),
+        b"FAKE-cli-state"
+    );
+    let public = serde_json::to_string(&report).unwrap();
+    assert!(!public.contains("FAKE") && !public.contains("unlock"));
+    assert!(!String::from_utf8(archive).unwrap().contains("ignore this"));
+    assert!(read_session(&dir, "agy").unwrap().is_none());
+    assert_eq!(broker_status(&io, "agy"), BrokerStatus::GoogleProfile);
+    assert!(seat_sign_in(&io, &dir, "agy")
+        .unwrap_err()
+        .contains("text-only replies"));
+
+    sign_out_and_route(&io, &dir, "agy").unwrap();
+    assert_eq!(io.broker_text(AGY_GOOGLE_ARCHIVE_FILE).as_deref(), Some(""));
+    assert_eq!(broker_status(&io, "agy"), BrokerStatus::SignedOut);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The login command runs the paste script, saving the key 0600 under the throwaway home.
@@ -142,6 +244,9 @@ fn agys_login_reads_the_key_unechoed_into_the_throwaway_volume() {
         !shown.contains("FAKE-agy-seat"),
         "the key is never printed: {shown}"
     );
+    let browser = shown.find("https://aistudio.google.com/apikey").unwrap();
+    let paste = shown.find("paste the key here").unwrap();
+    assert!(browser < paste, "{shown}");
     assert!(shown.contains("key received"), "{shown}");
     let saved = dir.join("agy/wicked-gemini-key");
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), FAKE_KEY);

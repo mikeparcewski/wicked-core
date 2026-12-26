@@ -704,6 +704,11 @@ pub(crate) fn planned_units(
     // repo's database under three different names (FINDING-075, wicked-crew#196).
     if let Some(repo_id) = repo_ref {
         if let Some(repo) = crate::repo::get_repo(store, repo_id)? {
+            // (core#2185) A team-mode repo with no graph handle is refused here, before anything is
+            // persisted, with its own finding: binding would dispatch `--db ""`.
+            if let Some(why) = plan::team_handle_refusal(&units, &repo) {
+                anyhow::bail!("{why}");
+            }
             plan::bind_repo_paths(&mut units, &repo);
         }
     }
@@ -1022,12 +1027,14 @@ pub(crate) fn plan_and_distribute(
     )?;
     // The run's launch bench (`distribute::launch_benched`, persisted on the session) is honoured
     // here as on the actor's launch route: a seat it benched is never routed a unit.
-    let distributions = distribute::distribute_units_on_benched(
+    let distributions = distribute::distribute_units_on_benched_bound(
         &pre.units,
         clis,
         session_id,
         &pre.session.benched_seats,
         &pre.session.assurance,
+        // (judge starvation) As on the actor's launch route: a repo-bound launch reserves a judge seat.
+        pre.session.repo_ref.is_some(),
     )?;
     apply_distributions(store, &mut pre, distributions, emit)?;
     Ok(Planned {
@@ -1036,6 +1043,27 @@ pub(crate) fn plan_and_distribute(
         workflow_id: pre.workflow_id,
         cli_keys: pre.cli_keys,
     })
+}
+
+/// Record the current worker's observation exactly once, including an attempt rejected by
+/// the actor before the normal gate fold. An earlier gap remains unknown.
+pub(crate) fn fold_observation(
+    unit: &mut crate::domain::WorkUnit,
+    evidence: &crate::workflow::UnitEvidence,
+) {
+    if unit.tool_cmd.is_none() && unit.observation_pending {
+        match &evidence.observed_providers {
+            Some(ps) => {
+                for p in ps {
+                    if !unit.observed_providers.contains(p) {
+                        unit.observed_providers.push(p.clone());
+                    }
+                }
+            }
+            None => unit.providers_unobserved = true,
+        }
+        unit.observation_pending = false;
+    }
 }
 
 /// Apply one unit's produced `output` (shared by both drivers): run the governance gate (creator
@@ -1062,20 +1090,7 @@ pub(crate) fn apply_and_finish_unit(
     emit: &mut dyn FnMut(CoreEvent),
     db_path: Option<&str>,
 ) -> anyhow::Result<UnitOutcome> {
-    // (core#1543) What this attempt's own launch was observed calling joins the unit's record.
-    if unit.tool_cmd.is_none() && unit.observation_pending {
-        match &evidence.observed_providers {
-            Some(ps) => {
-                for p in ps {
-                    if !unit.observed_providers.contains(p) {
-                        unit.observed_providers.push(p.clone());
-                    }
-                }
-            }
-            None => unit.providers_unobserved = true,
-        }
-        unit.observation_pending = false;
-    }
+    fold_observation(unit, evidence);
     // ── PRE-RESOLVE every deny-dominant signal BEFORE the governance gate resolves the phase, so a
     //    deny drives the phase to Rejected and NO approved phase / work_output can leak past it (seam
     //    finding #2 / ADR-0003). Each signal is pure + actor-safe: the deterministic re-verify runs a
@@ -2061,33 +2076,32 @@ pub(crate) fn apply_and_finish_unit(
     // conservative legacy projection) instead of this denial.
     let on_stand_in =
         crate::standin::binding_for(&assurance, unit.assigned_cli.as_deref()).is_some();
-    let same_seat_denial =
-        if assurance.enforces(crate::assurance::DISTINCT_EVALUATOR) && !on_stand_in {
-            let units = crate::domain::session_units(&*store, session_id).unwrap_or_default();
-            // (core#1540) Gate denials use this attempt's facts, never LAST_SEEN predictions.
-            let rel = evaluator_relation(
-                &units,
-                unit,
-                evidence.observed_providers.as_deref().or(Some(&[])),
-            )
-            .filter(|rel| rel.on_builder_seat);
-            // (core#1719) A seat seen calling an author's provider is on the unit's record, so no
-            // retry re-picks it, and when no other seat could review the work the gate says so.
-            if let (Some(true), Some(seat)) = (
-                rel.as_ref().map(|r| r.provider_only),
-                unit.assigned_cli.clone(),
-            ) {
-                if !unit.provider_shared_seats.contains(&seat) {
-                    unit.provider_shared_seats.push(seat);
-                }
+    let same_seat = if (assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
+        || unit.reviewer_seat.is_some())
+        && !on_stand_in
+    {
+        let units = crate::domain::session_units(&*store, session_id).unwrap_or_default();
+        // (core#1540) Gate denials use this attempt's facts, never LAST_SEEN predictions.
+        let rel = evaluator_relation(
+            &units,
+            unit,
+            evidence.observed_providers.as_deref().or(Some(&[])),
+        )
+        .filter(|rel| rel.on_builder_seat);
+        // (core#1719) A seat seen calling an author's provider is on the unit's record, so no
+        // retry re-picks it, and when no other seat could review the work the gate says so.
+        if let (Some(true), Some(seat)) = (
+            rel.as_ref().map(|r| r.provider_only),
+            unit.assigned_cli.clone(),
+        ) {
+            if !unit.provider_shared_seats.contains(&seat) {
+                unit.provider_shared_seats.push(seat);
             }
-            rel.map(|rel| {
-                let dead_end = no_distinct_reviewer(&units, unit, cli_keys);
-                rel.denial(unit, dead_end.as_deref())
-            })
-        } else {
-            None
-        };
+        }
+        rel.map(|rel| same_seat_denial(&units, unit, &rel, cli_keys))
+    } else {
+        None
+    };
     // What the pinned validator concluded, for the receipt: `None` passed; a "failed" reason is a
     // verdict it REACHED; a timeout or an unrunnable script reached none.
     let det_reached_verdict = det_denial
@@ -2166,7 +2180,7 @@ pub(crate) fn apply_and_finish_unit(
     };
     let vetoes = [
         guard_denial.map(|r| crate::domain::UnitDenial::new("worktree_guard", r)),
-        same_seat_denial,
+        same_seat,
         det_denial.map(|r| crate::domain::UnitDenial::new("pinned_validator", r)),
         checks_denial.map(|(source, r)| crate::domain::UnitDenial::new(source, r)),
         seat_refused_denial,
@@ -3443,6 +3457,47 @@ pub(crate) fn no_distinct_reviewer(
     ))
 }
 
+/// The same-seat evaluator denial of `unit` with its remedy: the provider dead end
+/// ([`no_distinct_reviewer`]), else (G19) the relaunch words when no other seat of `cli_keys` could
+/// take the review at all ([`no_reassign_target`]), else the reassign words.
+fn same_seat_denial(
+    units: &[crate::domain::WorkUnit],
+    unit: &crate::domain::WorkUnit,
+    rel: &EvaluatorRelation,
+    cli_keys: &[String],
+) -> crate::domain::UnitDenial {
+    let dead_end = no_distinct_reviewer(units, unit, cli_keys)
+        .or_else(|| no_reassign_target(units, unit, cli_keys));
+    rel.denial(unit, dead_end.as_deref())
+}
+
+/// (G19) The words of a same-seat evaluator denial when NO other seat of `roster` could take the
+/// unit (every other seat authored the work, or is known to share its provider): the gate then
+/// offers no reassign, so the denial must not ask for one. `None` while some other seat could review
+/// it. Judged by seat key alone ([`crate::observed_provider::shares_identity`] without providers),
+/// the widest reading of "could take it", so the "relaunch" words never appear beside a reassign
+/// action (a provider-only conflict still leaves the gate's reassign open).
+pub(crate) fn no_reassign_target(
+    units: &[crate::domain::WorkUnit],
+    unit: &crate::domain::WorkUnit,
+    roster: &[String],
+) -> Option<String> {
+    let seat = unit.assigned_cli.as_deref()?;
+    let authors = work_authors(units, unit.ord);
+    if roster
+        .iter()
+        .filter(|k| k.as_str() != seat)
+        .any(|k| crate::observed_provider::shares_identity(k, Some(&[]), &authors, &[]).is_none())
+    {
+        return None;
+    }
+    Some(
+        "no other seat of this run can review it: start the job again with a helper that calls \
+         another provider, or relaunch with reduced assurance"
+            .to_string(),
+    )
+}
+
 /// (core#1719) A helper outside the run that could review `unit`'s work: the first usable
 /// registry seat that can work, is not in `roster`, and is not known to share the authors' seat
 /// keys or providers. `None` when no such seat is set up.
@@ -3505,15 +3560,14 @@ fn evaluator_relation(
     })
 }
 
-/// Whether DISPATCHING `u` makes its seat an author of the work a later review or test checks: an
-/// agent (not Tool) unit of a Build or Recon stage — except a team member's READ step
-/// ([`is_member_read_step`]). Read by the evaluator fence (`distribute`) and the dispatch author
-/// stamp (`actor`).
+/// A creator or code-writing agent is an author at every stage, just as in
+/// [`crate::plan::is_creator_step`]. Also keep the Build/Recon rule for older workflows.
+/// Assignment, dispatch history, and later gates must agree about who wrote the work.
 pub(crate) fn authors_by_dispatch(u: &crate::domain::WorkUnit) -> bool {
     use crate::domain::StageKind;
     u.tool_cmd.is_none()
-        && matches!(u.stage, StageKind::Build | StageKind::Recon)
-        && !is_read_step(u)
+        && (crate::plan::agent_is_creator(u.role, u.executes_code)
+            || (matches!(u.stage, StageKind::Build | StageKind::Recon) && !is_read_step(u)))
 }
 
 /// A step whose own seat authors nothing a later review or test checks: a team member's read step
@@ -3568,7 +3622,7 @@ pub(crate) fn is_member_read_step(u: &crate::domain::WorkUnit) -> bool {
         && !u.executes_code
 }
 
-/// (crew#972) Every seat that authored the work a unit at `ord` checks: each earlier Build/Recon
+/// (crew#972) Every seat that authored the work a unit at `ord` checks: each earlier authoring
 /// agent unit's current seat AND every seat it was ever dispatched on
 /// ([`crate::domain::WorkUnit::authored_by`] — reassigned and failed-over creators included).
 ///
@@ -3601,9 +3655,12 @@ pub(crate) fn work_author_providers(
     ord: u32,
 ) -> Vec<crate::observed_provider::Provider> {
     let checker = units.iter().find(|u| u.ord == ord);
+    let answer = checker.and_then(|c| checked_answer_ord(units, c));
     let mut out = Vec::new();
     for u in units.iter().filter(|u| {
-        (u.ord < ord && authors_work(u)) || checker.is_some_and(|c| report_author_unit(u, c))
+        (u.ord < ord && authors_work(u))
+            || checker.is_some_and(|c| report_author_unit(u, c))
+            || answer == Some(u.ord)
     }) {
         for p in &u.observed_providers {
             if !out.contains(p) {
@@ -3631,7 +3688,11 @@ pub(crate) fn report_gatherer_seats(
     checker: &crate::domain::WorkUnit,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for u in units.iter().filter(|u| report_author_unit(u, checker)) {
+    let answer = checked_answer_ord(units, checker);
+    for u in units
+        .iter()
+        .filter(|u| report_author_unit(u, checker) || answer == Some(u.ord))
+    {
         for s in u
             .assigned_cli
             .iter()
@@ -3647,6 +3708,31 @@ pub(crate) fn report_gatherer_seats(
 }
 
 // (core#1366) Earlier reports author the findings a later report rechecks too.
+/// A read-only workflow may produce its whole answer in an understand step. When a plain
+/// critique follows that answer, its author cannot also evaluate it. Keep the ordinary rule for
+/// reviews of a creator's work, rubric-specific checks, and the lead's scope step. Both initial
+/// distribution and subsequent dispatches consult the same assignment and gatherer history.
+fn checked_answer_ord(
+    units: &[crate::domain::WorkUnit],
+    checker: &crate::domain::WorkUnit,
+) -> Option<u32> {
+    use crate::workflow::PhaseRole;
+    if !checker.team_run
+        || checker.tool_cmd.is_some()
+        || checker.role != PhaseRole::Evaluator
+        || checker.catalog.as_deref() != Some("critique")
+        || checker.rubric.is_some()
+    {
+        return None;
+    }
+    let prior = units.iter().filter(|u| u.ord < checker.ord);
+    if prior.clone().any(|u| u.role == PhaseRole::Creator) {
+        return None;
+    }
+    let answer = prior.max_by_key(|u| u.ord)?;
+    (answer.role == PhaseRole::Neutral && is_report_gatherer(answer)).then_some(answer.ord)
+}
+
 fn report_author_unit(u: &crate::domain::WorkUnit, checker: &crate::domain::WorkUnit) -> bool {
     u.ord < checker.ord
         && crate::rubric::excludes_gatherers(checker.rubric.as_deref())
@@ -7096,6 +7182,7 @@ mod judge_bench_tests {
             .expect("the plan wrote the run");
         // What an aware launch persists (`LaunchStandIn::apply`), plus what dispatch recorded.
         s.assurance = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware,
             parties: Vec::new(),
             consent: consent.then(|| crate::standin::StandInConsent {
@@ -8217,6 +8304,44 @@ mod guarded_read_step_tests {
             .contains("reassign it to a distinct signed-in seat"));
     }
 
+    /// G19 (D2): when no other seat of the run can take the review (a failed-over creator left
+    /// both seats of a two-seat roster as authors), the same-seat denial says to relaunch and
+    /// offers no reassign; while some other seat could review it, the reassign words stay.
+    #[test]
+    fn g19_the_same_seat_denial_asks_for_a_relaunch_when_no_seat_could_take_the_review() {
+        let mut build = unit(1, StageKind::Build, PhaseRole::Creator, "g19-codex");
+        build.authored_by = vec!["g19-claude".into(), "g19-codex".into()];
+        let review = unit(2, StageKind::Review, PhaseRole::Evaluator, "g19-codex");
+        let units = [build, review.clone()];
+        let rel = super::evaluator_relation(&units, &review, Some(&[])).unwrap();
+        assert!(rel.on_builder_seat);
+        let two: Vec<String> = ["g19-claude", "g19-codex"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert!(super::no_reassign_target(&units, &review, &two).is_some());
+        // Through the wiring the gate uses, not the helper alone.
+        let d = super::same_seat_denial(&units, &review, &rel, &two);
+        assert_eq!(d.source, super::DENIAL_SOURCE_SAME_SEAT_EVALUATOR);
+        assert!(
+            d.reason.contains("relaunch with reduced assurance"),
+            "{}",
+            d.reason
+        );
+        assert!(
+            !d.reason.contains("reassign it to a distinct"),
+            "{}",
+            d.reason
+        );
+        // A third family: a reassign target exists, so the words stay as they were.
+        let mut three = two.clone();
+        three.push("g19-pi".into());
+        assert_eq!(super::no_reassign_target(&units, &review, &three), None);
+        assert!(super::same_seat_denial(&units, &review, &rel, &three)
+            .reason
+            .contains("reassign it to a distinct signed-in seat"));
+    }
+
     /// core#1997: a two-helper run whose evaluator and judge are real seats, but whose team
     /// council seated stand-in voters (or a monitor ran on a stand-in binding), never reads
     /// `independent`: the gate and the delivery read `mixed`, and their legacy projection drops the
@@ -8230,6 +8355,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
@@ -8576,6 +8702,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
@@ -8677,6 +8804,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),

@@ -214,8 +214,24 @@ pub fn distribute_units_on_benched(
     session_id: &str,
     prior_benched: &[BenchedSeat],
     // (core#850, EX-01; core#991) The run's assurance contract: it decides whether a review may
-    // stay on its creator's seat (see `distribute_seated`).
+    // stay on its creator's seat (see `distribute_seated_bound`).
     assurance: &crate::assurance::RunAssurance,
+) -> anyhow::Result<Vec<Distribution>> {
+    distribute_units_on_benched_bound(units, clis, session_id, prior_benched, assurance, false)
+}
+
+/// [`distribute_units_on_benched`] for a LAUNCH that knows whether the run is bound to a repository
+/// (`repo_bound`: the session has a `repo_ref`). A repo-bound report convenes a judge on its check
+/// (`cli_runner` `report_judge`); an unbound one does not, so only a bound launch may reserve a
+/// judge seat at plan time ([`report_gather_on_lead_for_judge`]). The plain entry point passes
+/// `false` (a mid-run re-route, a test): today's routing, unchanged.
+pub(crate) fn distribute_units_on_benched_bound(
+    units: &[WorkUnit],
+    clis: &[AgenticCli],
+    session_id: &str,
+    prior_benched: &[BenchedSeat],
+    assurance: &crate::assurance::RunAssurance,
+    repo_bound: bool,
 ) -> anyhow::Result<Vec<Distribution>> {
     // core#401: the skills root the seats are judged against. Resolved ONLY when a seated unit
     // names a skill — a skill-free run consults no ladder and logs no fallback line, exactly as
@@ -229,13 +245,14 @@ pub fn distribute_units_on_benched(
     } else {
         None
     };
-    distribute_seated(
+    distribute_seated_bound(
         units,
         clis,
         session_id,
         snapshot.as_ref(),
         prior_benched,
         assurance,
+        repo_bound,
     )
 }
 
@@ -273,6 +290,130 @@ fn governed_first(unit: &WorkUnit, pool: &[AgenticCli]) -> Vec<AgenticCli> {
 /// The candidate seats for one unit: the roster records routing picks among, and WHY they were
 /// narrowed — or `None` when every roster seat is a candidate.
 type Candidates = Option<(Vec<AgenticCli>, String)>;
+
+/// A read-only report's checker must be independent of both the gatherer and the
+/// writer. With just two seats, delegating the first read consumes the only reviewer.
+/// Keep both reads on the lead before dispatch. The usual evaluator fence still
+/// selects the checker and the actor records the member step as replanned.
+fn report_reviewer_to_reserve<'a>(
+    units: &[WorkUnit],
+    roster: &'a [AgenticCli],
+    candidates: &[Candidates],
+    assurance: &crate::assurance::RunAssurance,
+) -> Option<&'a str> {
+    use crate::workflow::{PhaseRole, StepOwner};
+    let ([gather, write, check], [lead, reviewer], [reads, writers, checks]) =
+        (units, roster, candidates)
+    else {
+        return None;
+    };
+    let admits = |choices: &Candidates, key: &str| {
+        choices
+            .as_ref()
+            .is_none_or(|(seats, _)| seats.iter().any(|c| c.key == key))
+    };
+    let unstarted = units.iter().all(|u| {
+        u.team_run
+            && u.last_attempt.is_none()
+            && u.member_step.is_none()
+            && u.authored_by.is_empty()
+            && u.gathered_by.is_empty()
+    });
+    let report_read = |u: &WorkUnit| {
+        crate::pipeline::is_report_gatherer(u) && crate::pipeline::is_guarded_read_step(u)
+    };
+    (unstarted
+        && assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
+        && gather.owner == StepOwner::Team
+        && write.owner == StepOwner::Pa
+        && report_read(gather)
+        && report_read(write)
+        && check.owner == StepOwner::Pa
+        && check.stage == crate::domain::StageKind::Review
+        && check.role == PhaseRole::Evaluator
+        && check.tool_cmd.is_none()
+        && crate::rubric::excludes_gatherers(check.rubric.as_deref())
+        && admits(reads, &lead.key)
+        && admits(writers, &lead.key)
+        && admits(checks, &reviewer.key)
+        && !is_party(&reviewer.key, &assurance.parties, roster))
+    .then_some(reviewer.key.as_str())
+}
+
+/// A pre-start edit must preserve a report's reservation. Inspect the persisted
+/// units, since replacement units look unstarted even when work has already run.
+pub(crate) fn may_reserve_on_edit(cursor: usize, old: &[WorkUnit]) -> bool {
+    cursor == 0 && !old.is_empty() && old.iter().all(report_unit_unstarted)
+}
+
+fn report_unit_unstarted(u: &WorkUnit) -> bool {
+    use crate::domain::UnitStatus;
+    u.team_run
+        && matches!(u.status, UnitStatus::Pending | UnitStatus::Distributed)
+        && u.last_attempt.is_none()
+        && u.member_step.is_none()
+        && u.authored_by.is_empty()
+        && u.gathered_by.is_empty()
+}
+
+/// Two guarded report reads and one evaluation can use three helpers if the lead
+/// owns both reads. Otherwise the member is also a work author, so no independent
+/// judge remains after the evaluator is chosen. Leave pins and skill limits alone.
+fn report_gather_on_lead_for_judge(
+    units: &[WorkUnit],
+    roster: &[AgenticCli],
+    candidates: &[Candidates],
+    assurance: &crate::assurance::RunAssurance,
+    repo_bound: bool,
+) -> bool {
+    use crate::workflow::{PhaseRole, StepOwner};
+    if !repo_bound
+        || assurance.reduced()
+        || !assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
+        || !assurance.enforces(crate::assurance::JUDGE)
+    {
+        return false;
+    }
+    let ([first, second, check], [lead, other_a, other_b], [reads_a, reads_b, checks]) =
+        (units, roster, candidates)
+    else {
+        return false;
+    };
+    let admits = |choices: &Candidates, key: &str| {
+        choices
+            .as_ref()
+            .is_none_or(|(seats, _)| seats.iter().any(|c| c.key == key))
+    };
+    let unstarted = units.iter().all(report_unit_unstarted);
+    let report_read = |u: &WorkUnit| {
+        crate::pipeline::is_report_gatherer(u) && crate::pipeline::is_guarded_read_step(u)
+    };
+    // One member's gather and one PA step, in either order.
+    let one_member_one_pa = matches!(
+        (first.owner, second.owner),
+        (StepOwner::Team, StepOwner::Pa) | (StepOwner::Pa, StepOwner::Team)
+    );
+    let party = |k: &str| is_party(k, &assurance.parties, roster);
+    let check_seat_exists = [other_a, other_b]
+        .into_iter()
+        .any(|c| admits(checks, &c.key));
+    unstarted
+        && one_member_one_pa
+        && report_read(first)
+        && report_read(second)
+        && check.owner == StepOwner::Pa
+        && check.stage == crate::domain::StageKind::Review
+        && check.role == PhaseRole::Evaluator
+        && check.tool_cmd.is_none()
+        && check.reviewer_seat.is_none()
+        && crate::rubric::excludes_gatherers(check.rubric.as_deref())
+        && admits(reads_a, &lead.key)
+        && admits(reads_b, &lead.key)
+        && check_seat_exists
+        && !party(&other_a.key)
+        && !party(&other_b.key)
+        && !party(&lead.key)
+}
 
 /// [`distribute_units_on_benched`] against an explicit skills root (`None` ⇒ no seat is constrained), so
 /// the routing is testable without the process environment — the same split the admission has
@@ -506,6 +647,27 @@ pub(crate) fn launcher_benched(clis: &[AgenticCli]) -> Vec<BenchedSeat> {
         .collect()
 }
 
+/// Unbound routing for tests that have no repository context.
+#[cfg(test)]
+fn distribute_seated(
+    units: &[WorkUnit],
+    configured: &[AgenticCli],
+    session_id: &str,
+    snapshot: Option<&SkillsSnapshot>,
+    prior_benched: &[BenchedSeat],
+    assurance: &crate::assurance::RunAssurance,
+) -> anyhow::Result<Vec<Distribution>> {
+    distribute_seated_bound(
+        units,
+        configured,
+        session_id,
+        snapshot,
+        prior_benched,
+        assurance,
+        false,
+    )
+}
+
 /// The routing core, honouring a bench set (F-7R2-006). Rules, in order:
 ///
 /// SEAT IDENTITY, under every rule below (core#591): a roster seat key is an INSTANCE identity —
@@ -539,13 +701,17 @@ pub(crate) fn launcher_benched(clis: &[AgenticCli]) -> Vec<BenchedSeat> {
 ///    `"same_cli_instance"`: instance-distinct, not model-distinct.
 /// 4. `degraded_reason` names the bench on EVERY unit whenever eligible < configured, and the
 ///    whole bench rides each `Distribution` for the actor to persist.
-pub(crate) fn distribute_seated(
+///
+/// A repo-bound launch can also reserve a judge for a guarded read-only report.
+/// See [`report_gather_on_lead_for_judge`].
+pub(crate) fn distribute_seated_bound(
     units: &[WorkUnit],
     configured: &[AgenticCli],
     session_id: &str,
     snapshot: Option<&SkillsSnapshot>,
     prior_benched: &[BenchedSeat],
     assurance: &crate::assurance::RunAssurance,
+    repo_bound: bool,
 ) -> anyhow::Result<Vec<Distribution>> {
     // (core#591) BEFORE anything reads the roster: a duplicate seat key makes the launch template,
     // the evaluator≠creator fence and the seat's configuration home all ambiguous at once, and
@@ -610,7 +776,45 @@ pub(crate) fn distribute_seated(
     // portability and the seat kind required. The ladder would have refused the same unit by name
     // at launch; by then work may have been done and the escalation gate cannot retarget a seat,
     // so the run could only be cancelled.
-    let candidates = seat_candidates(units, clis, snapshot)?;
+    let mut candidates = seat_candidates(units, clis, snapshot)?;
+    let reviewers: Vec<String> = units
+        .iter()
+        .filter(|u| u.auto_rework_on_fail)
+        .filter_map(|u| u.reviewer_seat.clone())
+        .collect();
+    for (unit, candidates) in units.iter().zip(&mut candidates) {
+        if !reviewers.is_empty() && crate::pipeline::authors_by_dispatch(unit) {
+            let allowed = candidates
+                .as_ref()
+                .map_or(clis, |(seats, _)| seats)
+                .iter()
+                .filter(|seat| !is_party(&seat.key, &reviewers, clis))
+                .cloned()
+                .collect::<Vec<_>>();
+            if allowed.is_empty() {
+                anyhow::bail!(
+                    "unit {} has no eligible author distinct from the selected reviewers",
+                    unit.ord
+                );
+            }
+            let why = candidates.as_ref().map_or_else(
+                || "author distinct from the selected reviewers".to_string(),
+                |(_, why)| why.clone(),
+            );
+            *candidates = Some((allowed, why));
+        }
+        let Some(key) = unit.reviewer_seat.as_deref() else {
+            continue;
+        };
+        let admitted = candidates.as_ref().map_or(clis, |(seats, _)| seats);
+        let seat = admitted
+            .iter()
+            .find(|seat| seat.key == key && !seat.headless_invocation.trim().is_empty());
+        let Some(seat) = seat else {
+            anyhow::bail!("unit {} requires reviewer CLI '{key}', which is unavailable or cannot run this review", unit.ord);
+        };
+        *candidates = Some((vec![seat.clone()], format!("selected reviewer CLI: {key}")));
+    }
     // (core#590 S5, rule 2) The pick: deterministic, no council.
     let mut dists: Vec<Distribution> = units
         .iter()
@@ -672,6 +876,11 @@ pub(crate) fn distribute_seated(
     // review/test unit land on that very seat (codex grading codex's build). One ordering — the
     // fence judges final seats — not a second check.
     if team_run {
+        let reserved = report_reviewer_to_reserve(units, clis, &candidates, assurance);
+        // (judge starvation) A repo-bound 3-seat report keeps its member gather on the lead so an
+        // evaluator AND a judge seat remain; never when the 2-seat reservation already applies.
+        let judge_reserved = reserved.is_none()
+            && report_gather_on_lead_for_judge(units, clis, &candidates, assurance, repo_bound);
         for ((u, d), cands) in units.iter().zip(dists.iter_mut()).zip(candidates.iter()) {
             let Some(pa) = pa.as_deref() else {
                 break;
@@ -680,6 +889,27 @@ pub(crate) fn distribute_seated(
                 || u.owner != crate::workflow::StepOwner::Team
                 || d.assigned_cli != pa
             {
+                continue;
+            }
+            if let Some(reviewer) = reserved {
+                let reason = format!(
+                    "the lead gathers the sources and writes the report so {reviewer} can check it independently"
+                );
+                d.seat_constraint = Some(match d.seat_constraint.take() {
+                    Some(prior) => format!("{prior}; {reason}"),
+                    None => reason,
+                });
+                continue;
+            }
+            if judge_reserved {
+                let reason =
+                    "the lead gathers the sources and writes the report so one helper can \
+                              check it independently and another can judge that check"
+                        .to_string();
+                d.seat_constraint = Some(match d.seat_constraint.take() {
+                    Some(prior) => format!("{prior}; {reason}"),
+                    None => reason,
+                });
                 continue;
             }
             let admits = |k: &&String| {
@@ -747,6 +977,28 @@ pub(crate) fn distribute_seated(
         pa.as_deref(),
         parties,
     );
+    if units.iter().any(|u| u.reviewer_seat.is_some()) {
+        let mut authors: Vec<String> = units
+            .iter()
+            .zip(&dists)
+            .filter(|(u, _)| crate::pipeline::authors_by_dispatch(u))
+            .map(|(_, d)| d.assigned_cli.clone())
+            .collect();
+        // A reassignment cannot clear the earlier writer's conflict.
+        for unit in units.iter().filter(|u| crate::pipeline::authors_work(u)) {
+            authors.extend(unit.authored_by.iter().cloned());
+        }
+        for (unit, dist) in units.iter().zip(&dists) {
+            if let Some(key) = unit.reviewer_seat.as_deref() {
+                if dist.assigned_cli != key
+                    || same_seat.contains(&unit.ord)
+                    || is_party(key, &authors, clis)
+                {
+                    anyhow::bail!("unit {} requires reviewer CLI '{key}', which must be distinct from the helpers that built its work", unit.ord);
+                }
+            }
+        }
+    }
     let allow_same_seat = !assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
         && (!team_run || assurance.reduced());
     // (DES-STANDIN-001 §3.2) On a stand-in-aware run, a review the fence could not seat
@@ -803,6 +1055,7 @@ pub(crate) fn distribute_seated(
                         .next()
                         .expect("one stand-in asked for");
                     b.display = Some(crate::standin::display_name(configured, &b.base));
+                    let worker_template = d.assigned_invocation.clone();
                     d.assigned_invocation = invocation_of(clis, &b.base);
                     // (c-xmodel-review) A base that declares `review_models` runs the stand-in on a model other
                     // than the one its template pins (the builder's), or the unit is refused: never the builder's.
@@ -812,7 +1065,20 @@ pub(crate) fn distribute_seated(
                                 crate::standin::note_model(&mut b, &choice);
                                 d.assigned_invocation = Some(choice.invocation);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // A launch catalog supplies the alternative only on seats
+                                // without a registry policy. A refused policy stays refused.
+                                if let Some(template) = d.assigned_invocation.as_deref() {
+                                    crate::standin::choose_review_model(
+                                        assurance,
+                                        &mut b,
+                                        template,
+                                        worker_template.as_deref(),
+                                    );
+                                    d.assigned_invocation =
+                                        crate::standin::binding_invocation(&b, template);
+                                }
+                            }
                             Err(why) => {
                                 return Err(crate::NoEligibleSeat {
                                     run_id: session_id.to_string(),
@@ -1164,7 +1430,10 @@ pub(crate) fn seat_admits_unit(unit: &WorkUnit, key: &str, invocation: Option<St
     if unit.tool_cmd.is_some() {
         return true;
     }
-    seat_admits_skill(unit.skill_ref.as_deref(), key, invocation)
+    unit.reviewer_seat
+        .as_deref()
+        .is_none_or(|reviewer| reviewer == key)
+        && seat_admits_skill(unit.skill_ref.as_deref(), key, invocation)
 }
 
 /// [`seat_admits_unit`] for a skill-bearing unit, by its skill alone: no skill, no routing
@@ -1308,13 +1577,18 @@ fn enforce_evaluator_distinct(
         .zip(dists.iter())
         // A TOOL unit is no creator seat: its `assigned_cli` is its own program token
         // (`tool_distribution`), which may spell a seat key (`claude --version`) — D1 review.
-        .filter(|(u, _)| crate::pipeline::authors_by_dispatch(u))
+        // Review and Test may themselves write. Their initial picks are provisional.
+        // Count their final seats only as authors for subsequent checks.
+        .filter(|(u, _)| {
+            !matches!(u.stage, StageKind::Review | StageKind::Test)
+                && crate::pipeline::authors_by_dispatch(u)
+        })
         .map(|(_, d)| d.assigned_cli.clone())
         .collect();
     // The MODELS behind those seats — `{claude}` for builders on `claude#1` and `claude#2` alike.
     let builder_models: std::collections::HashSet<&str> =
         builder_clis.iter().map(|k| model_of(k)).collect();
-    // (core#1366) Report authors follow each earlier report's final seating.
+    // Authors and report gatherers follow each earlier step's final seating.
     let mut seated_units: Vec<WorkUnit> = units
         .iter()
         .zip(dists.iter())
@@ -1352,7 +1626,7 @@ fn enforce_evaluator_distinct(
         if u.tool_cmd.is_some() {
             continue; // Tool phases have no CLI to distinct
         }
-        let gathered = crate::pipeline::report_gatherer_seats(&seated_units, u);
+        let gathered = crate::pipeline::work_authors(&seated_units, u.ord);
         let forbidden = |k: &String| {
             !evaluator_seat_admitted(k, &|b| builder_clis.contains(b), parties, clis)
                 || gathered.contains(k)
@@ -1407,7 +1681,7 @@ fn enforce_evaluator_distinct(
         .zip(
             units
                 .iter()
-                .map(|u| crate::pipeline::report_gatherer_seats(&seated_units, u)),
+                .map(|u| crate::pipeline::work_authors(&seated_units, u.ord)),
         )
         .filter(|((u, d), gathered)| {
             let model = model_of(&d.assigned_cli);
@@ -1643,6 +1917,113 @@ mod tests {
         let mut u = WorkUnit::pending(format!("u{ord}"), "s1", ord, format!("Unit {ord}"));
         u.skill_ref = Some(skill_ref.to_string());
         u
+    }
+
+    fn selected_review_plan(step: &str, writes: bool) -> Vec<WorkUnit> {
+        let plan: crate::plan::PlanSteps = serde_json::from_value(serde_json::json!({"steps": [
+            {"catalog":"build", "id":"build"},
+            {"catalog":step, "id":"check", "executes_code":writes},
+            {"catalog":"critique", "id":"helper-gate-1", "reviewer_seat":"codex",
+             "auto_rework_on_fail":true, "depends_on":["build", "check"]}
+        ]}))
+        .unwrap();
+        let catalog = crate::catalog::catalog();
+        assert_eq!(
+            crate::plan::is_creator_step(catalog, &plan.steps[1]),
+            writes
+        );
+        let def = crate::plan::compose(catalog, &plan).unwrap();
+        let mut units = crate::plan::plan_from_def(&def, "implement", "pick");
+        for u in &mut units {
+            u.team_run = true;
+        }
+        units
+    }
+
+    fn selected_review_roster() -> [AgenticCli; 3] {
+        [
+            seat_running("claude", "claude"),
+            seat_running("codex", "codex"),
+            seat_running("pi", "pi"),
+        ]
+    }
+
+    #[test]
+    fn selected_reviewer_stays_off_a_writing_check_with_three_seats() {
+        let roster = selected_review_roster();
+        let assurance = crate::assurance::RunAssurance::new(None, false);
+        for step in ["test", "review"] {
+            let mut units = selected_review_plan(step, true);
+            let route = |units: &[WorkUnit]| {
+                distribute_seated(units, &roster, "pick", None, &[], &assurance)
+            };
+            let plan = route(&units).unwrap();
+            assert_eq!(seats_of(&plan), ["claude", "pi", "codex"], "{step}");
+            units[1].authored_by.push("codex".into());
+            let conflict = route(&units).unwrap_err();
+            assert!(conflict.to_string().contains("distinct from the helpers"));
+        }
+    }
+
+    #[test]
+    fn selected_reviewer_refuses_two_seats_when_the_check_must_write() {
+        let roster = selected_review_roster();
+        let assurance = crate::assurance::RunAssurance::new(None, false);
+        for step in ["test", "review"] {
+            let units = selected_review_plan(step, true);
+            let route = |pool: &[AgenticCli]| {
+                distribute_seated(&units, pool, "pick", None, &[], &assurance)
+            };
+            let two = route(&roster[..2]).unwrap_err();
+            assert!(two.downcast_ref::<crate::NoEligibleSeat>().is_some());
+            let only_reviewer = route(&roster[1..2]).unwrap_err();
+            assert!(only_reviewer.to_string().contains("no eligible author"));
+        }
+    }
+
+    #[test]
+    fn selected_reviewer_can_still_run_a_read_only_check() {
+        let roster = selected_review_roster();
+        for step in ["test", "review"] {
+            let units = selected_review_plan(step, false);
+            let plan = distribute_units_against(&units, &roster[..2], "pick", None).unwrap();
+            assert_eq!(seats_of(&plan), ["claude", "codex", "codex"], "{step}");
+            assert!(!crate::pipeline::authors_by_dispatch(&units[1]));
+        }
+    }
+
+    #[test]
+    fn selected_reviewers_run_in_order_without_substitution_or_self_review() {
+        use crate::workflow::PhaseRole;
+        let mut author = WorkUnit::pending("build", "pick", 1, "Build");
+        author.stage = StageKind::Build;
+        author.role = PhaseRole::Creator;
+        let mut review_a = WorkUnit::pending("first-review", "pick", 2, "Review first");
+        review_a.stage = StageKind::Review;
+        review_a.role = PhaseRole::Evaluator;
+        review_a.reviewer_seat = Some("pi".into());
+        let mut review_b = review_a.clone();
+        review_b.id = "second-review".into();
+        review_b.ord = 3;
+        review_b.reviewer_seat = Some("codex".into());
+        let roster = [
+            seat_running("claude", "claude"),
+            seat_running("codex", "codex"),
+            seat_running("pi", "pi"),
+        ];
+        let mut steps = [author, review_a, review_b];
+        let routed = distribute_units_against(&steps, &roster, "pick", None).unwrap();
+        let keys: Vec<_> = routed.iter().map(|u| u.assigned_cli.as_str()).collect();
+        assert_eq!(keys, ["claude", "pi", "codex"]);
+        assert!(!seat_admits_unit(&steps[1], "codex", None));
+
+        let unavailable = distribute_units_against(&steps, &roster[..2], "pick", None).unwrap_err();
+        assert!(unavailable.to_string().contains("reviewer CLI 'pi'"));
+        steps[1].reviewer_seat = Some("claude".into());
+        let self_review = distribute_units_against(&steps, &roster, "pick", None).unwrap_err();
+        assert!(self_review
+            .to_string()
+            .contains("distinct from the helpers"));
     }
 
     /// A published snapshot holding a non-portable `wicked-garden-repo-learn` and a portable
@@ -3948,6 +4329,7 @@ mod tests {
 
     fn aware(consent: bool, parties: &[&str]) -> crate::assurance::RunAssurance {
         crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             parties: parties.iter().map(|p| p.to_string()).collect(),
             consent: consent.then(|| crate::standin::StandInConsent {
@@ -3958,6 +4340,462 @@ mod tests {
             }),
         }
         .apply(crate::assurance::RunAssurance::new(None, false))
+    }
+
+    fn two_seat_report() -> [WorkUnit; 3] {
+        use crate::workflow::{PhaseRole, StepOwner};
+        let read = |n, name: &str| {
+            let mut unit = WorkUnit::pending(format!("r:{name}"), "r", n, name);
+            unit.team_run = true;
+            unit.stage = StageKind::Recon;
+            unit.role = PhaseRole::Neutral;
+            unit.catalog = Some("understand".into());
+            unit.worktree_guarded = true;
+            unit.executes_code = false;
+            unit
+        };
+        let mut gather = read(1, "gather");
+        gather.owner = StepOwner::Team;
+        let synthesize = read(2, "synthesize");
+        let mut check = WorkUnit::pending("r:check", "r", 3, "Check the report against the source");
+        check.team_run = true;
+        check.stage = StageKind::Review;
+        check.role = PhaseRole::Evaluator;
+        check.catalog = Some("critique".into());
+        check.rubric = Some(crate::rubric::FIDELITY_TO_SOURCE.into());
+        check.worktree_guarded = true;
+        [gather, synthesize, check]
+    }
+
+    fn read_and_check() -> [WorkUnit; 2] {
+        let [_, mut read, mut check] = two_seat_report();
+        read.ord = 1;
+        check.ord = 2;
+        check.rubric = None;
+        [read, check]
+    }
+
+    #[test]
+    fn a_saved_answer_is_checked_by_another_eligible_seat() {
+        for (lead, reviewer) in [("claude", "codex"), ("codex", "claude")] {
+            let plan = distribute_seated(
+                &read_and_check(),
+                &[seat(lead), seat(reviewer)],
+                "r",
+                None,
+                &[],
+                &aware(false, &[]),
+            )
+            .expect("two ready seats can split a read-only brief and its critique");
+            assert_eq!(plan[0].assigned_cli, lead);
+            assert_eq!(plan[1].assigned_cli, reviewer);
+            assert!(plan[1].stand_in.is_none());
+        }
+    }
+
+    #[test]
+    fn a_saved_answer_tracks_reassignment_without_claiming_unrelated_reads() {
+        let [mut read, check] = read_and_check();
+        read.assigned_cli = Some("claude".into());
+        read.gathered_by = vec!["codex".into()];
+        let mut units = [read, check];
+        assert_eq!(
+            crate::pipeline::work_authors(&units, 2),
+            ["claude", "codex"]
+        );
+        units[1].catalog = Some("review".into());
+        assert!(crate::pipeline::work_authors(&units, 2).is_empty());
+        units[1].catalog = Some("critique".into());
+        units[0].id = "r:pa-scope".into();
+        assert!(crate::pipeline::work_authors(&units, 2).is_empty());
+    }
+
+    #[test]
+    fn a_saved_answer_uses_a_different_review_model_with_one_seat() {
+        let mut claude = seat_named("claude", "Claude Code");
+        claude.review_models = vec!["m1".into(), "m2".into()];
+        claude.headless_invocation = "run-claude --model m1 {PROMPT}".into();
+        let plan = distribute_seated(
+            &read_and_check(),
+            &[claude],
+            "r",
+            None,
+            &[],
+            &aware(true, &[]),
+        )
+        .expect("a consented stand-in on the alternate model");
+        assert_eq!(plan[0].assigned_cli, "claude");
+        assert_eq!(plan[1].assigned_cli, "claude~1");
+        let review = plan[1].stand_in.as_ref().expect("disclosed stand-in");
+        assert_eq!(review.builder_model.as_deref(), Some("m1"));
+        assert_eq!(review.model.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn two_seat_report_keeps_a_real_evaluator_before_asking_for_a_stand_in() {
+        for (lead, reviewer) in [("claude", "codex"), ("codex", "claude")] {
+            for consent in [false, true] {
+                let plan = distribute_seated(
+                    &two_seat_report(),
+                    &[seat(lead), seat(reviewer)],
+                    "r",
+                    None,
+                    &[],
+                    &aware(consent, &[]),
+                )
+                .expect("the lead can gather and synthesize without consuming the reviewer");
+                assert_eq!(plan[0].assigned_cli, lead);
+                assert_eq!(plan[1].assigned_cli, lead);
+                assert_eq!(plan[2].assigned_cli, reviewer);
+                assert!(plan.iter().all(|p| p.stand_in.is_none()));
+                assert!(plan[2].distinctness_fallback.is_none());
+                assert!(plan[0].seat_constraint.as_ref().unwrap().contains(reviewer));
+            }
+        }
+    }
+
+    #[test]
+    fn two_seat_report_does_not_change_a_three_seat_or_single_seat_plan() {
+        let units = two_seat_report();
+        let roster = [seat("claude"), seat("codex"), seat("opencode")];
+        let plan = distribute_seated(&units, &roster, "r", None, &[], &aware(false, &[])).unwrap();
+        assert_eq!(plan[0].assigned_cli, "codex");
+        assert_eq!(plan[1].assigned_cli, "claude");
+        assert_eq!(plan[2].assigned_cli, "opencode");
+        let single = &roster[..1];
+        let err =
+            distribute_seated(&units, single, "r", None, &[], &aware(false, &[])).unwrap_err();
+        assert!(err.is::<StandInNeeded>());
+        let plan = distribute_seated(&units, single, "r", None, &[], &aware(true, &[])).unwrap();
+        assert!(plan[2].stand_in.is_some());
+    }
+
+    // ── judge starvation: a repo-bound 3-seat report keeps its member gather on the lead ──────────
+
+    /// The incident shape: triage (PA), trace (the member's step), findings (the check). The same
+    /// three-unit report as [`two_seat_report`] with the first two units' owners and order swapped.
+    fn incident_report() -> [WorkUnit; 3] {
+        use crate::workflow::StepOwner;
+        let [mut gather, mut write, mut check] = two_seat_report();
+        // triage is the PA's, trace the member's
+        gather.owner = StepOwner::Pa;
+        write.owner = StepOwner::Team;
+        check.rubric = Some(crate::rubric::CITED_FINDINGS.into());
+        [gather, write, check]
+    }
+
+    fn roster3() -> [AgenticCli; 3] {
+        [seat("claude"), seat("codex"), seat("opencode")]
+    }
+
+    fn seats_of(plan: &[Distribution]) -> Vec<String> {
+        plan.iter().map(|d| d.assigned_cli.clone()).collect()
+    }
+
+    /// The seats that may judge the check of a plan: not a gatherer or writer (units 0 and 1) and not
+    /// the evaluator's own seat (unit 2), exactly the gate's exclusion for a report check.
+    fn judge_seats(plan: &[Distribution], roster: &[AgenticCli]) -> Vec<String> {
+        roster
+            .iter()
+            .map(|c| c.key.clone())
+            .filter(|k| {
+                *k != plan[0].assigned_cli
+                    && *k != plan[1].assigned_cli
+                    && *k != plan[2].assigned_cli
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bound_three_seat_report_keeps_the_gather_on_the_lead_and_leaves_an_evaluator_and_a_judge()
+    {
+        for (name, units) in [
+            ("sourced-report", two_seat_report()),
+            ("investigate-incident", incident_report()),
+        ] {
+            for consent in [false, true] {
+                let roster = roster3();
+                let plan = distribute_seated_bound(
+                    &units,
+                    &roster,
+                    "r",
+                    None,
+                    &[],
+                    &aware(consent, &[]),
+                    true,
+                )
+                .unwrap();
+                // both reads on the lead, the check elsewhere
+                assert_eq!(plan[0].assigned_cli, "claude", "{name}");
+                assert_eq!(plan[1].assigned_cli, "claude", "{name}");
+                assert_ne!(plan[2].assigned_cli, "claude", "{name}");
+                // a real evaluator and a seat left for the judge, pairwise distinct from the authors
+                assert!(plan[2].distinctness_fallback.is_none(), "{name}");
+                assert!(plan.iter().all(|p| p.stand_in.is_none()), "{name}");
+                let judges = judge_seats(&plan, &roster);
+                assert_eq!(judges.len(), 1, "{name}: {plan:?}");
+                assert!(judges[0] != "claude" && judges[0] != plan[2].assigned_cli);
+                // disclosed on the member's unit
+                let member = if name == "sourced-report" { 0 } else { 1 };
+                let said = plan[member].seat_constraint.as_deref().unwrap_or_default();
+                assert!(said.contains("judge"), "{name}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unbound_or_legacy_three_seat_report_keeps_the_member_gather() {
+        for units in [two_seat_report(), incident_report()] {
+            let roster = roster3();
+            let today = seats_of(
+                &distribute_seated(&units, &roster, "r", None, &[], &aware(false, &[])).unwrap(),
+            );
+            let unbound = seats_of(
+                &distribute_seated_bound(
+                    &units,
+                    &roster,
+                    "r",
+                    None,
+                    &[],
+                    &aware(false, &[]),
+                    false,
+                )
+                .unwrap(),
+            );
+            assert_eq!(unbound, today);
+            // the member's step is on a seat other than the lead, as the guard test above pins
+            let member = units
+                .iter()
+                .position(|u| u.owner == crate::workflow::StepOwner::Team)
+                .unwrap();
+            assert_ne!(today[member], "claude");
+        }
+    }
+
+    #[test]
+    fn editing_a_plan_reserves_the_judge_only_before_any_work_has_run() {
+        use crate::domain::UnitStatus;
+        let mut old = two_seat_report();
+        let edited = two_seat_report();
+        let plan = |cursor, units: &[WorkUnit]| {
+            distribute_seated_bound(
+                &edited,
+                &roster3(),
+                "r",
+                None,
+                &[],
+                &aware(false, &[]),
+                may_reserve_on_edit(cursor, units),
+            )
+            .unwrap()
+        };
+        for status in [UnitStatus::Pending, UnitStatus::Distributed] {
+            for u in &mut old {
+                u.status = status;
+            }
+            assert!(may_reserve_on_edit(0, &old));
+            let planned = plan(0, &old);
+            assert_eq!(planned[0].assigned_cli, planned[1].assigned_cli);
+            assert_ne!(planned[1].assigned_cli, planned[2].assigned_cli);
+            assert_eq!(judge_seats(&planned, &roster3()).len(), 1);
+        }
+        assert!(!may_reserve_on_edit(0, &[]));
+        assert!(!may_reserve_on_edit(1, &old));
+        for status in [UnitStatus::Done, UnitStatus::Rejected] {
+            old[0].status = status;
+            assert!(!may_reserve_on_edit(0, &old));
+            let planned = plan(0, &old);
+            assert_ne!(planned[0].assigned_cli, planned[1].assigned_cli);
+        }
+    }
+
+    #[test]
+    fn the_judge_reservation_leaves_pins_started_runs_and_limits_alone() {
+        let roster = roster3();
+        let assurance = aware(false, &[]);
+        let candidates: [Candidates; 3] = [None, None, None];
+        let ok = |units: &[WorkUnit], cands: &[Candidates]| {
+            report_gather_on_lead_for_judge(units, &roster, cands, &assurance, true)
+        };
+        assert!(ok(&two_seat_report(), &candidates));
+        assert!(ok(&incident_report(), &candidates));
+        // unbound
+        assert!(!report_gather_on_lead_for_judge(
+            &two_seat_report(),
+            &roster,
+            &candidates,
+            &assurance,
+            false
+        ));
+        // a skill limit that excludes the lead on either read keeps its seat
+        for index in [0, 1] {
+            let mut cands: [Candidates; 3] = [None, None, None];
+            cands[index] = Some((vec![seat("codex")], "skill constraint".into()));
+            assert!(!ok(&two_seat_report(), &cands), "read {index}");
+        }
+        // no seat other than the lead admits the check
+        let mut cands: [Candidates; 3] = [None, None, None];
+        cands[2] = Some((vec![seat("claude")], "skill constraint".into()));
+        assert!(!ok(&two_seat_report(), &cands));
+        // an explicit reviewer pin on the check
+        let mut units = two_seat_report();
+        units[2].reviewer_seat = Some("opencode".into());
+        assert!(!ok(&units, &candidates));
+        // started or reassigned: any attempt, member step, author or gatherer record
+        let started: [fn(&mut WorkUnit); 4] = [
+            |u| u.last_attempt = Some(0),
+            |u| u.member_step = Some(Default::default()),
+            |u| u.authored_by.push("codex".into()),
+            |u| u.gathered_by.push("codex".into()),
+        ];
+        for mark in started {
+            let mut units = two_seat_report();
+            mark(&mut units[0]);
+            assert!(!ok(&units, &candidates));
+        }
+        // a pinned reviewer's plan is today's plan, end to end
+        let mut units = two_seat_report();
+        units[2].reviewer_seat = Some("opencode".into());
+        let pinned = seats_of(
+            &distribute_seated_bound(&units, &roster, "r", None, &[], &assurance, true).unwrap(),
+        );
+        let today =
+            seats_of(&distribute_seated(&units, &roster, "r", None, &[], &assurance).unwrap());
+        assert_eq!(pinned, today);
+        assert_eq!(pinned, ["codex", "claude", "opencode"]);
+    }
+
+    #[test]
+    fn the_judge_reservation_does_not_change_two_seat_four_seat_party_or_reduced_plans() {
+        let units = two_seat_report();
+        let same = |roster: &[AgenticCli], assurance: &crate::assurance::RunAssurance| {
+            let today = distribute_seated(&units, roster, "r", None, &[], assurance);
+            let bound = distribute_seated_bound(&units, roster, "r", None, &[], assurance, true);
+            match (today, bound) {
+                (Ok(a), Ok(b)) => assert_eq!(seats_of(&a), seats_of(&b)),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("a bound launch changed the outcome: {a:?} vs {b:?}"),
+            }
+        };
+        // the 2-seat reservation keeps its plan, and a single seat its stand-in hold
+        same(&[seat("claude"), seat("codex")], &aware(false, &[]));
+        same(&[seat("claude"), seat("codex")], &aware(true, &[]));
+        same(&[seat("claude")], &aware(false, &[]));
+        same(&[seat("claude")], &aware(true, &[]));
+        // four seats already leave an evaluator and a judge
+        same(
+            &[seat("claude"), seat("codex"), seat("opencode"), seat("pi")],
+            &aware(false, &[]),
+        );
+        // a party among the other seats, and a reduced run
+        same(&roster3(), &aware(false, &["codex"]));
+        same(&roster3(), &crate::assurance::RunAssurance::new(None, true));
+        // the 2-seat plan is still the lead on both reads, the other seat the reviewer
+        let plan = distribute_seated_bound(
+            &units,
+            &[seat("claude"), seat("codex")],
+            "r",
+            None,
+            &[],
+            &aware(false, &[]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(seats_of(&plan), ["claude", "claude", "codex"]);
+    }
+
+    #[test]
+    fn a_report_keeps_its_author_evaluator_and_judge_distinct_on_two_to_four_seats() {
+        let pool = [seat("claude"), seat("codex"), seat("opencode"), seat("pi")];
+        for units in [two_seat_report(), incident_report()] {
+            for n in 2..=4 {
+                for bound in [false, true] {
+                    let roster = &pool[..n];
+                    let Ok(plan) = distribute_seated_bound(
+                        &units,
+                        roster,
+                        "r",
+                        None,
+                        &[],
+                        &aware(false, &[]),
+                        bound,
+                    ) else {
+                        continue; // a held plan (no independent reviewer) has no seats to compare
+                    };
+                    let evaluator = &plan[2].assigned_cli;
+                    let authors = [&plan[0].assigned_cli, &plan[1].assigned_cli];
+                    assert!(
+                        !authors.contains(&evaluator),
+                        "{n} seats, bound {bound}: the evaluator wrote the report"
+                    );
+                    for judge in judge_seats(&plan, roster) {
+                        assert!(!authors.contains(&&judge) && &judge != evaluator);
+                    }
+                    // the new guarantee: a bound three-seat report always has a judge left
+                    if bound && n == 3 {
+                        assert_eq!(judge_seats(&plan, roster).len(), 1, "{plan:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_seat_report_cannot_use_a_party_a_prior_gatherer_or_a_benched_reviewer() {
+        let mut units = two_seat_report();
+        let roster = [
+            seat_running("claude", "claude"),
+            seat_running("codex", "codex"),
+        ];
+        let must_hold = |units: &[WorkUnit], roster: &[AgenticCli], parties: &[&str]| {
+            let err = distribute_seated(units, roster, "r", None, &[], &aware(false, parties))
+                .expect_err("no independent reviewer");
+            assert!(err.is::<StandInNeeded>(), "{err}");
+        };
+        must_hold(&units, &roster, &["codex"]);
+        must_hold(&units, &[seat("claude"), unusable(seat("codex"))], &[]);
+        units[0].gathered_by.push("codex".into());
+        must_hold(&units, &roster, &[]);
+    }
+
+    #[test]
+    fn two_seat_report_does_not_treat_a_second_instance_as_a_different_cli() {
+        let plan = distribute_seated(
+            &two_seat_report(),
+            &[seat("claude"), seat("claude#2")],
+            "r",
+            None,
+            &[],
+            &aware(false, &[]),
+        )
+        .unwrap();
+        assert_eq!(plan[2].assigned_cli, "claude#2");
+        assert_eq!(
+            plan[2].distinctness_fallback.as_deref(),
+            Some("same_cli_instance")
+        );
+    }
+
+    #[test]
+    fn two_seat_report_preserves_skill_limits_and_other_team_assignments() {
+        let mut units = two_seat_report();
+        let roster = [seat("claude"), seat("codex")];
+        let assurance = aware(false, &[]);
+        for (index, allowed) in [(0, "codex"), (1, "codex"), (2, "claude")] {
+            let mut candidates = [None, None, None];
+            candidates[index] = Some((vec![seat(allowed)], "skill constraint".into()));
+            assert_eq!(
+                report_reviewer_to_reserve(&units, &roster, &candidates, &assurance),
+                None
+            );
+        }
+        units[2].rubric = None;
+        let plan = distribute_seated(&units, &roster, "r", None, &[], &assurance).unwrap();
+        assert_eq!(plan[0].assigned_cli, "codex", "ordinary team read");
+        let mut units = two_seat_report();
+        units[0].worktree_guarded = false;
+        let err = distribute_seated(&units, &roster, "r", None, &[], &assurance).unwrap_err();
+        assert!(err.is::<StandInNeeded>());
     }
 
     fn seat_named(key: &str, name: &str) -> AgenticCli {

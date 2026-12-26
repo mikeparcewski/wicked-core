@@ -257,9 +257,12 @@ pub fn plan_from_def(def: &WorkflowDef, intent: &str, session_id: &str) -> Vec<W
             // (crew#1311) The phase's `answer_only` declaration rides the unit for the same reason:
             // the substance floor that reads it has no route back to the def.
             unit.answer_only = phase.answer_only;
+            unit.prompt_only = phase.prompt_only;
             // (core#2145) …and its `rework_on_review_fail`: the escalation that sends a review's
             // FAIL back reads it off the unit.
             unit.rework_on_review_fail = phase.rework_on_review_fail;
+            unit.auto_rework_on_fail = phase.auto_rework_on_fail;
+            unit.reviewer_seat.clone_from(&phase.reviewer_seat);
             // Carry the tool command for Tool-executor phases so the actor can run it directly.
             if let crate::workflow::PhaseExecutor::Tool { cmd } = &phase.executor {
                 unit.tool_cmd = Some(cmd.clone());
@@ -380,6 +383,133 @@ pub fn bind_repo_paths(units: &mut [WorkUnit], repo: &crate::repo::RepoEntry) {
             }
         }
     }
+}
+
+/// (core#2185) The command a persisted Tool unit runs, with each `{code_graph_db}` argument
+/// restored to the repo's own handle where the store's redaction altered it.
+///
+/// The unit is persisted through the store's secret redaction, which masks a URL userinfo of 12+
+/// characters (or one with a colon): a team handle `postgres://<long role>@host:port/db?schema=..`
+/// comes back as `postgres://REDACTEDREDA@host...`, and the child would try that user. Redaction
+/// stays as it is; the persisted record stays as it is; at dispatch the command is rebuilt from the
+/// TRUSTED template instead: `template` is the shipped step's command, and `persisted` is accepted
+/// only when it equals that template bound to `repo` argument for argument, except that an argument
+/// in a `{code_graph_db}` position may differ from `repo`'s handle in its userinfo alone
+/// ([`wicked_apps_core::same_graph_but_user`]). `None` (leave the command as it is) when there is
+/// nothing to restore, or when anything else differs: another length, another argument, another
+/// repo root, another schema, host, port or database, or an empty handle. No credential is added;
+/// the handle is the credential-free one the record carries.
+pub(crate) fn restore_team_handles(
+    template: &[String],
+    persisted: &[String],
+    repo: &crate::repo::RepoEntry,
+) -> Option<Vec<String>> {
+    let own = repo.code_graph_db.as_str();
+    if template.len() != persisted.len() || own.is_empty() || !wicked_apps_core::is_pg_spec(own) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(persisted.len());
+    let mut changed = false;
+    for (t, p) in template.iter().zip(persisted) {
+        if t == crate::workflow::CODE_GRAPH_DB_TOKEN {
+            if p == own {
+                out.push(p.clone());
+            } else if wicked_apps_core::same_graph_but_user(p, own) {
+                out.push(own.to_string());
+                changed = true;
+            } else {
+                return None;
+            }
+        } else if t == crate::workflow::REPO_ROOT_TOKEN {
+            if *p != repo.root_path {
+                return None;
+            }
+            out.push(p.clone());
+        } else if t == p {
+            out.push(p.clone());
+        } else {
+            return None;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The command of the SHIPPED preset's `step`, unbound: the one template a persisted Tool unit of
+/// that preset can be checked against (a repo-defined or registered workflow has none).
+pub(crate) fn shipped_tool_template(preset: &str, step: &str) -> Option<Vec<String>> {
+    crate::catalog::builtin_presets()
+        .into_iter()
+        .find(|(name, _)| *name == preset)
+        .and_then(|(_, steps)| steps.into_iter().find(|s| s.id == step))
+        .and_then(|s| match s.executor {
+            Some(crate::workflow::PhaseExecutor::Tool { cmd }) => Some(cmd),
+            _ => None,
+        })
+}
+
+/// (core#2185) The dispatch-time resolution of a persisted Tool command: `cmd` with its team graph
+/// handle restored ([`restore_team_handles`]), or `cmd` itself. Fails closed: local mode, a command
+/// with no Postgres argument, a run with no preset or no repo (`repo` returns `None`), a step the
+/// shipped preset does not declare, or any mismatch with the template leaves `cmd` untouched. The
+/// store is read only when everything before it holds.
+pub(crate) fn resolve_tool_cmd(
+    cmd: Vec<String>,
+    preset: Option<&str>,
+    step: Option<&str>,
+    repo: impl FnOnce() -> Option<crate::repo::RepoEntry>,
+) -> Vec<String> {
+    if !crate::code_graph::team_mode() || !cmd.iter().any(|a| wicked_apps_core::is_pg_spec(a)) {
+        return cmd;
+    }
+    let (Some(preset), Some(step)) = (preset, step) else {
+        return cmd;
+    };
+    let Some(template) = shipped_tool_template(preset, step) else {
+        return cmd;
+    };
+    let Some(repo) = repo() else {
+        return cmd;
+    };
+    restore_team_handles(&template, &cmd, &repo).unwrap_or(cmd)
+}
+
+/// (core#2185) The refusal for a launch whose Tool steps bind `{code_graph_db}` on a team-mode
+/// daemon when the repo has no handle (a repo registered without a remote: the
+/// `team_graph_no_remote` finding; or an unusable team store). Called BEFORE
+/// [`bind_repo_paths`] and before anything is persisted: binding would hand the step `--db ""`.
+/// The message is the repo's own finding text. `None` in local mode (an empty handle there is the
+/// root-unresolvable case, which keeps its behaviour), for a repo with a handle, and for a plan with
+/// no `{code_graph_db}` step.
+pub fn team_handle_refusal(units: &[WorkUnit], repo: &crate::repo::RepoEntry) -> Option<String> {
+    if !crate::code_graph::team_mode() || !repo.code_graph_db.is_empty() {
+        return None;
+    }
+    let steps: Vec<&str> = units
+        .iter()
+        .filter(|u| {
+            u.tool_cmd
+                .as_ref()
+                .is_some_and(|c| c.iter().any(|a| a == crate::workflow::CODE_GRAPH_DB_TOKEN))
+        })
+        .map(|u| u.phase_id().unwrap_or(&u.id))
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    let finding = repo
+        .findings
+        .iter()
+        .find(|f| f.code.starts_with("team_"))
+        .map_or_else(
+            || "this repo has no team code graph".to_string(),
+            |f| format!("{}: {}", f.code, f.message),
+        );
+    Some(format!(
+        "repo `{}` has no code graph handle, so the step(s) that bind `{}` ({}) cannot run: {finding}",
+        repo.id,
+        crate::workflow::CODE_GRAPH_DB_TOKEN,
+        steps.join(", ")
+    ))
 }
 
 /// Every placeholder a Tool phase may declare — the set [`bind_repo_paths`] can satisfy.
@@ -515,11 +645,16 @@ pub fn is_creator_step(catalog: &[crate::workflow::PhaseDef], step: &PlanStep) -
     let Some(entry) = catalog.iter().find(|e| e.id == step.catalog) else {
         return false;
     };
-    if entry.role == crate::workflow::PhaseRole::Creator {
-        return true;
-    }
     let executes_code = step.executes_code.unwrap_or(entry.executes_code);
-    executes_code && !crate::catalog::is_tool_entry(entry)
+    agent_is_creator(
+        entry.role,
+        executes_code && !crate::catalog::is_tool_entry(entry),
+    )
+}
+
+/// An evaluator may write the tree it checks. Its seat then authored work for later gates.
+pub(crate) fn agent_is_creator(role: crate::workflow::PhaseRole, executes_code: bool) -> bool {
+    role == crate::workflow::PhaseRole::Creator || executes_code
 }
 
 /// A floor override (§8.5): the floor phase types the plan runs without, and why. Recorded on
@@ -604,12 +739,21 @@ pub struct PlanStep {
     /// that floor fill extends past it is refused as `invalid_def`, never silently exempted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_only: Option<bool>,
+    /// A prompt-only chat turn keeps the normal substance and turn gates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_only: Option<bool>,
     /// (core#2145) The review after this step grades this step's OWN output, so that review's own
     /// explicit FAIL is repaired by running this step again with the findings
     /// ([`crate::workflow::PhaseDef::rework_on_review_fail`]). A declaration no catalog entry
     /// makes: accepted only on a neutral agent step a review follows (`WorkflowDef::validate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework_on_review_fail: Option<bool>,
+    /// Return a reviewer's explicit FAIL to the producer, up to the engine's rework cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rework_on_fail: Option<bool>,
+    /// Restrict the review to this signed-in CLI. A different CLI cannot satisfy the review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_seat: Option<String>,
     /// (ASK-K1b) The step's wall budget in seconds: may only LOWER the entry's (an entry with no
     /// budget takes any; the carrier's ceiling still applies above it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +852,8 @@ pub enum PlanRefusal {
     WritesNothingOnCode { step: String, catalog: String },
     /// The step sets `requires_capture_report: false` on an entry that sets it.
     CaptureReportLowered { step: String, catalog: String },
+    /// A step cannot enable tools on a catalog entry that forbids them.
+    PromptOnlyLowered { step: String, catalog: String },
     /// The step sets a `kind` other than its entry's on an entry other than `run`.
     KindNotAllowed { step: String, catalog: String },
     /// (domain-graph-3) The step sets `repeat_from` on an entry other than `run`.
@@ -801,6 +947,7 @@ impl PlanRefusal {
             PlanRefusal::VerifiedEvidenceLowered { .. } => "verified_evidence_lowered",
             PlanRefusal::WritesNothingOnCode { .. } => "writes_nothing_on_code",
             PlanRefusal::CaptureReportLowered { .. } => "capture_report_lowered",
+            PlanRefusal::PromptOnlyLowered { .. } => "prompt_only_lowered",
             PlanRefusal::KindNotAllowed { .. } => "kind_not_allowed",
             PlanRefusal::RepeatNotAllowed { .. } => "repeat_not_allowed",
             PlanRefusal::ExecutorNotAllowed { .. } => "executor_not_allowed",
@@ -883,6 +1030,10 @@ impl std::fmt::Display for PlanRefusal {
                 f,
                 "{r}: step {step} says it writes nothing, but {catalog} executes code — only a \
                  step whose phase executes no code may declare writes_nothing"
+            ),
+            PlanRefusal::PromptOnlyLowered { step, catalog } => write!(
+                f,
+                "step {step} cannot enable tools because catalog entry {catalog} requires prompt_only"
             ),
             PlanRefusal::CaptureReportLowered { step, catalog } => write!(
                 f,
@@ -1076,7 +1227,10 @@ pub const STEP_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("verified_evidence", FieldRule::TightenOnly),
     ("requires_capture_report", FieldRule::TightenOnly),
     ("answer_only", FieldRule::OutputDeclaration),
+    ("prompt_only", FieldRule::TightenOnly),
     ("rework_on_review_fail", FieldRule::OutputDeclaration),
+    ("auto_rework_on_fail", FieldRule::OutputDeclaration),
+    ("reviewer_seat", FieldRule::OutputDeclaration),
     ("budget_secs", FieldRule::TightenOnly),
     ("pool", FieldRule::TightenOnly),
     ("required_deliverables", FieldRule::TightenOnly),
@@ -1285,6 +1439,13 @@ fn apply_step(
         }
         phase.requires_capture_report = report;
     }
+    // Tool restrictions never relax an existing catalog restriction.
+    if let Some(prompt_only) = step.prompt_only {
+        if !prompt_only && entry.prompt_only {
+            return refuse(|step, catalog| PlanRefusal::PromptOnlyLowered { step, catalog });
+        }
+        phase.prompt_only = prompt_only;
+    }
     // answer_only (crew#1311) — an output declaration: lands on the phase; the composed def's
     // validation refuses it on a code phase or a phase with anything behind it.
     if let Some(answer) = step.answer_only {
@@ -1294,6 +1455,12 @@ fn apply_step(
     // refuses it anywhere but a neutral agent step a review follows.
     if let Some(rework) = step.rework_on_review_fail {
         phase.rework_on_review_fail = rework;
+    }
+    if let Some(rework) = step.auto_rework_on_fail {
+        phase.auto_rework_on_fail = rework;
+    }
+    if step.reviewer_seat.is_some() {
+        phase.reviewer_seat.clone_from(&step.reviewer_seat);
     }
     // budget_secs — TightenOnly: lower the entry's wall budget, never raise it (ASK-K1b).
     if let Some(budget) = step.budget_secs {
@@ -1713,7 +1880,16 @@ pub fn floor_fill(
     }
     let row = crate::review_scale::floor_for(input.score, input.destructive);
     let entry = |c: &str| catalog.iter().find(|e| e.id == c);
-    let order = |c: &str| catalog.iter().position(|e| e.id == c);
+    let order = |id: &str| {
+        // The editor host check produces evidence for the evaluators. The public catalog lists
+        // it with the tools, but floor-added reviews need it in the execution order before test.
+        let conformance = id == crate::editor_conformance::CATALOG_ID;
+        let slot = if conformance { "test" } else { id };
+        catalog
+            .iter()
+            .position(|entry| entry.id == slot)
+            .map(|rank| (rank, !conformance))
+    };
     // §8.5: a plan with no creator step has an empty floor and is never high risk.
     let creator = plan.has_creator_in(catalog);
     let high_risk = creator && row.high_risk;
@@ -2166,6 +2342,45 @@ mod tests {
         assert!(units
             .iter()
             .all(|u| u.tool_cmd.is_some() && u.write_set.is_empty()));
+    }
+
+    #[test]
+    fn editor_conformance_precedes_the_floor_review_of_its_build() {
+        let plan = PlanSteps {
+            steps: crate::catalog::builtin_preset("editor-plugin").unwrap(),
+            ..PlanSteps::default()
+        };
+        for score in [45, 60, 85] {
+            let filled = floor_fill(
+                crate::catalog::catalog(),
+                &plan,
+                FloorInput {
+                    score,
+                    destructive: false,
+                    human_confirm: &crate::domain::HumanConfirm::None,
+                    deliver: None,
+                    obligations: &[],
+                    ran: &[],
+                    requires_evaluator: true,
+                    requires_qe: true,
+                    power_absorbs: &[],
+                    qe_phases: &[],
+                },
+            )
+            .unwrap();
+            let position = |id| {
+                filled
+                    .def
+                    .phases
+                    .iter()
+                    .position(|phase| phase.id == id)
+                    .unwrap()
+            };
+            let conformance = position("conformance");
+            assert!(position("build") < conformance);
+            assert!(conformance < position("review"), "band score {score}");
+            assert!(conformance < position("test"));
+        }
     }
 
     // ---- plan_from_def: the data-driven planner (Law 2) ----
@@ -4448,6 +4663,70 @@ mod tests {
             .is_ok());
         }
 
+        #[test]
+        fn helper_rework_is_carried_only_on_a_review_with_a_producer() {
+            let composed =
+                |steps: serde_json::Value| compose(crate::catalog::catalog(), &plan(steps));
+            let def = composed(json!({"steps": [
+                {"catalog": "produce", "id": "produce"},
+                {"catalog": "critique", "id": "critique", "auto_rework_on_fail": true}
+            ]}))
+            .unwrap();
+            let units = plan_from_def(&def, "ask", "r");
+            assert!(!units[0].auto_rework_on_fail);
+            assert!(units[1].auto_rework_on_fail);
+            for steps in [
+                json!({"steps": [{"catalog": "critique", "id": "critique", "auto_rework_on_fail": true}]}),
+                json!({"steps": [{"catalog": "produce", "id": "produce", "auto_rework_on_fail": true}]}),
+            ] {
+                assert!(composed(steps)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("auto_rework_on_fail"));
+            }
+        }
+
+        #[test]
+        fn prompt_only_chat_turn_keeps_its_boundary_after_another_turn_is_appended() {
+            let step = |id: &str| {
+                json!({
+                    "catalog": "understand", "id": id,
+                    "gate": {"human_confirm": {"unconditional":true}}
+                })
+            };
+            let mut draft = step("answer-1");
+            draft["prompt_only"] = json!(true);
+            let later = step("answer-2");
+            let composed =
+                |steps: serde_json::Value| compose(crate::catalog::catalog(), &plan(steps));
+            let def = composed(json!({"steps": [draft, later]})).unwrap();
+            let units = plan_from_def(&def, "ask", "r");
+            assert!(units[0].prompt_only && !units[0].answer_only);
+            assert!(crate::write_posture::WritePosture::prompt_only_answer(
+                &units[0]
+            ));
+            assert!(!crate::write_posture::WritePosture::prompt_only_answer(
+                &units[1]
+            ));
+            assert!(!units[1].answer_only);
+            assert!(serde_json::to_value(&units[1])
+                .unwrap()
+                .get("prompt_only")
+                .is_none());
+            let end = composed(json!({"steps": [later, draft]})).unwrap();
+            assert!(end.phases[1].prompt_only);
+            let mut terminal = draft.clone();
+            terminal["answer_only"] = json!(true);
+            assert!(composed(json!({"steps":[terminal,later]})).is_err());
+            for invalid in [
+                json!({"catalog":"understand","id":"ask","prompt_only":true}),
+                json!({"catalog":"build","id":"write","prompt_only":true}),
+                json!({"catalog":"critique","id":"review","prompt_only":true}),
+            ] {
+                assert!(composed(json!({"steps":[invalid]})).is_err());
+            }
+        }
+
         /// (crew#1311) `answer_only` lands on the plan's last step when it executes no code, and
         /// rides the unit; anywhere the substance floor's purpose still holds it is refused: on a
         /// code step, and on a step with any step behind it (one that would build on its answer,
@@ -5721,5 +6000,455 @@ mod tests {
         ]}));
         let f = fill(&plan, &[], false);
         assert!(f.steps.steps.iter().all(|s| s.rubric.is_none()));
+    }
+
+    /// (core#2185) A team-mode graph handle whose role name the store's redaction masks must be
+    /// restored at dispatch, from the shipped step's template, and nowhere else.
+    ///
+    /// Team mode is process-wide (`WICKED_STORE_URL`), so each such test runs its body in a child of
+    /// this test binary ([`crate::test_env::in_team_child`]); no database is contacted.
+    mod team_handle {
+        use super::*;
+        use wicked_apps_core::ToNode;
+
+        /// A made-up daemon store: a 16-character role (masked by the store's redaction) and a password.
+        const LONG: &str = "postgres://estate_team_role:pw-secret-9x@db.example:5432/estate"; // ggignore: made-up test value
+        /// A short role (< 12, no colon in the userinfo of the shown handle): never masked.
+        const SHORT: &str = "postgres://wicked:pw-secret-9x@db.example:5432/estate"; // ggignore: made-up test value
+        const PASSWORD: &str = "pw-secret-9x"; // ggignore: made-up test value
+        const T: &str = "plan::tests::team_handle::";
+
+        fn team_repo() -> crate::repo::RepoEntry {
+            let mut r = repo_at("alpha", "/repos/alpha");
+            let id = crate::code_graph::GraphId {
+                key: r.graph_key.clone(),
+                repo_key: Some("github.com/acme/app".to_string()),
+            };
+            r.code_graph_db = crate::code_graph::team_graph(&id)
+                .expect("team mode")
+                .expect("a handle");
+            r
+        }
+
+        /// The run's units, bound to `repo` as the launch binds them.
+        fn bound_units(repo: &crate::repo::RepoEntry) -> Vec<WorkUnit> {
+            let mut units = plan_from_def(&onboarding(), "onboard", "s1");
+            bind_repo_paths(&mut units, repo);
+            units
+        }
+
+        /// The unit as the actor reads it back: through the store's real persistence.
+        fn persisted(unit: &WorkUnit) -> WorkUnit {
+            let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            crate::domain::put_node(&mut store, unit.to_node()).unwrap();
+            crate::domain::session_units(&store, &unit.session_id)
+                .unwrap()
+                .into_iter()
+                .find(|u| u.id == unit.id)
+                .expect("the unit reads back")
+        }
+
+        fn db_of(cmd: &[String]) -> &str {
+            &cmd[cmd.iter().position(|a| a == "--db").unwrap() + 1]
+        }
+
+        fn resolve(unit: &WorkUnit, repo: &crate::repo::RepoEntry) -> Vec<String> {
+            resolve_tool_cmd(
+                unit.tool_cmd.clone().unwrap(),
+                Some("onboarding"),
+                unit.phase_id(),
+                || Some(repo.clone()),
+            )
+        }
+
+        fn step<'a>(units: &'a [WorkUnit], id: &str) -> &'a WorkUnit {
+            units.iter().find(|u| u.phase_id() == Some(id)).unwrap()
+        }
+
+        fn round_trip(step_id: &str) {
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            let bound = step(&units, step_id);
+            assert_eq!(db_of(bound.tool_cmd.as_ref().unwrap()), repo.code_graph_db);
+            let read = persisted(bound);
+            let stored = read.tool_cmd.clone().unwrap();
+            assert!(
+                db_of(&stored).contains("REDACTED"),
+                "the store masks the long role: {stored:?}"
+            );
+            assert_ne!(stored, *bound.tool_cmd.as_ref().unwrap());
+            let resolved = resolve(&read, &repo);
+            assert_eq!(&resolved, bound.tool_cmd.as_ref().unwrap(), "{resolved:?}");
+            assert_eq!(db_of(&resolved), repo.code_graph_db);
+        }
+
+        /// (1) The onboarding `index` step.
+        #[test]
+        fn index_handle_is_restored_after_the_real_persistence_round_trip() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}index_handle_is_restored_after_the_real_persistence_round_trip"),
+                LONG,
+            ) {
+                return;
+            }
+            round_trip("index");
+        }
+
+        /// (2) The onboarding `annotate` step (`clusters --annotate --db`).
+        #[test]
+        fn annotate_handle_is_restored_after_the_real_persistence_round_trip() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}annotate_handle_is_restored_after_the_real_persistence_round_trip"),
+                LONG,
+            ) {
+                return;
+            }
+            round_trip("annotate");
+        }
+
+        /// (3) A Postgres argument of another schema, host, port or database is not replaced, nor
+        /// is one whose schema is not a repo graph's.
+        #[test]
+        fn another_graph_is_never_replaced() {
+            if !crate::test_env::in_team_child(&format!("{T}another_graph_is_never_replaced"), LONG)
+            {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            let read = persisted(step(&units, "index"));
+            let own = repo.code_graph_db.clone();
+            let masked = db_of(read.tool_cmd.as_ref().unwrap()).to_string();
+            let schema = own.split("schema=").nth(1).unwrap().to_string();
+            for other in [
+                masked.replace(&schema, "estate_graph__other_0123456789ab"),
+                masked.replace("db.example", "db.other"),
+                masked.replace(":5432", ":5433"),
+                masked.replace("/estate?", "/other?"),
+                masked.replace(&schema, "estate_graph"),
+                masked.replace("postgres://", "postgresql://") + "&sslmode=require",
+            ] {
+                let mut unit = read.clone();
+                let cmd = unit.tool_cmd.as_mut().unwrap();
+                let at = cmd.iter().position(|a| *a == masked).unwrap();
+                cmd[at] = other.clone();
+                assert_eq!(
+                    resolve(&unit, &repo),
+                    *unit.tool_cmd.as_ref().unwrap(),
+                    "{other}"
+                );
+            }
+        }
+
+        /// (4) A run with no repo, a repo with an empty handle, and local mode leave the command alone.
+        #[test]
+        fn no_repo_no_preset_or_an_empty_handle_leaves_the_command_alone() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}no_repo_no_preset_or_an_empty_handle_leaves_the_command_alone"),
+                LONG,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            let read = persisted(step(&units, "index"));
+            let cmd = read.tool_cmd.clone().unwrap();
+            let id = read.phase_id();
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), Some("onboarding"), id, || None),
+                cmd
+            );
+            let mut empty = repo.clone();
+            empty.code_graph_db = String::new();
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), Some("onboarding"), id, || Some(empty.clone())),
+                cmd
+            );
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), None, id, || Some(repo.clone())),
+                cmd
+            );
+            // a repo-defined preset of the same name shape with another step, or a repo-defined name
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), Some("my-flow"), id, || Some(repo.clone())),
+                cmd
+            );
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), Some("onboarding"), Some("nope"), || Some(
+                    repo.clone()
+                )),
+                cmd
+            );
+        }
+
+        #[test]
+        fn local_mode_leaves_the_command_alone() {
+            let _env = crate::test_env::ENV_LOCK
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if std::env::var_os(wicked_apps_core::STORE_URL_ENV).is_some() {
+                return; // a team-mode parent: the team tests own that case
+            }
+            let cmd: Vec<String> = [
+                "wicked-estate",
+                "index",
+                "/repos/alpha",
+                "--db",
+                "postgres://REDACTEDREDA@db.example:5432/estate?schema=estate_graph__x_0123456789ab",
+            ]
+            .map(String::from)
+            .to_vec();
+            let repo = repo_at("alpha", "/repos/alpha");
+            assert_eq!(
+                resolve_tool_cmd(cmd.clone(), Some("onboarding"), Some("index"), || Some(
+                    repo.clone()
+                )),
+                cmd
+            );
+        }
+
+        /// (5) The password is never in the persisted command, the resolved argv or the event; it is
+        /// in the child's environment, for the store's own handle alone.
+        #[test]
+        fn the_password_reaches_only_the_child_environment() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}the_password_reaches_only_the_child_environment"),
+                LONG,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            for id in ["index", "annotate"] {
+                let read = persisted(step(&units, id));
+                let stored = read.tool_cmd.clone().unwrap();
+                // before the fix the password was never handed: the masked handle is not the store's
+                assert_eq!(wicked_apps_core::team_child_env(&stored), None);
+                let resolved = resolve(&read, &repo);
+                assert!(!stored.join(" ").contains(PASSWORD));
+                assert!(!resolved.join(" ").contains(PASSWORD), "{resolved:?}");
+                let event = format!(
+                    "{:?}",
+                    crate::event::CoreEvent::ToolExecutorDispatched {
+                        session: "s1".into(),
+                        ord: 1,
+                        cmd: resolved.clone(),
+                        workdir: None,
+                    }
+                );
+                assert!(!event.contains(PASSWORD), "{event}");
+                assert!(!format!("{:?}", read.to_node()).contains(PASSWORD));
+                let handed = wicked_apps_core::team_child_env(&resolved);
+                assert_eq!(
+                    handed,
+                    Some(("PGPASSWORD".to_string(), PASSWORD.to_string())),
+                    "the resolved command is the store's own handle"
+                );
+                assert!(wicked_apps_core::bound_team_graph(&resolved).is_some());
+            }
+        }
+
+        /// (6) A short role was never masked: persisted, resolved and bound are the same command.
+        #[test]
+        fn a_short_role_resolves_identically() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}a_short_role_resolves_identically"),
+                SHORT,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            for id in ["index", "annotate"] {
+                let bound = step(&units, id).tool_cmd.clone().unwrap();
+                let read = persisted(step(&units, id));
+                assert_eq!(read.tool_cmd.as_ref(), Some(&bound), "never masked");
+                assert_eq!(resolve(&read, &repo), bound);
+            }
+        }
+
+        /// (7) A team-mode repo with no handle (registered without a remote) refuses a launch whose
+        /// steps bind `{code_graph_db}`, with its own finding's text; a repo with a handle, and a plan
+        /// that binds none, are not refused.
+        #[test]
+        fn a_repo_with_no_handle_refuses_the_launch_with_its_finding() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}a_repo_with_no_handle_refuses_the_launch_with_its_finding"),
+                LONG,
+            ) {
+                return;
+            }
+            let id = crate::code_graph::GraphId {
+                key: "k".into(),
+                repo_key: None,
+            };
+            let gap = crate::code_graph::team_graph(&id).unwrap().unwrap_err();
+            assert_eq!(gap.code, crate::repo::FINDING_TEAM_GRAPH_NO_REMOTE);
+            let mut repo = repo_at("alpha", "/repos/alpha");
+            repo.code_graph_db = String::new();
+            repo.findings = vec![crate::repo::RepoFinding {
+                code: gap.code.to_string(),
+                message: gap.message.clone(),
+                path: None,
+            }];
+            let units = plan_from_def(&onboarding(), "onboard", "s1");
+            let why = team_handle_refusal(&units, &repo).expect("refused");
+            assert!(why.contains(&gap.message), "{why}");
+            assert!(why.contains("https:// or ssh:// remote"), "{why}");
+            assert!(why.contains("index") && why.contains("annotate"), "{why}");
+            // the refusal is a pure read of the unbound plan: nothing was bound or written
+            assert_eq!(unbound_repo_tokens(&units).len(), 3);
+            let with_handle = team_repo();
+            assert_eq!(team_handle_refusal(&units, &with_handle), None);
+            let none: Vec<WorkUnit> = vec![WorkUnit::pending("s1:x", "s1", 1, "d")];
+            assert_eq!(team_handle_refusal(&none, &repo), None);
+        }
+
+        /// (7b) Local mode launches unchanged: an empty handle is not refused there.
+        #[test]
+        fn local_mode_is_never_refused() {
+            let _env = crate::test_env::ENV_LOCK
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if std::env::var_os(wicked_apps_core::STORE_URL_ENV).is_some() {
+                return;
+            }
+            let mut repo = repo_at("alpha", "/repos/alpha");
+            repo.code_graph_db = String::new();
+            let units = plan_from_def(&onboarding(), "onboard", "s1");
+            assert_eq!(team_handle_refusal(&units, &repo), None);
+        }
+
+        /// (8) A historical row (already masked) is only resolved at dispatch: the stored unit is
+        /// not rewritten, and resolving twice gives the same answer.
+        #[test]
+        fn a_historical_row_is_resolved_at_dispatch_and_never_rewritten() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}a_historical_row_is_resolved_at_dispatch_and_never_rewritten"),
+                LONG,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+            crate::domain::put_node(&mut store, step(&units, "index").to_node()).unwrap();
+            let read = |s: &dyn wicked_apps_core::GraphRead| {
+                crate::domain::session_units(s, "s1").unwrap().remove(0)
+            };
+            let before = read(&store);
+            let stored = before.tool_cmd.clone().unwrap();
+            let once = resolve(&before, &repo);
+            let twice = resolve(&before, &repo);
+            assert_eq!(once, twice);
+            assert_ne!(once, stored);
+            let after = read(&store);
+            assert_eq!(
+                after.tool_cmd, before.tool_cmd,
+                "the stored record is untouched"
+            );
+            assert_eq!(after.tool_cmd.as_ref(), Some(&stored));
+            // an already-resolved command resolves to itself (nothing left to restore)
+            assert_eq!(
+                resolve_tool_cmd(once.clone(), Some("onboarding"), Some("index"), || Some(
+                    repo.clone()
+                )),
+                once
+            );
+        }
+
+        /// (9) Only a `{code_graph_db}` POSITION of the shipped step's command is restored. A second
+        /// graph-shaped argument (the same host, port, database and schema, masked the same way) in
+        /// any other position, behind another flag, or as an extra argument gains nothing: the
+        /// command is left whole, and no password is handed for it.
+        #[test]
+        fn only_the_templates_token_position_is_restored() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}only_the_templates_token_position_is_restored"),
+                LONG,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let units = bound_units(&repo);
+            let read = persisted(step(&units, "index"));
+            let stored = read.tool_cmd.clone().unwrap();
+            let masked = db_of(&stored).to_string();
+            let mut variants: Vec<Vec<String>> = Vec::new();
+            // an extra positional graph argument
+            let mut a = stored.clone();
+            a.push(masked.clone());
+            variants.push(a);
+            // a second `--db`-like flag
+            let mut b = stored.clone();
+            b.extend(["--other-db".to_string(), masked.clone()]);
+            variants.push(b);
+            // the graph in the wrong position: the token's slot holds a plain argument, another
+            // flag carries the (masked) graph
+            let mut c = stored.clone();
+            let at = c.iter().position(|x| x == "--db").unwrap();
+            c[at] = "--other-db".to_string();
+            variants.push(c);
+            // the repo root position carries a graph URL
+            let mut d = stored.clone();
+            let at = d.iter().position(|x| x == &repo.root_path).unwrap();
+            d[at] = masked.clone();
+            variants.push(d);
+            // the token position is fine but another argument was changed
+            let mut e = stored.clone();
+            e[1] = "clusters".to_string();
+            variants.push(e);
+            for v in variants {
+                let unit = WorkUnit {
+                    tool_cmd: Some(v.clone()),
+                    ..read.clone()
+                };
+                let resolved = resolve(&unit, &repo);
+                assert_eq!(resolved, v, "left whole: {v:?}");
+                assert_eq!(wicked_apps_core::team_child_env(&resolved), None, "{v:?}");
+            }
+        }
+
+        /// (10) The shipped `domain-run` step (the handle is a positional `"$1"` of `bash -c`) is
+        /// restored too, and its model-call arming ([`crate::model_call::shipped_step`], which
+        /// compares the persisted command to the bound template) holds for a masked row.
+        #[test]
+        fn the_domain_run_step_is_restored_and_stays_armed() {
+            if !crate::test_env::in_team_child(
+                &format!("{T}the_domain_run_step_is_restored_and_stays_armed"),
+                LONG,
+            ) {
+                return;
+            }
+            let repo = team_repo();
+            let template = shipped_tool_template("domain-extraction", "domain-run").unwrap();
+            let mut unit = WorkUnit::pending("s1:domain-run", "s1", 1, "d");
+            unit.tool_cmd = Some(template);
+            bind_repo_paths(std::slice::from_mut(&mut unit), &repo);
+            let bound = unit.tool_cmd.clone().unwrap();
+            let read = persisted(&unit);
+            let stored = read.tool_cmd.clone().unwrap();
+            assert_ne!(stored, bound, "the store masks the handle");
+            let resolved = resolve_tool_cmd(
+                stored.clone(),
+                Some("domain-extraction"),
+                Some("domain-run"),
+                || Some(repo.clone()),
+            );
+            assert_eq!(resolved, bound);
+            assert!(crate::model_call::shipped_step(
+                Some("domain-extraction"),
+                &read,
+                || Some(repo.clone())
+            ));
+            // and still not armed for another command or preset
+            let mut other = read.clone();
+            other.tool_cmd.as_mut().unwrap().push("x".into());
+            assert!(!crate::model_call::shipped_step(
+                Some("domain-extraction"),
+                &other,
+                || Some(repo.clone())
+            ));
+        }
     }
 }

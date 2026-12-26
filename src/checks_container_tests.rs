@@ -64,6 +64,7 @@ esac
                     kube: crate::k8s::Kube {
                         kubectl,
                         kubeconfig: None,
+                        desktop_revision: None,
                         context: "test".into(),
                         owner: "me".into(),
                     },
@@ -2287,6 +2288,7 @@ else:
             kube: crate::k8s::Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "me".into(),
             },
@@ -3253,6 +3255,7 @@ esac
                 kube: crate::k8s::Kube {
                     kubectl,
                     kubeconfig: None,
+                    desktop_revision: None,
                     context: "test".into(),
                     owner: "me".into(),
                 },
@@ -3436,6 +3439,7 @@ esac
                 kube: crate::k8s::Kube {
                     kubectl: self.dir.join("kubectl"),
                     kubeconfig: None,
+                    desktop_revision: None,
                     context: "test".into(),
                     owner: "me".into(),
                 },
@@ -3814,6 +3818,7 @@ fn fake_place(f: &acceptance_fake::Fake, ns: &str) -> crate::k8s::floor::Place {
         kube: crate::k8s::Kube {
             kubectl: f.dir.join("kubectl"),
             kubeconfig: None,
+            desktop_revision: None,
             context: "test".into(),
             owner: "me".into(),
         },

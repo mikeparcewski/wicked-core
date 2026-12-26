@@ -146,6 +146,8 @@ fn spec(sid: &str, stand_in: LaunchStandIn) -> LaunchSpec {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in,
         power: false,
         voice: None,
@@ -156,6 +158,7 @@ fn spec(sid: &str, stand_in: LaunchStandIn) -> LaunchSpec {
 
 fn aware(consent: Option<StandInConsent>) -> LaunchStandIn {
     LaunchStandIn {
+        review_models: Default::default(),
         aware: true,
         parties: Vec::new(),
         consent,
@@ -579,6 +582,7 @@ fn aware_and_reduced_or_consent_without_aware_is_refused_at_launch() {
     let s = spec(
         "standin-consent-unaware",
         LaunchStandIn {
+            review_models: Default::default(),
             aware: false,
             parties: Vec::new(),
             consent: Some(consent()),

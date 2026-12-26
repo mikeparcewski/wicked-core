@@ -2095,9 +2095,8 @@ impl StepRunner for AcpStepRunner {
 
     /// ACP can fall back to a one-shot wrapped CLI when its bridge is unavailable. That child has
     /// no ACP kill handle, so forward ReassignUnit's exact old-turn identity to the fallback.
-    fn cancel_reassigned_worker(&self, run_id: &str, epoch: u64, launch_seq: u64) {
-        self.fallback
-            .cancel_reassigned_worker(run_id, epoch, launch_seq);
+    fn cancel_reassigned_worker(&self, run_id: &str, _epoch: u64, launch_seq: u64) {
+        self.fallback.cancel_reassigned_worker(run_id, launch_seq);
     }
 
     /// Close the run's sessions on seat `cli_key`, called by `ReassignUnit` before re-dispatching
@@ -3331,7 +3330,10 @@ mod tests {
             capture_report: None,
             requires_capture_report: false,
             answer_only: false,
+            prompt_only: false,
             rework_on_review_fail: false,
+            auto_rework_on_fail: false,
+            reviewer_seat: None,
             base_skill_ref: None,
             id: "u-gov".to_string(),
             session_id: "run-gov".to_string(),

@@ -313,39 +313,50 @@ static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// One queue file operation at a time across THREADS and PROCESSES: the in-process mutex plus an exclusive advisory
 /// file lock on `<queue>.lock`, so a process that inherited the outbox variable (a child that also holds a Postgres
 /// spec) cannot append between another's rename and read, and a second drainer's rename waits its turn. The file lock
-/// is released when the guard drops (or the process dies). If the lock file cannot be opened the in-process mutex alone
-/// holds, which is the previous guarantee.
+/// is released when the guard drops (or the process dies). If the lock file cannot be opened or locked the in-process
+/// mutex alone holds, which is the previous guarantee, and the first such failure is reported on stderr (core#2247).
 struct QueueGuard {
     _m: std::sync::MutexGuard<'static, ()>,
     _f: Option<std::fs::File>,
 }
+
+/// Done once this process has reported a queue lock file it could not take.
+static LOCK_REPORTED: std::sync::Once = std::sync::Once::new();
 
 fn lock_queue(queue: &Path) -> QueueGuard {
     let m = QUEUE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let f = queue
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| d.to_path_buf())
         .and_then(|d| {
-            let _ = std::fs::create_dir_all(&d);
-            let name = format!(
+            let _ = std::fs::create_dir_all(d);
+            let path = d.join(format!(
                 "{}.lock",
                 queue
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(QUEUE_FILE)
-            );
+            ));
             // read + write, not append-only: on Windows `LockFileEx` needs write access, and without it the lock would
-            // silently never be taken.
+            // never be taken.
             std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .truncate(false)
-                .open(d.join(name))
+                .open(&path)
+                .and_then(|f| f.lock().map(|()| f))
+                .map_err(|e| {
+                    LOCK_REPORTED.call_once(|| {
+                        eprintln!(
+                            "{DEADLETTER_MARKER} could not lock {}: {e}; another process on this host may write the \
+                             event queue at the same time (reported once)",
+                            path.display()
+                        );
+                    });
+                })
                 .ok()
-        })
-        .and_then(|f| f.lock().ok().map(|()| f));
+        });
     QueueGuard { _m: m, _f: f }
 }
 
@@ -2488,6 +2499,22 @@ mod tests {
             "the lock was never granted after release"
         );
         t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// core#2247: a queue lock file that cannot be opened (here: a folder has its name) is reported, and the append still
+    /// goes on under the in-process mutex.
+    #[test]
+    fn a_queue_lock_that_cannot_be_taken_is_reported_and_the_append_goes_on() {
+        let dir = scratch("nolock");
+        let queue = dir.join(QUEUE_FILE);
+        std::fs::create_dir_all(dir.join(format!("{QUEUE_FILE}.lock"))).unwrap();
+        let guard = super::lock_queue(&queue);
+        assert!(guard._f.is_none(), "a folder was locked as the lock file");
+        assert!(super::LOCK_REPORTED.is_completed(), "nothing was reported");
+        super::append_record(&queue, &serde_json::json!({"a": 1})).unwrap();
+        assert!(queue.is_file());
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

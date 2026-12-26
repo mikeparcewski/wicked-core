@@ -62,6 +62,18 @@ pub struct ScopeHold {
     pub answer: Option<ScopeAnswer>,
 }
 
+impl ScopeHold {
+    /// The scope step returns structured data, which may be shorter than a prose report.
+    pub(crate) fn accepts_answer(&self, output: &str) -> bool {
+        parse_answer(
+            &scope_lines_of(output),
+            self.unbound,
+            self.plan.writes_nothing(),
+        )
+        .is_ok()
+    }
+}
+
 /// The `SCOPE` / `RISK` lines of the scope step's finished turn (the rest is not kept).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeAnswer {

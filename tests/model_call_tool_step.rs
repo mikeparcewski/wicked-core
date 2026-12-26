@@ -187,6 +187,8 @@ fn a_repo_defined_tool_step_gets_no_model_call_channel() {
         evidence_root: None,
         primary: None,
         reduced_assurance: false,
+        helper_gate_seats: Vec::new(),
+        rigor_profile: None,
         stand_in: Default::default(),
         power: false,
         voice: None,

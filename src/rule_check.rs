@@ -1669,18 +1669,40 @@ pub fn parse_rule_lines(
     parse_rule_answers(text, ids, nonce, paths, instructions).answers
 }
 
-/// Parse a judge's answers for the rules in `ids`: only the lines inside the LAST
-/// `BEGIN VERDICTS <nonce>` … `END VERDICTS <nonce>` block count, each `RULE <id>: KEPT|BROKEN|N/A
-/// — <cite>`. An id is matched whole against the batch (ids may hold `:`); a line for an id not
-/// asked is ignored. A rule answered twice with different statuses, answered `UNKNOWN`, answered
-/// without a cite, or KEPT with a cite naming no changed file (`paths`), gets no answer: it gets a
-/// [`Miss`] saying which. Every asked id gets exactly one of the two.
+/// Test shorthand for an ordinary change or record call.
+#[cfg(test)]
 pub fn parse_rule_answers(
     text: &str,
     ids: &[&str],
     nonce: &str,
     paths: &[&str],
     instructions: Option<&str>,
+) -> Parsed {
+    parse_rule_answers_for(text, ids, nonce, paths, instructions, false)
+}
+
+/// Parse a judge's answers for the rules in `ids`: only the lines inside the LAST
+/// `BEGIN VERDICTS <nonce>` … `END VERDICTS <nonce>` block count, each `RULE <id>: KEPT|BROKEN|N/A
+/// — <cite>`. An id is matched whole against the batch (ids may hold `:`); a line for an id not
+/// asked is ignored. A rule answered twice with different statuses, answered `UNKNOWN`, answered
+/// without a cite, or KEPT with a cite naming no changed file (`paths`), gets no answer: it gets a
+/// [`Miss`] saying which. Every asked id gets exactly one of the two.
+///
+/// The caller identifies the subject. `process`: the call judges shipped
+/// PROCESS rules (RVWL-*, reported only, `blocking: false`) on the engine's record. There a KEPT
+/// becomes a WAIVED only on a genuine conflict with the person's words: its cite quotes the
+/// person's instructions exactly ([`quotes_instruction`]) AND names the conflict
+/// ([`names_a_conflict`]). The loose phrase match ([`appeals_to_instruction`]) read ordinary task
+/// text ("Number the intent's own requirements ...") as a waiver of a rule nobody conflicted with;
+/// it still applies, unchanged, to every other subject (a blocking rule's change, a record clause).
+/// An explicit `WAIVED` answer is checked exactly as before on every subject.
+fn parse_rule_answers_for(
+    text: &str,
+    ids: &[&str],
+    nonce: &str,
+    paths: &[&str],
+    instructions: Option<&str>,
+    process: bool,
 ) -> Parsed {
     let (open, close) = answer_frame(nonce);
     let lines: Vec<&str> = text.lines().collect();
@@ -1720,7 +1742,14 @@ pub fn parse_rule_answers(
         let answer = match status {
             // (E7 rerun e1892573) A KEPT the judge reached by letting the person's instruction win
             // is a waiver, which the person confirms: never a silent keep.
-            Some(RuleStatus::Kept) if instructions.is_some() && appeals_to_instruction(&cite) => {
+            Some(RuleStatus::Kept)
+                if instructions.is_some()
+                    && if process {
+                        quotes_instruction(&cite, instructions) && names_a_conflict(&cite)
+                    } else {
+                        appeals_to_instruction(&cite)
+                    } =>
+            {
                 Ok(Answer {
                     status: RuleStatus::Waived,
                     cite: format!("kept on the person's instruction, not on evidence: {cite}"),
@@ -1991,6 +2020,40 @@ fn appeals_to_instruction(cite: &str) -> bool {
     ]
     .iter()
     .any(|w| c.contains(w))
+}
+
+/// Look for an affirmative conflict in the judge's explanation. Strip quotations with the
+/// same delimiters as `quotes_in`. The instruction and evidence may themselves name conflicts.
+fn names_a_conflict(cite: &str) -> bool {
+    let mut negated = false;
+    let mut precedence = false;
+    for part in cite.split(['"', '“', '”', '`']).step_by(2) {
+        for word in part.split_whitespace() {
+            let term = word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
+            match term.as_str() {
+                "but" | "however" | "yet" => negated = false,
+                "no" | "never" | "not" | "without" | "neither" | "nor" => negated = true,
+                w if w.ends_with("n't") || w.ends_with("n’t") => negated = true,
+                "conflict" | "conflicts" | "contradict" | "contradicts" | "override"
+                | "overrides" | "overrode" | "forbid" | "forbids" | "prohibit" | "prohibits"
+                | "waive" | "waives" | "waived"
+                    if !negated =>
+                {
+                    return true
+                }
+                "precedence" if precedence && !negated => return true,
+                _ => {}
+            }
+            precedence = matches!(term.as_str(), "take" | "takes" | "took" | "has");
+            if word.ends_with(['.', ';', ',', '!', '?', ':']) {
+                negated = false;
+                precedence = false;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `cite` quotes (in "…", “…” or `…`) a fragment of at least 8 characters that the
@@ -2681,14 +2744,15 @@ pub fn seat_positions(output: &str, ids: &[&str]) -> SeatPositions {
     out
 }
 
-/// Whether a match ESTABLISHED a fact the rule applies by (a project, repository, changed path,
-/// language/framework/layer facet or trigger hit) — beyond being selected for a step, which only
-/// says which rules to check. A council's N/A can never contradict such a fact.
+/// Whether a match ESTABLISHED a fact the rule applies by (a project, repository, changed path
+/// the rule NAMES, language/framework/layer facet or trigger hit) — beyond being selected for a
+/// step or by a file-glob scope (`scope`, a selector like `phase`), which only says which rules to
+/// check. A council's N/A can never contradict such a fact.
 pub fn established(m: &wicked_governance::RuleMatch) -> bool {
     m.status != MatchStatus::NotApplicable
         && m.facts
             .iter()
-            .any(|f| !matches!(f.kind.as_str(), "phase" | "unscoped" | "tool"))
+            .any(|f| !matches!(f.kind.as_str(), "phase" | "unscoped" | "tool" | "scope"))
 }
 
 /// The rows a council must settle: a JUDGE's reading where exactly one side — the judge or the
@@ -4802,8 +4866,14 @@ fn run_pool(
                             EvidenceSubject::Change => &paths,
                             _ => &[],
                         };
-                        let parsed =
-                            parse_rule_answers(&out, &ids, &nonce, bar, input.instructions);
+                        let parsed = parse_rule_answers_for(
+                            &out,
+                            &ids,
+                            &nonce,
+                            bar,
+                            input.instructions,
+                            subject == EvidenceSubject::Process,
+                        );
                         // (core#1789) Per BROKEN rule, the changed files its claims name. A rule
                         // left undecided, or a claim naming no changed file, has no claims.
                         let claims: BTreeMap<&str, Vec<String>> =

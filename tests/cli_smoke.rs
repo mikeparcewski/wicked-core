@@ -265,3 +265,43 @@ fn rules_eval_replays_a_corpus_file_against_an_effect_bearing_doc() {
 fn arm_hermetic_emit_spool() {
     wicked_apps_core::emit::hermetic_test_spool();
 }
+
+/// core#2219: `rules eval --import` with a team store set and no `--knowledge-db` is refused before
+/// it makes a local knowledge store; a named file, or no team store, imports as before.
+#[test]
+fn a_corpus_import_makes_no_local_default_store_beside_a_team_store() {
+    const URL: &str = "postgres://wicked@127.0.0.1:1/estate";
+    for (team, named, refused) in [
+        (Some("WICKED_STORE_URL"), false, true),
+        (Some("WICKED_KNOWLEDGE_DB"), false, true),
+        (Some("WICKED_STORE_URL"), true, false),
+        (None, false, false),
+    ] {
+        let home = scratch_dir("corpus-import");
+        let mut cmd = Command::new(bin());
+        cmd.args(["rules", "eval", "--import", "smoke"])
+            .env("HOME", &home)
+            .env_remove("WICKED_STORE_URL")
+            .env_remove("WICKED_KNOWLEDGE_DB");
+        if let Some(var) = team {
+            cmd.env(var, URL);
+        }
+        if named {
+            cmd.arg("--knowledge-db").arg(home.join("evals.db"));
+        }
+        let out = cmd.output().expect("run wicked-core");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !refused, "{team:?} {named}: {err}");
+        assert_eq!(
+            err.contains("a team store (Postgres) is set"),
+            refused,
+            "{team:?} {named}: {err}"
+        );
+        assert_eq!(
+            home.join(".wicked-estate").exists(),
+            !refused && !named,
+            "{team:?} {named}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

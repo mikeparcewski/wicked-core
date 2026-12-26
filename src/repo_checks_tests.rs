@@ -2470,6 +2470,7 @@ fn pr_c2_last_scratch_retires_both_target_claims_without_ending_the_run() {
     let kube = crate::k8s::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "test".into(),
         owner: "me".into(),
     };
@@ -2533,6 +2534,7 @@ fn core_1542_last_floor_out_drops_the_base_target_claim_and_keeps_the_head() {
     let kube = crate::k8s::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "test".into(),
         owner: "me".into(),
     };
@@ -2588,6 +2590,7 @@ fn pr_c2_target_budget_evicts_idle_leaves_and_refuses_when_all_are_leased() {
     let kube = crate::k8s::Kube {
         kubectl,
         kubeconfig: None,
+        desktop_revision: None,
         context: "test".into(),
         owner: "me".into(),
     };

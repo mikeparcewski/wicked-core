@@ -568,6 +568,7 @@ mod pr_c2_claim_tests {
             kube: Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "me".into(),
             },
@@ -588,6 +589,7 @@ mod pr_c2_claim_tests {
             kube: Kube {
                 kubectl,
                 kubeconfig: None,
+                desktop_revision: None,
                 context: "test".into(),
                 owner: "me".into(),
             },

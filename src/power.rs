@@ -78,6 +78,27 @@ pub enum Rigor {
     Highest,
 }
 
+/// The person’s requested starting rigor. Existing risk and policy can raise it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigorProfile {
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl RigorProfile {
+    pub fn minimum(self) -> Option<Rigor> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some(Rigor::Light),
+            Self::Medium => Some(Rigor::Standard),
+            Self::High => Some(Rigor::High),
+        }
+    }
+}
+
 impl Rigor {
     /// The rigor a score lands in (`review_scale` bands: 0-19, 20-39, 40-69, 70-100); a
     /// destructive change is highest in any band.

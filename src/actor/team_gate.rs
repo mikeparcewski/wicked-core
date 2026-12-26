@@ -414,6 +414,7 @@ fn plan_accepted(session: &AgentSession, units: &[WorkUnit], plan_rev: u32) -> T
                         verified_evidence: None,
                         requires_capture_report: None,
                         answer_only: None,
+                        prompt_only: None,
                         rework_on_review_fail: None,
                         required_deliverables: None,
                     }
@@ -3023,6 +3024,22 @@ pub(super) fn is_scope_unit(session: &AgentSession, u: &WorkUnit) -> bool {
             .team_plan
             .as_ref()
             .is_some_and(|t| t.scope.is_some())
+}
+
+pub(super) fn has_pa_scope_answer(
+    session: &AgentSession,
+    unit: &WorkUnit,
+    output: &crate::workflow::StepOutput,
+) -> bool {
+    !unit.executes_code
+        && output.status == crate::workflow::StepStatus::Ok
+        && is_scope_unit(session, unit)
+        && unit.assigned_cli.as_deref() == Some(pa_seat(session).as_str())
+        && session
+            .team_plan
+            .as_ref()
+            .and_then(|plan| plan.scope.as_ref())
+            .is_some_and(|hold| hold.accepts_answer(&output.output))
 }
 
 /// Hold the scope step's answer (its `SCOPE` / `RISK` lines, from the PA seat only) for the

@@ -40,13 +40,13 @@ const MAX_FIELD: usize = 400;
 /// The standing instruction appended to real work-unit prompts (never to engine-internal
 /// judge/triage prompts — see `skill_prompt`). SINGLE-LINE by contract: PTY session
 /// runners write prompts line-based, so an embedded newline would split the turn.
-pub const PROMPT_CONVENTION: &str = " ||| CONVENTION (external transformations): if this \
-     work relies on a third-party library or service that transforms a payload \
-     (normalization, enrichment, format conversion - e.g. an address service returning a \
-     corrected address), record EACH one on its own output line, exactly: \
+pub const PROMPT_CONVENTION: &str =
+    " ||| CONVENTION (external transformations): omit this topic entirely when no \
+     transformation applies. If a third-party library or service changes a payload \
+     (normalizes, enriches or converts it), record EACH one on its own line exactly: \
      ASSUMPTION[external-transform] library=<name> transform=<what changes> \
-     confidence=<known|needs-research> :: <the transformation logic as you understand it; \
-     when unsure, use confidence=needs-research and state what needs human research>";
+     confidence=<known|needs-research> :: <logic; if unsure use needs-research and \
+     state what a human should verify>";
 
 /// (core#1381) The stack-check line a CODE-WRITING agent unit records (wicked-core POL-2101: check
 /// what the chosen stack already provides before writing code, and record the check in the step
@@ -210,6 +210,17 @@ fn clip(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_keeps_evidence_conditional_and_on_one_line() {
+        assert!(!PROMPT_CONVENTION.contains(['\n', '\r']));
+        assert!(
+            PROMPT_CONVENTION.contains("omit this topic entirely when no transformation applies")
+        );
+        assert!(PROMPT_CONVENTION.contains("record EACH one"));
+        assert_eq!(PROMPT_CONVENTION.matches(MARKER).count(), 1);
+        assert!(parse(PROMPT_CONVENTION).is_empty());
+    }
 
     #[test]
     fn known_and_needs_research_markers_parse() {

@@ -384,11 +384,21 @@ fn declared_in(
         return false;
     };
     let mut bound = crate::domain::WorkUnit::pending(unit.id.clone(), "", unit.ord, "");
-    bound.tool_cmd = Some(template);
-    if let Some(repo) = repo() {
-        crate::plan::bind_repo_paths(std::slice::from_mut(&mut bound), &repo);
+    bound.tool_cmd = Some(template.clone());
+    let repo = repo();
+    if let Some(repo) = &repo {
+        crate::plan::bind_repo_paths(std::slice::from_mut(&mut bound), repo);
     }
-    bound.tool_cmd.as_ref() == Some(cmd)
+    if bound.tool_cmd.as_ref() == Some(cmd) {
+        return true;
+    }
+    // (core#2185) A team-mode record persisted through the store's redaction carries a masked
+    // role name in its handle; it is the same command once restored from the template.
+    crate::code_graph::team_mode()
+        && repo
+            .as_ref()
+            .and_then(|repo| crate::plan::restore_team_handles(&template, cmd, repo))
+            .is_some_and(|resolved| bound.tool_cmd.as_ref() == Some(&resolved))
 }
 
 /// (coord fold 2) A model call runs tool-free, as the J6 v3 proof ran it, under the engine's own

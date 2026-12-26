@@ -35,6 +35,7 @@ pub(crate) mod images;
 // The sign-in transport (B-4); seat sign-ins need a Unix host, as the seat runner does.
 #[cfg(unix)]
 pub(crate) mod login;
+pub(crate) mod modes;
 pub(crate) mod render;
 pub(crate) mod seat;
 pub(crate) mod sync;
@@ -215,6 +216,8 @@ pub(crate) struct Kube {
     pub(crate) kubectl: PathBuf,
     /// `None` = kubectl's default kubeconfig (with an explicit context).
     pub(crate) kubeconfig: Option<PathBuf>,
+    /// Studio pins the reviewed admin file. Worker credentials have their own lifecycle.
+    pub(crate) desktop_revision: Option<String>,
     pub(crate) context: String,
     /// This daemon's id ([`owner_id`]).
     pub(crate) owner: String,
@@ -262,6 +265,7 @@ pub(crate) fn resolve_settings(
     Ok(Kube {
         kubectl,
         kubeconfig,
+        desktop_revision: None,
         context,
         owner: owner_id(home),
     })
@@ -475,6 +479,58 @@ pub(crate) fn release_run(run_id: &str, epoch: u64) {
     drop(g);
 }
 
+/// Release the idle sync pod while a review or delivery decision is open. The replica stays in
+/// its claim. The next arm recreates the sync pod and invalidates this cleanup if it runs first.
+pub(crate) fn park_sync_at_gate(run_id: String) {
+    let epoch = run_epoch(&run_id);
+    if epoch == 0 || run_id == SESSIONS_RUN {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("wicked-k8s-park-gate-sync".into())
+        .spawn(move || {
+            let Some(home) = engine_home() else {
+                return;
+            };
+            let Ok(kube) = kube_for(&home) else {
+                return;
+            };
+            if let Err(error) = park_sync_at_gate_with(&kube, &run_id, epoch) {
+                eprintln!("wicked-core: could not release run {run_id}'s idle sync pod: {error}");
+            }
+        });
+}
+
+fn park_sync_at_gate_with(kube: &Kube, run_id: &str, epoch: u64) -> Result<(), String> {
+    let life = life(run_id);
+    let _guard = life.0.lock().unwrap_or_else(|poison| poison.into_inner());
+    if life.1.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+        return Ok(());
+    }
+    let ns = run_namespace_name(&kube.owner, run_id);
+    let pods = kube.list_owned(Some(&ns), "pods", &[])?;
+    let is_sync = |pod: &Value| {
+        pod.pointer("/metadata/name").and_then(Value::as_str) == Some("sync")
+            && pod
+                .pointer("/metadata/labels")
+                .and_then(|labels| labels.get(ROLE_LABEL))
+                .and_then(Value::as_str)
+                == Some("sync")
+    };
+    if pods.iter().any(|pod| {
+        !is_sync(pod)
+            && !matches!(
+                pod.pointer("/status/phase").and_then(Value::as_str),
+                Some("Succeeded" | "Failed")
+            )
+    }) || !pods.iter().any(is_sync)
+    {
+        return Ok(());
+    }
+    kube.delete_owned(Some(&ns), "pod", "sync", true)?;
+    Ok(())
+}
+
 /// Execution liveness is independent of the worktree and governance-directory retention rules.
 pub(crate) fn cluster_status_live(status: crate::domain::SessionStatus) -> bool {
     use crate::domain::SessionStatus;
@@ -560,7 +616,56 @@ impl Called {
     }
 }
 
+/// Match Crew's private, stat-only stamp. The administrator file is never
+/// copied or passed as data. Reject a replaced file or an unsupported platform.
+fn desktop_revision(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let ns = |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        let fields = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            path.to_str()?,
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            ns(meta.mtime(), meta.mtime_nsec()),
+            ns(meta.ctime(), meta.ctime_nsec())
+        );
+        Some(hex(&Sha256::digest(fields.as_bytes())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 impl Kube {
+    // Check before every desktop admin command, including after a slow build
+    // or controller rollout. This also covers the first offline config read.
+    fn source_matches(&self) -> bool {
+        self.desktop_revision.as_ref().is_none_or(|expected| {
+            self.kubeconfig
+                .as_deref()
+                .and_then(desktop_revision)
+                .as_ref()
+                == Some(expected)
+        })
+    }
+
+    fn changed_source() -> Called {
+        Called {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"the reviewed administrator configuration changed".to_vec(),
+        }
+    }
+
     /// The pinned argv head: kubectl, then the kubeconfig, the context and (when given) the
     /// namespace. Pure, so the pinning is a tested property.
     pub(crate) fn head(&self, ns: Option<&str>) -> Vec<String> {
@@ -581,9 +686,22 @@ impl Kube {
     /// A hardened kubectl [`Command`] with the pinned head (stdin closed unless the caller
     /// replaces it). `KUBECONFIG` is removed, so only the pinned file is read.
     pub(crate) fn cmd(&self, ns: Option<&str>) -> Command {
+        self.command_for(ns, &[])
+    }
+
+    /// Desktop wrappers such as kuberlr recognize offline config reads only
+    /// when the subcommand comes first. Putting the global flags first can
+    /// trigger a server version request before we even know the endpoint.
+    /// Keep both pins on every form, including redacted and flattened reads.
+    fn command_for(&self, ns: Option<&str>, args: &[&str]) -> Command {
         let head = self.head(ns);
         let mut c = Command::new(&head[0]);
-        c.hardened().stdin(Stdio::null()).args(&head[1..]);
+        c.hardened().stdin(Stdio::null());
+        if args.starts_with(&["config", "view"]) {
+            c.args(args).args(&head[1..]);
+        } else {
+            c.args(&head[1..]).args(args);
+        }
         c.env_remove("KUBECONFIG");
         if let Some(dir) = self.kubectl.parent().filter(|d| d.is_absolute()) {
             let mut dirs = vec![dir.to_path_buf()];
@@ -597,7 +715,7 @@ impl Kube {
         c
     }
 
-    /// Run kubectl with `args` (after the pinned head), feeding `stdin` when given, bounded by
+    /// Run kubectl with `args` and the pinned context, feeding `stdin` when given, bounded by
     /// `limit` (the whole group is killed past it). Never fails: the result says what happened.
     pub(crate) fn call(
         &self,
@@ -606,9 +724,10 @@ impl Kube {
         stdin: Option<&[u8]>,
         limit: Duration,
     ) -> Called {
-        let mut cmd = self.cmd(ns);
-        cmd.args(args);
-        run_bounded(cmd, stdin, limit)
+        if !self.source_matches() {
+            return Self::changed_source();
+        }
+        run_bounded(self.command_for(ns, args), stdin, limit)
     }
 
     /// [`Kube::call`] with stdout capped at `cap` bytes ([`run_capped`]).
@@ -620,9 +739,10 @@ impl Kube {
         limit: Duration,
         cap: u64,
     ) -> Called {
-        let mut cmd = self.cmd(ns);
-        cmd.args(args);
-        run_capped(cmd, stdin, limit, cap)
+        if !self.source_matches() {
+            return Self::changed_source();
+        }
+        run_capped(self.command_for(ns, args), stdin, limit, cap)
     }
 
     /// `kubectl apply --server-side` of `docs` (a JSON `List`): idempotent, and large CRDs fit
