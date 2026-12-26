@@ -1043,6 +1043,27 @@ pub(crate) fn plan_and_distribute(
     })
 }
 
+/// Record the current worker's observation exactly once, including an attempt rejected by
+/// the actor before the normal gate fold. An earlier gap remains unknown.
+pub(crate) fn fold_observation(
+    unit: &mut crate::domain::WorkUnit,
+    evidence: &crate::workflow::UnitEvidence,
+) {
+    if unit.tool_cmd.is_none() && unit.observation_pending {
+        match &evidence.observed_providers {
+            Some(ps) => {
+                for p in ps {
+                    if !unit.observed_providers.contains(p) {
+                        unit.observed_providers.push(p.clone());
+                    }
+                }
+            }
+            None => unit.providers_unobserved = true,
+        }
+        unit.observation_pending = false;
+    }
+}
+
 /// Apply one unit's produced `output` (shared by both drivers): run the governance gate (creator
 /// pass) + the evaluator≠creator second pass, tick the workflow cursor, persist the unit's resolved
 /// status, and emit `GateDecided` + `UnitDone`/`UnitDenied`. The caller emits `UnitExecuting` BEFORE
@@ -1067,20 +1088,7 @@ pub(crate) fn apply_and_finish_unit(
     emit: &mut dyn FnMut(CoreEvent),
     db_path: Option<&str>,
 ) -> anyhow::Result<UnitOutcome> {
-    // (core#1543) What this attempt's own launch was observed calling joins the unit's record.
-    if unit.tool_cmd.is_none() && unit.observation_pending {
-        match &evidence.observed_providers {
-            Some(ps) => {
-                for p in ps {
-                    if !unit.observed_providers.contains(p) {
-                        unit.observed_providers.push(p.clone());
-                    }
-                }
-            }
-            None => unit.providers_unobserved = true,
-        }
-        unit.observation_pending = false;
-    }
+    fold_observation(unit, evidence);
     // ── PRE-RESOLVE every deny-dominant signal BEFORE the governance gate resolves the phase, so a
     //    deny drives the phase to Rejected and NO approved phase / work_output can leak past it (seam
     //    finding #2 / ADR-0003). Each signal is pure + actor-safe: the deterministic re-verify runs a

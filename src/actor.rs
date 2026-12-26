@@ -40,6 +40,8 @@ mod dead_seat_reprobe;
 mod dispatch_probe;
 mod fold_reads;
 pub(crate) mod gate_actions;
+#[cfg(test)]
+mod observation_arm_tests;
 mod power_gate;
 pub(crate) use dispatch_probe::DispatchProbe;
 mod repeat_gate;
@@ -7932,6 +7934,22 @@ fn persist_rejected_transcript(
     }
 }
 
+/// A worker returned successfully, but one of the actor's post-work checks refused its output.
+/// Keep the worker's observed providers before saving the rejection. These paths return before
+/// the normal pipeline fold, and a retry must not mistake this response for a lost worker.
+fn persist_floor_rejection(
+    store: &mut dyn GraphStore,
+    session: &crate::domain::AgentSession,
+    unit: &mut crate::domain::WorkUnit,
+    output: &str,
+    evidence: &crate::workflow::UnitEvidence,
+) -> anyhow::Result<()> {
+    pipeline::fold_observation(unit, evidence);
+    put_node(store, unit.to_node())?;
+    persist_rejected_transcript(store, session, unit, output);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_step_result(
     store: &mut dyn GraphStore,
@@ -9932,10 +9950,7 @@ fn apply_step_result(
         unit.status = crate::domain::UnitStatus::Rejected;
         unit.denial_reason = Some(why.to_string());
         unit.denial = Some(crate::domain::UnitDenial::new("substance", why));
-        put_node(store, unit.to_node())?;
-        // Usability review #1: even the under-200-char output is the honest record of what the
-        // phase produced — persist it flagged rejected rather than storing nothing.
-        persist_rejected_transcript(store, &session, unit, &output.output);
+        persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
         emit(
             subscribers,
             CoreEvent::StepFailed {
@@ -9999,8 +10014,7 @@ fn apply_step_result(
             unit.status = crate::domain::UnitStatus::Rejected;
             unit.denial_reason = Some(why.clone());
             unit.denial = Some(crate::domain::UnitDenial::new(source, why.clone()));
-            put_node(store, unit.to_node())?;
-            persist_rejected_transcript(store, &session, unit, &output.output);
+            persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
             emit(
                 subscribers,
                 CoreEvent::StepFailed {
@@ -10070,8 +10084,7 @@ fn apply_step_result(
             unit.status = crate::domain::UnitStatus::Rejected;
             unit.denial_reason = Some(why.clone());
             unit.denial = Some(crate::domain::UnitDenial::new(source, why.clone()));
-            put_node(store, unit.to_node())?;
-            persist_rejected_transcript(store, &session, unit, &output.output);
+            persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
             emit(
                 subscribers,
                 CoreEvent::StepFailed {
@@ -10126,8 +10139,7 @@ fn apply_step_result(
             unit.status = crate::domain::UnitStatus::Rejected;
             unit.denial_reason = Some(why.clone());
             unit.denial = Some(crate::domain::UnitDenial::new("write_set", why.clone()));
-            put_node(store, unit.to_node())?;
-            persist_rejected_transcript(store, &session, unit, &output.output);
+            persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
             emit(
                 subscribers,
                 CoreEvent::StepFailed {
@@ -10225,9 +10237,7 @@ fn apply_step_result(
             unit.status = crate::domain::UnitStatus::Rejected;
             unit.denial_reason = Some(why.clone());
             unit.denial = Some(crate::domain::UnitDenial::new("deliverables", why.clone()));
-            put_node(store, unit.to_node())?;
-            // Usability review #1: what the phase DID produce survives the rejection, flagged.
-            persist_rejected_transcript(store, &session, unit, &output.output);
+            persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
             emit(
                 subscribers,
                 CoreEvent::StepFailed {
@@ -10287,8 +10297,7 @@ fn apply_step_result(
                 unit.status = crate::domain::UnitStatus::Rejected;
                 unit.denial_reason = Some(why.clone());
                 unit.denial = Some(crate::domain::UnitDenial::new("demo_snapshot", why.clone()));
-                put_node(store, unit.to_node())?;
-                persist_rejected_transcript(store, &session, unit, &output.output);
+                persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
                 emit(
                     subscribers,
                     CoreEvent::StepFailed {
@@ -14786,6 +14795,34 @@ fn hears_operator_messages(unit: &crate::domain::WorkUnit) -> bool {
             .is_some_and(|r| r.requested_rerun.is_some())
 }
 
+/// (core#1543) The unit's observation flags at a dispatch.
+///
+/// An earlier dispatch whose observation never folded (a worker that died), or a history from
+/// before the record: that launch's providers are unknown. Then the dispatch arms
+/// `observation_pending` for the fold that follows it (`pipeline::apply_and_finish_unit`).
+///
+/// The PA's review of a member's step is the one dispatch with no such fold (DES-002 §8.8: it is
+/// team evidence, never the gate, so it never reaches `apply_and_finish_unit`; the member's
+/// output, folded at its own attempt, stays the unit's work). Arming for it would leave the flag
+/// set forever and mark the member's provider history unknown at the next dispatch (a rework),
+/// so it is not armed. The first check above still runs for a review dispatch, so a member
+/// attempt that never folded is still caught.
+fn arm_observation(unit: &mut crate::domain::WorkUnit, previously_dispatched: bool) {
+    if unit.tool_cmd.is_none()
+        && (unit.observation_pending
+            || (previously_dispatched
+                && !unit.observation_reset
+                && unit.observed_providers.is_empty()
+                && !unit.providers_unobserved))
+    {
+        unit.providers_unobserved = true;
+    }
+    if unit.tool_cmd.is_none() && !team_gate::is_review(unit) {
+        unit.observation_pending = true;
+    }
+    unit.observation_reset = false;
+}
+
 /// [`dispatch_unit`], with the worktree reads it needs: `None` on the first pass, which starts the
 /// off-actor probe when the unit needs one and returns `Ok(true)` (the dispatch is under way);
 /// `Some` on the second pass, from [`Command::DispatchProbed`] (core#1390, [`dispatch_probe`]).
@@ -14957,21 +14994,7 @@ fn dispatch_unit_with(
     // (the fallback judge) Whether this unit was dispatched before THIS dispatch, read before the
     // stamp below: a Creator unit with no recorded binary then has an unrecorded author.
     let previously_dispatched = unit.last_attempt.is_some();
-    // (core#1543) An earlier dispatch whose observation never folded (a worker that died), or a
-    // history from before the record: that launch's providers are unknown.
-    if unit.tool_cmd.is_none()
-        && (unit.observation_pending
-            || (previously_dispatched
-                && !unit.observation_reset
-                && unit.observed_providers.is_empty()
-                && !unit.providers_unobserved))
-    {
-        unit.providers_unobserved = true;
-    }
-    if unit.tool_cmd.is_none() {
-        unit.observation_pending = true;
-    }
-    unit.observation_reset = false;
+    arm_observation(&mut unit, previously_dispatched);
     let advice_scope_changed = unit
         .advice_scope
         .as_ref()
@@ -28167,6 +28190,131 @@ mod substance_gate_tests {
             "the standard failure path emits StepFailed carrying the substance denial, \
              kinded SubstanceRejected (a core veto, not a worker failure)"
         );
+    }
+
+    #[test]
+    fn rejected_creator_folds_provider_evidence_before_retry() {
+        for (known, prior_gap) in [(true, false), (false, false), (true, true)] {
+            let run_id = format!("creator-observation-{}", uuid::Uuid::new_v4());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_with(&mut store, &run_id, PhaseRole::Creator, |u| {
+                u.executes_code = true;
+                u.providers_unobserved = prior_gap;
+                arm_observation(u, false);
+                u.last_attempt = Some(0);
+            });
+            // A previous step has changed the tree, but this one left no diff of its own.
+            let mut session = crate::domain::get_session(&store, &run_id)
+                .unwrap()
+                .unwrap();
+            session.workdir = Some(std::env::temp_dir().join(&run_id).display().to_string());
+            put_node(&mut store, session.to_node()).unwrap();
+            let mut subs = crate::event_log::EventSink::default();
+            let (state, paused, mut unit) = fold_inner(
+                &mut store,
+                &mut subs,
+                &run_id,
+                &"The cutover needs no further edits. ".repeat(8),
+                true,
+                crate::workflow::UnitEvidence {
+                    tree_changed: Some(false),
+                    worktree_clean: Some(false),
+                    observed_providers: known.then(|| vec!["worker.test:443".into()]),
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(state, StepApplied::Paused));
+            assert_eq!(paused.status, SessionStatus::AwaitingHuman);
+            assert_eq!(unit.status, UnitStatus::Rejected);
+            let denial = unit.denial.as_ref().unwrap();
+            assert_eq!(denial.source, "substance");
+            assert!(denial.reason.contains("NO-CHANGE"));
+            assert!(!unit.observation_pending);
+            assert_eq!(unit.providers_unobserved, prior_gap || !known);
+            assert_eq!(
+                unit.observed_providers
+                    .contains(&"worker.test:443".to_string()),
+                known
+            );
+            arm_observation(&mut unit, true);
+            assert!(unit.observation_pending);
+            assert_eq!(unit.providers_unobserved, prior_gap || !known);
+        }
+    }
+
+    #[test]
+    fn another_rejected_floor_retains_the_observed_worker() {
+        for source in ["write_set", "deliverables", "demo_snapshot"] {
+            let run_id = format!("floor-observation-{}", uuid::Uuid::new_v4());
+            let mut store = open_store(Some(":memory:")).unwrap();
+            seed_with(&mut store, &run_id, PhaseRole::Creator, |u| {
+                match source {
+                    "write_set" => u.write_set = vec!["notes/".into()],
+                    "deliverables" => u.required_deliverables = vec!["absent.json".into()],
+                    _ => {}
+                }
+                arm_observation(u, false);
+                u.last_attempt = Some(0);
+            });
+            if source == "demo_snapshot" {
+                let mut session = crate::domain::get_session(&store, &run_id)
+                    .unwrap()
+                    .unwrap();
+                // No manifest exists, so the plan cannot be snapshotted for this recorder.
+                session.evidence_root =
+                    Some(std::env::temp_dir().join(&run_id).display().to_string());
+                put_node(&mut store, session.to_node()).unwrap();
+                let mut recorder =
+                    WorkUnit::pending(format!("{run_id}:record"), &run_id, 2, "record");
+                recorder.catalog = Some(crate::demo_record::RECORD_CATALOG.into());
+                recorder.depends_on = vec!["u1".into()];
+                put_node(&mut store, recorder.to_node()).unwrap();
+            }
+            let mut subs = crate::event_log::EventSink::default();
+            let (state, paused, unit) = fold_with_evidence(
+                &mut store,
+                &mut subs,
+                &run_id,
+                "here is my output",
+                crate::workflow::UnitEvidence {
+                    observed_providers: Some(vec!["worker.test:443".into()]),
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(state, StepApplied::Paused), "{source}");
+            assert_eq!(paused.status, SessionStatus::AwaitingHuman);
+            assert_eq!(unit.status, UnitStatus::Rejected);
+            assert_eq!(unit.denial.unwrap().source, source);
+            assert_eq!(unit.observed_providers, ["worker.test:443"]);
+            assert!(!unit.observation_pending);
+            assert!(!unit.providers_unobserved);
+        }
+    }
+
+    #[test]
+    fn fold_observation_requires_an_armed_worker_and_retains_prior_evidence() {
+        let mut unit = WorkUnit::pending("provider:1", "provider", 1, "investigate");
+        let evidence = crate::workflow::UnitEvidence {
+            observed_providers: Some(vec!["worker.test:443".into(), "retry.test:443".into()]),
+            ..Default::default()
+        };
+        pipeline::fold_observation(&mut unit, &evidence);
+        assert!(unit.observed_providers.is_empty());
+        unit.tool_cmd = Some(vec!["fixture".into()]);
+        unit.observation_pending = true;
+        pipeline::fold_observation(&mut unit, &evidence);
+        assert!(unit.observed_providers.is_empty());
+        assert!(unit.observation_pending);
+        unit.tool_cmd = None;
+        unit.observed_providers = vec!["previous.test:443".into(), "worker.test:443".into()];
+        pipeline::fold_observation(&mut unit, &evidence);
+        assert_eq!(
+            unit.observed_providers,
+            ["previous.test:443", "worker.test:443", "retry.test:443"]
+        );
+        assert!(!unit.observation_pending);
+        pipeline::fold_observation(&mut unit, &crate::workflow::UnitEvidence::default());
+        assert!(!unit.providers_unobserved);
     }
 
     /// An operator retry's armed floor re-run (`RepoChecksReport::recheck`) is consumed by the
