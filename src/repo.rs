@@ -3917,6 +3917,17 @@ mod remote_tests {
     }
 }
 
+/// Remove a test checkout and the directory its run trees sit in beside it (core#1109).
+#[cfg(test)]
+pub(crate) fn rm_repo(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+    if let Some(beside) = worktrees_root(&root.to_string_lossy()).parent() {
+        if !root.starts_with(beside) {
+            let _ = std::fs::remove_dir_all(beside);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4395,16 +4406,6 @@ mod tests {
         rm_repo(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    /// Remove a test checkout and the directory its run trees sit in beside it (core#1109).
-    pub(super) fn rm_repo(root: &Path) {
-        let _ = std::fs::remove_dir_all(root);
-        if let Some(beside) = worktrees_root(&root.to_string_lossy()).parent() {
-            if !root.starts_with(beside) {
-                let _ = std::fs::remove_dir_all(beside);
-            }
-        }
     }
 
     /// Mint `run_id`'s tree where an engine before core#1109 put it, inside the checkout: an
@@ -8536,7 +8537,7 @@ mod tests {
 /// minted, so a same-id relaunch mints both from the base again instead of adopting the branch.
 #[cfg(test)]
 mod discard_minted_tests {
-    use super::tests::{git_repo, rm_repo};
+    use super::tests::git_repo;
     use super::*;
 
     fn run(cwd: &Path, args: &[&str]) {
