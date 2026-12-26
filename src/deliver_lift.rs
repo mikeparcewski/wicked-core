@@ -309,6 +309,23 @@ impl LiftReport {
         }
     }
 
+    /// The lift after a failed fetch. Skipped: the deliver script fetches and rebases itself. (core#1994)
+    /// Except where the clone's mapping was refused: the script fetches with the fixed mapping too, and
+    /// would rebase onto the very branch the refusal is about, so the delivery stops.
+    fn not_fetched(e: &str) -> Self {
+        if is_mapping_refusal(e) {
+            return LiftReport {
+                outcome: LiftOutcome::Failed,
+                ..LiftReport::skipped(e)
+            };
+        }
+        LiftReport::skipped(format!(
+            "`git fetch origin` failed ({e}) — the cached origin/* refs cannot stand in for the \
+             current tip, so the lift was not decided; the deliver script's own fetch and rebase \
+             stand, and no verified base is reported"
+        ))
+    }
+
     pub(crate) fn to_event(
         &self,
         session: &str,
@@ -401,6 +418,11 @@ fn fetch_origin_at(
 ) -> Result<(), String> {
     // crew#933: an Azure DevOps origin is fetched with the daemon's own credential, as the deliver
     // script does, rather than failing for want of a credential helper and skipping the lift.
+    // (core#1994) The mapping comes first, for every Azure DevOps origin and whoever holds a credential:
+    // crew's deliver script fetches one with the fixed mapping too.
+    if ado_origin(cwd, env).is_some() {
+        refuse_remapped(cwd, env)?;
+    }
     let ado = ado_fetch_for(cwd, env)
         .map_err(|e| format!("could not mint the Azure DevOps credential for the fetch: {e}"))?;
     if ado.is_some() {
@@ -434,6 +456,80 @@ fn fetch_origin_at(
         }),
         Err((with, why)) => Err(format!("{first}; not fetched again with {with}: {why}")),
     }
+}
+
+/// How [`refuse_remapped`] begins its refusal of a mapping: the lift stops the delivery on it.
+const MAPPING_REFUSED: &str = "not fetched because of the clone's branch mapping";
+
+/// Whether a failed [`fetch_origin`] was refused for the clone's mapping. A run is then not started: what
+/// the clone already has on that name may be the other branch.
+pub(crate) fn is_mapping_refusal(e: &str) -> bool {
+    e.starts_with(MAPPING_REFUSED)
+}
+
+/// (core#1994) An Azure DevOps origin is fetched with [`ORIGIN_REFSPEC`], not origin's configured mapping,
+/// by the engine's own credential and by the deliver script. Where that mapping fills the default
+/// branch's `origin/<name>`, the base a run starts from, with something else, the two would disagree on
+/// the base without a word: refused, before a token is asked for and before the remote is contacted.
+/// Every other mapping is fine: a single-branch clone's (`main` onto `origin/main`), and extras such as
+/// pull requests or tags kept under `origin/`.
+fn refuse_remapped(cwd: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
+    // `--list` so that no mapping at all (fine) and a config git cannot read (refused) differ.
+    let config = git_string(cwd, &["config", "-z", "--includes", "--list"], env).map_err(|e| {
+        format!("not fetched: git could not read remote.origin.fetch, which decides the base: {e}")
+    })?;
+    let defaults = match resolve_remote_default_env(cwd, env) {
+        Some(r) => vec![r.strip_prefix("origin/").unwrap_or(&r).to_string()],
+        None => vec!["main".to_string(), "master".to_string()],
+    };
+    for spec in config
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"))
+    {
+        if let Some(name) = defaults.iter().find(|name| remaps_branch(spec, name)) {
+            return Err(format!(
+                "{MAPPING_REFUSED}: remote.origin.fetch is `{spec}`, which fills origin/{name} with \
+                 something other than the remote's {name}, so a run could start from the wrong \
+                 branch; see `git config --get-all remote.origin.fetch`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a fetch refspec writes `refs/remotes/origin/<branch>` from anything but the remote's `<branch>`.
+/// `HEAD` counts as the same: it is the remote's default branch, the only one asked about here.
+fn remaps_branch(spec: &str, branch: &str) -> bool {
+    let spec = spec.trim();
+    // A refspec with no destination writes no branch of origin's; a negative one (`^src`) has none.
+    let Some((src, dst)) = spec.strip_prefix('+').unwrap_or(spec).split_once(':') else {
+        return false;
+    };
+    let dst = if dst.starts_with("remotes/") {
+        format!("refs/{dst}")
+    } else {
+        dst.to_string()
+    };
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let from = match dst.split_once('*') {
+        None if dst == tracking => src.to_string(),
+        None => return false,
+        Some((before, after)) => {
+            let Some(star) = tracking
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+            else {
+                return false;
+            };
+            src.replacen('*', star, 1)
+        }
+    };
+    // A mirror (`+refs/*:refs/*`) copies the remote's own tracking refs, not a branch.
+    from != tracking
+        && from != "HEAD"
+        && from != branch
+        && from != format!("heads/{branch}")
+        && from != format!("refs/heads/{branch}")
 }
 
 fn fetch_origin_with(
@@ -1221,11 +1317,7 @@ pub(crate) fn lift_onto_remote_default(worktree: &Path, repo_root: &Path) -> Lif
     // verified (Copilot on #433, third pass). Skip — disclosed — and hand the script no
     // verified base; the worktree is untouched.
     if let Err(e) = fetch_origin_env(worktree, &env) {
-        return LiftReport::skipped(format!(
-            "`git fetch origin` failed ({e}) — the cached origin/* refs cannot stand in for the \
-             current tip, so the lift was not decided; the deliver script's own fetch and rebase \
-             stand, and no verified base is reported"
-        ));
+        return LiftReport::not_fetched(&e);
     }
     let Some(base_ref) = resolve_remote_default_env(worktree, &env) else {
         return LiftReport::skipped(
@@ -2665,6 +2757,16 @@ pub(crate) fn lift_and_reverify(
         .unwrap_or("the remote default branch");
     let tip = report.base_after.as_deref().map(short).unwrap_or("?");
     match report.outcome {
+        // (core#1994) Nothing was fetched, so nothing was lifted: the worktree is as it was verified.
+        LiftOutcome::Failed if report.base_after.is_none() => {
+            return Err(format!(
+                "deliver: {}. Nothing was lifted or pushed, and the worktree is untouched. This run may \
+                 have started from the other branch: correct remote.origin.fetch in the registered \
+                 clone, run `git fetch origin` there and start a new run; do not retry this one.",
+                report.note.as_deref().unwrap_or("no reason recorded")
+            )
+            .into())
+        }
         LiftOutcome::Failed => {
             return Err(format!(
                 "deliver: the lift onto {base_ref} ({tip}) could not be applied cleanly — {}. \
@@ -3632,13 +3734,15 @@ fn gh_token(env: &[(&str, &Path)]) -> Result<String, String> {
     Ok(token.to_string())
 }
 
+/// The canonical URL of `origin` when it is an Azure DevOps remote.
+fn ado_origin(cwd: &Path, env: &[(&str, &Path)]) -> Option<String> {
+    ado_canonical_url(&git_string(cwd, &["remote", "get-url", "origin"], env).ok()?)
+}
+
 /// `Some` when `origin` is an Azure DevOps remote AND the daemon holds a credential for it;
 /// `Err` when it does but minting failed (disclosed by the caller like a failed fetch).
 fn ado_fetch_for(cwd: &Path, env: &[(&str, &Path)]) -> Result<Option<AuthFetch>, String> {
-    let Ok(raw) = git_string(cwd, &["remote", "get-url", "origin"], env) else {
-        return Ok(None);
-    };
-    let Some(url) = ado_canonical_url(&raw) else {
+    let Some(url) = ado_origin(cwd, env) else {
         return Ok(None);
     };
     match ado_auth_header("https://login.microsoftonline.com")? {
@@ -6412,6 +6516,119 @@ mod tests {
         );
         let err = got.expect_err("the fetch fails loudly");
         assert!(err.contains("remote.origin.fetch"), "{err}");
+    }
+
+    /// (core#1994) Only a mapping that fills the default branch's name with something else counts.
+    #[test]
+    fn only_a_mapping_that_changes_the_default_branch_counts_1994() {
+        for spec in [
+            ORIGIN_REFSPEC,
+            "refs/heads/*:refs/remotes/origin/*",
+            "+refs/heads/main:refs/remotes/origin/main",
+            "main:refs/remotes/origin/main",
+            "HEAD:refs/remotes/origin/main",
+            "+refs/heads/team/*:refs/remotes/origin/team/*",
+            "+refs/pull/*/merge:refs/remotes/origin/pr/*",
+            "+refs/tags/*:refs/remotes/origin/tags/*",
+            "+refs/heads/release:refs/remotes/origin/live",
+            "+refs/heads/release:refs/remotes/mine/main",
+            "+refs/tags/*:refs/tags/*",
+            "+refs/*:refs/*",
+            "refs/heads/main",
+            "^refs/heads/wip/*",
+        ] {
+            assert!(!remaps_branch(spec, "main"), "{spec} keeps the base");
+        }
+        for spec in [
+            "+refs/heads/release:refs/remotes/origin/main",
+            "release:remotes/origin/main",
+            "+refs/heads/team/*:refs/remotes/origin/*",
+            "+refs/heads/origin/*:refs/remotes/*",
+            "+refs/tags/main:refs/remotes/origin/main",
+        ] {
+            assert!(remaps_branch(spec, "main"), "{spec} changes the base");
+        }
+        assert!(!remaps_branch(
+            "+refs/heads/release:refs/remotes/origin/main",
+            "trunk"
+        ));
+    }
+
+    /// (core#1994) The Azure DevOps fetch refuses such a mapping, and a config git cannot read, before it
+    /// contacts the remote; with no mapping, or a single-branch clone's, it still fetches.
+    #[test]
+    fn the_azure_devops_fetch_refuses_a_mapping_that_changes_the_base_1994() {
+        if crate::test_sandbox::skip(
+            crate::test_sandbox::Need::Loopback,
+            "the_azure_devops_fetch_refuses_a_mapping_that_changes_the_base_1994",
+        ) {
+            return;
+        }
+        let single = "+refs/heads/main:refs/remotes/origin/main";
+        let moved = "+refs/heads/release:refs/remotes/origin/main";
+        let pulls = "+refs/pull/*/merge:refs/remotes/origin/pr/*";
+        for (tag, specs, contacted) in [
+            ("none", &[][..], true),
+            ("single", &[single][..], true),
+            ("moved", &[moved][..], false),
+            ("second", &[single, moved][..], false),
+            ("extra", &[ORIGIN_REFSPEC, pulls][..], true),
+            ("broken", &[][..], false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = seen.clone();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                for sock in listener.incoming() {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = sock.unwrap().write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+            let dir = scratch(&format!("ado-mapping-1994-{tag}"));
+            run_git(&dir, &["init", "-q"]);
+            for spec in specs {
+                run_git(&dir, &["config", "--add", "remote.origin.fetch", spec]);
+            }
+            if tag == "broken" {
+                std::fs::write(dir.join(".git").join("config"), "[remote \"origin\"\n").unwrap();
+            }
+            let ado = AuthFetch {
+                url: format!("http://127.0.0.1:{port}/org/p/_git/repo"),
+                cred: FetchCred::Header("Basic MINTED".to_string()),
+            };
+            let env = [
+                ("NO_PROXY", Path::new("127.0.0.1")),
+                ("no_proxy", Path::new("127.0.0.1")),
+            ];
+            let err = refuse_remapped(&dir, &env)
+                .and_then(|()| fetch_origin_with(&dir, &env, Some(&ado), FETCH_TIMEOUT))
+                .unwrap_err();
+            // A refused mapping stops the delivery; any other failed fetch leaves it to the script.
+            let refused = tag == "moved" || tag == "second";
+            assert_eq!(
+                LiftReport::not_fetched(&err).outcome,
+                if refused {
+                    LiftOutcome::Failed
+                } else {
+                    LiftOutcome::Skipped
+                },
+                "{tag}: {err}"
+            );
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                contacted,
+                "{tag}: {err}"
+            );
+            assert_eq!(
+                err.contains("remote.origin.fetch"),
+                !contacted,
+                "{tag}: {err}"
+            );
+        }
     }
 
     /// (core#1959) Only an `owner/repo` URL on the GitHub base gets the credential: no other host,
