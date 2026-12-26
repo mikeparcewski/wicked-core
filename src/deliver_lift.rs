@@ -309,6 +309,23 @@ impl LiftReport {
         }
     }
 
+    /// The lift after a failed fetch. Skipped: the deliver script fetches and rebases itself. (core#1994)
+    /// Except where the clone's mapping was refused: the script fetches with the fixed mapping too, and
+    /// would rebase onto the very branch the refusal is about, so the delivery stops.
+    fn not_fetched(e: &str) -> Self {
+        if e.starts_with(MAPPING_REFUSED) {
+            return LiftReport {
+                outcome: LiftOutcome::Failed,
+                ..LiftReport::skipped(e)
+            };
+        }
+        LiftReport::skipped(format!(
+            "`git fetch origin` failed ({e}) — the cached origin/* refs cannot stand in for the \
+             current tip, so the lift was not decided; the deliver script's own fetch and rebase \
+             stand, and no verified base is reported"
+        ))
+    }
+
     pub(crate) fn to_event(
         &self,
         session: &str,
@@ -436,6 +453,9 @@ fn fetch_origin_at(
     }
 }
 
+/// How [`fetch_ado_origin`] begins its refusal of a mapping: the lift stops the delivery on it.
+const MAPPING_REFUSED: &str = "not fetched because of the clone's branch mapping";
+
 /// (core#1994) The Azure DevOps fetch uses [`ORIGIN_REFSPEC`], not origin's configured mapping. Where
 /// that mapping fills the default branch's `origin/<name>`, the base a run starts from, with something
 /// else, the fixed one would change the base without a word: refused before the remote is contacted.
@@ -456,7 +476,7 @@ fn fetch_ado_origin(cwd: &Path, env: &[(&str, &Path)], ado: &AuthFetch) -> Resul
     {
         if let Some(name) = defaults.iter().find(|name| remaps_branch(spec, name)) {
             return Err(format!(
-                "not fetched: remote.origin.fetch is `{spec}`, which fills origin/{name} with \
+                "{MAPPING_REFUSED}: remote.origin.fetch is `{spec}`, which fills origin/{name} with \
                  something other than the remote's {name}, and the Azure DevOps fetch cannot follow \
                  that; see `git config --get-all remote.origin.fetch`"
             ));
@@ -1285,11 +1305,7 @@ pub(crate) fn lift_onto_remote_default(worktree: &Path, repo_root: &Path) -> Lif
     // verified (Copilot on #433, third pass). Skip — disclosed — and hand the script no
     // verified base; the worktree is untouched.
     if let Err(e) = fetch_origin_env(worktree, &env) {
-        return LiftReport::skipped(format!(
-            "`git fetch origin` failed ({e}) — the cached origin/* refs cannot stand in for the \
-             current tip, so the lift was not decided; the deliver script's own fetch and rebase \
-             stand, and no verified base is reported"
-        ));
+        return LiftReport::not_fetched(&e);
     }
     let Some(base_ref) = resolve_remote_default_env(worktree, &env) else {
         return LiftReport::skipped(
@@ -2729,6 +2745,15 @@ pub(crate) fn lift_and_reverify(
         .unwrap_or("the remote default branch");
     let tip = report.base_after.as_deref().map(short).unwrap_or("?");
     match report.outcome {
+        // (core#1994) Nothing was fetched, so nothing was lifted: the worktree is as it was verified.
+        LiftOutcome::Failed if report.base_after.is_none() => {
+            return Err(format!(
+                "deliver: {}. Nothing was lifted or pushed, and the worktree is untouched. Correct \
+                 remote.origin.fetch in the registered clone, then approve to retry the deliver phase.",
+                report.note.as_deref().unwrap_or("no reason recorded")
+            )
+            .into())
+        }
         LiftOutcome::Failed => {
             return Err(format!(
                 "deliver: the lift onto {base_ref} ({tip}) could not be applied cleanly — {}. \
@@ -6565,6 +6590,17 @@ mod tests {
                 ("no_proxy", Path::new("127.0.0.1")),
             ];
             let err = fetch_ado_origin(&dir, &env, &ado).unwrap_err();
+            // A refused mapping stops the delivery; any other failed fetch leaves it to the script.
+            let refused = tag == "moved" || tag == "second";
+            assert_eq!(
+                LiftReport::not_fetched(&err).outcome,
+                if refused {
+                    LiftOutcome::Failed
+                } else {
+                    LiftOutcome::Skipped
+                },
+                "{tag}: {err}"
+            );
             assert_eq!(
                 seen.load(std::sync::atomic::Ordering::SeqCst),
                 contacted,
