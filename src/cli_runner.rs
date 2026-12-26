@@ -1267,10 +1267,7 @@ fn rule_judge_stand_in(
     }
     let mut seat = base.clone();
     seat.key = b.key.clone();
-    // (c-xmodel-review) The offer already named its model (`judge_offer`); the seat runs it, never the builder's.
-    if let Some(m) = b.model.as_deref() {
-        seat.headless_invocation = crate::standin::with_model(&seat.headless_invocation, m)?;
-    }
+    seat.headless_invocation = crate::standin::binding_invocation(b, &seat.headless_invocation)?;
     Some(seat)
 }
 
@@ -6964,7 +6961,8 @@ fn run_unit_and_judge_in<'scope, 'env>(
     let stand_in_judge_on = |criterion: &str| -> Option<crate::validator::AgentVerdict> {
         let b = stand_in_offer?;
         let work = stand_in_work.as_deref()?;
-        let invocation = crate::standin::resolve(&[], roster, &b.key)?;
+        let template = crate::standin::resolve(&[], roster, &b.key)?;
+        let invocation = crate::standin::binding_invocation(b, &template)?;
         let (verdict, refused) =
             with_floor_heartbeat(emit_delta, JUDGE_NOTE, FLOOR_HEARTBEAT_EVERY, || {
                 crate::validator::judge_on_stand_in(
@@ -9116,6 +9114,7 @@ mod tests {
             approved: true,
         });
         let run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: "job".into(),

@@ -13,6 +13,7 @@
 //! byte for byte.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use wicked_apps_core::spawn::seat_id;
 
 /// (§3.1) The independent roles a stand-in can fill. Wire: snake_case tokens.
@@ -102,6 +103,8 @@ impl StandInConsent {
 /// (§3.8) The launch's stand-in facts, as the launcher sent them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchStandIn {
+    /// Models returned by the configured seat's provider, resolved before launch.
+    pub review_models: BTreeMap<String, ReviewModels>,
     /// `standInAware`: the activation switch. Only a launcher that implements the choice sends
     /// it; `false` keeps today's behaviour, reduced assurance included.
     pub aware: bool,
@@ -128,6 +131,21 @@ impl LaunchStandIn {
             return Err(
                 "standIn and parties are honoured only on a standInAware launch".to_string(),
             );
+        }
+        if !self.aware && !self.review_models.is_empty() {
+            return Err("model catalogs belong to a standInAware launch".to_string());
+        }
+        for (seat, models) in &self.review_models {
+            if seat_id::is_stand_in(seat)
+                || !valid_catalog_model_id(&models.default_model)
+                || models.models.len() > 100
+                || models
+                    .models
+                    .iter()
+                    .any(|model| !valid_catalog_model_id(model))
+            {
+                return Err(format!("invalid stand-in model catalog for {seat}"));
+            }
         }
         if let Some(c) = &self.consent {
             c.validate()?;
@@ -157,6 +175,7 @@ impl LaunchStandIn {
             }
             run.parties = parties;
             run.stand_in = self.consent.clone();
+            run.review_models.clone_from(&self.review_models);
             run.roles = Some(Vec::new());
         }
         run
@@ -574,10 +593,15 @@ pub(crate) fn judge_offer(
         Fill::Seats { stand_ins, .. } => {
             let mut b = stand_ins.into_iter().next()?;
             b.display = Some(display_name(roster, &b.base));
-            if let Some(rec) = roster.iter().find(|c| c.key == b.base) {
+            if let Some(rec) = base_record(roster, &[], &b.key) {
                 match choose_model(rec) {
                     Ok(Some(choice)) => note_model(&mut b, &choice),
-                    Ok(None) => {}
+                    Ok(None) => choose_review_model(
+                        run,
+                        &mut b,
+                        &rec.headless_invocation,
+                        unit.assigned_invocation.as_deref(),
+                    ),
                     Err(_) => return None,
                 }
             }
@@ -789,6 +813,102 @@ pub(crate) fn note_model(binding: &mut StandInBinding, choice: &ModelChoice) {
     binding.builder_model = Some(choice.builder_model.clone());
 }
 
+/// An account's default and callable models at launch time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewModels {
+    pub default_model: String,
+    pub models: Vec<String>,
+}
+
+fn valid_catalog_model_id(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    model.len() <= 128
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+fn model_option(template: &str) -> Option<&str> {
+    let mut words = template.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "--model" | "-m") {
+            return Some(words.next().unwrap_or(""));
+        }
+        if let Some(model) = word
+            .strip_prefix("--model=")
+            .or_else(|| word.strip_prefix("-m="))
+        {
+            return Some(model);
+        }
+    }
+    None
+}
+
+/// Pin only a recognised CLI template. An explicit operator pin or a custom wrapper remains
+/// authoritative. Model IDs are data and may not introduce another argument.
+pub(crate) fn with_review_model(base: &str, template: &str, model: &str) -> Option<String> {
+    let prefix = match seat_id::family(base) {
+        "claude" => "claude ",
+        "codex" => "codex exec ",
+        _ => return None,
+    };
+    let tail = template.strip_prefix(prefix)?;
+    if !valid_catalog_model_id(model) {
+        return None;
+    }
+    if let Some(existing) = model_option(template) {
+        // Studio profiles use this single leading option. Operator-pinned registry
+        // templates continue to be authoritative for both workers and stand-ins.
+        if seat_id::configuration(base) == seat_id::credential(base)
+            || !valid_catalog_model_id(existing)
+        {
+            return None;
+        }
+        let tail = tail
+            .strip_prefix("--model=")?
+            .strip_prefix(existing)?
+            .strip_prefix(' ')?;
+        return Some(format!("{prefix}--model={model} {tail}"));
+    }
+    Some(format!("{prefix}--model={model} {tail}"))
+}
+
+pub(crate) fn choose_review_model(
+    run: &crate::assurance::RunAssurance,
+    binding: &mut StandInBinding,
+    template: &str,
+    work_template: Option<&str>,
+) {
+    let Some(catalog) = run.review_models.get(&binding.base) else {
+        return;
+    };
+    let work_model = work_template
+        .and_then(model_option)
+        .unwrap_or(&catalog.default_model);
+    // An unrecognised alias might resolve to the same model as the alternative.
+    if work_model != catalog.default_model && !catalog.models.iter().any(|m| m == work_model) {
+        return;
+    }
+    if let Some(model) = catalog.models.iter().find(|model| {
+        !model.eq_ignore_ascii_case(work_model)
+            && with_review_model(&binding.base, template, model).is_some()
+    }) {
+        binding.model = Some(model.clone());
+        binding.builder_model = Some(work_model.to_string());
+    }
+}
+
+pub(crate) fn binding_invocation(binding: &StandInBinding, template: &str) -> Option<String> {
+    match binding.model.as_deref() {
+        Some(model) if pinned_model(template).is_some() => with_model(template, model),
+        Some(model) => with_review_model(&binding.base, template, model),
+        None => Some(template.to_string()),
+    }
+}
+
 /// (§3.3, rev 3 N2, R7) The invocation a binding runs: its base's EXACT record on the run roster
 /// (the one the launch admitted), else the registry's exact record, else the family's. `None`
 /// (fail closed) when no record resolves. Only for a `~` key; real seats keep their own
@@ -912,6 +1032,26 @@ pub(crate) fn note_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_invocation_preserves_pins_and_custom_commands() {
+        assert_eq!(
+            with_review_model("codex", "codex exec --json {PROMPT}", "qwen/review-1").as_deref(),
+            Some("codex exec --model=qwen/review-1 --json {PROMPT}")
+        );
+        assert!(with_review_model("claude", "claude -p --model=opus {PROMPT}", "sonnet").is_none());
+        assert!(with_review_model("claude", "./wrapper -p {PROMPT}", "sonnet").is_none());
+        assert!(with_review_model("claude", "claude -p {PROMPT}", "sonnet --other").is_none());
+        assert_eq!(
+            with_review_model(
+                "codex#studio_0123456789abcdef0123456789abcdef",
+                "codex exec --model=gpt-5.4 -c model_reasoning_effort=high {PROMPT}",
+                "gpt-5.3-codex"
+            )
+            .as_deref(),
+            Some("codex exec --model=gpt-5.3-codex -c model_reasoning_effort=high {PROMPT}")
+        );
+    }
 
     fn consent() -> StandInConsent {
         StandInConsent {

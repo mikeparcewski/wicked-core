@@ -647,6 +647,7 @@ mod reserve_team_tests {
         s.clis = clis.iter().map(|c| c.to_string()).collect();
         s.status = SessionStatus::Executing;
         s.assurance = si::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             parties: Vec::new(),
             consent: consent.then(|| si::StandInConsent {

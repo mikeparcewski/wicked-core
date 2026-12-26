@@ -7109,6 +7109,7 @@ mod judge_bench_tests {
             .expect("the plan wrote the run");
         // What an aware launch persists (`LaunchStandIn::apply`), plus what dispatch recorded.
         s.assurance = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware,
             parties: Vec::new(),
             consent: consent.then(|| crate::standin::StandInConsent {
@@ -8243,6 +8244,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
@@ -8589,6 +8591,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
@@ -8690,6 +8693,7 @@ mod guarded_read_step_tests {
         let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
         crate::domain::put_nodes(&mut store, &[build.to_node(), review.to_node()]).unwrap();
         let mut run = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
             aware: true,
             consent: Some(crate::standin::StandInConsent {
                 scope: crate::standin::SCOPE_JOB.into(),
