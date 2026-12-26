@@ -437,44 +437,67 @@ fn fetch_origin_at(
 }
 
 /// (core#1994) The Azure DevOps fetch uses [`ORIGIN_REFSPEC`], not origin's configured mapping. Where
-/// that mapping puts another branch on `origin/<X>`, the fixed one would give the run a different base
-/// without a word: refused before anything is sent. Every other mapping is fetched as before, a
-/// single-branch clone's (`main` onto `origin/main`) included, because both agree on `origin/<X>`.
+/// that mapping fills the default branch's `origin/<name>`, the base a run starts from, with something
+/// else, the fixed one would change the base without a word: refused before the remote is contacted.
+/// Every other mapping is fetched as before: a single-branch clone's (`main` onto `origin/main`), and
+/// extras such as pull requests or tags kept under `origin/`.
 fn fetch_ado_origin(cwd: &Path, env: &[(&str, &Path)], ado: &AuthFetch) -> Result<(), String> {
     // `--list` so that no mapping at all (fine) and a config git cannot read (refused) differ.
     let config = git_string(cwd, &["config", "-z", "--includes", "--list"], env).map_err(|e| {
         format!("not fetched: git could not read remote.origin.fetch, which decides the base: {e}")
     })?;
-    if let Some(spec) = config
+    let defaults = match resolve_remote_default_env(cwd, env) {
+        Some(r) => vec![r.strip_prefix("origin/").unwrap_or(&r).to_string()],
+        None => vec!["main".to_string(), "master".to_string()],
+    };
+    for spec in config
         .split('\0')
         .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"))
-        .find(|spec| remaps_origin(spec))
     {
-        return Err(format!(
-            "not fetched: remote.origin.fetch is `{spec}`, which puts another branch on origin's name \
-             for it, and the Azure DevOps fetch cannot follow that; see `git config --get-all \
-             remote.origin.fetch`"
-        ));
+        if let Some(name) = defaults.iter().find(|name| remaps_branch(spec, name)) {
+            return Err(format!(
+                "not fetched: remote.origin.fetch is `{spec}`, which fills origin/{name} with \
+                 something other than the remote's {name}, and the Azure DevOps fetch cannot follow \
+                 that; see `git config --get-all remote.origin.fetch`"
+            ));
+        }
     }
     fetch_origin_with(cwd, env, Some(ado), FETCH_TIMEOUT)
 }
 
-/// Whether a fetch refspec writes `refs/remotes/origin/<X>` from anything but the remote's branch `<X>`.
-fn remaps_origin(spec: &str) -> bool {
+/// Whether a fetch refspec writes `refs/remotes/origin/<branch>` from anything but the remote's `<branch>`.
+/// `HEAD` counts as the same: it is the remote's default branch, the only one asked about here.
+fn remaps_branch(spec: &str, branch: &str) -> bool {
     let spec = spec.trim();
     // A refspec with no destination writes no branch of origin's; a negative one (`^src`) has none.
     let Some((src, dst)) = spec.strip_prefix('+').unwrap_or(spec).split_once(':') else {
         return false;
     };
-    let Some(name) = dst
-        .strip_prefix("refs/")
-        .unwrap_or(dst)
-        .strip_prefix("remotes/origin/")
-    else {
-        return false;
+    let dst = if dst.starts_with("remotes/") {
+        format!("refs/{dst}")
+    } else {
+        dst.to_string()
     };
-    let src = src.strip_prefix("refs/").unwrap_or(src);
-    src.strip_prefix("heads/").unwrap_or(src) != name
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let from = match dst.split_once('*') {
+        None if dst == tracking => src.to_string(),
+        None => return false,
+        Some((before, after)) => {
+            let Some(star) = tracking
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+            else {
+                return false;
+            };
+            src.replacen('*', star, 1)
+        }
+    };
+    // A mirror (`+refs/*:refs/*`) copies the remote's own tracking refs, not a branch.
+    from != tracking
+        && from != "HEAD"
+        && from != branch
+        && from != format!("heads/{branch}")
+        && from != format!("refs/heads/{branch}")
 }
 
 fn fetch_origin_with(
@@ -6455,31 +6478,40 @@ mod tests {
         assert!(err.contains("remote.origin.fetch"), "{err}");
     }
 
-    /// (core#1994) Only a mapping that puts another branch on `origin/<X>` changes a run's base.
+    /// (core#1994) Only a mapping that fills the default branch's name with something else counts.
     #[test]
-    fn only_another_branch_on_origins_name_counts_as_remapped_1994() {
+    fn only_a_mapping_that_changes_the_default_branch_counts_1994() {
         for spec in [
             ORIGIN_REFSPEC,
             "refs/heads/*:refs/remotes/origin/*",
             "+refs/heads/main:refs/remotes/origin/main",
             "main:refs/remotes/origin/main",
+            "HEAD:refs/remotes/origin/main",
             "+refs/heads/team/*:refs/remotes/origin/team/*",
+            "+refs/pull/*/merge:refs/remotes/origin/pr/*",
+            "+refs/tags/*:refs/remotes/origin/tags/*",
+            "+refs/heads/release:refs/remotes/origin/live",
             "+refs/heads/release:refs/remotes/mine/main",
             "+refs/tags/*:refs/tags/*",
+            "+refs/*:refs/*",
             "refs/heads/main",
             "^refs/heads/wip/*",
         ] {
-            assert!(!remaps_origin(spec), "{spec} keeps the base");
+            assert!(!remaps_branch(spec, "main"), "{spec} keeps the base");
         }
         for spec in [
             "+refs/heads/release:refs/remotes/origin/main",
             "release:remotes/origin/main",
             "+refs/heads/team/*:refs/remotes/origin/*",
+            "+refs/heads/origin/*:refs/remotes/*",
             "+refs/tags/main:refs/remotes/origin/main",
-            ":refs/remotes/origin/main",
         ] {
-            assert!(remaps_origin(spec), "{spec} changes the base");
+            assert!(remaps_branch(spec, "main"), "{spec} changes the base");
         }
+        assert!(!remaps_branch(
+            "+refs/heads/release:refs/remotes/origin/main",
+            "trunk"
+        ));
     }
 
     /// (core#1994) The Azure DevOps fetch refuses such a mapping, and a config git cannot read, before it
@@ -6494,11 +6526,13 @@ mod tests {
         }
         let single = "+refs/heads/main:refs/remotes/origin/main";
         let moved = "+refs/heads/release:refs/remotes/origin/main";
+        let pulls = "+refs/pull/*/merge:refs/remotes/origin/pr/*";
         for (tag, specs, contacted) in [
             ("none", &[][..], true),
             ("single", &[single][..], true),
             ("moved", &[moved][..], false),
             ("second", &[single, moved][..], false),
+            ("extra", &[ORIGIN_REFSPEC, pulls][..], true),
             ("broken", &[][..], false),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
