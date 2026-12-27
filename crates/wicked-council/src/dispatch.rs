@@ -1246,6 +1246,7 @@ fn run_in_isolation(
 
     // Append trust flags so the CLI never blocks on an interactive prompt.
     argv.extend(cli.trust_flags.iter().cloned());
+    argv.extend(codex_exec_approval_pin(&cli.headless_invocation));
 
     let Some((program, args)) = argv.split_first() else {
         // Unreachable while the `argv.is_empty()` guard above stands, but splitting after the
@@ -1738,6 +1739,31 @@ fn drain_stderr(child: &mut std::process::Child, budget: Duration) -> String {
 
 /// Whitespace tokenizer that keeps double-quoted spans together and strips the
 /// surrounding quotes. Good enough for the registry templates (no nested quoting).
+/// The option that keeps `codex exec` from asking for approvals, for a launch from `template` (the
+/// trusted invocation, before its prompt is placed). Codex before 0.174 forced this itself; since
+/// then exec takes the configured policy, whose default (`on-request`) offers the model approvals
+/// that exec rejects at once. Where the account's requirements forbid `never`, codex warns and
+/// uses the required policy, and a refused command is the `approval_unavailable` seat failure.
+/// Empty for any other launch, and for a template that names codex's automatic reviewer, which a
+/// `never` policy would switch off.
+pub fn codex_exec_approval_pin(template: &str) -> Vec<String> {
+    let argv = tokenize(template);
+    let codex = argv.first().is_some_and(|program| {
+        std::path::Path::new(program)
+            .file_stem()
+            .is_some_and(|stem| stem == "codex")
+    });
+    let reviewed = argv.iter().any(|a| {
+        a.contains("approve-for-me")
+            || a.contains("approvals-reviewer")
+            || a.contains("approvals_reviewer")
+    });
+    if !codex || reviewed || !argv.iter().any(|a| a == "exec") {
+        return Vec::new();
+    }
+    vec!["-c".into(), "approval_policy=\"never\"".into()]
+}
+
 fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -2328,6 +2354,27 @@ mod failure_diagnostics_tests {
                 "{key}: the root is created before the seat runs"
             );
             let _ = std::fs::remove_dir_all(&scratch);
+        }
+    }
+
+    #[test]
+    fn a_codex_exec_launch_never_asks_and_no_other_launch_is_touched() {
+        let never = ["-c", "approval_policy=\"never\""];
+        for t in ["codex exec {PROMPT}", "/opt/bin/codex -c k=v exec {PROMPT}"] {
+            assert_eq!(codex_exec_approval_pin(t), never, "{t}");
+        }
+        assert_eq!(
+            codex_exec_approval_pin(&registry_seat("codex").headless_invocation),
+            never
+        );
+        for t in [
+            "codex {PROMPT}",
+            "claude -p {PROMPT}",
+            "codex exec --approve-for-me {PROMPT}",
+            "codex exec -c approvals_reviewer=auto_review {PROMPT}",
+            "",
+        ] {
+            assert!(codex_exec_approval_pin(t).is_empty(), "{t}");
         }
     }
 

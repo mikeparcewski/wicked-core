@@ -4108,6 +4108,10 @@ impl WrappedCliStepRunner {
         // posture, whose `-c` allowlist would otherwise drop it on a read-only unit.
         if seat_cli == wicked_apps_core::spawn::SeatCli::Codex {
             apply_seat_posture(&mut argv, &codex_shell_pins());
+            apply_seat_posture(
+                &mut argv,
+                &wicked_council::dispatch::codex_exec_approval_pin(&invocation),
+            );
         }
         // (DES-STANDIN-001 §3.4, core#1881) A stand-in on the HOST floor runs in its base's CLI
         // home, where the base's credential lives: it keeps no session there and reads no
@@ -22673,11 +22677,18 @@ mod tests {
                         "{tail} (read-only {read_only}): codex must be pinned non-login: {argv:?}"
                     )
                 });
+            let never = args
+                .windows(2)
+                .position(|w| *w[0] == "-c" && *w[1] == "approval_policy=\"never\"")
+                .unwrap_or_else(|| {
+                    panic!("{tail} (read-only {read_only}): codex must never ask: {argv:?}")
+                });
             assert_eq!(args[0].as_str(), "exec", "{argv:?}");
             let guard = args.iter().position(|a| a.as_str() == "--");
             assert_eq!(guard.is_some(), guarded, "{tail}: {argv:?}");
             if let Some(guard) = guard {
                 assert!(at < guard, "the pin stays in exec's option scope: {argv:?}");
+                assert!(never < guard, "so does the approval pin: {argv:?}");
             }
             if read_only {
                 assert!(

@@ -5272,7 +5272,7 @@ mod tests {
         assert_eq!(parse_version("opencode v2.0.25"), Some("2.0.25".into()));
         assert_eq!(parse_version("1.1.0"), Some("1.1.0".into()));
         assert_eq!(parse_version("copilot version: 1.34"), None);
-        assert_eq!(pinned_version("codex"), Some("0.162.1"));
+        assert_eq!(pinned_version("codex"), Some("0.180.0"));
         let same = host_login_banner("codex", "0.162.1", Some("0.162.1"));
         assert!(
             same.contains("codex 0.162.1 (the version the seats run)"),
