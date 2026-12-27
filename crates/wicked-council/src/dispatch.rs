@@ -1737,8 +1737,6 @@ fn drain_stderr(child: &mut std::process::Child, budget: Duration) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Whitespace tokenizer that keeps double-quoted spans together and strips the
-/// surrounding quotes. Good enough for the registry templates (no nested quoting).
 /// The option that keeps `codex exec` from asking for approvals, for a launch from `template` (the
 /// trusted invocation, before its prompt is placed). Codex before 0.174 forced this itself; since
 /// then exec takes the configured policy, whose default (`on-request`) offers the model approvals
@@ -1764,6 +1762,8 @@ pub fn codex_exec_approval_pin(template: &str) -> Vec<String> {
     vec!["-c".into(), "approval_policy=\"never\"".into()]
 }
 
+/// Whitespace tokenizer that keeps double-quoted spans together and strips the
+/// surrounding quotes. Good enough for the registry templates (no nested quoting).
 fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -2363,6 +2363,7 @@ mod failure_diagnostics_tests {
         for t in ["codex exec {PROMPT}", "/opt/bin/codex -c k=v exec {PROMPT}"] {
             assert_eq!(codex_exec_approval_pin(t), never, "{t}");
         }
+        #[cfg(unix)] // `registry_seat` exists on Unix only.
         assert_eq!(
             codex_exec_approval_pin(&registry_seat("codex").headless_invocation),
             never
