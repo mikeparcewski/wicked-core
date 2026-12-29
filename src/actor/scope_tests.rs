@@ -190,6 +190,145 @@ fn plan_pauses(e: &mut Engine, run: &str) -> Vec<u32> {
         .collect()
 }
 
+/// A low-risk plan is accepted while it still needs a reviewer. The choice of helper
+/// must leave both the team acknowledgement and the writer's own consent intact.
+#[test]
+fn a_post_scope_stand_in_grant_waits_for_plan_accepted_and_separate_step_consent() {
+    let run = "scope-choice";
+    let w = by_unit(|phase| {
+        (phase == "pa-scope").then(|| {
+            turn(
+                &pa_output(r#"RISK {"score":0,"reasons":["internal draft"]}"#),
+                None,
+            )
+        })
+    });
+    let mut e = engine("scope-choice", w.clone());
+    // Release a held worker even on the regression path where it dispatched too soon.
+    struct Release(Arc<Worker>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            release_all(&self.0);
+        }
+    }
+    let _release = Release(w.clone());
+    put(
+        &e,
+        "choice-doc",
+        json!([{"catalog":"produce","id":"draft","gate":"consent_before"}]),
+    );
+    e.core
+        .launch_run(LaunchSpec {
+            scope: None,
+            base_ref: None,
+            project_id: None,
+            problem: "x1 preset launch".into(),
+            clis: vec![cli("a")],
+            entity_mode: crate::EntityMode::Shared,
+            session_id: run.into(),
+            human_confirm: HumanConfirm::None,
+            auto_deliver: false,
+            repo_ref: None,
+            workflow: Some("choice-doc".into()),
+            extra_write_roots: Vec::new(),
+            extra_read_roots: Vec::new(),
+            optional_read_roots: Vec::new(),
+            project_graph: None,
+            plan: None,
+            deliver_step: None,
+            exclude_seats: Vec::new(),
+            evidence_root: None,
+            primary: Some("a".into()),
+            reduced_assurance: false,
+            helper_gate_seats: Vec::new(),
+            rigor_profile: None,
+            stand_in: crate::standin::LaunchStandIn {
+                aware: true,
+                ..Default::default()
+            },
+            power: false,
+            voice: None,
+            deliverables: Vec::new(),
+            qe_acceptance: Default::default(),
+        })
+        .expect("launch");
+    e.wait_awaiting(run, "escalation", 1);
+    let before = view(&e, run);
+    let plan = before.session.team_plan.as_ref().unwrap();
+    assert_eq!(plan.accepted_rev, 2);
+    assert!(plan.pending.is_none());
+    assert_eq!(before.units[0].status, crate::domain::UnitStatus::Done);
+    assert_eq!(
+        before.units[1].gate,
+        crate::workflow::GateSpec::ConsentBefore
+    );
+    assert!(before.units[1].last_attempt.is_none());
+    assert_eq!(
+        before.units[1].denial.as_ref().unwrap().source,
+        "stand_in_needed"
+    );
+    assert_eq!(w.calls(), [(1, 0, format!("{run}:pa-scope"))]);
+    let first = e.core.gate_actions(run).unwrap().unwrap();
+    let first_seq = first.gate_seq.unwrap();
+    assert_eq!(first.ord, 2);
+    assert!(first.actions.iter().any(|a| a.action == "use_stand_ins"));
+    e.core
+        .grant_stand_ins(run, "job", Some("operator".into()), first_seq, Some(2))
+        .unwrap();
+
+    // An early dispatch fails immediately rather than waiting for a consent gate it skipped.
+    wait_for("the writer's own consent", || {
+        w.calls().len() > 1 || e.awaiting(run).len() > 1
+    });
+    assert_eq!(
+        w.calls().len(),
+        1,
+        "reviewer consent did not release the writer"
+    );
+    let held = view(&e, run);
+    assert_eq!(held.session.team.as_ref().unwrap().plan_rev, Some(2));
+    let accepted = payloads(&e, run, tev::PLAN_ACCEPTED);
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted[1]["plan_rev"], 2);
+    assert_eq!(accepted[1]["by"], "engine");
+    assert!(held.session.assurance.pending_stand_in.is_none());
+    assert_eq!(
+        held.session.assurance.stand_in.as_ref().unwrap().by,
+        "operator"
+    );
+    assert!(held.units[1].last_attempt.is_none());
+    let consent = e.core.gate_actions(run).unwrap().unwrap();
+    assert_eq!(consent.ord, 2);
+    assert_eq!(consent.gate_kind, "consent");
+    let current = consent.gate_seq.unwrap();
+    assert_ne!(first_seq, current);
+    assert!(!consent.actions.iter().any(|a| a.action == "use_stand_ins"));
+    e.core
+        .grant_stand_ins(run, "job", Some("operator".into()), current, Some(2))
+        .expect_err("a choice about the reviewer cannot answer the writer's gate");
+    e.core
+        .confirm_gate_expecting(
+            run,
+            approve(),
+            Some("operator".into()),
+            Some(crate::workflow::GateExpect {
+                ord: Some(2),
+                plan_rev: None,
+                gate_seq: Some(current),
+            }),
+        )
+        .expect("the separate approval releases the writer");
+    wait_for("the first writer dispatch", || w.calls().len() >= 2);
+    assert_eq!(
+        w.calls(),
+        [
+            (1, 0, format!("{run}:pa-scope")),
+            (2, 0, format!("{run}:draft"))
+        ]
+    );
+    assert_eq!(payloads(&e, run, tev::PLAN_ACCEPTED), accepted);
+}
+
 /// (X1 a) The default `feature` preset in AUTO mode on a repo: the PA's scope step runs first
 /// (read-only `understand`, on the PA seat, with the `SCOPE` grammar in its instructions); it
 /// declares a small docs-only scope, which scores 0 (docs have no symbols) — the light 0-19
@@ -1063,6 +1202,7 @@ fn core_960_a_campaign_adds_required_qe_unless_the_node_or_host_skips_it() {
                 nodes: vec![CampaignNode {
                     node_id: "node".into(),
                     run_spec: RunSpec {
+                        review: Default::default(),
                         problem: "core#960 campaign QE floor".into(),
                         clis: vec![cli("a"), cli("b")],
                         entity_mode: crate::EntityMode::Shared,
@@ -1071,6 +1211,7 @@ fn core_960_a_campaign_adds_required_qe_unless_the_node_or_host_skips_it() {
                         workflow_id: Some("qe-contract".into()),
                         skip_qe_acceptance_reason: skip.map(str::to_string),
                         force_qe_acceptance: false,
+                        project_id: None,
                     },
                 }],
                 edges: vec![],
@@ -1458,3 +1599,8 @@ fn the_actor_replies_with_the_engine_repo_list_and_the_core_shows_it_2047() {
         "Core::list_repos shows the checkout's layers"
     );
 }
+
+// (59 part B)
+#[cfg(unix)]
+#[path = "document_run_tests.rs"]
+mod document_run_tests;

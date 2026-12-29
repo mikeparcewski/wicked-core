@@ -103,6 +103,7 @@ pub(crate) fn returned(output: &StepOutput, evidence: &mut UnitEvidence) -> Arri
 pub(crate) struct Posted {
     pub output: StepOutput,
     pub agent_verdict: Option<crate::validator::AgentVerdict>,
+    pub judge_decision: Option<crate::validator::JudgeDecision>,
     pub evidence: Box<UnitEvidence>,
     pub process_gen: Option<uuid::Uuid>,
     pub launch_seq: u64,
@@ -232,6 +233,7 @@ pub(crate) fn start(self_tx: &Sender<Command>, maps: Option<&Maps>, reads: Reads
         let Posted {
             output,
             agent_verdict,
+            judge_decision,
             mut evidence,
             process_gen,
             launch_seq,
@@ -296,6 +298,7 @@ pub(crate) fn start(self_tx: &Sender<Command>, maps: Option<&Maps>, reads: Reads
         let _ = tx.send(Command::ApplyStepResult {
             output,
             agent_verdict,
+            judge_decision,
             evidence,
             process_gen,
             launch_seq,
@@ -379,6 +382,7 @@ mod tests {
         let posted = |output: &StepOutput| Posted {
             output: output.clone(),
             agent_verdict: None,
+            judge_decision: Some(crate::validator::JudgeDecision::Unavailable),
             evidence: Box::default(),
             process_gen: None,
             launch_seq: 0,
@@ -387,8 +391,15 @@ mod tests {
         let back = |rx: &std::sync::mpsc::Receiver<Command>| -> Box<UnitEvidence> {
             match rx.recv_timeout(Duration::from_secs(120)) {
                 Ok(Command::ApplyStepResult {
-                    output, evidence, ..
+                    output,
+                    evidence,
+                    judge_decision,
+                    ..
                 }) => {
+                    assert_eq!(
+                        judge_decision,
+                        Some(crate::validator::JudgeDecision::Unavailable)
+                    );
                     assert_eq!(output.run_id, "r-fold");
                     evidence
                 }
@@ -518,6 +529,7 @@ mod tests {
         let posted = Posted {
             output: output.clone(),
             agent_verdict: None,
+            judge_decision: None,
             evidence: Box::default(),
             process_gen: None,
             launch_seq: 1,

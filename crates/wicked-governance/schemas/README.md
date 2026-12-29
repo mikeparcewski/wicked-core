@@ -1,15 +1,16 @@
-# Governance schema bundle — LIVE OWNER
+# Governance JSON schemas
 
-**This directory is the canonical home of the wicked governance JSON Schemas.**
-It was re-homed here (AW-2 / arch-R10, 2026-08) from the retired **wicked-brain**
-repo (`wicked-brain/schemas/`, frozen archive — read-only, never modified), lifted
-byte-for-byte at bundle `VERSION 1.1.0`. `wicked-governance` is the crate that
-enforces these contracts (`conformance.rs` write-boundary invariants, the
-`domain_model.rs` builder), so the crate owns the schemas it enforces.
+Use this directory when integrating an exporter, validator or rules client.
+Read [VERSION](VERSION) for the whole bundle. Then inspect the `$id` of
+the schema you actually consume. The two numbers can differ. The
+[Rust module](../src/schemas.rs#L11) includes the four files directly.
+After updating a local copy, compare the selected schema bytes and
+bundle version with this directory before validating a representative
+document.
 
 | File | Role | Own contract version (`$id` / `metadata.schema_version`) |
 |---|---|---|
-| `conformance-rules.schema.json` | PRESCRIPTIVE rules applied TO code — the wire format `ConformanceRule` mirrors | 1.2.0 |
+| `conformance-rules.schema.json` | PRESCRIPTIVE rules applied TO code — the wire format `ConformanceRule` mirrors | 1.3.0 |
 | `domain-model.schema.json` | DESCRIPTIVE domain model mined FROM code — garden STEERS on it | 1.2.0 |
 | `coverage.schema.json` | Front-half coverage report wire shape | 1.0.0 |
 | `vocabulary.schema.json` | Domain vocabulary spine | 1.0.0 |
@@ -48,7 +49,9 @@ enforces these contracts (`conformance.rs` write-boundary invariants, the
   STEERING unification added the optional steering fields — steering_type / applies_to /
   excludes / weight / effect / trigger / obligations / criteria / retired — relaxed the id
   pattern outside the reserved `PAT-`/`POL-` namespace, and widened `metadata.schema_version`
-  to `enum [1.0.0, 1.1.0]` so every 1.0.0 document stays valid); `domain-model` is at `1.1.0` (the optional coverage + corroboration fields, enum `[1.0.0, 1.1.0]`); the other two are at `1.0.0`.
+  to `enum [1.0.0, 1.1.0]` so every 1.0.0 document stays valid).
+  `domain-model` is at `1.2.0` and accepts `1.0.0`, `1.1.0` and `1.2.0` documents.
+  The other two schemas are at `1.0.0`.
 
 Never edit a schema without bumping both appropriately, and never edit the JSON
 in a consumer's vendored copy — re-vendor from here.

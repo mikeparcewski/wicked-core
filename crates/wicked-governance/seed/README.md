@@ -1,17 +1,14 @@
-# AW-13 seed corpus — ingest runbook
+# Ingest and check the governance examples
 
-> New to Steering? Start with the operator guide, **[../STEERING.md](../STEERING.md)** — what
-> Steering is (the unified governance surface this corpus seeds), the seven steering types,
-> the four management flows, and the quickstart. This README is the seed-run runbook it links
-> to.
+For a single rule store, follow the [three-rule example](../README.md#inspect-three-example-rules)
+or [recall the local corpus](../STEERING.md#recall-and-score-a-corpus).
+Both paths work from a Core checkout.
 
-The value-ordered doctrine seed of Steering's doc-ingest lane — the graph-backed corpus
-historically named "the architecture wiki" (estate ADR-011, arch-R9) — packaged as data + a
-repeatable driver over the shipped `wicked-core rules`
-machinery. Nothing here is a new parse path: every rule materializes through the
-MarkdownAdapter → `normalize_bundle` fail-closed pipeline, groups under a `NodeKind::RuleSet`
-parent via frontmatter `domain:` (AW-13), fans out across the deliberate store split (AW-5/AW-6),
-and relinks to enforcing code by qualified `symbol_ref` (AW-9).
+The full [seed driver](seed_wiki.py) also needs Estate binaries and source,
+additional workspace documents and the Bus specification. It indexes code,
+stages rule documents, writes stores and connects to a local Estate MCP
+process. Use a fresh directory for every run. Its staging step removes any
+existing staging directory under the supplied scratch path.
 
 ## Layout
 
@@ -30,8 +27,7 @@ and relinks to enforcing code by qualified `symbol_ref` (AW-9).
 1. **Doctrine recallable via BOTH tools, with citations** — `rules.recall` returns every seed
    rule with its `provenance.ref` (`<path>@<blob sha>#<RULE-ID>`), and
    `knowledge.recall {scope_prefix: "wiki:"}` returns scoped chunks each carrying a `source`
-   URI. Proven against the **installed released `wicked-estate-mcp`** (0.15.1, crates.io) —
-   never against a workspace build.
+   URI. Check both through the MCP executable used for the run.
 2. **RuleSets populated** — one native `NodeKind::RuleSet` node per doctrine domain
    (`plane-boundaries`, `storage-doctrine`, `mcp-surface`, `agent-behavior`, `event-grammar`,
    `cross-platform`, `engineering-doctrine`, plus `architecture-wiki` from estate ADR-011),
@@ -42,37 +38,42 @@ and relinks to enforcing code by qualified `symbol_ref` (AW-9).
 
 ## Running it
 
-```sh
-# Prereqs: the released estate binaries, installed from crates.io (the proof target):
-cargo install wicked-estate --version 0.15.1 --root <PREFIX>
-cargo install wicked-estate-mcp --version 0.15.1 --root <PREFIX>
-# and a wicked-core binary carrying the rules subcommands (cargo build --bin wicked-core).
+Use a full checkout, Python 3 and compatible `wicked-core`, `wicked-estate`
+and `wicked-estate-mcp` executables. The historical example used Estate
+0.15.1. Check the installed versions and available tools for your own run.
+The driver checks that MCP exposes `rules.recall` and that
+`knowledge.recall` accepts `scope_prefix`.
 
+Set `ESTATE_BIN_DIR` to the directory containing both Estate binaries.
+Set `ESTATE_SRC` to a Git checkout containing `docs/adr/`,
+`docs/ENGINE-CONTRACT.md` and `docs/agent-behavior-rules.md`.
+Set `WORKSPACE` to a root containing `scratch/TARGET-ARCHITECTURE.md`
+and `CLAUDE.md`, and `BUS_SPEC` to the Bus specification file. Use only
+inputs you can copy into the scratch knowledge store.
+
+From the Core repository root, run the following in a POSIX shell.
+
+```sh
+cargo build --bin wicked-core
+work=$(mktemp -d) || exit 1
+printf 'Scratch run in %s\n' "$work"
 python3 crates/wicked-governance/seed/seed_wiki.py \
-  --core-bin   target/debug/wicked-core \
-  --estate-bin <PREFIX>/bin/wicked-estate \
-  --mcp-bin    <PREFIX>/bin/wicked-estate-mcp \
-  --estate-src <path to a wicked-estate checkout> \
-  --workspace  <the wicked workspace root> \
-  --bus-spec   <workspace>/wicked-bus/reqs/SPEC.md \
-  --scratch    /tmp/aw13-seed-scratch \
-  --evidence   crates/wicked-governance/seed/evidence
+  --core-bin target/debug/wicked-core \
+  --estate-bin "${ESTATE_BIN_DIR:?Set the binary directory}/wicked-estate" \
+  --mcp-bin "$ESTATE_BIN_DIR/wicked-estate-mcp" \
+  --estate-src "${ESTATE_SRC:?Set the Estate checkout}" \
+  --workspace "${WORKSPACE:?Set the workspace root}" \
+  --bus-spec "${BUS_SPEC:?Set the specification path}" \
+  --scratch "$work/scratch" \
+  --evidence "$work/evidence"
 ```
 
-Every store the driver writes lives under `--scratch` (`enforcement.db`,
-`discovery-graph.db`, `knowledge.db`, `memory.db`, `xedge.db`). It **refuses** any store path
-under `~/.wicked-estate`, `~/.wicked-crew`, or `~/.wicked-brain`, and it never talks to a
-daemon-held store (single-writer contract, DES-OUTGOV-008).
-
-The driver **exits non-zero** unless: fanout smoke-verified every lane (rules + RuleSets +
-policies re-read through the worker's own read path), relink linked every `symbol_ref` with
-zero drift findings, `rules drift` came back clean over the staging root, every expected seed
-rule came back from `rules.recall` **with** a provenance ref, and every scoped
-`knowledge.recall` hit carried a `source`.
-
-Seeding the **real** stores (crew daemon enforcement lane over `--enforcement-crew-api`, one
-discovery replica per live repo graph, the estate knowledge store) is the same `rules fanout`
-pointed at production targets — runbook in [../STEERING.md](../STEERING.md) § "Seed & fan out".
+Inspect the new evidence directory and the driver’s exit status. Look for
+the fanout manifest, missing symbol references, drift, citations on recalled
+rules and sources for knowledge. Keep this output separate from the
+historical evidence checked in here. These scratch results apply to the
+inputs and executable versions you used. For shared stores, read
+[how to select and verify fanout targets](../STEERING.md#seed--fan-out).
 
 ## Assumptions this seed documents (rather than hides)
 

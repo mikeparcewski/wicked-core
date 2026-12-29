@@ -3081,7 +3081,7 @@ pub(crate) fn one_shot_run_id(prefix: &str) -> String {
 /// default runner. See the [`AgentVerdict`] note for the honest independence claim.
 ///
 /// The `work` is fenced and framed as untrusted DATA (MINOR-9) so an instruction embedded in it is less
-/// likely to hijack the verdict; combined with fail-closed parsing ([`parse_agent_verdict`]) and the
+/// likely to hijack the verdict; combined with fail-closed parsing ([`parse_verdict`]) and the
 /// combine rule (a lone model can never approve), a hijack degrades toward REJECT, not toward approval.
 /// (core#1413) A standalone validation: no run asked for it (a run's judge goes through
 /// [`agent_validate_with_refusals`] with its run id).
@@ -3167,6 +3167,35 @@ pub(crate) fn agent_validate_with_refusals(
     runner: &dyn StepRunner,
     asking: Option<&Asking>,
 ) -> (anyhow::Result<AgentVerdict>, Vec<(String, String)>) {
+    let (answer, refused) =
+        agent_validate_with_decision(criterion, work, excluded_seats, roster, runner, asking);
+    (answer.map(|(verdict, _)| verdict), refused)
+}
+
+/// Only a consistent, closed answer supplies a decision. The gate also denies malformed
+/// answers, so its public `pass` bit alone cannot distinguish them from a judge's REJECT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JudgeDecision {
+    Pass,
+    Reject,
+    Unavailable,
+}
+
+pub(crate) type JudgeResult = (
+    anyhow::Result<(AgentVerdict, JudgeDecision)>,
+    Vec<(String, String)>,
+);
+
+/// Keep the decision alongside the final seat's verdict through confirmation and rotation.
+pub(crate) fn agent_validate_with_decision(
+    criterion: &str,
+    work: &str,
+    excluded_seats: &[&str],
+    roster: &[AgenticCli],
+    runner: &dyn StepRunner,
+    asking: Option<&Asking>,
+) -> JudgeResult {
     let refused: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
     let verdict = agent_validate_inner(
         criterion,
@@ -3192,7 +3221,7 @@ fn agent_validate_inner(
     runner: &dyn StepRunner,
     on_refusal: &dyn Fn(&str, &str),
     asking: Option<&Asking>,
-) -> anyhow::Result<AgentVerdict> {
+) -> anyhow::Result<(AgentVerdict, JudgeDecision)> {
     // Teardown must happen on EVERY exit — verdict, rotation-exhausted bail, cancellation. Compute
     // first, release after, so no `?` or `bail!` can skip it and leak a CLI process.
     let run_id = validator_run_id();
@@ -3229,7 +3258,7 @@ fn confirm_unclosed(
     on_refusal: &dyn Fn(&str),
     asking: Option<&Asking>,
 ) -> Confirmed {
-    if !parse_verdict(reply).1 {
+    if !parse_verdict(reply).confirm_pass {
         return Confirmed::Reply(reply.to_string());
     }
     let mut ask = unit.clone();
@@ -3295,14 +3324,14 @@ fn judge_prompt(criterion: &str, work: &str) -> String {
 /// approval rule does not apply: a stand-in shares its base's provider by definition and is
 /// stamped as one. A seat refusal, a verdict-less answer, a cancel and a timeout keep today's
 /// handling (a seat failure, the human, a stop).
-pub(crate) fn judge_on_stand_in(
+pub(crate) fn judge_on_stand_in_with_decision(
     binding: &crate::standin::StandInBinding,
     invocation: &str,
     criterion: &str,
     work: &str,
     runner: &dyn StepRunner,
     asking: Option<&Asking>,
-) -> (anyhow::Result<AgentVerdict>, Vec<(String, String)>) {
+) -> JudgeResult {
     let run_id = validator_run_id();
     let prompt = format!(
         "{}\n\n{}",
@@ -3337,16 +3366,15 @@ pub(crate) fn judge_on_stand_in(
     runner.on_run_complete(&run_id);
     let key = binding.key.as_str();
     // A refusal benches the stand-in's base: the credential is what refused.
-    let failed =
-        |cause: String, text: &str| -> (anyhow::Result<AgentVerdict>, Vec<(String, String)>) {
-            (
-                Err(JudgeUnavailable {
-                    refusals: vec![format!("{key} ({cause})")],
-                }
-                .into()),
-                vec![(binding.base.clone(), text.to_string())],
-            )
-        };
+    let failed = |cause: String, text: &str| -> JudgeResult {
+        (
+            Err(JudgeUnavailable {
+                refusals: vec![format!("{key} ({cause})")],
+            }
+            .into()),
+            vec![(binding.base.clone(), text.to_string())],
+        )
+    };
     match out.status {
         StepStatus::Ok => {
             if let Some(cause) = judge_seat_refusal(&out.output) {
@@ -3356,7 +3384,7 @@ pub(crate) fn judge_on_stand_in(
                 return (Err(no_verdict_error(key, &out.output)), Vec::new());
             }
             (
-                Ok(parse_agent_verdict(&out.output).judged_by(key, false)),
+                Ok(parse_verdict(&out.output).judged_by(key, false)),
                 confirm_refused,
             )
         }
@@ -3389,7 +3417,7 @@ fn agent_validate_in(
     runner: &dyn StepRunner,
     on_refusal: &dyn Fn(&str, &str),
     asking: Option<&Asking>,
-) -> anyhow::Result<AgentVerdict> {
+) -> anyhow::Result<(AgentVerdict, JudgeDecision)> {
     // The reply must commit TWICE — opening line and FINAL line, the same word both times. A model
     // that reasons its way to the other answer has to change both, and one that changes neither but
     // argues the opposite in between contradicts a position it already fixed. `parse_agent_verdict`
@@ -3470,7 +3498,7 @@ fn agent_validate_in(
                             seat.key
                         ),
                     };
-                let verdict = parse_agent_verdict(&reply).judged_by(&seat.key, true);
+                let (verdict, decision) = parse_verdict(&reply).judged_by(&seat.key, true);
                 if verdict.pass && !crate::observed_provider::approval_is_independent(&seat.key) {
                     eprintln!(
                         "wicked-core: judge seat '{}' approved, but was not observed calling only \
@@ -3491,7 +3519,7 @@ fn agent_validate_in(
                     ));
                     continue;
                 }
-                return Ok(verdict);
+                return Ok((verdict, decision));
             }
             // An operator stopped this run, or the seat burned its whole turn ceiling.
             // Rotating would defy the stop (and re-burn the ceiling on the next seat).
@@ -3587,7 +3615,7 @@ fn agent_validate_in(
             anyhow::bail!("agent validation failed ({status:?}): {output}")
         }
     };
-    Ok(parse_agent_verdict(&reply).judged_by(DETERMINISTIC_VALIDATOR_SEAT, false))
+    Ok(parse_verdict(&reply).judged_by(DETERMINISTIC_VALIDATOR_SEAT, false))
 }
 
 /// The `StepInput` every validator-judge call uses. Extracted so the rotation and the single-runner
@@ -4134,7 +4162,7 @@ pub(crate) const EVALUATOR_VERDICT_FAIL_HEAD: &str = "the evaluator's verdict is
 pub struct EvaluatorVerdict {
     /// The normalised token after `VERDICT[:=]` on the decisive (LAST) verdict line —
     /// `Some("PASS")`, `Some("FAIL")`, `Some("CONDITIONAL")`, …; `Some("")` when the head carried
-    /// no token; `None` when no line carried the head at all.
+    /// no token; `None` when the head was absent or the decisive line offered alternatives.
     pub token: Option<String>,
     /// `true` iff `token == Some("PASS")`. Every other token, an empty token and a missing line
     /// are NOT PASS (D-9). No alias table: a condition is a FAIL whose condition is the finding.
@@ -4151,6 +4179,9 @@ pub struct EvaluatorVerdict {
     /// and are not a trim). Propagates to `UnitDenial.findings_trimmed` and then to
     /// `gateEscalated.verdictSummaryTrimmed` so a client can detect the cap without parsing `…`.
     pub findings_trimmed: bool,
+    /// Byte ranges in findings copied from consecutive source lines.
+    /// Excludes inserted notices. The cap normalizes CRLF between lines.
+    pub(crate) finding_spans: Vec<(usize, usize)>,
 }
 
 impl EvaluatorVerdict {
@@ -4159,6 +4190,10 @@ impl EvaluatorVerdict {
     /// gate prompt shows — `actor::reason_head`; the whole text rides `verdictSummary`).
     pub(crate) fn denial_reason(&self) -> String {
         let head = match self.token.as_deref() {
+            None if self.findings.lines().any(is_verdict_line) => {
+                "the evaluator gave multiple verdict options on one line. End with just one verdict"
+                    .to_string()
+            }
             None => EVALUATOR_VERDICT_MISSING.to_string(),
             Some("FAIL") => EVALUATOR_VERDICT_FAIL_HEAD.to_string(),
             Some("") => "the evaluator's `VERDICT:` line carries no token (contract: `VERDICT: \
@@ -4182,13 +4217,14 @@ impl EvaluatorVerdict {
 const VERDICT_LINE_DECORATION: [char; 5] = ['#', '*', '-', '>', '`'];
 const EVALUATOR_FINDINGS_CAP: usize = 4096;
 
-/// Parse an Evaluator-role unit's OWN verdict from its output (des-adjudicated §4.1, verbatim):
+/// Parse an Evaluator-role unit's OWN verdict from its output (des-adjudicated §4.1):
 /// for every line, trim and strip leading decoration ([`VERDICT_LINE_DECORATION`] + whitespace);
 /// the line counts when its FIRST token splits on `:`/`=` into a head that normalises
 /// (edge punctuation trimmed, uppercased — `parse_agent_verdict`'s `norm`) to `VERDICT`; its token
 /// is the rest of that first token when non-empty (`VERDICT=PASS REVIEWER=x`), else the next
 /// word (`VERDICT: PASS`, `**VERDICT: PASS**`, `## Verdict: FAIL`, `VERDICT: PASS.`), normalised
-/// the same way. The LAST such line decides; `pass` iff its token is `PASS`. No alias table, no
+/// the same way. The LAST such line decides. A second verdict head or an immediate choice like
+/// `PASS or FAIL` on that line gives no verdict. Only a single `PASS` passes. No alias table, no
 /// count rule: `CONDITIONAL`, `APPROVE`, `REJECT`, `SKIP`, a bare head and no line at all are all
 /// NOT PASS, each named in [`EvaluatorVerdict::denial_reason`]. Pure; never sees a unit that is not
 /// an Evaluator agent unit (the fold gates on the same predicate as the prompt line).
@@ -4196,11 +4232,7 @@ const EVALUATOR_FINDINGS_CAP: usize = 4096;
 /// Grammar-inherent limits (review-L1-513 LOW 6 — for the evaluator TEXT garden/crew carry, not
 /// this parser): `VERDICT: PASS (with conditions)` reads PASS (the token is the first word — a
 /// condition must be spelled `VERDICT: FAIL` with the condition as the finding); a numbered-list
-/// line `1. VERDICT: FAIL` is not a verdict line (`1.` is the first token) → MISSING → the gate
-/// (fail-closed, harmless); an echoed contract sentence as the LAST line (`VERDICT: PASS or
-/// VERDICT: FAIL`) reads PASS — the text forbids quoting another `VERDICT:` line and asks for the
-/// verdict LAST. No ambiguity rule is added here by ruling (des-adjudicated §4.1: no alias table,
-/// no count rule).
+/// line `1. VERDICT: FAIL` is not a verdict line (`1.` is the first token).
 pub(crate) fn parse_evaluator_verdict(raw: &str) -> EvaluatorVerdict {
     let norm = |t: &str| {
         t.trim_matches(|c: char| !c.is_alphanumeric())
@@ -4227,14 +4259,23 @@ pub(crate) fn parse_evaluator_verdict(raw: &str) -> EvaluatorVerdict {
         };
         // The LAST verdict line decides — a model that reasons past an early token and restates
         // its verdict at the end (where the contract asks for it) is read at the end.
-        decisive = Some(token);
+        // An echoed choice must clear any earlier answer. Neither approve it nor report a
+        // real FAIL (which would send the work back). Keep specialist fields like REVIEWER=x.
+        let alternatives = matches!(token.as_str(), "PASS" | "FAIL")
+            && (words.clone().any(is_verdict_line)
+                || words
+                    .find(|w| {
+                        !matches!(*w, "|" | "/" | "&") && !matches!(norm(w).as_str(), "AND" | "OR")
+                    })
+                    .is_some_and(|w| matches!(norm(w).as_str(), "PASS" | "FAIL")));
+        decisive = (!alternatives).then_some(token);
     }
     let trimmed = raw.trim();
     let count = trimmed.chars().count();
     // (core#2004) Trimmed means a line was cut, not that the output passed the cap: ITEM lines
     // alone past it are kept whole and carry no elision.
-    let (findings, findings_trimmed) = if count <= EVALUATOR_FINDINGS_CAP {
-        (trimmed.to_string(), false)
+    let (findings, findings_trimmed, finding_spans) = if count <= EVALUATOR_FINDINGS_CAP {
+        (trimmed.to_string(), false, vec![(0, trimmed.len())])
     } else {
         cap_findings(trimmed)
     };
@@ -4244,6 +4285,7 @@ pub(crate) fn parse_evaluator_verdict(raw: &str) -> EvaluatorVerdict {
         pass,
         findings,
         findings_trimmed,
+        finding_spans,
     }
 }
 
@@ -4289,7 +4331,7 @@ fn is_rule_na_line(line: &str) -> bool {
 /// findings pass the cap only when the ITEM and verdict lines, with that one note line, do: no
 /// item verdict is lost. Answers whether any line was cut (none is when only ITEM and verdict lines
 /// pass the cap).
-fn cap_findings(trimmed: &str) -> (String, bool) {
+fn cap_findings(trimmed: &str) -> (String, bool, Vec<(usize, usize)>) {
     #[derive(Clone, Copy, PartialEq)]
     enum Class {
         Keep,
@@ -4367,14 +4409,47 @@ fn cap_findings(trimmed: &str) -> (String, bool) {
         )
     });
     let first_cut = (0..lines.len()).find(|&i| shown[i].is_none() && !lines[i].trim().is_empty());
-    let mut out: Vec<String> = Vec::new();
-    for (i, s) in shown.into_iter().enumerate() {
+    // Preserve provenance at the cut. Looking up repeated lines later
+    // cannot tell which occurrence survived or where a gap was removed.
+    let mut out = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    let mut adjacent = false;
+    for (i, line) in shown.into_iter().enumerate() {
         if Some(i) == first_cut {
-            out.extend(note.clone());
+            if let Some(msg) = &note {
+                at += msg.len() + 1;
+                out.push(msg.clone());
+            }
         }
-        out.extend(s);
+        let Some(s) = line else {
+            adjacent = false;
+            continue;
+        };
+        let start = at + if s == lines[i] { 0 } else { '…'.len_utf8() };
+        let end = at + s.len();
+        if let Some(span) = spans.last_mut().filter(|_| adjacent && start == at) {
+            span.1 = end;
+        } else if start < end {
+            spans.push((start, end));
+        }
+        adjacent = start < end || (adjacent && start == at);
+        at = end + 1;
+        out.push(s);
     }
-    (out.join("\n"), note.is_some() || tail_cut)
+    (out.join("\n"), note.is_some() || tail_cut, spans)
+}
+
+struct ParsedJudge {
+    verdict: AgentVerdict,
+    decision: JudgeDecision,
+    confirm_pass: bool,
+}
+
+impl ParsedJudge {
+    fn judged_by(self, seat: &str, distinct: bool) -> (AgentVerdict, JudgeDecision) {
+        (self.verdict.judged_by(seat, distinct), self.decision)
+    }
 }
 
 /// Parse the reviewer's verdict FAIL-CLOSED (core#128). Keyword-FREE lines (CLI warning banners,
@@ -4396,7 +4471,7 @@ fn cap_findings(trimmed: &str) -> (String, bool) {
 /// The flag is true only for a reply whose decision line is a well-formed `PASS` and whose closing
 /// line is missing (core#1945: the one case [`confirm_unclosed`] confirms). An unclosed `REJECT` is
 /// a REJECT whatever a confirm says, so it is never confirmed.
-fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
+fn parse_verdict(raw: &str) -> ParsedJudge {
     // Normalize a token: drop leading/trailing non-alphanumerics (so `PASS.`/`REJECT:` normalize) then
     // uppercase.
     let norm = |t: &str| {
@@ -4458,8 +4533,8 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
             "PASS" if decisive && !mentions_reject => true,
             "REJECT" if decisive && !mentions_pass => false,
             _ => {
-                return (
-                    AgentVerdict {
+                return ParsedJudge {
+                    verdict: AgentVerdict {
                         judge_cli: None,
                         judge_distinct: None,
                         seat_failure: None,
@@ -4469,8 +4544,9 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                         "ambiguous or malformed verdict at the decision line (fail-closed): {line}"
                     ),
                     },
-                    false,
-                )
+                    decision: JudgeDecision::Unavailable,
+                    confirm_pass: false,
+                }
             }
         };
 
@@ -4509,8 +4585,8 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
             })
             .unwrap_or_default();
         if closing.is_empty() {
-            return (
-                AgentVerdict {
+            return ParsedJudge {
+                verdict: AgentVerdict {
                     judge_cli: None,
                     judge_distinct: None,
                     seat_failure: None,
@@ -4522,12 +4598,13 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                      unconfirmed — failing closed (FINDING-085)]"
                 ),
                 },
-                first == "PASS",
-            );
+                decision: JudgeDecision::Unavailable,
+                confirm_pass: first == "PASS",
+            };
         }
         if closing != first {
-            return (
-                AgentVerdict {
+            return ParsedJudge {
+                verdict: AgentVerdict {
                     judge_cli: None,
                     judge_distinct: None,
                     seat_failure: None,
@@ -4538,8 +4615,9 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                      failing closed (FINDING-085)]"
                 ),
                 },
-                false,
-            );
+                decision: JudgeDecision::Unavailable,
+                confirm_pass: false,
+            };
         }
 
         // Belt to the braces above: a line BETWEEN the two commitments that leads with the opposite
@@ -4558,8 +4636,8 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                 (lead == "PASS" && first == "REJECT") || (lead == "REJECT" && first == "PASS")
             });
         if contradicted_later {
-            return (
-                AgentVerdict {
+            return ParsedJudge {
+                verdict: AgentVerdict {
                     judge_cli: None,
                     judge_distinct: None,
                     seat_failure: None,
@@ -4570,12 +4648,13 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                      the opposite — failing closed (FINDING-085)]"
                 ),
                 },
-                false,
-            );
+                decision: JudgeDecision::Unavailable,
+                confirm_pass: false,
+            };
         }
 
-        return (
-            AgentVerdict {
+        return ParsedJudge {
+            verdict: AgentVerdict {
                 judge_cli: None,
                 judge_distinct: None,
                 seat_failure: None,
@@ -4583,12 +4662,17 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                 pass: leading,
                 reasoning,
             },
-            false,
-        );
+            decision: if leading {
+                JudgeDecision::Pass
+            } else {
+                JudgeDecision::Reject
+            },
+            confirm_pass: false,
+        };
     }
     // No contract line anywhere — never a lone-model approve on ambiguous/malformed output.
-    (
-        AgentVerdict {
+    ParsedJudge {
+        verdict: AgentVerdict {
             judge_cli: None,
             judge_distinct: None,
             seat_failure: None,
@@ -4599,13 +4683,14 @@ fn parse_verdict(raw: &str) -> (AgentVerdict, bool) {
                 raw.trim()
             ),
         },
-        false,
-    )
+        decision: JudgeDecision::Unavailable,
+        confirm_pass: false,
+    }
 }
 
-/// [`parse_verdict`] without its unclosed flag.
+#[cfg(test)]
 fn parse_agent_verdict(raw: &str) -> AgentVerdict {
-    parse_verdict(raw).0
+    parse_verdict(raw).verdict
 }
 
 /// The gate verdict from the rev0.4 combination rule.
@@ -5303,6 +5388,41 @@ mod tests {
             v.findings
         );
         assert!(v.findings.ends_with("VERDICT: FAIL"));
+    }
+
+    #[test]
+    fn parse_evaluator_verdict_rejects_echoed_choices_even_after_a_pass() {
+        for line in [
+            "VERDICT: PASS or VERDICT: FAIL",
+            "> `Verdict: pass` OR **VERDICT: FAIL**",
+            "VERDICT=PASS / VERDICT=FAIL",
+            "VERDICT: FAIL or VERDICT: PASS",
+            "VERDICT: PASS or FAIL",
+            "VERDICT: PASS | FAIL",
+            "VERDICT: PASS and FAIL",
+        ] {
+            for raw in [line.to_string(), format!("VERDICT: PASS\n{line}")] {
+                let v = parse_evaluator_verdict(&raw);
+                assert!(!v.pass, "{raw}");
+                assert_eq!(v.token, None, "{raw}");
+                assert!(v.denial_reason().contains("multiple verdict options"));
+                assert_eq!(v.findings, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_evaluator_verdict_accepts_a_clear_answer_after_the_instructions() {
+        let echo = "VERDICT: PASS or VERDICT: FAIL";
+        let pass = parse_evaluator_verdict(&format!("{echo}\nVERDICT=PASS REVIEWER=x RUN_ID=y"));
+        assert!(pass.pass);
+        assert_eq!(pass.token.as_deref(), Some("PASS"));
+        let fail =
+            parse_evaluator_verdict(&format!("{echo}\nVERDICT: FAIL — pass rate was too low"));
+        assert_eq!(fail.token.as_deref(), Some("FAIL"));
+        assert!(fail
+            .denial_reason()
+            .starts_with(EVALUATOR_VERDICT_FAIL_HEAD));
     }
 
     /// DES-L1 PR-1A §7 (4): the evaluator's OWN verdict grammar (des-adjudicated §4.1) — decoration
@@ -8327,7 +8447,7 @@ mod tests {
         let r = QuotaFirst {
             tried: Mutex::new(Vec::new()),
         };
-        let (verdict, refused) = agent_validate_with_refusals(
+        let (verdict, refused) = agent_validate_with_decision(
             "c",
             "w",
             &[DETERMINISTIC_VALIDATOR_SEAT, "pi"],
@@ -8335,7 +8455,8 @@ mod tests {
             &r,
             None,
         );
-        let v = verdict.expect("a seat past the exhausted one answered");
+        let (v, decision) = verdict.expect("a seat past the exhausted one answered");
+        assert_eq!(decision, JudgeDecision::Reject);
         assert!(!v.pass, "opencode's real REJECT is the verdict");
         assert_eq!(
             v.judge_cli.as_deref(),
@@ -8605,6 +8726,35 @@ mod tests {
                 tools: Vec::new(),
                 governed: false,
             }
+        }
+    }
+
+    #[test]
+    fn judge_decision_tracks_only_a_complete_answer_after_confirmation() {
+        use JudgeDecision::*;
+        let roster = [
+            seat("claude", "claude -p {PROMPT}"),
+            seat("pi", "pi run {PROMPT}"),
+        ];
+        for (replies, expected, calls) in [
+            (vec!["REJECT\n[verdict drift: quoted]\nREJECT"], Reject, 1),
+            (vec!["REJECT"], Reject, 1),
+            (vec!["PASS or REJECT\nREJECT"], Unavailable, 1),
+            (vec!["REJECT\nPASS\nREJECT"], Unavailable, 1),
+            (vec!["REJECT missing evidence"], Unavailable, 1),
+            (vec!["PASS meets the criterion", "PASS"], Pass, 2),
+            (vec!["PASS meets the criterion", "REJECT"], Unavailable, 2),
+            (vec!["PASS meets the criterion", "unclear"], Unavailable, 2),
+        ] {
+            let runner = ScriptedJudge(std::sync::Mutex::new(replies), Default::default());
+            let (answer, refused) =
+                agent_validate_with_decision("c", "w", &["claude"], &roster, &runner, None);
+            let (verdict, decision) = answer.unwrap();
+            assert_eq!(decision, expected, "{verdict:?}");
+            assert_eq!(verdict.pass, expected == Pass);
+            assert_eq!(verdict.judge_cli.as_deref(), Some("pi"));
+            assert!(refused.is_empty());
+            assert_eq!(runner.1.lock().unwrap().len(), calls);
         }
     }
 
@@ -9633,7 +9783,7 @@ mod budget_tests {
             display: None,
             abandoned: false,
         };
-        let (verdict, refused) = judge_on_stand_in(
+        let (verdict, refused) = judge_on_stand_in_with_decision(
             &binding,
             "claude -p {PROMPT}",
             "the criterion",
@@ -9641,7 +9791,8 @@ mod budget_tests {
             &runner,
             Some(&Asking::run("run-1")),
         );
-        let v = verdict.expect("a verdict");
+        let (v, decision) = verdict.expect("a verdict");
+        assert_eq!(decision, JudgeDecision::Pass);
         assert!(v.pass);
         assert_eq!(v.judge_cli.as_deref(), Some("claude~2"));
         assert_eq!(v.judge_distinct, Some(false));

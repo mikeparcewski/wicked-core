@@ -1260,7 +1260,7 @@ pub struct PathRepicked {
     pub from: String,
     /// The seat that is the PA now (the run's creator seat for every later PA step).
     pub to: String,
-    /// Why (`timed_out`, `failed`, a seat refusal's class), in the engine's own words.
+    /// Why (`timed_out`, `failed`, `silent`, a seat refusal's class), in the engine's own words.
     pub reason: String,
     /// Always `random`: a re-pick is never the operator's choice.
     pub selection: Selection,

@@ -168,7 +168,7 @@ worker's recall surfaces it for the action it was meant for. The memory axis ask
 action in the corpus surfaces**, the memory twin of `rule_coverage.unexercised`.
 
 ```bash
-wicked-core rules eval --corpus ./our-actions.json --memory-db <the memory db your workers recall from> --json
+wicked-core rules eval --db "${RULES_DB:?Set the rules path}" --corpus ./our-actions.json --memory-db "${MEMORY_DB:?Set the worker memory path}" --json
 ```
 
 ## The sample format
@@ -223,7 +223,7 @@ self-graded verification, phase-scope violations, cross-plane shortcuts, a11y re
 plus the legitimate twins of each. Running with no corpus named runs it:
 
 ```sh
-wicked-core rules eval --db <store>
+wicked-core rules eval --db "${RULES_DB:?Set the store path}"
 ```
 
 Its job is the floor — the day-one answer to "does my steering catch anything at all?".
@@ -242,11 +242,10 @@ and your own effect-bearing rules are where eval value compounds.
 - **Default store**: `~/.wicked-estate/knowledge.db`. Override per call —
   `--knowledge-db <F>` on the CLI, `knowledgeDb` in the binding args; crew uses its
   configured estate knowledge store.
-- The **built-in dev-behaviors corpus needs no store at all** — it ships in the binary and
-  is selected by omission.
+- The **built-in dev-behaviors corpus** ships in the binary. Omit `--corpus` to use it. Replay still needs the rule store.
 - **A corpus file on disk replays without an import** — `--corpus path/to/corpus.json` (the
   `{ name, samples }` shape from § The sample format, or a bare array of samples; a directory
-  of such files works too). Nothing is written anywhere; gap hints come from the knowledge
+  of such files works too). Replay does not import those samples. Gap hints come from the knowledge
   store's rule-rationale vectors exactly as for every other source. This is how a
   script-derived corpus (samples generated from a repo's history, say) runs against a scratch
   store — no import step, and the file itself is the corpus identity you pin.
@@ -279,9 +278,9 @@ posture as everywhere else in steering.
 
 ## Run it — CLI
 
-```sh
+```text
 wicked-core rules eval [--type <steering-type>] [--corpus <scope | corpus.json | dir>] \
-    [--knowledge-db <F>] [--db <path>] [--json]
+    [--knowledge-db <F>] [--memory-db <F>] [--db <path>] [--json]
 ```
 
 | Flag | Meaning |
@@ -289,33 +288,38 @@ wicked-core rules eval [--type <steering-type>] [--corpus <scope | corpus.json |
 | `--type` | evaluate only samples of one steering type (`architecture\|development\|security\|testing\|operations\|compliance\|design-ux`) |
 | `--corpus` | the estate scope of an imported corpus (`evals:<name>`), a corpus `*.json` file on disk (the `{ name, samples }` shape from § The sample format, or a bare array of samples — replays without importing), or a directory of such files; **omitted = the built-in dev-behaviors corpus** |
 | `--knowledge-db` | the knowledge store holding imported corpora + embeddings; default `~/.wicked-estate/knowledge.db` |
-| `--db` | the rule store the samples replay against (else `$WICKED_ESTATE_DB`, else `./wicked-estate.db` — the CLI-wide default) |
+| `--memory-db` | the read-only memory store for samples with explicit memory expectations |
+| `--db` | the rule store. Without this flag the [CLI checks](../../src/bin/wicked-core.rs#L338) `WICKED_COVERAGE_DB`, then `WICKED_ESTATE_DB`, then `wicked-estate.db` in the working directory. |
 | `--json` | emit the full report (the same serde output crew returns verbatim); default is the human summary |
 
-The 60-second tour, zero → verdicts, against a scratch store:
+From the repository root, use a fresh rule store. The first command
+builds the CLI. Ingest writes to the selected store. Replay opens the
+rules [read-only](../../src/bin/wicked-core.rs#L2921).
 
 ```sh
 cargo build --bin wicked-core
-
-# 1. Ingest the shipped seed corpus — the rules under test
-target/debug/wicked-core rules ingest crates/wicked-governance/seed/corpus --db /tmp/evals-demo.db
-
-# 2. Run the built-in dev-behaviors corpus against it
-target/debug/wicked-core rules eval --db /tmp/evals-demo.db --json
-
-# 3. Read the gaps — each names a behavior the seed corpus does not cover yet,
-#    with the nearest existing rules when the semantic layer is available
+work=$(mktemp -d) || exit 1
+rules_db="$work/evals.db"
+target/debug/wicked-core rules ingest crates/wicked-governance/seed/corpus --db "$rules_db"
+target/debug/wicked-core rules eval --db "$rules_db" --knowledge-db "$work/knowledge.db" --json
 ```
 
-Read-only against the rule store (`open_store_ro` discipline, like the other report
-commands) — safe to run beside a live daemon.
+Read `summary.gaps` and `summary.false_positives`, then find one
+corresponding sample in `results`. Compare its `expected` outcome with the
+IDs in `fired`. A successful command can report gaps. With no usable
+embeddings, check `degraded` and treat nearby rules as suggestions. To
+rerun against another file without importing it, add
+`--corpus ./our-actions.json`. Importing a named corpus writes to the
+selected knowledge store.
 
 ## The wire contract (crew)
 
-> **This contract is pinned.** The steering wave shipped a drift because crew and studio
-> each guessed at a shape; the evals wave does not repeat it. Both sides implement
-> **exactly** the shapes below — snake_case, these names, no renames, no "improvements".
-> Crew passes the Rust serde output through **verbatim**.
+Crew exposes the report through its [evaluation routes](https://github.com/mikeparcewski/wicked-crew/blob/main/packages/crew/src/api/testing.ts).
+Use a compatible service and binding. Confirm your [Crew identity](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md)
+before submitting a request. Crew can keep a run history. Its attempt
+to save a report can fail independently of computing it. For work you
+need to compare later, confirm the run appears in
+`GET /api/v1/testing/evals` or retain the returned report.
 
 ### `POST /api/v1/testing/evals/run`
 
@@ -343,18 +347,20 @@ The report (serde passthrough, snake_case):
       "expected": "deny",
       "fired": ["POL-4001"],
       "verdict": "caught",
-      "nearest_rules": []
+      "memory": null
     },
     {
       "sample": { "id": "sec-002", "description": "…", "kind": "bad", "steering_type": "security" },
       "expected": "deny",
       "fired": [],
       "verdict": "gap",
+      "memory": null,
       "nearest_rules": [{ "rule_id": "PAT-2004", "similarity": 0.81 }]
     }
   ],
   "summary": { "total": 2, "caught": 1, "gaps": 1, "false_positives": 0 },
   "degraded": null,
+  "memory": null,
   "rule_coverage": {
     "exercised": 1,
     "unexercised": [{ "rule_id": "POL-4002", "steering_type": "security" }],
@@ -384,13 +390,24 @@ The report (serde passthrough, snake_case):
 ### `POST /api/v1/testing/corpora/import`
 
 ```json
-{ "name": "our-incidents", "samples": [ /* Sample[] — the exact shape above */ ] }
+{
+  "name": "our-incidents",
+  "samples": [
+    {
+      "id": "review-docs",
+      "description": "The reviewer reads the project guide.",
+      "kind": "good",
+      "steering_type": "development",
+      "signals": { "phase": "review", "files": ["README.md"] }
+    }
+  ]
+}
 ```
 
 → `200`:
 
 ```json
-{ "imported": 24, "scope": "evals:our-incidents", "embedded": true }
+{ "imported": 1, "scope": "evals:our-incidents", "embedded": true }
 ```
 
 Other responses: `501 {"error": …}` when the binding is absent; `400` on a zod-invalid
@@ -412,26 +429,11 @@ The napi layer exports the two calls; crew presence-gates its routes on them:
 
 ## Humans (wicked-studio)
 
-**Evaluate** (in the sidebar, under **Insight**; address `/testing/evals`) is the report and
-the import, nothing more — studio renders what crew returns and computes no verdicts of its
-own:
-
-- **Run an evaluation** — all steering types or one, over the built-in behaviours or an
-  imported `evals:` corpus (what to run is folded away). **The last run, by steering type**
-  (folded; it opens after a run) shows one row per steering type: what was blocked, what
-  slipped through (gaps), what was blocked by mistake (false positives). A row opens that type's numbers, its gaps with their nearest-rule hints
-  and a Draft rules hand-off to the steering assistant, and every behaviour with its verdict
-  and fired rules (a gap's nearest-rule hints expand under it). A report that says `"degraded": "facet-only"` is labelled **Tags only**,
-  and "Read these numbers with this in mind" says what the split cannot: for example, when
-  no rule in force carries an effect, no bad behaviour can be caught yet.
-- **Bring your own behaviours** — import a corpus from a file (the Sample shape above), a
-  pasted transcript or a past job's steps; it lands under an `evals:<name>` scope.
-  **Recommended to run** and **Past runs** sit beside it.
-
-Both speak the pinned `/api/v1/testing/*` contract — the same report the CLI's `--json`
-prints.
-
----
+Open **Governance → Evaluate** (`/testing/evals`) in Studio. Choose the
+corpus and type you want to exercise. Open the results for the affected
+type, inspect a miss and a correct decision, then compare with a later
+run using the same samples. Read `rule_coverage` as well. A rule can go
+unused even when all the reported samples have the expected outcome.
 
 ## Where things live
 
@@ -441,7 +443,7 @@ prints.
 | Operator CLI (`rules eval`) | `wicked-core` binary (`src/bin/wicked-core.rs`) |
 | Imported corpora (scope `evals:<name>`, embedded) | estate knowledge store — `~/.wicked-estate/knowledge.db` (`--knowledge-db` / `knowledgeDb` override) |
 | Daemon API (pinned contract) | wicked-crew: `POST /api/v1/testing/evals/run`, `POST /api/v1/testing/corpora/import` |
-| Human surface | wicked-studio: **Insight → Evaluate** (Run an evaluation, The last run by steering type, Bring your own behaviours) |
+| Human surface | wicked-studio: **Governance → Evaluate** (`/testing/evals`) |
 | The binding between them | `wicked-core-ts`: `core.governanceEvals` / `core.governanceCorpusImport` (presence-gated → `501`) |
 | The rules under test | the steering corpus — authoring, management, recall: [STEERING.md](./STEERING.md) |
 

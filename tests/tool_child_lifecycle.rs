@@ -856,6 +856,7 @@ fn campaign_cancel_kills_the_live_tool_child_through_cancel_campaign() {
         nodes: vec![CampaignNode {
             node_id: node_id.into(),
             run_spec: RunSpec {
+                review: Default::default(),
                 problem: "kill test".into(),
                 clis: vec![cli("stub")],
                 entity_mode: EntityMode::Shared,
@@ -864,6 +865,7 @@ fn campaign_cancel_kills_the_live_tool_child_through_cancel_campaign() {
                 workflow_id: Some("campaign-tool".into()),
                 skip_qe_acceptance_reason: None,
                 force_qe_acceptance: false,
+                project_id: None,
             },
         }],
         edges: vec![],

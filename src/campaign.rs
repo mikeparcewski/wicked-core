@@ -38,6 +38,42 @@ pub(crate) const CAMPAIGN: &str = "campaign";
 
 // ── data model (DES §2) ────────────────────────────────────────────────────────
 
+/// The review defaults saved for one job. A campaign definition cannot grant
+/// stand-ins on a person's behalf. An aware job without routing asks at a hold.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CampaignReview {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stand_in_aware: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "routing_token"
+    )]
+    pub review_routing: Option<crate::ReviewRouting>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stand_in_models: BTreeMap<String, crate::StandInReviewModels>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parties: Vec<String>,
+}
+
+// A unit enum would also accept {"automatic":null}. Only a string can select a policy.
+fn routing_token<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::ReviewRouting>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| {
+            serde_json::from_value(serde_json::Value::String(s)).map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
+// Inspect reserved keys and fields before the typed roster drops unknown metadata.
+fn campaign_roster<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AgenticCli>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(d)?;
+    crate::refuse_forged_stand_ins(&raw).map_err(serde::de::Error::custom)?;
+    serde_json::from_value(serde_json::Value::Array(raw)).map_err(serde::de::Error::custom)
+}
+
 /// What one campaign node runs — the reusable Run specification (mirrors [`LaunchSpec`] minus the
 /// `session_id`, which `dispatch()` derives from `(campaign, node, attempt)`, §2.1). A node inherits
 /// governance, worktree isolation, HITL gates, live output, and per-Run resume for free.
@@ -46,7 +82,11 @@ pub struct RunSpec {
     /// The free-text problem this node's Run decomposes into ordered units.
     pub problem: String,
     /// The council roster (`AgenticCli` seats) convened for this node's Run.
+    #[serde(deserialize_with = "campaign_roster")]
     pub clis: Vec<AgenticCli>,
+    /// Per-job review settings, omitted on legacy campaign definitions.
+    #[serde(flatten)]
+    pub review: CampaignReview,
     /// Shared vs isolated collection scope for the node's Run.
     pub entity_mode: EntityMode,
     /// The node's internal human-confirm gate policy. `#[serde(default)]` (→ `None`) for back-compat.
@@ -73,9 +113,37 @@ pub struct RunSpec {
     /// applies when it is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_qe_acceptance: bool,
+    /// The registered project this node's Run is filed in, as `LaunchOptions.projectId` is for any
+    /// other launch: its rules are in force for the Run from the first plan on. The caller names it;
+    /// it is never inferred from the repository. Unknown or archived: the node's launch fails with
+    /// that reason, never an unfiled Run. Absent: an unfiled Run, as before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 impl RunSpec {
+    fn launch_review(&self) -> Result<crate::LaunchStandIn, String> {
+        let plan = crate::LaunchStandIn {
+            aware: self.review.stand_in_aware,
+            pause_on_reviewer_quota: false,
+            review_routing: self.review.review_routing,
+            review_models: self.review.stand_in_models.clone(),
+            parties: self.review.parties.clone(),
+            consent: None,
+        };
+        plan.validate(false)?;
+        // Native Rust callers can construct a roster without deserializing it.
+        if plan.aware {
+            let keys: Vec<_> = self
+                .clis
+                .iter()
+                .map(|c| serde_json::json!({"key": c.key}))
+                .collect();
+            crate::refuse_forged_stand_ins(&keys)?;
+        }
+        Ok(plan)
+    }
+
     /// This node's own QE word (refused when it gives both a skip and a force).
     pub(crate) fn qe_word(&self) -> Result<crate::assurance::QeOverride, String> {
         crate::assurance::QeOverride::from_wire(
@@ -107,15 +175,14 @@ impl RunSpec {
             auto_deliver: false,
             repo_ref: self.repo_ref.clone(),
             workflow: self.workflow_id.clone(),
-            // Campaign nodes are unfiled in v1 — a campaign-level projectId is an open question
-            // (DES-PROJECT-001 §9); filing a campaign's runs rides the daemon, not the scheduler.
-            project_id: None,
+            // The project the caller filed this node in; `launch_run_inner` checks and files it.
+            project_id: self.project_id.clone(),
             // Campaign runs deliver inside their worktrees; no widening (core#259) —
             // and no read widening either (core#294).
             extra_write_roots: Vec::new(),
             extra_read_roots: Vec::new(),
             optional_read_roots: Vec::new(),
-            // Unfiled (above) ⇒ no project graph. A campaign node's workers see their own repo,
+            // No project graph, filed or not. A campaign node's workers see their own repo,
             // which is what a campaign fans out over anyway.
             project_graph: None,
             plan: None,
@@ -126,7 +193,7 @@ impl RunSpec {
             reduced_assurance: false,
             helper_gate_seats: Vec::new(),
             rigor_profile: None,
-            stand_in: Default::default(),
+            stand_in: self.launch_review().map_err(anyhow::Error::msg)?,
             power: false,
             voice: None,
             deliverables: Vec::new(),
@@ -436,6 +503,7 @@ impl Campaign {
                     | HumanDecision::ConsentChoice { .. }
                     | HumanDecision::Rejudge
                     | HumanDecision::RetryQe
+                    | HumanDecision::ReleaseReview
                     | HumanDecision::UseStandIns { .. } => None,
                     // (DES-RULE-CHECK-001 S2) The skips' reasons are the record.
                     HumanDecision::RecheckRules { skips } => (!skips.is_empty()).then(|| {
@@ -582,6 +650,9 @@ pub fn validate(def: &CampaignDef) -> Result<(), String> {
         // (QE acceptance) The word's own shape is checked here, before anything persists; whether
         // the node's workflow requires QE acceptance is the launch's to judge (a preset may change
         // between define time and dispatch).
+        n.run_spec
+            .launch_review()
+            .map_err(|e| format!("node {}: {e}", n.node_id))?;
         match n.run_spec.qe_word() {
             Err(e) => return Err(format!("node {}: {e}", n.node_id)),
             Ok(crate::assurance::QeOverride::Skip(r)) if r.trim().is_empty() => {
@@ -696,6 +767,68 @@ pub fn get_campaign(store: &dyn GraphRead, id: &str) -> anyhow::Result<Option<Ca
         Some(node) => Ok(Some(Campaign::from_node(&node)?)),
         None => Ok(None),
     }
+}
+
+/// A numbered per-run retry/grant goes through the ordinary actor, not the
+/// campaign approval queue. Reserve its freed slot in the same answer batch.
+/// A scheduler-driven approval already acquired its slot in dispatch().
+pub(crate) fn stand_in_slot(
+    store: &dyn GraphRead,
+    run_id: &str,
+) -> anyhow::Result<Option<(Node, String)>> {
+    let Some((id, tail)) = run_id.split_once(':') else {
+        return Ok(None);
+    };
+    let Some((node, attempt)) = tail.split_once(':') else {
+        return Ok(None);
+    };
+    if attempt
+        .strip_prefix('a')
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(mut campaign) = get_campaign(store, id)? else {
+        return Ok(None);
+    };
+    if !campaign
+        .def
+        .nodes
+        .iter()
+        .any(|n| n.node_id == node && n.run_spec.review.stand_in_aware)
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        campaign.id == id
+            && campaign.derive_run_id(node) == run_id
+            && campaign
+                .node_run_id
+                .get(node)
+                .is_some_and(|active| active == run_id),
+        "campaign node has moved to another attempt"
+    );
+    anyhow::ensure!(
+        campaign.status == CampaignStatus::Running
+            && campaign.def.denial_gate == DenialGatePolicy::Hold,
+        "this campaign is paused, finished or rejects escalations"
+    );
+    if campaign.status_of(node) == NodeStatus::Running {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        campaign.status_of(node) == NodeStatus::AwaitingHuman,
+        "this campaign node has no pending stand-in decision"
+    );
+    anyhow::ensure!(
+        campaign.running_count() < campaign.def.max_concurrency,
+        "all campaign slots are occupied; retry when a slot is free"
+    );
+    campaign
+        .node_status
+        .insert(node.to_owned(), NodeStatus::Running);
+    Ok(Some((campaign.to_node(), node.to_owned())))
 }
 
 /// Every campaign on the store (unordered).
@@ -965,6 +1098,21 @@ fn dispatch(
         anyhow::bail!("dispatch: unknown node {node_id}");
     };
 
+    // A slot is not consent. A saved key with a null amendment means plain
+    // approval. An absent key leaves the run and its gate exactly as found.
+    if !was_ready {
+        anyhow::ensure!(
+            campaign.status_of(node_id) == NodeStatus::ReadyToResume
+                && campaign.node_run_id.get(node_id) == Some(&run_id)
+                && matches!(
+                    campaign.pending_decision.get(node_id),
+                    Some(HumanDecision::Approve { amend, .. })
+                        if campaign.pending_decision_amend.get(node_id) == Some(amend)
+                ),
+            "campaign node {node_id} held: no saved approval for this run"
+        );
+    }
+
     // Write node_run_id + set Running + PERSIST as one atomic actor step BEFORE launching (§4).
     campaign
         .node_run_id
@@ -994,14 +1142,10 @@ fn dispatch(
             .map(|_| ())
     } else {
         // ReadyToResume: re-acquire the slot, then resume the paused Run via confirm_gate (§6.5).
-        let decision =
-            campaign
-                .pending_decision
-                .remove(node_id)
-                .unwrap_or(HumanDecision::Approve {
-                    amend: None,
-                    amend_scope: Default::default(),
-                });
+        let decision = campaign
+            .pending_decision
+            .remove(node_id)
+            .ok_or_else(|| anyhow::anyhow!("campaign node {node_id} held: approval disappeared"))?;
         persist(store, campaign)?;
         crate::actor::confirm_gate(
             store,
@@ -2120,6 +2264,7 @@ mod tests {
         CampaignNode {
             node_id: id.to_string(),
             run_spec: RunSpec {
+                review: Default::default(),
                 problem: format!("do {id}"),
                 clis: vec![],
                 entity_mode: EntityMode::Shared,
@@ -2128,8 +2273,33 @@ mod tests {
                 workflow_id: None,
                 skip_qe_acceptance_reason: None,
                 force_qe_acceptance: false,
+                project_id: None,
             },
         }
+    }
+
+    /// A node filed in a project launches filed; one without a project stays unfiled, and a def
+    /// saved before the field loads as one without.
+    #[test]
+    fn a_nodes_project_reaches_its_launch_and_old_defs_load_without_one() {
+        let mut filed = node("n1").run_spec;
+        filed.project_id = Some("proj-a".into());
+        let host = crate::assurance::HostQeAcceptance::default();
+        let spec = filed.to_launch_spec("c:n1:a0".into(), &host).unwrap();
+        assert_eq!(spec.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(
+            serde_json::to_value(&filed).unwrap()["project_id"],
+            "proj-a"
+        );
+
+        let old = serde_json::to_value(node("n1").run_spec).unwrap();
+        assert!(
+            old.get("project_id").is_none(),
+            "absent stays absent on the wire"
+        );
+        let loaded: RunSpec = serde_json::from_value(old).unwrap();
+        let spec = loaded.to_launch_spec("c:n1:a0".into(), &host).unwrap();
+        assert_eq!(spec.project_id, None);
     }
 
     fn edge(from: &str, to: &str, condition: EdgeCondition) -> CampaignEdge {
@@ -2412,6 +2582,7 @@ mod tests {
     #[test]
     fn run_spec_to_launch_spec_passes_workflow_id_through() {
         let spec_with = RunSpec {
+            review: Default::default(),
             problem: "implement feature X".into(),
             clis: vec![],
             entity_mode: EntityMode::Shared,
@@ -2420,6 +2591,7 @@ mod tests {
             workflow_id: Some("feature".into()),
             skip_qe_acceptance_reason: None,
             force_qe_acceptance: false,
+            project_id: None,
         };
         let ls = spec_with
             .to_launch_spec("run-abc".into(), &Default::default())
@@ -2432,6 +2604,7 @@ mod tests {
         assert_eq!(ls.session_id, "run-abc");
 
         let spec_without = RunSpec {
+            review: Default::default(),
             problem: "do something".into(),
             clis: vec![],
             entity_mode: EntityMode::Shared,
@@ -2440,6 +2613,7 @@ mod tests {
             workflow_id: None,
             skip_qe_acceptance_reason: None,
             force_qe_acceptance: false,
+            project_id: None,
         };
         let ls_none = spec_without
             .to_launch_spec("run-xyz".into(), &Default::default())
@@ -2847,6 +3021,66 @@ mod tests {
             cmd_rx,
             run_id,
         }
+    }
+
+    #[test]
+    fn missing_campaign_approval_holds_before_claiming_a_slot() {
+        use std::sync::mpsc::channel;
+        let cid = "queued-resume";
+        let mut h = seed_reject_case(cid, Some(SessionStatus::AwaitingHuman));
+        let mut c = get_campaign(&h.store, cid).unwrap().unwrap();
+        c.node_status.insert("n1".into(), NodeStatus::ReadyToResume);
+        persist(&mut h.store, &mut c).unwrap();
+        let (tx, commands) = channel();
+        let runner: Arc<dyn StepRunner> = Arc::new(crate::workflow::StubStepRunner);
+        let seams = Seams {
+            runner: &runner,
+            self_tx: &tx,
+            registry: &Default::default(),
+            process_gen: uuid::Uuid::nil(),
+            lifecycle_maps: &None,
+            qe_host: &Default::default(),
+        };
+        let mut subs = crate::event_log::EventSink::default();
+        let (out, events) = channel();
+        subs.push(out);
+        let mut live = HashSet::new();
+        for wrong_run in [false, true] {
+            if wrong_run {
+                c.pending_decision.insert(
+                    "n1".into(),
+                    HumanDecision::Approve {
+                        amend: None,
+                        amend_scope: Default::default(),
+                    },
+                );
+                c.node_attempt.insert("n1".into(), 1);
+                persist(&mut h.store, &mut c).unwrap();
+            }
+            let before = c.to_node().metadata;
+            let err = tick(&mut h.store, &mut subs, &mut live, &seams, cid).unwrap_err();
+            assert!(err.to_string().contains("no saved approval"));
+            let after = get_campaign(&h.store, cid).unwrap().unwrap();
+            assert_eq!(after.to_node().metadata, before);
+            assert_eq!(after.running_count(), 0);
+            let run = get_session(&h.store, &h.run_id).unwrap().unwrap();
+            assert_eq!(run.status, SessionStatus::AwaitingHuman);
+            assert!(live.is_empty());
+            assert!(events.try_recv().is_err() && commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn saved_plain_approval_is_distinct_from_no_campaign_answer() {
+        let h = seed_reject_case("plain-resume", Some(SessionStatus::AwaitingHuman));
+        let mut c = get_campaign(&h.store, "plain-resume").unwrap().unwrap();
+        c.node_status.insert("n1".into(), NodeStatus::ReadyToResume);
+        c.pending_decision_amend.insert("n1".into(), None);
+        let restored = Campaign::from_node(&c.to_node()).unwrap();
+        assert!(matches!(
+            restored.pending_decision.get("n1"),
+            Some(HumanDecision::Approve { amend: None, .. })
+        ));
     }
 
     /// Drive `confirm_gate(Reject)` against a seeded case, returning the result plus what reached

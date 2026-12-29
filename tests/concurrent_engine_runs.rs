@@ -228,6 +228,7 @@ fn bus_requests_beside_campaign_nodes_all_finish() {
         .map(|i| CampaignNode {
             node_id: format!("n{i}"),
             run_spec: RunSpec {
+                review: Default::default(),
                 problem: "Build the thing, then review it.".into(),
                 clis: clis.clone(),
                 entity_mode: EntityMode::Shared,
@@ -236,6 +237,7 @@ fn bus_requests_beside_campaign_nodes_all_finish() {
                 workflow_id: Some("c957-build-review".into()),
                 skip_qe_acceptance_reason: None,
                 force_qe_acceptance: false,
+                project_id: None,
             },
         })
         .collect();

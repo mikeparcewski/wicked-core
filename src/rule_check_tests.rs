@@ -7,6 +7,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use wicked_governance::{ConfSeverity, ConformanceRule};
 
+#[test]
+fn rule_content_key_binds_an_explicit_effect_even_when_text_is_unchanged() {
+    use wicked_governance::Effect;
+    let mut r = rule("decision-key", "Only where reviewed");
+    let key = |r: &ConformanceRule| (rule_key(r), canonical_key(r));
+    let old = key(&r);
+    r.effect = Some(Effect::Allow);
+    let allow = key(&r);
+    r.effect = Some(Effect::Deny);
+    let deny = key(&r);
+    assert_ne!(old.0, deny.0);
+    assert_ne!(allow.0, deny.0);
+    assert_ne!(allow.1, deny.1);
+    r.effect = None;
+    assert_eq!(key(&r), old);
+}
+
 fn rule(id: &str, statement: &str) -> ConformanceRule {
     ConformanceRule {
         id: id.to_string(),
@@ -5101,7 +5118,7 @@ fn run_carried(
 }
 
 /// A skip given on `report`'s row for `rule_id`, as `rules_recheck_request` records it.
-fn carried_skip(report: &RuleCheckReport, reason: &str) -> RuleSkip {
+pub(crate) fn carried_skip(report: &RuleCheckReport, reason: &str) -> RuleSkip {
     let mut s = skip_of(&report.rows[0], reason);
     s.carry_key = report.carry_keys.get(&s.rule_id).cloned();
     s.ord = Some(3);
@@ -7100,4 +7117,44 @@ fn process_kept_needs_affirmative_conflict_outside_quotes() {
         }
     }
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Run the two real branches with the same change. The second gate
+/// confirms an additional floor, so its evidence key is different.
+pub(crate) fn reviewed_skip(
+    own: &[RuleSkip],
+    standing: Option<&[crate::assurance::bom::decisions::Answer<'_>]>,
+) -> RuleCheckReport {
+    let c = change();
+    let facts = job_facts(&bug_steps(), None, None, &c);
+    check_with_history(
+        &CheckInput {
+            rules: &[rule("R1", "no duplicated built-in")],
+            facts: &facts,
+            change: &c,
+            floor: standing.map(|_| "repo checks passed"),
+            prior: None,
+            skips: own,
+            seat_attempt: Some(0),
+            rulings: &[],
+            seats: &seats(),
+            no_seat: None,
+            base: "b0",
+            instructions: Some("add max(xs)"),
+            engine_record: Some("the reviewer read the work"),
+            creator_records: Some(&[]),
+            reviewer_record: None,
+            no_agent_code: false,
+            stage: CheckStage::Review,
+            deliver_tokens: &[],
+            deferred: &[],
+            settled: &[],
+            carried: &[],
+            same_change: &[],
+        },
+        &Fake::new(&[]),
+        &NoMachine,
+        standing.unwrap_or_default(),
+        standing.is_some(),
+    )
 }

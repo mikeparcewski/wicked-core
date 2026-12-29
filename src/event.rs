@@ -1625,7 +1625,8 @@ pub enum CoreEvent {
         cli: String,
         /// The bench reason as persisted (`quota_exhausted (no success in the run)`).
         reason: String,
-        /// Who benched it: `worker`, `judge`, or (PRODUCT-WORKS J4) `reprobe` — a seat whose quota
+        /// Who benched it: `worker`, `judge`, `silence` (the launcher found it silent; only a person
+        /// brings it back), or (PRODUCT-WORKS J4) `reprobe` — a seat whose quota
         /// or sign-in bench fell due did not answer its re-probe and is benched again, for longer.
         source: String,
         /// (PRODUCT-WORKS J4, core#1479) When a QUOTA or SIGN-IN bench falls due for a re-probe
@@ -1637,13 +1638,15 @@ pub enum CoreEvent {
     },
     /// (PRODUCT-WORKS J4, core#1479) A seat's quota or sign-in bench fell due and the seat answered its re-probe (one
     /// cheap ungoverned call): it is back on the run's roster, for routing and as a judge.
-    /// `reason` is the bench it had. Additive: a new frame.
+    /// `reason` is the bench it had. Additive: a new frame. Also sent when a PERSON brings back a
+    /// seat this run took out for silence: then `by` names them (absent on a re-probe).
     SeatBenchLifted {
         session: String,
         /// The unit whose attempt ran the re-probe.
         ord: u32,
         cli: String,
         reason: String,
+        by: Option<String>,
     },
     /// A seat's container image was not on the container runtime when its unit was dispatched (its
     /// first use, or a runtime's image cleanup deleted it) and the engine built it before the
@@ -2783,13 +2786,20 @@ impl CoreEvent {
                 ord,
                 cli,
                 reason,
-            } => json!({
-                "type": "seatBenchLifted",
-                "session": session,
-                "ord": ord,
-                "cli": cli,
-                "reason": reason,
-            }),
+                by,
+            } => {
+                let mut frame = json!({
+                    "type": "seatBenchLifted",
+                    "session": session,
+                    "ord": ord,
+                    "cli": cli,
+                    "reason": reason,
+                });
+                if let Some(by) = by {
+                    frame["by"] = json!(by);
+                }
+                frame
+            }
             CoreEvent::SeatImageRebuilt {
                 session,
                 ord,

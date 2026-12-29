@@ -647,7 +647,11 @@ pub(crate) fn revise_with_ran(
             power_absorbs: &prior.power_absorbs,
             qe_phases: &prior.qe_phases,
         },
-    ) {
+    )
+    .and_then(|f| match prior.reviews_last_write {
+        true => crate::plan::review_last_writer(crate::catalog::catalog(), f, done),
+        false => Ok(f),
+    }) {
         Ok(f) => f,
         Err(r) => return refuse(events, refusal_text(&r)),
     };
@@ -1428,7 +1432,11 @@ pub(crate) fn send_back(
             power_absorbs: &prior.power_absorbs,
             qe_phases: &prior.qe_phases,
         },
-    ) {
+    )
+    .and_then(|f| match prior.reviews_last_write {
+        true => crate::plan::review_last_writer(crate::catalog::catalog(), f, &done),
+        false => Ok(f),
+    }) {
         Ok(f) => f,
         Err(r) => return refuse(events, refusal_text(&r)),
     };

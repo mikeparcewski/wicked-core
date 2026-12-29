@@ -194,13 +194,15 @@ pub(crate) const PICK_RANDOM: &str = "random";
 ///
 /// - `spec.primary` names a seat ⇒ `chosen`; a key not on the roster refuses the launch (never a
 ///   silent fall-back to the first seat).
-/// - no choice on a TEAM run ⇒ `random`: uniform over the roster's usable seats (a seat the
-///   launcher marked unusable is benched by distribution anyway; with none usable, over all).
+/// - with designated helpers, the first eligible non-reviewer remains the default.
+/// - no choice on a TEAM run ⇒ a uniform draw among the seats that may actually work.
 /// - no choice on a legacy run ⇒ `None`: the roster order stands, as it always did.
 pub(crate) fn pick_primary(
     spec: &mut crate::LaunchSpec,
     team_run: bool,
+    bench: &[crate::domain::BenchedSeat],
 ) -> anyhow::Result<Option<PrimaryPick>> {
+    let eligible = crate::distribute::eligible_seats(&spec.clis, bench);
     let cli = match spec.primary.as_deref() {
         Some(key) => {
             if spec
@@ -224,29 +226,41 @@ pub(crate) fn pick_primary(
                         .join(", ")
                 );
             }
+            if (team_run || !spec.helper_gate_seats.is_empty())
+                && !eligible.iter().any(|c| c.key == key)
+            {
+                anyhow::bail!(
+                    "primary seat `{key}` is unavailable for this work; choose an eligible lead"
+                );
+            }
             PrimaryPick {
                 cli: key.to_string(),
                 selection: PICK_CHOSEN.to_string(),
                 pick_seq: 0,
             }
         }
+        None if !spec.helper_gate_seats.is_empty() => {
+            let lead = eligible
+                .iter()
+                .find(|seat| {
+                    !crate::distribute::is_party(&seat.key, &spec.helper_gate_seats, &spec.clis)
+                })
+                .ok_or_else(|| anyhow::anyhow!("Keep at least one CLI available to do the work"))?;
+            PrimaryPick {
+                cli: lead.key.clone(),
+                selection: PICK_CHOSEN.to_string(),
+                pick_seq: 0,
+            }
+        }
         None if team_run => {
-            // (core#572) Only a work-eligible seat can be the PA.
-            let workers = || spec.clis.iter().filter(|c| c.seat_eligible_for_work);
-            let usable: Vec<&str> = workers()
-                .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
-                .map(|c| c.key.as_str())
-                .collect();
-            let pool: Vec<&str> = if usable.is_empty() {
-                workers().map(|c| c.key.as_str()).collect()
-            } else {
-                usable
-            };
-            if pool.is_empty() {
-                return Ok(None); // an empty roster is refused by distribution, not here
+            if eligible.is_empty() {
+                // Distribution distinguishes tool-only jobs from a missing work seat.
+                return Ok(None);
             }
             PrimaryPick {
-                cli: pool[random_index(pool.len(), &spec.session_id)].to_string(),
+                cli: eligible[random_index(eligible.len(), &spec.session_id)]
+                    .key
+                    .clone(),
                 selection: PICK_RANDOM.to_string(),
                 pick_seq: 0,
             }
@@ -2171,6 +2185,7 @@ pub(super) fn answer_dispute_gate(
         | crate::workflow::HumanDecision::ConsentChoice { .. }
         | crate::workflow::HumanDecision::Rejudge
         | crate::workflow::HumanDecision::RetryQe
+        | crate::workflow::HumanDecision::ReleaseReview
         | crate::workflow::HumanDecision::RecheckRules { .. }
         | crate::workflow::HumanDecision::OperatorJudgment { .. }
         | crate::workflow::HumanDecision::SkipQe { .. }
@@ -3100,16 +3115,17 @@ pub(super) fn apply_scope(
     store: &mut dyn GraphStore,
     subscribers: &mut crate::event_log::EventSink,
     run_id: &str,
-) -> anyhow::Result<()> {
+    self_tx: &Sender<Command>,
+) -> anyhow::Result<bool> {
     let Some(session) = crate::domain::get_session(&*store, run_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(prior) = session
         .team_plan
         .clone()
         .filter(|t| t.scope.is_some() && t.pending.is_none())
     else {
-        return Ok(());
+        return Ok(false);
     };
     let units = crate::domain::session_units(&*store, run_id)?;
     let cursor = session.unit_ix.min(units.len());
@@ -3117,7 +3133,7 @@ pub(super) fn apply_scope(
         .iter()
         .find(|u| u.phase_id() == Some(crate::plan_gate::SCOPE_STEP_ID))
     else {
-        return Ok(()); // the scope step has not finished yet
+        return Ok(false); // the scope step has not finished yet
     };
     if units.get(cursor).is_some_and(|u| {
         !matches!(
@@ -3125,7 +3141,7 @@ pub(super) fn apply_scope(
             crate::domain::UnitStatus::Pending | crate::domain::UnitStatus::Distributed
         )
     }) {
-        return Ok(());
+        return Ok(false);
     }
     let graph_key = graph_key_for_run(&*store, &session);
     let now = crate::interaction::now_millis();
@@ -3245,7 +3261,53 @@ pub(super) fn apply_scope(
         _ => None,
     };
     next.team_plan = Some(decided.state);
-    revise_units(store, subscribers, &next, def)?;
+    // At launch the only planned step may have been scope. The real
+    // reviewer requirement first appears here. Use the original choice
+    // gate on the *new* cursor. Never replace or re-run completed work.
+    let parked = match revise_units(store, subscribers, &next, def.clone()) {
+        Ok(()) => false,
+        Err(e)
+            if next.assurance.stand_in_aware
+                && cursor == units.len()
+                && e.is::<crate::distribute::StandInNeeded>() =>
+        {
+            let need = e.downcast::<crate::distribute::StandInNeeded>()?;
+            let planned = super::check_def_plans(
+                store,
+                &def,
+                &next.problem,
+                run_id,
+                next.repo_ref.as_deref(),
+            )?;
+            anyhow::ensure!(
+                next.unit_ix == cursor
+                    && cursor < planned.len()
+                    && units
+                        .iter()
+                        .zip(&planned)
+                        .all(|(old, u)| old.id == u.id && old.ord == u.ord)
+                    && need
+                        .ords
+                        .iter()
+                        .all(|ord| planned[cursor..].iter().any(|u| u.ord == *ord)),
+                "a scoped choice must apply to unstarted work"
+            );
+            let future = &planned[cursor..];
+            next.attempt = 0;
+            let mut tx = super::AnswerTx::open(store)?;
+            let mut batch = vec![next.to_node()];
+            batch.extend(future.iter().map(|u| u.to_node()));
+            crate::domain::put_nodes(&mut tx, &batch)?;
+            announce_planned(subscribers, run_id, future);
+            anyhow::ensure!(
+                super::stand_in_gate::park(&mut tx, subscribers, self_tx, run_id, &need)?,
+                "job ended before its scoped review choice"
+            );
+            tx.finish()?;
+            true
+        }
+        Err(e) => return Err(e),
+    };
     let session = crate::domain::get_session(&*store, run_id)?
         .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
     publish_plan_facts(&session, decided.events);
@@ -3260,7 +3322,191 @@ pub(super) fn apply_scope(
             change: Box::new(change),
         });
     }
-    Ok(())
+    Ok(parked)
+}
+
+fn announce_planned(
+    subscribers: &mut crate::event_log::EventSink,
+    run_id: &str,
+    fresh: &[WorkUnit],
+) {
+    for u in fresh {
+        emit(
+            subscribers,
+            CoreEvent::UnitPlanned {
+                session: run_id.to_string(),
+                ord: u.ord,
+                description: u.description.clone(),
+                stage: u.stage.label().to_string(),
+                role: match u.role {
+                    crate::workflow::PhaseRole::Neutral => "neutral",
+                    crate::workflow::PhaseRole::Creator => "creator",
+                    crate::workflow::PhaseRole::Evaluator => "evaluator",
+                }
+                .to_string(),
+                gate: match &u.gate {
+                    crate::workflow::GateSpec::Auto => "auto",
+                    crate::workflow::GateSpec::HumanConfirm { .. } => "human_confirm",
+                    crate::workflow::GateSpec::HumanConfirmIf(_) => "human_confirm_if",
+                    crate::workflow::GateSpec::ConsentBefore => "consent_before",
+                }
+                .to_string(),
+                skill_ref: u.skill_ref.clone(),
+                has_validator_pin: u.validator.is_some(),
+                executor_type: if u.tool_cmd.is_some() {
+                    "tool"
+                } else {
+                    "agent"
+                }
+                .to_string(),
+            },
+        );
+    }
+}
+
+fn human_edit(steps: &[crate::plan::PlanStep], request_id: &str) -> crate::plan_gate::Change {
+    crate::plan_gate::Change::Steps {
+        by: "human".into(),
+        source: crate::team_events::ProposalSource::Edit {
+            request_id: request_id.to_string(),
+        },
+        kind: crate::team_events::ProposalKind::Edit,
+        reason: None,
+        steps: steps.to_vec(),
+        touch: None,
+        scoring: None,
+    }
+}
+
+pub(super) struct ChatRevision {
+    pub state: crate::plan_gate::TeamPlanState,
+    pub def: crate::workflow::WorkflowDef,
+    pub facts: Vec<TeamEvent>,
+}
+
+/// Pure until the ordinary approval path has cleared its policy checks. Do not persist
+/// a HeldEdit: a different human answer must never pick up a refused message.
+pub(super) fn prepare_chat_turn(
+    session: &AgentSession,
+    units: &[WorkUnit],
+    turn: crate::plan_gate::HeldEdit,
+) -> anyhow::Result<ChatRevision> {
+    use crate::workflow::{GateSpec, GATE_CHANGED};
+
+    let gate = GateSpec::HumanConfirm {
+        unconditional: true,
+    };
+    let Some(prior) = session.team_plan.as_ref() else {
+        anyhow::bail!("{GATE_CHANGED}: chat has no plan");
+    };
+    let Some(accepted) = &prior.accepted else {
+        anyhow::bail!("{GATE_CHANGED}: chat has no accepted plan");
+    };
+    let Some(last) = units.last() else {
+        anyhow::bail!("{GATE_CHANGED}: chat has no answer");
+    };
+    if session.unit_ix != units.len()
+        || prior.accepted_rev == 0
+        || prior.accepted_rev != accepted.rev
+        || prior.pending.is_some()
+        || prior.scope.is_some()
+        || held_revision_applies(session, units)
+        || prior.edit_requests.contains(&turn.request_id)
+        || accepted.steps.steps.len() != units.len()
+    {
+        anyhow::bail!("{GATE_CHANGED}: the chat plan changed or this turn was already taken");
+    }
+    // The chat may have done research or a build in between. Follow execution
+    // order, not the logical plan's catalog order. Never append after delivery.
+    let mut done = Vec::with_capacity(units.len());
+    for (i, unit) in units.iter().enumerate() {
+        let id = unit.phase_id().unwrap_or_default();
+        if unit.status != crate::domain::UnitStatus::Done
+            || unit.ord as usize != i + 1
+            || id.is_empty()
+            || id == "deliver"
+            || unit.catalog.as_deref() == Some("deliver")
+        {
+            anyhow::bail!("{GATE_CHANGED}: the run has outstanding work or delivered already");
+        }
+        done.push(id.to_string());
+    }
+    let id = last.phase_id().unwrap_or_default();
+    let Some(next) = id
+        .strip_prefix("answer-")
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|n| n.checked_add(1))
+    else {
+        anyhow::bail!("{GATE_CHANGED}: the last completed step is not a chat answer");
+    };
+    if !matches!(last.gate, GateSpec::HumanConfirm { .. })
+        || last.executes_code
+        || last.tool_cmd.is_some()
+        || last.catalog.as_deref().is_some_and(|c| c != "understand")
+        || !accepted
+            .steps
+            .steps
+            .iter()
+            .any(|s| s.id == id && s.catalog == "understand")
+    {
+        anyhow::bail!("{GATE_CHANGED}: only a gated understand answer can be continued");
+    }
+
+    let [step] = turn.steps.as_slice() else {
+        anyhow::bail!("a chat turn adds one answer");
+    };
+    // Match the existing chat composer, including skill-based and prompt-only workflows.
+    // No executor, role, provenance or gate override can ride a chat message.
+    let answer = crate::plan::PlanStep {
+        catalog: "understand".into(),
+        id: format!("answer-{next}"),
+        gate: Some(gate),
+        instructions: step.instructions.clone(),
+        budget_secs: step.budget_secs,
+        prompt_only: step.prompt_only,
+        answer_only: step.answer_only,
+        skill_ref: step.skill_ref.clone(),
+        ..Default::default()
+    };
+    if step.id != answer.id || done.contains(&answer.id) {
+        anyhow::bail!("{GATE_CHANGED}: the next chat answer changed or is already in the plan");
+    }
+    if step != &answer {
+        anyhow::bail!("a chat turn must add the next gated understand answer");
+    }
+    let mut revised = crate::plan_gate::revise(
+        &session.id,
+        prior,
+        human_edit(&turn.steps, &turn.request_id),
+        &done,
+        &session.human_confirm,
+        Some(last.ord),
+        crate::interaction::now_millis(),
+    )?;
+    let def = match revised.outcome {
+        crate::plan_gate::Outcome::Accepted { def } => def,
+        crate::plan_gate::Outcome::Refused { reason } => {
+            anyhow::bail!("the chat turn is refused: {reason}")
+        }
+        crate::plan_gate::Outcome::Held { .. } => {
+            anyhow::bail!("the chat turn would require separate plan approval")
+        }
+    };
+    if def.phases.len() != units.len() + 1
+        || def.phases[units.len()].id != answer.id
+        || def.phases[units.len()].gate != gate
+        || revised.state.accepted_rev <= prior.accepted_rev
+    {
+        anyhow::bail!("the revision must add only the requested chat answer");
+    }
+    revised.state.edit_requests.push(turn.request_id);
+    revised.state.released_ord = Some(def.phases.len() as u32);
+    Ok(ChatRevision {
+        state: revised.state,
+        def,
+        facts: revised.events,
+    })
 }
 
 /// (DES-TEAMING-002 T8 (c)) `Core::propose_plan`: hold a mid-run human edit for the run's next
@@ -3363,15 +3609,7 @@ pub(super) fn propose_plan(
     let dry = crate::plan_gate::revise(
         run_id,
         tp,
-        crate::plan_gate::Change::Steps {
-            by: "human".into(),
-            source,
-            kind: crate::team_events::ProposalKind::Edit,
-            reason: None,
-            steps: plan.steps.clone(),
-            touch: None,
-            scoring: None,
-        },
+        human_edit(&plan.steps, request_id),
         &done,
         &human_confirm,
         None,
@@ -3531,17 +3769,7 @@ pub(super) fn apply_held_revision(
     // raise and the PA's lines are applied AFTER it, each judged by the approval matrix against
     // the human's accepted rev.
     for edit in &prior.edits {
-        changes.push(crate::plan_gate::Change::Steps {
-            by: "human".into(),
-            source: crate::team_events::ProposalSource::Edit {
-                request_id: edit.request_id.clone(),
-            },
-            kind: crate::team_events::ProposalKind::Edit,
-            reason: None,
-            steps: edit.steps.clone(),
-            touch: None,
-            scoring: None,
-        });
+        changes.push(human_edit(&edit.steps, &edit.request_id));
     }
     if let Some(r) = prior.rescored.clone() {
         changes.push(crate::plan_gate::Change::Floor(r));
@@ -3823,38 +4051,7 @@ pub(super) fn revise_units(
             }
         }
     }
-    for u in &fresh {
-        emit(
-            subscribers,
-            CoreEvent::UnitPlanned {
-                session: run_id.to_string(),
-                ord: u.ord,
-                description: u.description.clone(),
-                stage: u.stage.label().to_string(),
-                role: match u.role {
-                    crate::workflow::PhaseRole::Neutral => "neutral",
-                    crate::workflow::PhaseRole::Creator => "creator",
-                    crate::workflow::PhaseRole::Evaluator => "evaluator",
-                }
-                .to_string(),
-                gate: match &u.gate {
-                    crate::workflow::GateSpec::Auto => "auto",
-                    crate::workflow::GateSpec::HumanConfirm { .. } => "human_confirm",
-                    crate::workflow::GateSpec::HumanConfirmIf(_) => "human_confirm_if",
-                    crate::workflow::GateSpec::ConsentBefore => "consent_before",
-                }
-                .to_string(),
-                skill_ref: u.skill_ref.clone(),
-                has_validator_pin: u.validator.is_some(),
-                executor_type: if u.tool_cmd.is_some() {
-                    "tool"
-                } else {
-                    "agent"
-                }
-                .to_string(),
-            },
-        );
-    }
+    announce_planned(subscribers, run_id, &fresh);
     let mut s = session.clone();
     // The cursor unit may be new (a late floor phase lands at the cursor): it dispatches at its
     // own next attempt, as a unit already in the run does.

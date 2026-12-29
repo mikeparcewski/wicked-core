@@ -845,7 +845,7 @@ fn pad(out: &mut impl Write, len: usize) -> std::io::Result<()> {
 }
 
 /// A git command over an explicit git dir, with no hooks, fsmonitor or host configuration.
-fn git_cmd(git_dir: &Path, args: &[&str]) -> Command {
+pub(crate) fn git_cmd(git_dir: &Path, args: &[&str]) -> Command {
     // spawn-audit: hardened — pinned object reads or plumbing in an engine-owned temporary repo.
     let mut c = Command::new("git");
     c.hardened()

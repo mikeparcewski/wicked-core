@@ -44,6 +44,8 @@ type Calls = Arc<Mutex<Vec<(String, u32, u32, String, String)>>>;
 #[derive(Clone, Copy)]
 enum First {
     Hold,
+    /// The first dispatch is held; the second answers with this.
+    HoldThenAnswer(&'static str),
     /// A worker-originated failure (the wrapped runner's nonzero-exit shape): the ladder's input.
     WorkerError,
     /// The engine's own turn ceiling.
@@ -82,7 +84,7 @@ impl StepRunner for Runner {
         };
         if n == 0 {
             match self.first {
-                First::Hold => {}
+                First::Hold | First::HoldThenAnswer(_) => {}
                 First::WorkerError => {
                     return fail(
                         StepStatus::Failed,
@@ -96,6 +98,9 @@ impl StepRunner for Runner {
                     )
                 }
             }
+        }
+        if let (1, First::HoldThenAnswer(answer)) = (n, self.first) {
+            return fail(StepStatus::Ok, answer);
         }
         let (lock, cv) = &*self.gate;
         let mut done = lock.lock().unwrap();
@@ -466,6 +471,90 @@ fn a_pa_seat_failure_repicks_the_pa_and_redispatches_on_the_other_seat() {
             .map(|u| (u.id.clone(), u.assigned_cli.clone()))
             .collect::<Vec<_>>()
     );
+}
+
+/// A lead that goes silent is no longer the lead: the seat that takes its step over is, for the
+/// steps to come too, exactly as after a crash.
+#[test]
+fn a_silent_pa_hands_the_lead_to_the_seat_that_takes_over() {
+    let dir = tmp_dir("silent-lead");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let mut rig = spawn(&db, First::Hold);
+    let (calls, bus) = (rig.calls.clone(), rig.bus.clone());
+    rig.core
+        .launch_run(spec("sl", vec![cli("a"), cli("b"), cli("c")], Some("a")))
+        .unwrap();
+    rig.tap
+        .until("the first dispatch", |_| !calls_of(&calls, "sl").is_empty());
+    let silent = |seat: &str, attempt| wicked_core::SilentWorker {
+        seat: seat.into(),
+        attempt,
+        silent_ms: 600_000,
+    };
+    rig.core
+        .reassign_silent_unit("sl", 1, silent("a", 0))
+        .unwrap();
+    rig.tap
+        .until("the redispatch", |_| calls_of(&calls, "sl").len() >= 2);
+    rig.tap.until("path.repicked", |_| {
+        !of_type(&bus, "sl", REPICKED).is_empty()
+    });
+    let r = &of_type(&bus, "sl", REPICKED)[0];
+    assert_eq!(
+        (&r["from"], &r["to"], &r["reason"], &r["pick_seq"]),
+        (&json!("a"), &json!("b"), &json!("silent"), &json!(1))
+    );
+    assert_eq!((&r["ord"], &r["attempt"]), (&json!(1), &json!(0)));
+    let v = view(&rig.core, "sl");
+    assert_eq!(v.session.clis, ["b", "a", "c"]);
+    assert_eq!(v.session.attempt, 1);
+    assert_eq!(v.session.benched_seats.len(), 1, "the silent one stays out");
+    assert_eq!(v.session.benched_seats[0].cli, "a");
+    let lead = v.session.team.as_ref().and_then(|t| t.primary.clone());
+    assert_eq!(lead.expect("a pick").cli, "b");
+    let seats: Vec<_> = v.units.iter().map(|u| u.assigned_cli.as_deref()).collect();
+    assert_eq!(seats, [Some("b"), Some("b")], "the later step follows");
+}
+
+/// The scope step is the lead's: the answer of the seat that took it over counts, and the plan goes on.
+#[test]
+fn a_silent_pa_on_the_scope_step_does_not_lose_the_scope_answer() {
+    let dir = tmp_dir("silent-scope");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let answer = "RISK {\"score\":30,\"reasons\":[\"a demo feature\"]}";
+    let mut rig = spawn(&db, First::HoldThenAnswer(answer));
+    let calls = rig.calls.clone();
+    let mut s = spec("ss", vec![cli("a"), cli("b"), cli("c")], Some("a"));
+    s.workflow = Some("feature".into());
+    s.plan = None;
+    rig.core.launch_run(s).unwrap();
+    rig.tap
+        .until("the scope step", |_| !calls_of(&calls, "ss").is_empty());
+    assert!(calls_of(&calls, "ss")[0].2.ends_with(":pa-scope"));
+    let silent = wicked_core::SilentWorker {
+        seat: "a".into(),
+        attempt: 0,
+        silent_ms: 600_000,
+    };
+    rig.core.reassign_silent_unit("ss", 1, silent).unwrap();
+    rig.tap.until("the step after the scope", |seen| {
+        calls_of(&calls, "ss").len() >= 3
+            || seen.iter().any(|e| {
+                matches!(
+                    e,
+                    CoreEvent::SessionFailed { .. } | CoreEvent::AwaitingHuman { .. }
+                )
+            })
+    });
+    let v = view(&rig.core, "ss");
+    let plan = v.session.team_plan.as_ref().expect("a team plan");
+    assert!(
+        plan.scope.is_none(),
+        "the scope was read and the plan decided"
+    );
+    assert!(v.units.len() > 1, "the plan's own steps are there");
+    assert_eq!(calls_of(&calls, "ss")[1].3, "b");
+    assert!(calls_of(&calls, "ss").iter().skip(1).all(|c| c.3 != "a"));
 }
 
 /// A PA step that hits the turn ceiling (`timed_out`) on a two-seat roster re-picks too (F2),

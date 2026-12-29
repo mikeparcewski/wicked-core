@@ -1,6 +1,9 @@
 <!-- historical-doc: July-2026 orchestrator design record (P0-P7 era), kept as written (predates the Phase-6 retirements) -->
 # AGENTIC-CLI ORCHESTRATOR DASHBOARD — Design (FINAL)
 
+> **Historical design.** For current behavior, see [runtime storage](README.md#runtime-storage)
+> and the [tests and limits](docs/whats-tested.md).
+
 ## 1. North star
 
 The orchestrator is a **single in-process engine (wicked-core / COE) with multiple surfaces**, the first being an **egui desktop dashboard**. COE is the right engine: a single-writer `StoreActor` (`actor.rs:15`) owns one writable `SqliteStore` over the wicked-estate graph, and every consumer holds a clonable `Core` handle (`lib.rs:62`) that talks to it via typed `Command`s with oneshot replies plus a live `CoreEvent` fan-out (`lib.rs:78`). We do **not** build a parallel runtime: we extend COE's existing `plan → distribute(council) → execute(governance+orchestration gates) → evidence` pipeline (`pipeline.rs:36`) from a fire-and-forget straight-through loop into a **typed, resumable, multi-stage, interactive Workflow runtime**. wicked-agent is killed; what survives is a thin `wicked-core gate-hook` subcommand (porting `inject.rs:496 run_gate_hook`) plus the operator CLI (`bin/wicked-core.rs`). The same engine drives the egui dashboard today and a CLI REPL / webapp later — the "one engine, many surfaces" shape.

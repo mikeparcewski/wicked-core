@@ -790,6 +790,7 @@ fn the_deliver_step_checks_a_deferred_rule_against_the_published_text() {
     let out = repo.join("pr-text.md");
     let runner = Arc::new(Breaks(Mutex::new(Vec::new())));
     let ctx = |deferred: Vec<String>| DeliveryRuleCtx {
+        held_rules: None,
         run_id: "delivery-run".into(),
         db_path: db.clone(),
         project: None,
@@ -859,6 +860,7 @@ fn a_deliver_check_that_cannot_run_names_each_deferred_rule_so_it_can_be_skipped
     let runner = Arc::new(Breaks(Mutex::new(Vec::new())));
     let ctx = |db_path: String, deferred: Vec<String>, skips: Vec<crate::rule_check::RuleSkip>| {
         DeliveryRuleCtx {
+            held_rules: None,
             run_id: "delivery-unchecked-run".into(),
             db_path,
             project: None,
@@ -4923,4 +4925,355 @@ fn a_symlinked_manifest_yields_no_stack_facts() {
     let c = crate::rule_check::worktree_diff(&repo, Some(&repo.join(".git")), &base).expect("read");
     assert!(c.stack_facts.is_none(), "{:?}", c.stack_facts);
     assert!(!c.stack_by_change);
+}
+
+#[test]
+fn only_an_answered_rule_binding_on_this_delivery_can_survive_a_recheck() {
+    use crate::rule_check::{RuleHow, RuleOrigin, RuleStatus, RuleVerdict};
+    use crate::standin as si;
+    let mut input = review_input(std::path::Path::new("."), "base", "unused");
+    input.unit = crate::domain::WorkUnit::pending("s:deliver", "s", 2, "deliver");
+    input.unit.tool_cmd = Some(vec!["true".into()]);
+    input.attempt = 1;
+    let mut job = crate::actor::sessions_detail_fold_tests::session("s");
+    job.clis = vec!["claude".into()];
+    job.unit_ix = input.unit_ix;
+    job.attempt = input.attempt;
+    job.assurance = si::LaunchStandIn {
+        aware: true,
+        consent: Some(si::StandInConsent {
+            scope: si::SCOPE_JOB.into(),
+            by: "operator".into(),
+            at: 1,
+            via: "launch".into(),
+        }),
+        ..Default::default()
+    }
+    .apply(Default::default());
+    let roster = [seat("claude")];
+    let mut as_author = input.unit.clone();
+    as_author.assigned_cli = Some("claude".into());
+    as_author.tool_cmd = None;
+    let mut saved = si::judge_answered(
+        &job.assurance,
+        &as_author,
+        0,
+        &roster,
+        &job.clis,
+        &[],
+        "claude~1",
+    )
+    .unwrap();
+    saved.role = si::Role::RuleJudge;
+    job.assurance.stand_ins.push(saved);
+    let offer = si::judge_offer(&job.assurance, &as_author, 1, &roster, &job.clis, &[]).unwrap();
+    let current = rule_judge_stand_in(Some(&offer), true, &[], &roster, &roster).unwrap();
+    let row = RuleVerdict {
+        judge: Some("claude~1".into()),
+        judge_ids: vec!["claude".into()],
+        status: RuleStatus::Kept,
+        how: RuleHow::Judge,
+        origin: Some(RuleOrigin::Judge),
+        rule_id: "R1".into(),
+        rule_key: "a".repeat(64),
+        evidence_key: Some("b".repeat(64)),
+        ..Default::default()
+    };
+    let reusable = |s: &crate::domain::AgentSession, r: &RuleVerdict| {
+        same_delivery_judge(&input, s, &offer, &current, r)
+    };
+    assert!(reusable(&job, &row));
+    let mut cache = row.clone();
+    cache.how = RuleHow::Cache;
+    cache.status = RuleStatus::Broken;
+    assert!(reusable(&job, &cache));
+    for edit in [
+        (|j: &mut crate::domain::AgentSession| j.id = "another".into())
+            as fn(&mut crate::domain::AgentSession),
+        |j| j.assurance.stand_in = None,
+        |j| j.assurance.stand_ins.clear(),
+        |j| j.assurance.stand_ins[0].state = si::STATE_FAILED.into(),
+        |j| j.assurance.stand_ins[0].role = si::Role::Evaluator,
+        |j| j.assurance.stand_ins[0].ord = Some(1),
+        |j| j.assurance.stand_ins[0].attempt = None,
+        |j| j.assurance.stand_ins[0].attempt = Some(1),
+        |j| j.assurance.stand_ins[0].model = Some("old".into()),
+        |j| j.assurance.stand_ins[0].base = "other".into(),
+    ] {
+        let mut changed = job.clone();
+        edit(&mut changed);
+        assert!(!reusable(&changed, &row));
+    }
+    for edit in [
+        (|r: &mut RuleVerdict| r.judge_ids.clear()) as fn(&mut RuleVerdict),
+        |r| r.judge_ids = vec!["different".into()],
+        |r| r.record_judge = Some("other".into()),
+        |r| r.origin = None,
+        |r| r.origin = Some(RuleOrigin::Council),
+        |r| r.status = RuleStatus::Unchecked,
+        |r| r.record_unsettled = Some(RuleStatus::Unchecked),
+    ] {
+        let mut changed = row.clone();
+        edit(&mut changed);
+        assert!(!reusable(&job, &changed));
+    }
+}
+
+/// (core#1965) One deliver step's rule check over a run in its store: `authors` wrote one step each,
+/// in order; every seat of `roster` is signed in. R2 is deferred and any judge finds it BROKEN.
+struct Delivery {
+    authors: Vec<&'static str>,
+    roster: Vec<&'static str>,
+    excluded: Vec<String>,
+    fails: Vec<String>,
+    bins_known: bool,
+    run: fn(&mut crate::domain::AgentSession),
+}
+
+impl Default for Delivery {
+    fn default() -> Self {
+        Delivery {
+            authors: vec!["claude"],
+            roster: vec!["claude"],
+            excluded: Vec::new(),
+            fails: Vec::new(),
+            bins_known: true,
+            run: |_| {},
+        }
+    }
+}
+
+impl Delivery {
+    /// The report, and the seats asked, in order.
+    fn check(self, tag: &str) -> (crate::rule_check::RuleCheckReport, Vec<String>) {
+        use wicked_apps_core::ToNode;
+        let (repo, _base, db) = fixture(&format!("delivery-{tag}"));
+        let mut session = crate::actor::sessions_detail_fold_tests::session("s");
+        session.clis = self.roster.iter().map(|k| k.to_string()).collect();
+        session.unit_ix = self.authors.len();
+        session.assurance = crate::standin::LaunchStandIn {
+            review_models: Default::default(),
+            aware: true,
+            consent: Some(crate::standin::StandInConsent {
+                scope: crate::standin::SCOPE_JOB.into(),
+                by: "local (human)".into(),
+                at: 1,
+                via: "launch".into(),
+            }),
+            ..Default::default()
+        }
+        .apply(crate::assurance::RunAssurance::default());
+        (self.run)(&mut session);
+        let mut units: Vec<crate::domain::WorkUnit> = self
+            .authors
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let ord = i as u32 + 1;
+                let mut u =
+                    crate::domain::WorkUnit::pending(format!("s:b{ord}"), "s", ord, "build");
+                u.stage = crate::domain::StageKind::Build;
+                u.assigned_cli = Some(k.to_string());
+                u
+            })
+            .collect();
+        let ord = units.len() as u32 + 1;
+        let mut deliver = crate::domain::WorkUnit::pending("s:deliver", "s", ord, "deliver");
+        deliver.tool_cmd = Some(vec!["true".into()]);
+        deliver.exclude_seats = self.excluded.clone();
+        units.push(deliver);
+        {
+            let mut store = wicked_apps_core::open_store(Some(db.as_str())).unwrap();
+            crate::domain::put_node(&mut store, session.to_node()).unwrap();
+            for u in &units {
+                crate::domain::put_node(&mut store, u.to_node()).unwrap();
+            }
+        }
+        let out = repo.join("pr-text.md");
+        std::fs::write(&out, "Fix add()\n\nsrc/a.rs:2 no test\n").unwrap();
+        let registry: Vec<_> = self.roster.iter().map(|k| seat(k)).collect();
+        let runner = Arc::new(LostSeatRunner {
+            asked: Mutex::new(Vec::new()),
+            provider: format!("delivery-{tag}:443"),
+            fails: self.fails,
+            shares: Vec::new(),
+        });
+        let creators = crate::pipeline::fallback_work_authors(&units, ord);
+        let report = delivery_rule_check(
+            &DeliveryRuleCtx {
+                held_rules: None,
+                run_id: "s".into(),
+                db_path: db,
+                project: None,
+                repo: None,
+                creator_bins: self.bins_known.then(|| creators.clone()),
+                creators,
+                creator_providers: Vec::new(),
+                exclude_seats: self.excluded,
+                pool: registry
+                    .iter()
+                    .filter(|c| !session.benched_seats.iter().any(|b| b.cli == c.key))
+                    .cloned()
+                    .collect(),
+                registry,
+                runner: runner.clone(),
+                prior: None,
+                skips: Vec::new(),
+                instructions: String::new(),
+                deliver_tokens: Vec::new(),
+                base: String::new(),
+                deferred: vec!["R2".into()],
+                text_out: out,
+            },
+            &repo,
+        )
+        .expect("a deferred rule is always reported");
+        crate::observed_provider::take_receipts();
+        let mut asked: Vec<String> = rule_calls(&runner).into_iter().map(|c| c.0).collect();
+        asked.dedup();
+        (report, asked)
+    }
+}
+
+fn benched_claude() -> crate::domain::BenchedSeat {
+    crate::domain::BenchedSeat {
+        cli: "claude".into(),
+        reason: "quota_exhausted".into(),
+        source: "worker".into(),
+        governed_only: false,
+        benched_until: None,
+        strikes: 0,
+        replaced: None,
+    }
+}
+
+/// core#1965: whom the deliver step's rule check asks. A seat that did not write the work first;
+/// a stand-in on an author's seat only when no such seat is left, or once every one failed; never
+/// on a benched or excluded seat. Whoever is asked, BROKEN denies.
+#[test]
+fn the_delivery_rule_check_takes_the_best_judge_left_1965() {
+    let bench_claude = |s: &mut crate::domain::AgentSession| {
+        s.benched_seats.push(benched_claude());
+    };
+    let both = || Delivery {
+        authors: vec!["claude", "codex"],
+        roster: vec!["claude", "codex"],
+        ..Default::default()
+    };
+    for (tag, d, want) in [
+        ("one", Delivery::default(), vec!["claude~1"]),
+        ("both-wrote", both(), vec!["claude~1"]),
+        (
+            "both-wrote-benched",
+            Delivery {
+                run: bench_claude,
+                ..both()
+            },
+            vec!["codex~1"],
+        ),
+        (
+            "both-wrote-excluded",
+            Delivery {
+                excluded: vec!["claude".into()],
+                ..both()
+            },
+            vec!["codex~1"],
+        ),
+        (
+            "other-judges",
+            Delivery {
+                roster: vec!["claude", "codex"],
+                ..Default::default()
+            },
+            vec!["codex"],
+        ),
+        (
+            "other-lost",
+            Delivery {
+                roster: vec!["claude", "codex"],
+                fails: vec!["codex".into()],
+                ..Default::default()
+            },
+            vec!["codex", "claude~1"],
+        ),
+    ] {
+        let (report, asked) = d.check(tag);
+        assert_eq!(asked, want, "{tag}: {report:?}");
+        assert_eq!(
+            report.rows[0].judge.as_deref(),
+            want.last().copied(),
+            "{tag}"
+        );
+        assert_eq!(report.denial().expect(tag).rule_ids, ["R2"], "{tag}");
+    }
+}
+
+/// core#1965: no stand-in at delivery where the run offers none, exactly as at review: no consent,
+/// a run that is not stand-in-aware, a reduced one, an excluded or benched only author, authors not
+/// known in full, no author. Nobody is asked and the rule holds; a stand-in that fails holds too.
+#[test]
+fn the_delivery_rule_check_never_passes_unchecked_1965() {
+    let base = Delivery::default;
+    for (tag, d) in [
+        (
+            "no-consent",
+            Delivery {
+                run: |s| s.assurance.stand_in = None,
+                ..base()
+            },
+        ),
+        (
+            "unaware",
+            Delivery {
+                run: |s| s.assurance.stand_in_aware = false,
+                ..base()
+            },
+        ),
+        (
+            "reduced",
+            Delivery {
+                run: |s| s.assurance.mode = crate::assurance::MODE_REDUCED.into(),
+                ..base()
+            },
+        ),
+        (
+            "benched",
+            Delivery {
+                run: |s| s.benched_seats.push(benched_claude()),
+                ..base()
+            },
+        ),
+        (
+            "excluded",
+            Delivery {
+                excluded: vec!["claude".into()],
+                ..base()
+            },
+        ),
+        (
+            "bins-unknown",
+            Delivery {
+                bins_known: false,
+                ..base()
+            },
+        ),
+        (
+            "no-author",
+            Delivery {
+                authors: Vec::new(),
+                ..base()
+            },
+        ),
+    ] {
+        let (report, asked) = d.check(tag);
+        assert!(asked.is_empty(), "{tag}: {asked:?}");
+        assert_eq!(report.hold().expect(tag).rule_ids, ["R2"], "{tag}");
+    }
+    let (report, asked) = Delivery {
+        fails: vec!["claude~1".into()],
+        ..base()
+    }
+    .check("stand-in-fails");
+    assert_eq!(asked, ["claude~1"]);
+    assert_eq!(report.hold().expect("held").rule_ids, ["R2"], "{report:?}");
 }

@@ -224,6 +224,9 @@ impl PersistentStepRunner {
                 false,
             )?;
         }
+        argv.extend(wicked_council::dispatch::codex_exec_approval_pin(
+            invocation,
+        ));
         Ok(argv)
     }
 }
@@ -932,6 +935,7 @@ mod tests {
             worker_failed_clis: Vec::new(),
             content_refused_clis: Vec::new(),
             authored_by: Vec::new(),
+            review_edits: Vec::new(),
             authored_binaries: Vec::new(),
             observed_providers: Vec::new(),
             providers_unobserved: false,
@@ -987,6 +991,7 @@ mod tests {
             rule_skips: Vec::new(),
             changed_code: None,
             rule_carried_skips: Vec::new(),
+            document_review: None,
             rule_councils: 0,
             editor_conformance: None,
             draft_render: None,
@@ -1304,7 +1309,9 @@ mod tests {
                 "-c",
                 "notify=[]",
                 "-c",
-                "features.hooks=false"
+                "features.hooks=false",
+                "-c",
+                "approval_policy=\"never\""
             ])
         );
         // `--yolo` (codex's alias of the bypass, which beats a later read-only sandbox) is dropped
@@ -1319,7 +1326,9 @@ mod tests {
                 "-c",
                 "notify=[]",
                 "-c",
-                "features.hooks=false"
+                "features.hooks=false",
+                "-c",
+                "approval_policy=\"never\""
             ])
         );
         // A CODE phase is untouched — the guard reads the def, never guesses.

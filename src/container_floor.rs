@@ -212,15 +212,15 @@ const SEAT_PACKAGES: &[(&str, SeatPackage)] = &[
     // the command hook's exit 1 and timeout on 2.1.296).
     (
         "claude",
-        SeatPackage::Npm("@anthropic-ai/claude-code@2.1.296"),
+        SeatPackage::Npm("@anthropic-ai/claude-code@2.1.358"),
     ),
-    ("codex", SeatPackage::Npm("@openai/codex@0.162.1")),
+    ("codex", SeatPackage::Npm("@openai/codex@0.180.0")),
     (
         "pi",
-        SeatPackage::Npm("@earendil-works/pi-coding-agent@1.1.0"),
+        SeatPackage::Npm("@earendil-works/pi-coding-agent@1.11.0"),
     ),
-    ("opencode", SeatPackage::Npm("@opencode/cli@2.0.25")),
-    ("copilot", SeatPackage::Npm("@github/copilot@1.0.96")),
+    ("opencode", SeatPackage::Npm("@opencode/cli@2.6.7")),
+    ("copilot", SeatPackage::Npm("@github/copilot@1.0.129")),
     // Not on npm. An official seat (core#1103); its online route is the gateway's Gemini API-key
     // route ([`gateway_route_defined`]).
     ("agy", SeatPackage::Tarball(&AGY_TARBALL)),

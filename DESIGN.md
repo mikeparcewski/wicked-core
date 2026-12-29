@@ -1,6 +1,9 @@
 <!-- historical-doc: core composition-runtime design record, kept as written (predates the Phase-6 consolidations: knowledge/overlay/xedge → estate, wicked-agent → core) -->
 # wicked-core — in-process composition runtime for the core services
 
+> **Historical design.** For current behavior, see [runtime storage](README.md#runtime-storage)
+> and the [tests and limits](docs/whats-tested.md).
+
 ## Why
 
 Today the core services (estate store + governance + orchestration + council + memory/knowledge)

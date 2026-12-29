@@ -7,9 +7,12 @@
 //   4. confirm the stream carries SessionStarted / UnitPlanned / UnitDistributed and pauses (AwaitingHuman)
 //   5. confirmGate(Approve) and confirm the run advances (Resumed → GateDecided → UnitDone → SessionCompleted)
 //   6. read back a unit's captured stub output
+//   7. check revisioned installation and project review requirements on the temporary store
+//   8. check the installation-wide delivery approval switch on a separate temporary store
 //
 // Deterministic + fast + offline (forces the lexical memory embedder so nothing is downloaded).
 
+import { deepStrictEqual, rejects } from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -65,6 +68,34 @@ function waitFor(pred, label, ms = 10000) {
 const has = (type) => events.some((e) => e.type === type)
 const assert = (cond, msg) => {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
+}
+
+async function checkDeliveryApproval() {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'wicked-delivery-approval-'))
+  const core = Core.spawnStub(join(dir, 'core.db'))
+  const actor = 'delivery-smoke-admin'
+  const read = async () => JSON.parse(await core.deliveryApproval())
+  const off = { required: false, sequence: 1 }
+  const on = { required: true, sequence: 2 }
+  try {
+    deepStrictEqual(await read(), { required: true, sequence: 0 })
+    deepStrictEqual(JSON.parse(await core.setDeliveryApproval(false, 0, actor)), off)
+    deepStrictEqual(await read(), off)
+    deepStrictEqual(JSON.parse(await core.setDeliveryApproval(false, 1, actor)), off)
+    await rejects(core.setDeliveryApproval(true, 0, actor), { message: /^REVIEW_POLICY_STALE/ })
+    await rejects(core.setDeliveryApproval(true, 1, ''), /administrator identity/)
+    // Truncating or wrapping these numbers could give a stale writer the current sequence.
+    for (const seq of [-1, 1.5, 2 ** 32 + 1, NaN, Infinity]) {
+      await rejects(core.setDeliveryApproval(true, seq, actor), /expectedSequence/)
+    }
+    deepStrictEqual(await read(), off)
+    deepStrictEqual(JSON.parse(await core.setDeliveryApproval(true, 1, actor)), on)
+    deepStrictEqual(await read(), on)
+    deepStrictEqual(JSON.parse(await core.reviewMinimum()), { required: false, sequence: 0, effectiveRequired: false })
+  } finally {
+    assert(await core.shutdown(), 'delivery approval smoke did not shut down cleanly')
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 async function main() {
@@ -135,6 +166,56 @@ async function main() {
   assert(Array.isArray(one.units) && one.units.length === 1, 'sessionDetail should carry the run\'s one unit')
   assert(JSON.parse(await core.sessionDetail('no-such-run')) === null, 'sessionDetail of an unknown run should be null')
   console.log('[smoke] ✓ sessionDetail reads one run (null for an unknown one)')
+
+  // No repository or push needed. A missing run or tree cannot yield a delivery decision.
+  deepStrictEqual(Core.supportsJobDecision(), true)
+  const decision = async about => JSON.parse(await core.jobDecision(sessionId, JSON.stringify(about)))
+  const before = await core.workflowBom(sessionId)
+  const query = await decision({ kind: 'job' })
+  deepStrictEqual([query.runId, query.kind, query.version], [sessionId, 'job', 1])
+  assert(query.obligations.some(r => r.check === 'output' && r.ord === 1), 'the job identifies the completed step')
+  assert(!JSON.stringify(query).includes('stub-output'), 'the read model must not include transcript text')
+  deepStrictEqual((await decision({ kind: 'step', ord: 999 })).state, 'unknown')
+  deepStrictEqual((await decision({ kind: 'delivery', tree: 'a'.repeat(40), outside: { reviewRunId: 'other', digest: 'test' } })).state, 'unknown')
+  deepStrictEqual(await core.jobDecision('no-such-run', '{"kind":"job"}'), 'null')
+  const at = {kind:'document', files:[{path:'/unused/report.json',digest:'a'.repeat(64)}]}
+  const requested = await decision(at)
+  deepStrictEqual(requested.about, at)
+  deepStrictEqual(requested.state,'unknown')
+  deepStrictEqual(requested.obligations[0].code,'document_declaration_missing')
+  await rejects(decision({kind:'document',files:null}))
+  await rejects(decision({kind:'document',files:[{path:'x',sha256:'x'}]}))
+  console.log('[smoke] ✓ document files are supported, missing declarations remain unknown')
+  await rejects(decision({ kind: 'step' }))
+  await rejects(decision({ kind: 'delivery', tree: 'HEAD' }))
+  await rejects(decision({ kind: 'job', approved: true }))
+  deepStrictEqual(await core.workflowBom(sessionId), before)
+  console.log('[smoke] ✓ jobDecision matches the saved job, refuses forged input and leaves the record alone')
+  await rejects(core.deliveryReview('no-such-run', 'a'.repeat(40)), { message: /^REVIEW_RUN_UNKNOWN/ })
+  for (const tree of ['', 'HEAD', '0'.repeat(40)]) {
+    await rejects(core.deliveryReview(sessionId, tree), { message: /^REVIEW_TREE_REQUIRED/ })
+  }
+  await rejects(async () => core.deliveryReview(sessionId))
+
+  // Exercise both scopes only after the original run has finished.
+  const { id: project } = JSON.parse(await core.projectCreate('Review scope'))
+  const actor = 'smoke-admin'
+  const empty = { required: false, sequence: 0, effectiveRequired: false }
+  const required = { required: true, sequence: 1, effectiveRequired: true }
+  deepStrictEqual(JSON.parse(await core.reviewMinimum()), empty)
+  deepStrictEqual(JSON.parse(await core.setReviewMinimum(true, 0, actor, project)), required)
+  deepStrictEqual(JSON.parse(await core.reviewMinimum()), empty)
+  deepStrictEqual(JSON.parse(await core.setReviewMinimum(true, 0, actor)), required)
+  const inherited = { required: false, sequence: 2, effectiveRequired: true }
+  deepStrictEqual(JSON.parse(await core.setReviewMinimum(false, 1, actor, project)), inherited)
+  deepStrictEqual(JSON.parse(await core.reviewMinimum(project)), inherited)
+  await rejects(core.setReviewMinimum(false, 0, actor), { message: /^REVIEW_POLICY_STALE/ })
+  for (const seq of [-1, 1.5, 2 ** 32 + 1, NaN, Infinity]) {
+    await rejects(core.setReviewMinimum(false, seq, actor), /expectedSequence/)
+  }
+  await rejects(async () => core.setReviewMinimum(false, 1, actor, null), /projectId/)
+  deepStrictEqual(JSON.parse(await core.reviewMinimum()), required)
+  await checkDeliveryApproval()
 
   console.log(`\n[smoke] event stream (${events.length} events): ${events.map((e) => e.type).join(' → ')}`)
   sub.close() // tidy teardown (also exercises the Subscription handle)

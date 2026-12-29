@@ -61,11 +61,13 @@ function waitUntil(pred, ms, label) {
 async function roleHang() {
   const core = Core.spawnStub(tmpDb('hang'))
   const seen = []
-  core.subscribe((_err, json) => seen.push(json))
+  // Keep the pump alive until this child exits. Dropping the handle stops delivery.
+  globalThis.lifecycleSubscription = core.subscribe((_err, json) => seen.push(json))
   const pong = await core.ping()
   console.log(`[child:hang] ping=${pong}`)
   // Ensure the one heartbeat drained (pump then parks) so exit is deterministic — a trivial op.
   await waitUntil(() => seen.length >= 1, 3000, 'heartbeat delivered')
+  assert(typeof globalThis.lifecycleSubscription.close === 'function', 'subscription must remain live')
   console.log('[child:hang] returning from main WITHOUT process.exit / WITHOUT close')
   // deliberately no process.exit, no sub.close() → the process must still end on its own
 }

@@ -310,8 +310,19 @@ pub struct PreflightShape {
     /// The launch is bound to a repository (its worktree bench, and its steering rules).
     #[serde(deserialize_with = "null_default")]
     pub repo_bound: bool,
+    /// Registered repository ID, when known. A boolean alone cannot identify project
+    /// memberships. Launch always reads these from the actual run and repository.
+    pub repo_ref: Option<String>,
     /// The council size (`WICKED_COUNCIL_SIZE` when absent), bounded as that setting is.
     pub council_size: Option<usize>,
+}
+
+impl PreflightShape {
+    /// Older callers only know whether a worktree will be created. A registered
+    /// repository also implies one, even if the caller omitted the boolean.
+    fn has_repository(&self) -> bool {
+        self.repo_bound || self.repo_ref.is_some()
+    }
 }
 
 /// The contract and host facts the launch would run under, resolved by the engine
@@ -319,6 +330,8 @@ pub struct PreflightShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PreflightContract {
     pub evaluator: bool,
+    /// Evaluator, QE and party-excluded roles cannot be filled by stand-ins.
+    pub requires_other: bool,
     pub judge: bool,
     pub qe: bool,
     /// A plan or a preset launch: a team run, with its councils and monitors.
@@ -327,10 +340,11 @@ pub struct PreflightContract {
     pub rules: bool,
     /// The engine's governed units are armed (`in_process_governance`): the launch's benches.
     pub contained: bool,
-    /// (core#1954) No plan and no workflow: the run plans ONE prose unit (`plan::plan_units`) with
-    /// no review step, whose default floor convenes a judge only when the unit changes the
-    /// worktree tree. The judge is conditional.
+    /// (core#1954) No plan and no workflow. A compulsory review adds an evaluator.
+    /// The prose unit's default judge is still conditional on a worktree change.
     pub planless: bool,
+    /// A registered report that gains a compulsory guarded evaluator.
+    pub registered_report: bool,
     /// Every step in a resolved, nonempty plan is neutral. Unknown plans keep the
     /// ordinary separation of reviewer and judge.
     pub neutral_plan: bool,
@@ -403,16 +417,22 @@ pub(crate) fn preflight_contract(
         }
         _ => None,
     };
-    let instruments = match &launch {
-        Some((_, Some(preset))) => crate::preset::required_instruments(store, project, preset)?,
-        Some((_, None)) => None,
-        None => crate::pipeline::resolve_workflow_def(
+    let registered = if launch.is_none() {
+        crate::pipeline::resolve_workflow_def(
             store,
             project,
             shape.workflow.as_deref(),
             Some(registry),
         )?
-        .and_then(|d| d.required_instruments),
+    } else {
+        None
+    };
+    let instruments = match &launch {
+        Some((_, Some(preset))) => crate::preset::required_instruments(store, project, preset)?,
+        Some((_, None)) => None,
+        None => registered
+            .as_ref()
+            .and_then(|d| d.required_instruments.clone()),
     };
     // (core#1847) The QE word through the launch's own contract: an Apps preset's (a publish's QE
     // is forced, so its skip is refused; an Apps turn takes neither word), else the plain override.
@@ -423,7 +443,16 @@ pub(crate) fn preflight_contract(
         &qe,
     )
     .map_err(anyhow::Error::msg)?;
-    let rules = shape.repo_bound && {
+    let minimum = crate::assurance::review_policy::prospective_minimum(
+        store,
+        project,
+        shape.repo_ref.as_deref(),
+    )?;
+    let plan_review = launch.as_ref().is_some_and(|(plan, _)| {
+        plan.has_creator()
+            && crate::plan::launch_owes_review(&assurance, instruments.as_deref(), minimum)
+    });
+    let rules = shape.has_repository() && {
         let query = wicked_governance::RuleQuery {
             projects: project.map(|p| vec![p.to_string()]).unwrap_or_default(),
             ..Default::default()
@@ -432,17 +461,54 @@ pub(crate) fn preflight_contract(
             .in_force
             .is_empty()
     };
+    let requires_other = minimum == crate::assurance::ReviewMinimum::OtherAgent;
+    // Apply the same prospective rule to composition and runtime registration.
+    // Explicit pins and requested instruments still have their own obligations.
+    let exempt =
+        requires_other
+            && assurance.apps.is_none()
+            && instruments.as_ref().is_none_or(Vec::is_empty)
+            && {
+                let composed = launch.as_ref().and_then(|(plan, _)| {
+                    let plan = crate::plan_gate::with_default_ids(plan);
+                    crate::plan::compose(crate::catalog::catalog(), &plan).ok()
+                });
+                composed
+                    .as_ref()
+                    .or(registered.as_ref())
+                    .is_some_and(|def| {
+                        def.phases.iter().all(|p| p.validator_pin.is_none())
+                            && !crate::assurance::bom::planned_eligibility(
+                                &crate::plan::plan_from_def(def, "", "preflight"),
+                            )
+                            .required()
+                    })
+            };
+    let registered_report = requires_other
+        && !shape.has_repository()
+        && assurance.apps.is_none()
+        && registered.as_ref().is_some_and(|def| {
+            crate::plan::report_writer(&crate::plan::plan_from_def(def, "", "preflight")).is_some()
+        });
     Ok(PreflightContract {
-        // (core#1954) The planless unit has no review step: nothing seats an evaluator.
-        evaluator: !planless
-            && (assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
-                || (team && !assurance.reduced())),
-        judge: assurance.enforces(crate::assurance::JUDGE),
+        evaluator: if planless {
+            requires_other
+        } else if exempt {
+            false
+        } else {
+            assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
+                || (team && !assurance.reduced())
+                || plan_review
+                || (registered.is_some() && assurance.apps.is_none() && requires_other)
+        },
+        requires_other,
+        judge: !exempt && assurance.enforces(crate::assurance::JUDGE),
         qe: assurance.enforces(crate::assurance::QE_ACCEPTANCE),
         team,
         rules,
         contained: false,
         planless,
+        registered_report,
         neutral_plan,
         monitors,
     })
@@ -476,8 +542,7 @@ pub struct StandInFrom {
     pub models: Vec<Option<String>>,
 }
 
-/// Why a job is short, as data (DES §3.7): never parsed from the words. The stand-in reason
-/// ([`crate::standin::Reason`]); a preflight produces only its first three kinds.
+/// A compulsory review shortage takes precedence over a roster count (DES §3.7).
 pub type ShortReason = crate::standin::Reason;
 
 /// (core#1721) Provider diversity among the signed-in work seats.
@@ -514,7 +579,7 @@ pub struct IndependencePreflight {
     /// The PA seat the launcher chose; `None` when the launch draws it (each role's worst case).
     pub primary: Option<String>,
     pub roles: Vec<RolePreflight>,
-    /// The first short role's reason in words; `None` when not short.
+    /// The review requirement or the first short role's reason. `None` when not short.
     pub reason: Option<String>,
     pub reason_data: Option<ShortReason>,
     /// The work seats the run would start with (signed in, not benched).
@@ -571,6 +636,23 @@ impl Named {
     }
 }
 
+/// Only the session-isolation check. Use the same template, binary classification and
+/// seat boundary as the wrapped runner. Runtime readiness and model choice remain separate.
+pub(crate) fn admits_fresh_stand_in(invocation: &str, seated: bool, container_mode: bool) -> bool {
+    use crate::execute_wrapped::{host_stand_in_admits, template_binary, uses_container_seat};
+    use wicked_apps_core::spawn::SeatCli;
+
+    if invocation.trim().is_empty() {
+        return false;
+    }
+    uses_container_seat(seated, container_mode)
+        || host_stand_in_admits(
+            invocation,
+            SeatCli::from_binary(&template_binary(invocation)),
+        )
+        .is_ok()
+}
+
 /// The preflight over `clis` (the launch roster) and the contract the engine resolved.
 pub(crate) fn independence_preflight_in(
     clis: &[AgenticCli],
@@ -598,7 +680,7 @@ pub(crate) fn independence_preflight_in(
         },
     };
     let records: Vec<AgenticCli> = clis.iter().chain(host.registry).cloned().collect();
-    let bench = launch_bench(clis, shape.repo_bound, contract.contained);
+    let bench = launch_bench(clis, shape.has_repository(), contract.contained);
     // A council call is not governed work: only the bench that holds for every call stops a voter
     // (`actor::council_roster`), as for a judge.
     let ungoverned = crate::domain::ungoverned_bench(&bench);
@@ -618,7 +700,7 @@ pub(crate) fn independence_preflight_in(
     let coverage = judge_coverage_in(
         clis,
         host.registry,
-        shape.repo_bound,
+        shape.has_repository(),
         contract.contained,
         host.seen,
     );
@@ -641,8 +723,22 @@ pub(crate) fn independence_preflight_in(
             Some(c.headless_invocation.clone()),
         )
     };
-    let work_base = workers.first().map(|c| c.key.clone());
-    let qe_base = workers.iter().find(|c| qe_admits(c)).map(|c| c.key.clone());
+    // Filter only possible stand-ins. Real reviewers do not run on a stand-in template.
+    let container = crate::container_floor::container_mode();
+    let fresh = |c: &AgenticCli, seated| {
+        !crate::distribute::agy_unproven(c)
+            && admits_fresh_stand_in(&c.headless_invocation, seated, container)
+    };
+    let work_base = workers
+        .iter()
+        .find(|c| !contract.requires_other && fresh(c, contract.contained))
+        .map(|c| c.key.clone());
+    // Validator calls are engine-internal even when ordinary work is ungoverned.
+    // This is an eligible candidate. Dispatch rechecks the unit's actual assigned base.
+    let judge_base = workers
+        .iter()
+        .find(|c| !excluded.names(c) && fresh(c, true))
+        .map(|c| c.key.clone());
 
     // (core#1847) Each role's real seats come from its gate's own admission function, called with
     // the launch's facts; the differences the launch cannot share with a gate are named in DES §8
@@ -651,6 +747,15 @@ pub(crate) fn independence_preflight_in(
     // them in C3c), and a seat's observed providers, read through the host seam.
     let party_keys = crate::domain::normalize_exclude_seats(&shape.parties);
     let exclude_keys = crate::domain::normalize_exclude_seats(&shape.exclude_seats);
+    let qe_base = workers
+        .iter()
+        .find(|c| {
+            !contract.requires_other
+                && !crate::qe_acceptance::review::qe_seat_excluded(&c.key, &exclude_keys)
+                && qe_admits(c)
+                && fresh(c, contract.contained)
+        })
+        .map(|c| c.key.clone());
     let owned = |cs: &[&AgenticCli]| cs.iter().map(|c| (*c).clone()).collect::<Vec<AgenticCli>>();
     // One voter per identity: a council resolves a seat by its CLI's record.
     let one_per_identity = |seats: &mut dyn Iterator<Item = &AgenticCli>| -> Vec<String> {
@@ -676,16 +781,28 @@ pub(crate) fn independence_preflight_in(
         };
         let author_keys: Vec<String> = author.map(|a| a.key.clone()).into_iter().collect();
         let author_bins: Option<Vec<String>> = author.map(crate::cli_runner::record_identities);
-        // The evaluator gate (`distribute::enforce_evaluator_distinct`): a seat distinct from the
-        // author's SEAT, so a configured second instance (`claude#2`) is a real reviewer, disclosed
-        // `same_cli_instance`; never a party.
+        // A second login can fill an ordinary review. The new compulsory prose
+        // reviewer cannot use same_cli_instance at distribution.
+        let prose_review = contract.planless && contract.requires_other;
         let evaluators: Vec<&AgenticCli> = workers
             .iter()
             .copied()
             .filter(|c| {
+                if contract.registered_report
+                    && !author.is_some_and(|a| crate::assurance::review::report_reviewer(a, c))
+                {
+                    return false;
+                }
                 crate::distribute::evaluator_seat_admitted(
                     &c.key,
-                    &|k| author_keys.iter().any(|a| a == k),
+                    &|k| {
+                        author_keys.iter().any(|a| {
+                            a == k
+                                || (prose_review
+                                    && crate::distribute::model_of(a)
+                                        == crate::distribute::model_of(k))
+                        })
+                    },
                     &party_keys,
                     &records,
                 )
@@ -737,7 +854,7 @@ pub(crate) fn independence_preflight_in(
         };
         // On a planned repo-bound review, the gate excludes the evaluator's own
         // seat as well as the work's authors. Surface that shortage before launch.
-        let judge_apart_from_reviewer = shape.repo_bound
+        let judge_apart_from_reviewer = shape.has_repository()
             && contract.evaluator
             && contract.judge
             && !contract.planless
@@ -790,6 +907,10 @@ pub(crate) fn independence_preflight_in(
                 role: role.to_string(),
                 needed,
                 why: (short_by > 0).then(|| match real.len() {
+                    0 if role == "judge" && !shape.has_repository() => {
+                        "No independent judge is available. This job has no worktree, so it needs no worktree judge."
+                            .to_string()
+                    }
                     0 => {
                         format!("no signed-in helper that did not build the work can be the {name}")
                     }
@@ -809,12 +930,20 @@ pub(crate) fn independence_preflight_in(
             push("evaluator", 1, keys(&evaluators), &work_base, false);
         }
         if contract.judge {
-            push("judge", 1, judges, &work_base, contract.planless);
+            // A pinned, default or report judge requires a worktree (cli_runner).
+            // Keep the coverage diagnostic without blocking a job that cannot call it.
+            push(
+                "judge",
+                1,
+                judges,
+                &judge_base,
+                contract.planless || !shape.has_repository(),
+            );
         }
         if contract.qe {
             push("qe_reviewer", 1, keys(&qe_reviewers), &qe_base, false);
         }
-        if shape.repo_bound && contract.rules {
+        if shape.has_repository() && contract.rules {
             // The rule judge (`cli_runner::rule_judge_seats`) over the work seats, the author its
             // creator; a party never judges (DES §3.8).
             let (rj, _) = crate::cli_runner::rule_judge_seats(
@@ -878,7 +1007,7 @@ pub(crate) fn independence_preflight_in(
             let rule_base = if shape.reduced_assurance {
                 &no_base
             } else {
-                &work_base
+                &judge_base
             };
             push("rule_judge", 1, rule_judges, rule_base, true);
             push(
@@ -963,7 +1092,20 @@ pub(crate) fn independence_preflight_in(
         workers.iter().map(|c| identity(c)).collect();
     let short = roles.iter().any(|r| r.short_by > 0);
     let reason_data = short.then(|| {
-        if identities.len() == 1 {
+        // Crew checks this before offering a fresh session or honoring prior
+        // consent. An unrelated judge or conditional shortage keeps its own path.
+        if contract.requires_other
+            && roles.iter().any(|r| {
+                r.short_by > 0
+                    && !r.conditional
+                    && matches!(
+                        r.role.as_str(),
+                        "evaluator" | "qe_reviewer" | "party_excluded"
+                    )
+            })
+        {
+            ShortReason::ReviewRequired
+        } else if identities.len() == 1 {
             ShortReason::OnlyOneHelper {
                 cli: display(&signed_in[0]),
             }
@@ -1136,11 +1278,15 @@ mod tests {
 
     /// Runs `f` with the container floor pinned (the benches read the floor; other tests change it).
     fn on_container_floor<T>(f: impl FnOnce() -> T) -> T {
+        on_floor("container", f)
+    }
+
+    fn on_floor<T>(floor: &str, f: impl FnOnce() -> T) -> T {
         let _env = crate::test_env::ENV_LOCK
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let prev = std::env::var_os(crate::container_floor::SEAT_FLOOR_ENV);
-        std::env::set_var(crate::container_floor::SEAT_FLOOR_ENV, "container");
+        std::env::set_var(crate::container_floor::SEAT_FLOOR_ENV, floor);
         let out = f();
         match prev {
             Some(v) => std::env::set_var(crate::container_floor::SEAT_FLOOR_ENV, v),
@@ -1341,6 +1487,376 @@ mod tests {
         })
     }
 
+    #[test]
+    fn registered_report_review_matches_preflight_and_distribution() {
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        crate::preset::seed_builtins(&mut db, 10).unwrap();
+        let mut registry = crate::workflow::WorkflowRegistry::default();
+        let def = crate::plan::report_fixture(true, None);
+        registry.register(def.clone()).unwrap();
+        let shape = PreflightShape {
+            workflow: Some(def.id.clone()),
+            ..Default::default()
+        };
+        let off = preflight_contract(&db, &registry, &shape).unwrap();
+        assert!(!off.evaluator && !off.registered_report);
+        crate::assurance::review_policy::set(&mut db, None, true, 0, "admin").unwrap();
+        let on = preflight_contract(&db, &registry, &shape).unwrap();
+        assert!(on.evaluator && on.registered_report && !on.judge && !on.team);
+        let lead = seat("a", "node first.mjs {PROMPT}");
+        let alias = seat("alias", "node first.mjs {PROMPT}");
+        let login = seat("a#2", "node second.mjs {PROMPT}");
+        let other = seat("b", "node second.mjs {PROMPT}");
+        let mut session = crate::actor::sessions_detail_fold_tests::session("r");
+        session.assurance = crate::assurance::RunAssurance::new(Some(&[]), false);
+        session.assurance.review_minimum = crate::assurance::ReviewMinimum::OtherAgent;
+        for seats in [
+            vec![lead.clone()],
+            vec![lead.clone(), alias.clone()],
+            vec![lead.clone(), login],
+        ] {
+            let before = preflight(&seats, &shape, on);
+            assert_eq!(before.reason_data, Some(ShortReason::ReviewRequired));
+            assert!(!role(&before, "evaluator").can_stand_in);
+            let mut units = crate::plan::plan_from_def(&def, "", "r");
+            let err =
+                crate::pipeline::prepare_report_review(&mut units, &session, &seats).unwrap_err();
+            assert!(err.to_string().contains("REVIEW_REQUIRED"));
+        }
+        let seats = [lead, alias, other];
+        assert!(!preflight(&seats, &shape, on).short);
+        let mut units = crate::plan::plan_from_def(&def, "", "r");
+        crate::pipeline::prepare_report_review(&mut units, &session, &seats).unwrap();
+        let picks = crate::distribute::distribute_units_on_benched_bound(
+            &units,
+            &seats,
+            "r",
+            &[],
+            &session.assurance,
+            false,
+        )
+        .unwrap();
+        assert_eq!(picks[1].assigned_cli, "a");
+        assert_eq!(picks[2].assigned_cli, "b");
+    }
+
+    #[test]
+    fn strict_review_classifies_composed_and_registered_steps_before_start() {
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        crate::preset::seed_builtins(&mut db, 10).unwrap();
+        crate::assurance::review_policy::set(&mut db, None, true, 0, "admin").unwrap();
+        let mut registry = crate::workflow::WorkflowRegistry::default();
+        for (id, role) in [("inspect-fixture", "neutral"), ("learn-fixture", "creator")] {
+            registry.register(serde_json::from_value(serde_json::json!({
+                "id":id, "required_instruments":[],
+                "phases":[{"id":"inspect","kind":"recon","role":role,"executes_code":false,"gate_type":"execution"}]
+            })).unwrap()).unwrap();
+        }
+        for (id, review) in [
+            ("onboarding", false),
+            ("inspect-fixture", false),
+            ("learn-fixture", true),
+            ("sourced-report", true),
+        ] {
+            let shape = PreflightShape {
+                workflow: Some(id.into()),
+                repo_bound: true,
+                ..Default::default()
+            };
+            let c = preflight_contract(&db, &registry, &shape).unwrap();
+            assert!(c.requires_other);
+            assert_eq!(c.evaluator, review, "{id}");
+            if !review {
+                assert!(!c.judge, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_read_turn_preflight_keeps_one_helper_and_retains_review_for_outputs() {
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        crate::preset::seed_builtins(&mut db, 10).unwrap();
+        let registry = crate::workflow::WorkflowRegistry::default();
+        crate::assurance::review_policy::set(&mut db, None, true, 0, "admin").unwrap();
+        let one = [roster_seat("read-turn", "claude")];
+        for repo_bound in [true, false] {
+            for (input, read) in [
+                ("chat", true),
+                ("analyze", true),
+                (r#"{"steps":[{"catalog":"understand"}]}"#, true),
+                (
+                    r#"{"steps":[{"catalog":"understand","answer_only":true}]}"#,
+                    true,
+                ),
+                (
+                    r#"{"steps":[{"catalog":"understand","executes_code":true}]}"#,
+                    false,
+                ),
+                (
+                    r#"{"steps":[{"catalog":"understand"},{"catalog":"understand"}]}"#,
+                    false,
+                ),
+                (r#"{"steps":[{"catalog":"produce"}]}"#, false),
+            ] {
+                let custom = input.starts_with('{');
+                let shape = PreflightShape {
+                    repo_bound,
+                    workflow: (!custom).then(|| input.into()),
+                    plan_json: custom.then(|| input.into()),
+                    ..Default::default()
+                };
+                let contract = PreflightContract {
+                    contained: true,
+                    ..preflight_contract(&db, &registry, &shape).unwrap()
+                };
+                assert!(contract.requires_other);
+                assert_eq!(contract.evaluator, !read, "{input}");
+                let p = preflight(&one, &shape, contract);
+                if read {
+                    assert!(
+                        p.roles.iter().all(|r| r.conditional || r.short_by == 0),
+                        "{input}: {:?}",
+                        p.roles
+                    );
+                } else {
+                    assert_eq!(p.reason_data, Some(ShortReason::ReviewRequired), "{input}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_prose_requires_another_helper_and_keeps_the_judge_conditional() {
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        let registry = crate::workflow::WorkflowRegistry::default();
+        let shape = PreflightShape {
+            repo_bound: true,
+            ..Default::default()
+        };
+        assert!(
+            !preflight_contract(&db, &registry, &shape)
+                .unwrap()
+                .evaluator
+        );
+        crate::assurance::review_policy::set(&mut db, None, true, 0, "admin").unwrap();
+        let contract = PreflightContract {
+            contained: true,
+            ..preflight_contract(&db, &registry, &shape).unwrap()
+        };
+        assert!(contract.planless && contract.evaluator && !contract.team);
+        let first = roster_seat("strict-prose", "claude");
+        let mut second_login = first.clone();
+        second_login.key.push_str("#2");
+        let same = [first.clone(), second_login];
+        for seats in [&same[..1], &same[..]] {
+            let p = preflight(seats, &shape, contract);
+            assert_eq!(role(&p, "evaluator").short_by, 1);
+            assert!(!role(&p, "evaluator").can_stand_in);
+            assert_eq!(p.reason_data, Some(ShortReason::ReviewRequired));
+        }
+        let two = [first, roster_seat("strict-prose", "codex")];
+        let ready = preflight(&two, &shape, contract);
+        assert_eq!(role(&ready, "evaluator").short_by, 0);
+        assert!(role(&ready, "judge").conditional);
+        let reduced = PreflightShape {
+            reduced_assurance: true,
+            ..shape
+        };
+        assert!(
+            preflight_contract(&db, &registry, &reduced)
+                .unwrap()
+                .evaluator
+        );
+    }
+
+    #[test]
+    fn minimum_schedules_a_real_reviewer_on_reduced_work_only() {
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        crate::preset::seed_builtins(&mut db, 10).unwrap();
+        let registry = crate::workflow::WorkflowRegistry::default();
+        let shape = PreflightShape {
+            reduced_assurance: true,
+            plan_json: Some(r#"{"steps":[{"catalog":"produce"}]}"#.into()),
+            ..Default::default()
+        };
+        assert!(
+            !preflight_contract(&db, &registry, &shape)
+                .unwrap()
+                .evaluator
+        );
+        crate::assurance::review_policy::set(&mut db, None, true, 0, "admin").unwrap();
+        let contract = preflight_contract(&db, &registry, &shape).unwrap();
+        assert!(contract.evaluator && contract.requires_other);
+        let one = [seat("alias", "copilot -p {PROMPT}")];
+        let p = preflight(
+            &one,
+            &shape,
+            PreflightContract {
+                contained: true,
+                ..contract
+            },
+        );
+        assert_eq!(role(&p, "evaluator").short_by, 1);
+        assert!(!role(&p, "evaluator").can_stand_in);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["reasonData"],
+            serde_json::json!({"kind": "review_required"})
+        );
+        let read = PreflightShape {
+            plan_json: Some(r#"{"steps":[{"catalog":"understand"}]}"#.into()),
+            ..shape
+        };
+        assert!(!preflight_contract(&db, &registry, &read).unwrap().evaluator);
+        let solo = PreflightShape {
+            workflow: Some(crate::apps::APPS_TURN_SOLO.into()),
+            reduced_assurance: true,
+            ..Default::default()
+        };
+        assert!(!preflight_contract(&db, &registry, &solo).unwrap().evaluator);
+    }
+
+    #[test]
+    fn a_second_project_on_the_repo_can_require_a_real_reviewer() {
+        use crate::project::{attach_member, create_project, MemberSpec};
+        let mut db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        let registry = crate::workflow::WorkflowRegistry::default();
+        let launch = create_project(&mut db, "launch", None, 1).unwrap();
+        let scoped = create_project(&mut db, "scoped", None, 2).unwrap();
+        attach_member(
+            &mut db,
+            MemberSpec {
+                project_id: scoped.id.clone(),
+                member_kind: "crew.repo".into(),
+                member_ref: "repo".into(),
+                meta: None,
+                attached_by: "test".into(),
+            },
+            3,
+        )
+        .unwrap();
+        crate::assurance::review_policy::set(&mut db, Some(&scoped.id), true, 0, "admin").unwrap();
+        let shape = PreflightShape {
+            project_id: Some(launch.id),
+            repo_ref: Some("repo".into()),
+            plan_json: Some(r#"{"steps":[{"catalog":"produce"}]}"#.into()),
+            reduced_assurance: true,
+            ..Default::default()
+        };
+        let contract = PreflightContract {
+            contained: true,
+            ..preflight_contract(&db, &registry, &shape).unwrap()
+        };
+        let clis = [roster_seat("g1", "claude"), roster_seat("g1", "codex")];
+        let one = preflight(&clis[..1], &shape, contract);
+        assert!(one.short && !role(&one, "evaluator").can_stand_in);
+        assert_eq!(one.reason_data, Some(ShortReason::ReviewRequired));
+        let two = preflight(&clis, &shape, contract);
+        assert_eq!(role(&two, "evaluator").short_by, 0);
+        assert_ne!(two.reason_data, Some(ShortReason::ReviewRequired));
+    }
+
+    #[test]
+    fn only_a_missing_required_reviewer_uses_the_review_refusal() {
+        let one = [roster_seat("g1-roles", "claude")];
+        let mut shape = PreflightShape::default();
+        let mut contract = PreflightContract {
+            judge: true,
+            requires_other: true,
+            contained: true,
+            ..Default::default()
+        };
+        let judge = preflight(&one, &shape, contract);
+        assert!(judge.short && role(&judge, "judge").conditional);
+        assert_ne!(judge.reason_data, Some(ShortReason::ReviewRequired));
+        shape.repo_bound = true;
+        let bound = preflight(&one, &shape, contract);
+        assert!(bound.short && !role(&bound, "judge").conditional);
+        assert_ne!(bound.reason_data, Some(ShortReason::ReviewRequired));
+        contract.qe = true;
+        assert_eq!(
+            preflight(&one, &shape, contract).reason_data,
+            Some(ShortReason::ReviewRequired)
+        );
+        contract.qe = false;
+        shape.parties = vec![one[0].key.clone()];
+        assert_eq!(
+            preflight(&one, &shape, contract).reason_data,
+            Some(ShortReason::ReviewRequired)
+        );
+    }
+
+    #[test]
+    fn fresh_stand_in_checks_the_template_and_actual_seat_boundary() {
+        for (template, host_ok) in [
+            ("claude -p {PROMPT}", true),
+            ("codex exec {PROMPT}", true),
+            ("pi -p {PROMPT}", true),
+            ("claude --continue {PROMPT}", false),
+            ("codex {PROMPT}", false),
+            ("codex exec resume {PROMPT}", false),
+            ("copilot -p {PROMPT}", false),
+            ("opencode run {PROMPT}", false),
+        ] {
+            assert_eq!(admits_fresh_stand_in(template, true, false), host_ok);
+            assert_eq!(admits_fresh_stand_in(template, false, true), host_ok);
+            assert!(admits_fresh_stand_in(template, true, true));
+        }
+        assert!(!admits_fresh_stand_in("", true, true));
+    }
+
+    #[test]
+    fn preflight_reports_only_fresh_fallbacks_and_keeps_real_seats() {
+        let one = [seat("alias", "copilot -p {PROMPT}")];
+        let shape = PreflightShape::default();
+        let contract = PreflightContract {
+            evaluator: true,
+            judge: true,
+            qe: true,
+            ..Default::default()
+        };
+        let on_host = |clis: &[AgenticCli], shape: &PreflightShape| {
+            on_floor("host", || {
+                independence_preflight_in(clis, &host(clis, &never_seen), shape, contract).unwrap()
+            })
+        };
+        let unavailable = on_host(&one, &shape);
+        let internal_only = preflight(&one, &shape, contract);
+        let contained = preflight(
+            &one,
+            &shape,
+            PreflightContract {
+                contained: true,
+                ..contract
+            },
+        );
+        for name in ["evaluator", "judge", "qe_reviewer"] {
+            let r = role(&unavailable, name);
+            assert_eq!(r.short_by, 1);
+            assert!(!r.can_stand_in && r.stand_in_from.is_none());
+            assert_eq!(role(&internal_only, name).can_stand_in, name == "judge");
+            assert!(role(&contained, name).can_stand_in);
+        }
+        let pair = [one[0].clone(), seat("second", "claude -p {PROMPT}")];
+        let shape = PreflightShape {
+            primary: Some("alias".into()),
+            ..shape
+        };
+        let picks = on_host(&pair, &shape);
+        for name in ["evaluator", "judge", "qe_reviewer"] {
+            let candidate = role(&picks, name).stand_in_from.as_ref().unwrap();
+            assert_eq!(candidate.cli, "second");
+        }
+        assert_eq!(picks.primary.as_deref(), Some("alias"));
+        let fixed = PreflightShape {
+            exclude_seats: vec!["second".into()],
+            ..shape
+        };
+        let selected = on_host(&pair, &fixed);
+        assert_eq!(role(&selected, "evaluator").real, ["second"]);
+        assert!(!role(&selected, "judge").can_stand_in);
+        assert!(!role(&selected, "qe_reviewer").can_stand_in);
+    }
+
     /// T-R2 (red: no API on main). One signed-in CLI, a repo-bound bug fix with a rule in force:
     /// every independent role is short, the rule council needs 3 if a rule is disputed, and the
     /// reason names the helper.
@@ -1352,12 +1868,14 @@ mod tests {
             contract,
             PreflightContract {
                 evaluator: true,
+                requires_other: false,
                 judge: true,
                 qe: true,
                 team: true,
                 rules: true,
                 contained: true,
                 planless: false,
+                registered_report: false,
                 neutral_plan: false,
                 monitors: None,
             },
@@ -1397,7 +1915,7 @@ mod tests {
         assert_eq!(role(&p, "council").short_by, 3);
         assert_eq!(
             p.reason.as_deref(),
-            Some("only Claude Code was picked for this job")
+            Some("only Claude Code was available for this part of the job")
         );
         assert_eq!(
             p.reason_data,
@@ -1427,6 +1945,76 @@ mod tests {
             role_names(&p),
             ["evaluator", "judge", "qe_reviewer", "council", "monitor"]
         );
+    }
+
+    #[test]
+    fn unbound_registered_review_needs_an_evaluator_but_no_worktree_judge() {
+        use crate::domain::StageKind;
+        use crate::workflow::{PhaseDef, PhaseRole, WorkflowDef, WorkflowRegistry};
+
+        let db = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        let mut registry = WorkflowRegistry::default();
+        let mut check = PhaseDef::new("review", StageKind::Review);
+        check.role = PhaseRole::Evaluator;
+        check.depends_on = vec!["build".into()];
+        registry
+            .register(WorkflowDef {
+                id: "check-draft".into(),
+                phases: vec![PhaseDef::new("build", StageKind::Build), check],
+                base_skill_ref: None,
+                required_instruments: None,
+            })
+            .unwrap();
+        let shape = PreflightShape {
+            workflow: Some("check-draft".into()),
+            ..Default::default()
+        };
+        // Two distinct seats use the same runtime. One can evaluate the other;
+        // neither is a distinct judge or an admissible host stand-in.
+        let seats = [
+            seat("alpha", "node helper.mjs {PROMPT}"),
+            seat("beta", "node helper.mjs {PROMPT}"),
+        ];
+        let inspect = |shape: &PreflightShape, seats: &[AgenticCli]| {
+            let contract = preflight_contract(&db, &registry, shape).unwrap();
+            on_floor("host", || {
+                independence_preflight_in(seats, &host(seats, &never_seen), shape, contract)
+                    .unwrap()
+            })
+        };
+        let unbound = inspect(&shape, &seats);
+        assert_eq!(role_names(&unbound), ["evaluator", "judge"]);
+        assert_eq!(role(&unbound, "evaluator").short_by, 0);
+        let judge = role(&unbound, "judge");
+        assert_eq!(judge.short_by, 1);
+        assert!(judge.conditional && !judge.can_stand_in);
+        assert!(judge.why.as_deref().unwrap().contains("no worktree"));
+        assert!(unbound
+            .roles
+            .iter()
+            .all(|r| r.conditional || r.short_by == 0));
+        assert_eq!(unbound.judges.len(), 2);
+        assert!(unbound.judges.iter().all(|row| row.judges.is_empty()));
+
+        let only = [seat("open", "opencode run {PROMPT}")];
+        let still_short = inspect(&shape, &only);
+        let evaluator = role(&still_short, "evaluator");
+        assert_eq!(evaluator.short_by, 1);
+        assert!(!evaluator.conditional && !evaluator.can_stand_in);
+
+        for (repo_bound, repo_ref) in [(true, None), (false, Some("r")), (true, Some("r"))] {
+            let bound = PreflightShape {
+                repo_bound,
+                repo_ref: repo_ref.map(str::to_owned),
+                ..shape.clone()
+            };
+            let p = inspect(&bound, &seats);
+            let judge = role(&p, "judge");
+            assert_eq!(judge.short_by, 1);
+            assert!(!judge.conditional && !judge.can_stand_in);
+            assert!(!judge.why.as_deref().unwrap().contains("no worktree"));
+            assert_eq!(role(&p, "evaluator").short_by, 0);
+        }
     }
 
     /// core#1954 (1): a launch with no plan and no workflow plans ONE prose unit

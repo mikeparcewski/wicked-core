@@ -130,6 +130,8 @@ const HAND_AUTHORED = `${BEGIN}
  * 'judge'\`; \`reason\` the persisted bench reason, e.g. 'quota_exhausted (no success in the run)').
  * Emitted once per seat, when the bench is added; a later unit planned on that seat is re-seated
  * before it runs (\`unitReassigned\`). A launcher can keep the seat out of its next launches.
+ * \`source: 'silence'\` (additive): the launcher found it silent (\`reassignSilentUnit\`). Such a bench never
+ * lifts by itself; \`returnSeat\`, a person's, lifts it: seatBenchLifted then carries \`by\`.
  * TR-W1b (additive): a CREATOR floor's repoChecksEvaluated carries \`changed: {status, path}[]\` —
  * every path the unit changed (its dispatch baseline tree against the tree the checks ran on,
  * repo-relative, \`git diff-tree --name-status\` statuses, any way of editing) — capped at 200, and

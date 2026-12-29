@@ -1,6 +1,6 @@
 [package]
 name = "wicked-core-ts"
-version = "0.19.2"
+version = "0.20.0"
 edition = "2021"
 license = "MIT"
 description = "Node/TypeScript bindings (napi-rs) for wicked-core: drive the in-process composition/orchestration runtime (launch runs, resolve gates, live event stream) from JS/TS."
@@ -8,7 +8,7 @@ publish = false
 
 # Standalone napi cdylib — deliberately NOT a cargo workspace member (mirrors the archived
 # wicked-memory-ts pattern). It path-depends on wicked-core (../..), a standalone package that
-# pulls wicked-estate by crates.io requirement (0.40.0, the same one the root manifest names);
+# pulls wicked-estate by crates.io requirement (0.40.1, the same one the root manifest names);
 # keeping this crate out of any workspace preserves its
 # own [profile.release] + lockfile. Build from THIS directory: `cargo build -p wicked-core-ts`.
 
@@ -28,7 +28,7 @@ wicked-apps-core = { path = "../wicked-apps-core" }
 # Policy / ConformanceRule / claim_from_node / recall_rules.
 wicked-governance = { path = "../wicked-governance" }
 # SymbolQuery — not re-exported by wicked-apps-core; needed by the governance read methods.
-wicked-estate-core = "0.40.0"
+wicked-estate-core = "0.40.1"
 # The governance crate's error vocabulary — the steering-import per-entry results carry its
 # messages verbatim (already in the tree via wicked-governance; this only makes it nameable).
 anyhow = "1"

@@ -1,61 +1,41 @@
 # Steering — the governance operator guide
 
-**Steering is the wicked ecosystem's governance surface: one rule model, seven steering
-types, two first-class authoring lanes, one read path.** Rules ARE steering — the doctrine
-that used to be split across "the architecture wiki" (recall-valued conformance rules) and
-the standalone policy store (deny/allow gate policies) is ONE steering-rule model. A
-steering rule can be pure doctrine (recall-only), a deterministic gate (effect-bearing), or
-anything between — the same node, the same store, the same citations.
+A steering rule can give a worker guidance or affect a decision. To see
+the difference, [import three advisory rules](README.md#inspect-three-example-rules).
+Find a rule by ID, read its source, then check what selects it and whether
+it carries an effect. A successful recall shows the rule was available.
+Only a matching rule with the relevant effect can block an action at a gate.
 
-Git stays the source of truth for repo-owned doctrine (a doc-lane rule changes only by doc
-PR; `wicked-core rules ingest` projects each frontmattered markdown doc into rule nodes
-grouped under per-domain `RuleSet` parents, every rule carrying a provenance ref
-`<doc path>@<git blob sha>#<RULE-ID>`). Alongside it, rules authored through wicked-studio's
-Steering pages or by a governed chat run are **first-class peers** — written through
-wicked-crew's API (the governed operator path), distinguished by provenance, never by rank.
-From there one corpus serves every consumer: agents recall it mid-turn (estate MCP
-`rules.recall` + `knowledge.recall`), humans manage it in studio's **Steering** section,
-CI comments with it on PRs, and crew's gates enforce the effect-bearing subset — so the
-doctrine you wrote is the doctrine that governs, with citations.
-(Design of record: estate `docs/adr/ADR-011-architecture-wiki.md` — "architecture wiki" is
-the historical name of the doc-ingest lane; schema + invariants live in this crate.)
+Use Git for rules maintained in this repository. Ingest records their
+source with the rule. For a Crew service use the authenticated administration
+surface in Studio or the Crew API. The rule store, a repository’s discovery
+graph and the knowledge store can be different. When copying rules across
+stores, [retain the manifest](#seed--fan-out).
 
-**Advisory-first is the default posture.** Recall reports, CI comments, and the per-turn
-hook never block (arch-R15); the only fail-closed enforcement is the crew/core gate ladder,
-and only rules that carry an `effect` participate in it. Seeding steering makes agents
-*better informed* on day one, not suddenly gated.
+### Verify the runner
 
-**One part of that ladder has a platform matrix** (core#416). The gate that re-derives "done"
-from a repository's OWN checks — the `repo_checks` verify floor — runs repo-controlled
-scripts only inside a write boundary, so the host decides whether it can run at all:
+A repository check can execute code from the checkout. Before relying on
+its result, inspect the recorded runner, sandbox level, command and outcome.
+[Runner selection](../../src/repo_checks.rs#L6292) depends on
+`WICKED_FLOOR_RUNNER` and the host.
 
-| Host | Boundary | The verify floor |
-|---|---|---|
-| **macOS** (primary) | a fresh Linux container when a container runtime answers and the floor can be prepared there (`WICKED_FLOOR_RUNNER=auto`, the default); else `sandbox-exec`, in the base system | runs the checks (`repoChecksEvaluated`'s `floorRunner.runner`: `container` or `macos-sandbox`) |
-| **Linux** (supported) | `bwrap` (`bubblewrap`) — install it | runs the checks; without `bwrap`, **denies** |
-| **Windows** (not supported) | none the engine can arm | **denies every floor phase, by construction** |
+| Setting | What to check |
+|---|---|
+| `auto` | On macOS Core can try a Linux container first. The local sandbox path uses `sandbox-exec` on macOS and `bwrap` on Linux. |
+| `container` | Make sure the container runtime and image can run the repository’s checks. A Linux result does not cover platform-specific behavior on a Mac. |
+| `sandbox` | Verify the host can arm its sandbox. A native Node package alone provides no sandbox. A required boundary that cannot be armed can stop the check. |
 
-On Windows this is a deny on every governed run that carries `bug/verify`, `feature/test`,
-`migration/verify` or one of crew's served mirrors, whatever the code says — so the matrix is
-stated here rather than learned from a gate denial after the councils have already spent. The
-only alternative is an opt-in an operator arms deliberately:
-`WICKED_REPO_CHECKS_UNSANDBOXED=1` runs the checks with **no** write boundary and discloses it
-everywhere (`sandbox_level: "none"` on the report, the gate's note and the
-`repoChecksEvaluated` event) — the check results are real, the pass is not containment
-evidence. A native Windows boundary is deferred, not designed. Every other part of steering —
-recall, the CI comment, the per-turn hook, the rest of the gate ladder — is cross-platform.
+Native Windows has no supported host sandbox for repository checks and cannot
+start container workers. A governed job requiring those checks is unsupported
+there. On Linux install `bubblewrap` to supply `bwrap` or the default host
+check will be denied. Read the [platform requirements](../../README.md#platform-support)
+before scheduling work. The host opt-in `WICKED_REPO_CHECKS_UNSANDBOXED=1`
+can run repository code with the service user’s permissions and no containment.
+Keep it unset on shared hosts and for untrusted repositories.
 
-> **Status note.** Everything in the CLI sections below (`rules
-> ingest/fanout/relink/drift/recall/scoreboard/retire`, the crew `/api/v1/governance/*`
-> routes) is released and verified. The unified-model fields (`steering_type`, `excludes`,
-> `weight`, effect-on-rule), the policy migration, and the studio **Steering** nav land with
-> the Steering program; until your installed versions carry them, the legacy split
-> (rules + policies) answers the same verbs. One consequence to know: the shipped seed
-> corpus is already typed with `steering_type:` frontmatter, so ingesting it needs a
-> steering-aware engine — a pre-steering `rules ingest` refuses the key loudly
-> (`unknown key "steering_type"`) rather than silently dropping it.
-
----
+Treat a report that identifies no boundary as evidence of the command’s
+result only. Check the [integration prerequisites](../../docs/embedding-core.md#configure-workers-and-checks)
+and the [test inventory](../../docs/whats-tested.md) for the target in use.
 
 ## One steering-rule model
 
@@ -165,8 +145,8 @@ The context is derived, never declared by the plan:
 | `TST-1003` | Payments, data, security and delivery paths get a security review. | a word of a path (split on `/`, `_`, `.`, `-`) starts with a risk word (`pay`, `billing`, `checkout`, `invoice`, `auth`, `secur`, `secret`, `credential`, `crypt`, `migration`, `schema`, `deliver`, `deploy`, `release`) | `step:security_review` |
 
 ```sh
-wicked-core rules ingest crates/wicked-governance/seed/testing --db <store>
-wicked-core rules recall --db <store> --type testing      # TST-1001..1003, no effect
+wicked-core rules ingest crates/wicked-governance/seed/testing --db "${RULES_DB:?Set a scratch store path}"
+wicked-core rules recall --db "$RULES_DB" --type testing
 ```
 
 - A daemon-held store is never CLI-written. Post the same rows through crew's
@@ -186,39 +166,40 @@ wicked-core rules recall --db <store> --type testing      # TST-1001..1003, no e
 | Governed policy packs (per-doctrine ingest units) | [`governance/packs/`](../../governance/packs/README.md) |
 | Bad-rule kill switch runbook | [`docs/break-glass-kill-switch.md`](./docs/break-glass-kill-switch.md) |
 | Agent recall surface (READ-ONLY) | wicked-estate MCP: `rules.recall` (steering_type-facetable), `knowledge.recall` |
-| Human management surface | wicked-studio: **Govern → Steering** (one rule list, the seven steering types as its filter; policy Proposals to review), plus the per-run Governance panel |
+| Human management surface | wicked-studio: **Governance → Steering** (one rule list, the seven steering types as its filter; policy Proposals to review), plus the per-run Governance panel |
 | Governed write path (daemon-held store) | wicked-crew `/api/v1/governance/*` routes — ALL non-CLI writes go through crew |
 | CI conformance seam | wicked-ci reusable workflow `rules-conformance.yml` |
 
 ---
 
-## The 60-second tour (zero → recalling)
+## Recall and score a corpus
 
-From a `wicked-core` checkout, against a scratch store — no daemon, no real state touched:
+The [seed test](tests/seed_corpus.rs#L33) checks the local example
+(8 doctrine docs → 36 rules under 7 RuleSets). The larger driver can
+add documents from other checkouts.
+
+From the repository root, use a fresh directory and a build of this
+checkout. The seed uses typed frontmatter. An older parser can reject
+unknown keys. Confirm the executable before changing source documents.
 
 ```sh
 cargo build --bin wicked-core
-
-# 1. Ingest the shipped seed corpus (8 doctrine docs → 36 rules under 7 RuleSets)
-target/debug/wicked-core rules ingest crates/wicked-governance/seed/corpus --db /tmp/steering-demo.db
-
-# 2. Recall what applies — severity-ordered, every rule citing its provenance
-target/debug/wicked-core rules recall --db /tmp/steering-demo.db --severity critical
-#   Critical POL-1301: Every cross-plane interaction goes through the owning plane's contract …
-#     [source: plane-boundaries.md@d4924f…#POL-1301]
-
-# 3. Score it — population % / connection % / enforcement evidence
-target/debug/wicked-core rules scoreboard --db /tmp/steering-demo.db --dir crates/wicked-governance/seed/corpus
+work=$(mktemp -d) || exit 1
+rules_db="$work/steering.db"
+corpus=crates/wicked-governance/seed/corpus
+target/debug/wicked-core rules ingest "$corpus" --db "$rules_db"
+target/debug/wicked-core rules recall --db "$rules_db" --severity critical
+target/debug/wicked-core rules scoreboard --db "$rules_db" --dir "$corpus"
 ```
 
-That is the whole mechanism: docs in git → rules in a store → cited recall. Everything below
-is the same verbs pointed at the real stores and surfaces.
-
----
+Compare the recalled IDs and citations with their source documents.
+Scoreboard reports population, connections and available enforcement
+evidence. [Replay sample actions](TESTING.md#run-it--cli) to check for
+misses and false positives.
 
 ## Manage it — the four flows
 
-Studio's **Steering** page (in the sidebar, under **Govern**) lists every rule, with the seven
+Studio's **Steering** page (in the sidebar, under **Governance**) lists every rule, with the seven
 steering types as a filter. The filtered type is **inferred** — you never re-declare it per
 action (with no type picked, the default is `architecture`). Every flow below
 writes through wicked-crew's API (the governed operator path, audited per action) or through
@@ -332,28 +313,19 @@ rule), previewed via `GET /api/v1/governance/rules/preview`, browsed via
 
 ### 4. Retire (never delete)
 
-Retire-not-delete is an invariant, not a preference: a retired rule is skipped by recall and
-selection but its node survives, so every past gate decision that cited the id stays
-resolvable.
+Retirement preserves the node for past decisions and excludes the rule from
+active selection. Find the original ID and source before withdrawing it.
 
-- **One store / one rule**: the rule's Retire action on Steering, or
-  `DELETE /api/v1/governance/rules/:id` (audited as `governance.rule.retired`).
-- **Fanned-out rule (all lanes at once)** — manifest-keyed, re-verified per lane:
-
-  ```sh
-  wicked-core rules retire --id POL-4001 --manifest fanout-manifest.json --out retire-receipt.json
-  # deleted/superseded doc → retire everything it minted:
-  wicked-core rules retire --doc <path/as/the/manifest/records/it> --manifest fanout-manifest.json
-  ```
-
-- **Doc-lane rule**: flip the doc's `status:` to `retired`/`superseded` (or delete the doc)
-  in a PR, re-ingest — the graph copy follows the doc.
-
-Operator-only (no agent self-retirement), and **not done until the receipt verifies** — a
-`pending` lane means a crew-api `DELETE /api/v1/governance/rules/<id>` still awaits you.
-Full drill: **[docs/break-glass-kill-switch.md](./docs/break-glass-kill-switch.md)**.
-
----
+- For a single Crew store, an administrator can retire the rule through
+  Steering or `DELETE /api/v1/governance/rules/:id`. The service records
+  `governance.rule.retired` on success.
+- For multiple stores, follow the [retirement procedure](docs/break-glass-kill-switch.md).
+  Check the original manifest and verify every target. Pending API changes
+  need an administrator to complete and check them separately.
+- For a repository-owned document, update the source through review as
+  well. After removal, use `rules drift` to find orphaned rules and
+  explicitly retire affected IDs from the original manifest. Deleting a
+  document by itself does not remove copies in other stores.
 
 ## Authoring contract — two first-class lanes, one read-only recall surface
 
@@ -431,7 +403,7 @@ read). Use the `rules` routes.
 
 ### Humans (wicked-studio)
 
-- **Steering** (sidebar, under **Govern**) — one rule list with the seven steering types as
+- **Steering** (sidebar, under **Governance**) — one rule list with the seven steering types as
   its filter: browse (Active, Proposed, Not accepted), import, add-with-chat, individual
   add/edit, edit as a table, retire (§ Manage it), and **Rule health and the last evaluation**
   (a disclosure: the store's health, the gate record and the last eval's numbers). Absorbs the former Settings → Rules RuleManager and the Architecture
@@ -471,35 +443,37 @@ preview), `DELETE /api/v1/governance/rules/:id` (audited retire), the `policies`
 
 ## Seed & fan out
 
-[`seed/README.md`](./seed/README.md) is the full runbook: the repeatable driver
-(`seed_wiki.py`) stages the typed doctrine corpus, ingests, fans out across the store split,
-relinks rule→code edges, checks drift, bulk-ingests knowledge, and proves recall through the
-installed released `wicked-estate-mcp` — refusing to touch any real store.
+The [seed driver](seed/README.md) uses scratch stores and additional
+checkouts. Start with [one disposable store](README.md#inspect-three-example-rules)
+if you only need the rule format.
 
-Production seeding is one `rules fanout` call replicating a ruleset across the deliberate
-store split (AW-5/AW-6) — enforcement, discovery (one copy per live repo graph), knowledge
-rationale — each lane smoke-verified, the placement recorded in a **manifest** (keep it:
-retirement is keyed on it):
+For an authorized import, list each actual discovery and knowledge target.
+Use one `--discovery-db` per graph. Confirm the paths and stop any conflicting
+writers before proceeding. Team configurations can use separate backends.
+This example assumes local files for discovery and knowledge plus a Crew
+service on the same computer. It writes to those files. Use a fresh output
+path and keep the resulting manifest for [retirement](docs/break-glass-kill-switch.md).
 
 ```sh
 wicked-core rules fanout crates/wicked-governance/seed/corpus \
   --enforcement-crew-api http://127.0.0.1:7701 \
-  --discovery-db  <state-home>/repo-graphs/<repo-key>/estate.db \   # repeat per live repo (state home = the daemon's --db parent)
-  --knowledge-db  <estate knowledge store> \
+  --discovery-db "${DISCOVERY_DB:?Set the repository graph path}" \
+  --knowledge-db "${KNOWLEDGE_DB:?Set the knowledge store path}" \
   --scope workspace --knowledge-scope wiki:architecture \
-  --manifest fanout-manifest.json
+  --manifest "${MANIFEST:?Set a new manifest path}"
 ```
 
-- **Crew daemon store = never CLI-written** (single-writer invariant, DES-OUTGOV-008).
-  `--enforcement-crew-api <daemon base url>` records the lane as *pending* and emits the
-  payload for you to `POST /api/v1/governance/rules`, verified via
-  `GET /api/v1/governance/rules/preview`; a daemon-held path passed as a `--*-db` flag is
-  refused outright.
+- **Crew enforcement.** The command records the API destination as pending.
+  Review the payload, then submit authorized changes through
+  `POST /api/v1/governance/rules` and verify them through
+  `GET /api/v1/governance/rules/preview`. Use a Crew administrator with
+  sign-in required and use [HTTPS or an SSH tunnel](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md#give-a-teammate-access)
+  from another computer. Keep direct writers away from the service’s store.
 - **Discovery copies** go to the per-repo estate graphs under the daemon state home —
   `<state home>/repo-graphs/<key>/estate.db`, where the state home is the parent of the engine's
   `--db` (wicked-core#406; overridable via `$WICKED_ESTATE_REPO_GRAPH_ROOT`; the pre-#406
   location `~/.wicked-estate/repo-graphs` is only the one-time migration source); `--scope
-  workspace` = every live repo graph gets a replica.
+  workspace` names the scope. Include every intended graph explicitly.
 - **Knowledge rationale** chunks land under the scope you pass, recallable via
   `knowledge.recall {scope_prefix: "wiki:"}`.
 - After any `wicked-estate index`, run `wicked-core rules relink` to re-derive the
@@ -513,28 +487,21 @@ advisory at every setting. See `wicked-garden/docs/outgov-per-turn.md`.
 
 ## Monitor it (AW-23 / AW-10 / AW-9)
 
+Set `RULES_DB` to the local store and `DOCS_DIR` to the root used for
+ingest. Both reports open the rule store read-only.
+
 ```sh
-# The population/connection scoreboard — a populated corpus or a beautiful empty one?
-wicked-core rules scoreboard --db <store> --dir <docs> [--json]
-#   population:  rules active/retired; % statements typed into enforcement classes
-#   connection:  % symbol_refs resolving at the current epoch; rules with live Governs links
-#   enforcement: denials citing steering rules (evidenced_by / Governs evidence_count)
-
-# The residue re-ingest can't self-heal — orphaned / uningested / unresolvable / unlinked /
-# extraneous. Read-only; exit 3 = residue found (0 clean, 1 operational error) — CI-friendly.
-wicked-core rules drift --dir <docs> --db <store> [--json]
-
-# After EVERY `wicked-estate index`: re-derive rule→code Governs edges at the new epoch.
-# Unresolvable refs are REPORTED as drift, never silently dropped.
-wicked-core rules relink [--ambiguity-cap N] [--json]
+wicked-core rules scoreboard --db "${RULES_DB:?Set the store path}" --dir "${DOCS_DIR:?Set the ingest root}" --json
+wicked-core rules drift --dir "$DOCS_DIR" --db "$RULES_DB" --json
 ```
 
-Both report commands are read-only (`open_store_ro`) — safe to run beside a live daemon. The
-rhythm that keeps steering honest: **re-index → relink → drift → scoreboard**, a doc PR
-merge → re-ingest, and UI/chat writes audited as they land. Lifecycle events
-(`wicked.estate.rule.ingested/retired/…`, AW-22) ride the bus seam for observers.
-
----
+Read the population, connection and enforcement results separately.
+For [drift](../../src/bin/wicked-core.rs#L2333), exit 3 means findings
+remain. Exit 1 indicates an operational error. Exit 0 means no residue.
+After indexing a graph, [relink](../../src/bin/wicked-core.rs#L2215)
+can update references to code. This step **writes**. Use
+`wicked-core rules relink --db "$RULES_DB" --json` only on the intended
+store without a competing writer. Repeat the read-only reports afterwards.
 
 ## Test it — evals
 
@@ -544,5 +511,5 @@ would actually **catch** anything. **Evals** replay a corpus of realistic dev be
 `caught` / `gap` / `false_positive` — gaps are the product working: they name the behaviors
 your rules do not cover yet, with nearest-rule hints. CLI: `wicked-core rules eval`; crew:
 `POST /api/v1/testing/evals/run` + `POST /api/v1/testing/corpora/import`; humans:
-studio's **Evaluate** page (Insight → Evaluate). Full guide (sample format, pinned wire contract, degrade
+studio's **Evaluate** page (Governance → Evaluate). Full guide (sample format, pinned wire contract, degrade
 semantics): **[TESTING.md](./TESTING.md)**.

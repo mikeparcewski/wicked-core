@@ -373,6 +373,9 @@ pub(crate) fn opencode_config_admitting(
     deny_mcp_in(governed, "permission")?;
     admit_in(governed, admitted)?;
     pin_governed_agent_selectable(governed);
+    // On by default since opencode 2.4: a session could schedule prompts, scripts and shell
+    // commands. A governed unit's work ends with its launch, so there is nothing to schedule.
+    obj.insert("automations".to_string(), Value::Bool(false));
     obj.insert(
         "default_agent".to_string(),
         Value::String(OPENCODE_GOVERNED_AGENT.to_string()),
@@ -505,6 +508,13 @@ mod tests {
         let doc: Value = serde_json::from_str(&opencode_config(Some(ambient)).unwrap()).unwrap();
         assert_eq!(doc["permission"]["*_*"], "deny");
         assert_eq!(doc["agent"]["build"]["permission"]["*_*"], "deny");
+        assert_eq!(doc["automations"], false, "nothing is scheduled");
+        let ambient = r#"{"automations":true}"#;
+        let doc: Value = serde_json::from_str(&opencode_config(Some(ambient)).unwrap()).unwrap();
+        assert_eq!(
+            doc["automations"], false,
+            "an ambient switch is overwritten"
+        );
         // No existing content: a bare document still carries the deny.
         let doc: Value = serde_json::from_str(&opencode_config(None).unwrap()).unwrap();
         assert_eq!(doc["permission"]["*_*"], "deny");

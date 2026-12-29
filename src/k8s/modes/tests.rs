@@ -709,8 +709,8 @@ mod with_kubectl {
             }
             script.push_str("  *) echo unexpected >&2; exit 1 ;;\nesac\n");
             let exe = dir.join("kubectl");
-            std::fs::write(&exe, script).unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Avoid a parallel fork inheriting a write handle to the executable.
+            crate::test_env::install_stub(&exe, &script);
             Fake {
                 kube: Kube {
                     kubectl: exe,

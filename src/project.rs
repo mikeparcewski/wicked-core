@@ -27,6 +27,8 @@ use wicked_estate_core::SymbolQuery;
 
 use crate::domain::put_node;
 
+mod review_membership;
+
 /// Node-kind for a project.
 pub const PROJECT: &str = "project";
 /// Node-kind for a project membership.
@@ -430,7 +432,7 @@ pub fn attach_member(
         return Ok((existing, false));
     }
     let member = member_from_spec(&spec, now_ms);
-    put_node(store, member.to_node())?;
+    review_membership::persist(store, &member, member.to_node())?;
     Ok((member, true))
 }
 
@@ -442,7 +444,7 @@ pub fn detach_member(
     member_id: &str,
     now_ms: i64,
 ) -> anyhow::Result<bool> {
-    let Some(node) = store.get_node(&synthetic_symbol(PROJECT_MEMBER, member_id))? else {
+    let Some(mut node) = store.get_node(&synthetic_symbol(PROJECT_MEMBER, member_id))? else {
         return Ok(false);
     };
     let mut member = ProjectMember::from_node(&node)?;
@@ -450,7 +452,9 @@ pub fn detach_member(
         return Ok(false);
     }
     member.detached_at = Some(now_ms);
-    put_node(store, member.to_node())?;
+    node.metadata
+        .insert("detached_at".into(), serde_json::json!(now_ms));
+    review_membership::persist(store, &member, node)?;
     Ok(true)
 }
 

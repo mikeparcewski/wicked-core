@@ -1,22 +1,28 @@
 # Governance policy packs
 
-A **pack** is one directory of governed doctrine in the `wicked-core rules ingest` layout —
-frontmattered markdown rule docs (the AW-3 `MarkdownAdapter` convention, one parse path), plus
-optional `rules/*.json` and `policies/*.json` lanes. Each pack is a self-contained ruleset a
-consumer ingests into a store:
+A pack groups rules for one area of work. Inspect the documents in a
+pack to see when each rule applies. To try the review rules in isolation,
+use a fresh local store from the Core repository root.
 
-```
-wicked-core rules ingest governance/packs/<pack> --db <store>
-```
-
-and recalls as a severity-ordered report (the AW-17 CI conformance seam v1):
-
-```
-wicked-core rules recall --db <store> [--json]
+```sh
+cargo build --bin wicked-core
+work=$(mktemp -d) || exit 1
+rules_db="$work/rules.db"
+target/debug/wicked-core rules ingest governance/packs/review-loop --db "$rules_db"
+target/debug/wicked-core rules recall --db "$rules_db" --json
 ```
 
-Every recalled rule cites its id (`PAT-`/`POL-`, INV-C1) and its provenance ref
-(`<doc path>@<git blob sha>#<RULE-ID>`) — the wiki URI a CI comment links back to.
+Look for `RVWL-1001` through `RVWL-1004` and their source references.
+Recall shows guidance available to a worker. Whether a gate can block a
+step depends on the rule, its effect and the implementation. See
+[Steering](../../crates/wicked-governance/STEERING.md) for selection and
+[Evaluate](../../crates/wicked-governance/TESTING.md) for example actions.
+
+Use a separate store for experiments. [Actor startup](../../src/actor.rs#L1205)
+loads editor and MCP defaults and attempts to seed the
+[shipped packs](../../src/steering_packs.rs#L333). Check the stored rules
+before relying on them. For a shared service, use the authorized
+administration path in Crew.
 
 ## Conventions
 
@@ -44,6 +50,9 @@ Every recalled rule cites its id (`PAT-`/`POL-`, INV-C1) and its provenance ref
 
 | Pack | Steering type | Doctrine | Enforcing gate |
 |---|---|---|---|
+| [`editor-defaults/`](editor-defaults/editor-defaults.md) | `security` | What an artifact editor may change or access | Editor grants and defaults |
+| [`mcp-defaults/`](mcp-defaults/mcp-defaults.md) | `security` | Default policy for MCP calls | MCP gate defaults |
+| [`ops-watch/`](ops-watch/ops-watch.md) | `operations` | Shell actions that merit operator attention | Advisory |
 | [`phase-scope/`](phase-scope/phase-scope.md) | `operations` | Pre-build phases write documentation only (phase-scope write-denies) | `engine:pre-build-scope` (`gate_hook::phase_scope_denial`, core#306) + completion-path `phase_scope_warning` backstop |
 | [`mcp-server/`](mcp-server/mcp-server-language.md) | `architecture` · `operations` · `security` · `testing` · `compliance` | Defaults for MCP servers the `mcp-server` workflow builds (MCPS-1001..1007: TypeScript + fastmcp, OpenTelemetry, loglayer, authentication with one secret, input validation and egress pinning, contract tests, license and default egress) | none (`guidance`; the workflow's design and review phases recall it) |
 | [`review-loop/`](review-loop/review-loop-stateful-verdicts.md) | `testing` · `development` · `operations` | How governed review loops converge (RVWL-1001..1004: stateful verdicts with prior verdicts and human rulings, foreground pasted evidence, rework bounded at two send-backs then a human adjudication, one slice per intent) | none (`guidance`; the planned gate for RVWL-1003 is `engine:review-adjudication`) |

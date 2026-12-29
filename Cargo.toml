@@ -54,15 +54,15 @@ wicked-governance = { path = "crates/wicked-governance" }
 wicked-orchestration = { path = "crates/wicked-orchestration" }
 wicked-council = { path = "crates/wicked-council" }
 # wicked-estate — crates.io semver requirements. No sibling checkout: CI/local/operator all
-# resolve the SAME source, killing the path-dep coupling + napi artifact drift. Estate 0.40.0 is
-# published on crates.io, so there is no [patch.crates-io] block (it was removed at the 0.19.0 release).
-wicked-estate-core = "0.40.0"
-wicked-estate-rank = "0.40.0"
-wicked-estate-retrieve = { version = "0.40.0", features = ["model2vec"] }
+# resolve the SAME source, killing the path-dep coupling + napi artifact drift. They name a release
+# that crates.io serves, so there is no [patch.crates-io] block (it was removed at the 0.19.0 release).
+wicked-estate-core = "0.40.1"
+wicked-estate-rank = "0.40.1"
+wicked-estate-retrieve = { version = "0.40.1", features = ["model2vec"] }
 # Memory + knowledge migrated off tombstone wicked-memory/-core/knowledge-mcp onto estate.
-wicked-estate-memory = "0.40.0"
-wicked-estate-memory-core = "0.40.0"
-wicked-estate-knowledge = "0.40.0"
+wicked-estate-memory = "0.40.1"
+wicked-estate-memory-core = "0.40.1"
+wicked-estate-knowledge = "0.40.1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

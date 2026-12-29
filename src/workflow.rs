@@ -372,6 +372,9 @@ pub struct UnitEvidence {
     /// gateway, every turn of it; `None`: not fully observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_providers: Option<Vec<String>>,
+    /// Full response model of this attempt's own launch, when unambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_guard: Option<crate::worktree_guard::WorktreeGuardOutcome>,
     /// Run-base paths outside the unit's write set, or why the comparison could not run.
@@ -399,9 +402,11 @@ pub struct UnitEvidence {
     /// (F-7R2-005, wave 6) Whether this AGENT unit changed the worktree tree it was handed —
     /// judged on the worker thread against the baseline snapshot taken at dispatch (every bound
     /// agent unit now carries one). `Some(true)` arms the DEFAULT repo-checks floor and the judge;
-    /// `Some(false)` means nothing to certify; `None` = not judged (a Tool unit, an unbound run, a
+    /// `Some(false)` means nothing to certify; `None` = not judged (an unbound run, a
     /// guarded unit — whose guard owns the comparison — or a pre-wave-6 payload). A `Some(true)`
-    /// with no `repo_checks` report denies the unit fail-closed at the fold.
+    /// with no `repo_checks` report denies the agent unit fail-closed at the fold.
+    /// For a strict generic Tool-only plan this records retained changes from
+    /// the managed run base. Missing evidence cannot establish an unchanged tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_changed: Option<bool>,
     /// (F-7R2-005) WHY no agent judge was convened for a unit that WANTED one (its tree changed
@@ -464,7 +469,9 @@ pub struct UnitEvidence {
     pub worktree_clean: Option<bool>,
     /// (core#1390) After a FAILED attempt of a unit that carries an author probe: the tree it left,
     /// read on the worker thread through the probe's pinned git dir, for the fold's
-    /// unproductive-author retraction. `None` = not read here; the fold then reads it itself.
+    /// unproductive-author retraction. `None` means it was not read here.
+    /// For an armed review handoff this also carries the strictly read tree after
+    /// a successful edit. Missing evidence leaves adoption undecided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_after_failure: Option<PostStepTree>,
     /// (core#1390) A pre-build unit's phase-scope observation (core#283), read on the worker thread
@@ -480,6 +487,18 @@ pub struct UnitEvidence {
     /// not read off the actor; the fold then diffs itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_paths: Option<CreatorPathsRead>,
+    /// What this deliver attempt published, for the engine's own record. Never on the wire: it holds
+    /// the pull request's text ([`crate::published_delivery`]).
+    #[serde(skip)]
+    pub(crate) published: Option<Box<crate::published_delivery::PublishedDelivery>>,
+    /// Local worker evidence only. The actor still verifies the script's
+    /// successful, nonce-bound outcome before recording a bypass.
+    #[serde(skip)]
+    pub(crate) delivery_bypass: Option<Box<crate::assurance::DeliveryBypass>>,
+    /// Only a local pre-send lift can request a fresh gate for this opening.
+    /// This never authorizes a send.
+    #[serde(skip)]
+    pub(crate) stale_delivery_opening: Option<u32>,
     /// (core#1418) Which hand-off of the actor (`actor::fold_reads`) made the two reads above. Never on the wire: a read the actor did not hand off itself is not applied,
     /// and a hand-off the run outlived (cancelled or relaunched since) is dropped.
     #[serde(skip)]
@@ -524,6 +543,9 @@ pub struct PhaseScopeRead {
 /// (core#1390) A tree read on the worker thread after a step ([`UnitEvidence::tree_after_failure`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostStepTree {
+    /// Host observation bound to this attempt and the returned review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) returned: Option<(String, crate::domain::ReviewOverlap)>,
     /// The pinned git dir it was read through (the fold uses it only when it is the probe's).
     pub git_dir: String,
     /// The tree id; `None` when the snapshot failed (the fold then keeps the author stamp).
@@ -687,6 +709,9 @@ pub enum HumanDecision {
     /// Refused at every other gate, for a recorded FAIL (a verdict), and when no reviewer seat can
     /// run now.
     RetryQe,
+    /// Release only an obsolete other-agent requirement on the named opening.
+    /// The host verifies a human approver. Never an authorization to deliver.
+    ReleaseReview,
     /// (DES-STANDIN-001 §3.8, §3.10) USE STAND-INS at a `stand_in_needed` gate, wire token
     /// [`USE_STAND_INS_ACTION`]: the person's consent (`scope` `job` | `always`) goes on the run's
     /// contract and exactly the held check continues on a stand-in. Reached through

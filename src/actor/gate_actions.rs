@@ -9,9 +9,9 @@
 //! skin renders exactly this list, so a card can no longer offer an answer the engine refuses, hide
 //! one it takes, or label one as something it does not do.
 //!
-//! It writes nothing to the store and resolves no row. One inherited exception: the `rejudge` probe
-//! on a `judge_unavailable` gate reads `registry_roster`, whose sign-in fill prepares seat config
-//! directories (wicked-core#1522).
+//! It writes nothing to the store and resolves no row. The same review check
+//! and current policy apply to the in-memory read as to the submitted answer.
+//! Roster probes read eligibility without preparing sign-in directories.
 
 use serde::{Deserialize, Serialize};
 use wicked_apps_core::GraphStore;
@@ -44,6 +44,9 @@ pub struct GateAction {
     /// `operator_judgment`, `extend`, `targeted`, `accept_partial`, `accept_suggestion`,
     /// `amend_intent`, `consent:<id>`, a loop's choice) | `reassign` (`POST /runs/:id/reassign`).
     pub action: String,
+    /// The administrator who actually cleared this requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_off: Option<crate::assurance::RuleOff>,
     /// What it does AT THIS GATE — the label a skin draws comes from here, never from the prompt:
     /// `continue`, `retry`, `land_with_carried_items`, `operator_judgment`, `accept_work` (a team
     /// dispute's approve: the disputed work counts), `continue_team` (a team transport pause's
@@ -99,6 +102,7 @@ pub struct GateActions {
 fn act(action: &str, intent: &str, note: NoteRule) -> GateAction {
     GateAction {
         action: action.to_string(),
+        rule_off: None,
         intent: intent.to_string(),
         note,
         note_intent: None,
@@ -131,7 +135,7 @@ pub(crate) fn gate_actions(
 }
 
 fn listed_actions(store: &dyn GraphStore, run_id: &str) -> anyhow::Result<Option<GateActions>> {
-    let session = crate::domain::get_session(store, run_id)?
+    let mut session = crate::domain::get_session(store, run_id)?
         .ok_or_else(|| anyhow::anyhow!("run not found: {run_id}"))?;
     if session.status != SessionStatus::AwaitingHuman
         || session
@@ -141,6 +145,10 @@ fn listed_actions(store: &dyn GraphStore, run_id: &str) -> anyhow::Result<Option
     {
         return Ok(None);
     }
+    // Resolve the effective minimum once on this local copy, including a
+    // stronger repository membership or a raised and later lowered policy.
+    let release = crate::assurance::review_policy::releasable(store, &session)?;
+    crate::assurance::review_policy::refresh(store, &mut session)?;
     let open = crate::interaction::list_interactions(
         store,
         Some(run_id),
@@ -182,13 +190,24 @@ fn listed_actions(store: &dyn GraphStore, run_id: &str) -> anyhow::Result<Option
         .iter()
         .find_map(|r| r.gate_kind.clone())
         .unwrap_or_else(|| "gate".to_string());
-    let actions = if kind_open(super::CONSENT_GATE_KIND) {
-        consent_actions(store, &session, &units, ord, &gate_kind)?
+    let review =
+        |d: &HumanDecision| super::review_gate::check(store, &session, &units, &open, d).is_ok();
+    let mut actions = if kind_open(super::CONSENT_GATE_KIND) {
+        consent_actions(store, &session, &units, ord, &gate_kind, &review)?
     } else if kind_open(crate::repeat::GATE_KIND) {
-        repeat_actions(store, run_id, ord)?
+        repeat_actions(store, run_id, ord, &review)?
     } else {
-        answer_actions(store, &session, &units, &gate_kind)?
+        answer_actions(store, &session, &units, &gate_kind, &review)?
     };
+    if let Some(off) = release {
+        if super::release_review::prepare(store, &session, &units, &open, off.clone(), PROBE)?
+            .is_some()
+        {
+            let mut action = act("release_review", "approve", NoteRule::None);
+            action.rule_off = Some(off);
+            actions.insert(0, action);
+        }
+    }
     Ok(Some(GateActions {
         ord,
         gate_kind,
@@ -257,6 +276,7 @@ fn consent_actions(
     units: &[WorkUnit],
     ord: u32,
     gate_kind: &str,
+    review: &dyn Fn(&HumanDecision) -> bool,
 ) -> anyhow::Result<Vec<GateAction>> {
     let reject = act("reject", "stop", NoteRule::None);
     if crate::apps::is_publish(session) {
@@ -266,7 +286,7 @@ fn consent_actions(
         }
     }
     let offer = super::consent_offer(store, &session.id, ord)?;
-    let mut actions = answer_actions(store, session, units, gate_kind)?;
+    let mut actions = answer_actions(store, session, units, gate_kind, review)?;
     let at = actions
         .iter()
         .position(|a| a.action == "approve")
@@ -290,6 +310,7 @@ fn repeat_actions(
     store: &dyn GraphStore,
     run_id: &str,
     ord: u32,
+    review: &dyn Fn(&HumanDecision) -> bool,
 ) -> anyhow::Result<Vec<GateAction>> {
     let signal = super::repeat_gate::signal_for(store, run_id, ord)?;
     let mut actions: Vec<GateAction> = signal
@@ -304,7 +325,12 @@ fn repeat_actions(
         })
         .collect();
     // A plain approve takes the command's recommended choice (else none); it carries no note.
-    actions.insert(0, act("approve", "continue", NoteRule::None));
+    if review(&HumanDecision::Approve {
+        amend: None,
+        amend_scope: AmendScope::Cursor,
+    }) {
+        actions.insert(0, act("approve", "continue", NoteRule::None));
+    }
     actions.push(act("reject", "stop", NoteRule::None));
     Ok(actions)
 }
@@ -315,6 +341,7 @@ fn answer_actions(
     session: &AgentSession,
     units: &[WorkUnit],
     gate_kind: &str,
+    review: &dyn Fn(&HumanDecision) -> bool,
 ) -> anyhow::Result<Vec<GateAction>> {
     let run_id = session.id.as_str();
     let adjudication_open = gate_kind == crate::review_context::REVIEW_ADJUDICATION_GATE;
@@ -323,6 +350,7 @@ fn answer_actions(
     // times.
     let takes = |d: &HumanDecision| -> bool {
         super::team_gate::refuse_answer(session, d).is_ok()
+            && review(d)
             && super::refuse_before_resolving(
                 store,
                 session,
@@ -356,7 +384,10 @@ fn answer_actions(
         adjudication_open,
         super::team_gate::held_revision_applies(session, units),
     );
-    if let Some(note) = note_rule(takes(&plain), takes(&noted)) {
+    // Only plain approval can need a review snapshot. Reassign uses the
+    // same answer and must not re-read the worktree or the saved evidence.
+    let plain_allowed = takes(&plain);
+    if let Some(note) = note_rule(plain_allowed, takes(&noted)) {
         let mut a = act("approve", approve_intent, note);
         if note != NoteRule::None
             && super::floor_fix_route_for(session, units, &noted, adjudication_open)
@@ -497,7 +528,7 @@ fn answer_actions(
     // delivers the work), on a seat step, on the seats the re-seat takes.
     // (studio#1170 codex-check) Only where that approve RE-RUNS or RUNS the step itself: never at a team pause, whose
     // approve answers the team (a dispute's counts the disputed work).
-    if matches!(approve_intent, "retry" | "continue") && takes(&plain) {
+    if matches!(approve_intent, "retry" | "continue") && plain_allowed {
         if let Some(unit) = cursor.filter(|u| u.tool_cmd.is_none()) {
             let current = unit.assigned_cli.as_deref().unwrap_or("claude");
             // Every roster seat the explicit re-seat takes — a benched one too (an operator may send
@@ -584,6 +615,10 @@ fn approve_intent(
         _ => "continue",
     }
 }
+
+#[cfg(test)]
+#[path = "gate_choice_tests.rs"]
+mod gate_choice_tests;
 
 #[cfg(test)]
 mod tests {
@@ -674,11 +709,18 @@ mod tests {
         }
         let units = crate::domain::session_units(&store, run_id).unwrap();
         let offered = || {
-            consent_actions(&store, &session, &units, 3, super::super::CONSENT_GATE_KIND)
-                .unwrap()
-                .into_iter()
-                .map(|a| a.action)
-                .collect::<Vec<_>>()
+            consent_actions(
+                &store,
+                &session,
+                &units,
+                3,
+                super::super::CONSENT_GATE_KIND,
+                &|d| super::super::review_gate::check(&store, &session, &units, &[], d).is_ok(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|a| a.action)
+            .collect::<Vec<_>>()
         };
         let unchanged = offered();
         assert!(unchanged.iter().any(|a| a == "approve"), "{unchanged:?}");

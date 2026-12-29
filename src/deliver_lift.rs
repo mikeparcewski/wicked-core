@@ -361,15 +361,7 @@ impl LiftReport {
             tree_after: self.tree_after.clone(),
             conflicts: self.conflicts.clone(),
             note: self.note.clone(),
-            assurance: crate::assurance::AssuranceReceipt {
-                attempt,
-                tree: self
-                    .tree_after
-                    .clone()
-                    .or_else(|| self.tree_before.clone())
-                    .or_else(|| assurance.tree.clone()),
-                ..assurance.clone()
-            },
+            assurance: lift_receipt(assurance, attempt, None),
         }
     }
 }
@@ -1619,9 +1611,8 @@ pub(crate) struct LiftContext {
     /// (core#2100) The pull request branch this run revises ([`crate::domain::AgentSession::revision_of`]):
     /// the deliver gate checks it against the default branch's current tip. `None` for any other run.
     pub revision_of: Option<String>,
-    /// (core#850) The delivery's receipt, aggregated on the actor thread from the run's contract
-    /// and every unit's gate receipt; `deliverLiftEvaluated.assurance` stamps it with the attempt
-    /// and the tree delivered.
+    /// Gate history and candidate checks for the recorded tree. The worker
+    /// projects this history only after confirming the current delivery subject.
     pub assurance: crate::assurance::AssuranceReceipt,
     /// The daemon's seat gateway dir (`<state home>/gateway`), whose broker holds the credentials
     /// seats are handed; the seat-secret guard asks it which token the delivery must not carry.
@@ -1906,6 +1897,70 @@ pub(crate) fn delivery_receipt(
     r
 }
 
+/// The gate union is history. Before sending it to the worker, retain candidate
+/// reviews for the recorded tree only. No decision is made here. The actor's
+/// final DeliveryReview must still cover the whole job on the actual tree.
+pub(crate) fn lift_candidates(
+    store: &dyn wicked_apps_core::GraphRead,
+    session: &crate::domain::AgentSession,
+    units: &[crate::domain::WorkUnit],
+) -> crate::assurance::AssuranceReceipt {
+    let mut history = delivery_receipt(session, units);
+    let Some(tree) = history.tree.as_deref() else {
+        return history;
+    };
+    for u in units {
+        history.reviews.extend(
+            crate::assurance::validation::independent(store, session, units, u, tree).cloned(),
+        );
+    }
+    history
+}
+
+/// Project activity conservatively for older readers that take a `ran` marker
+/// or an independent seat as approval. Neither an operator's click nor a
+/// delivery setting is a review. The original gates and their BOM stay intact.
+fn lift_receipt(
+    history: &crate::assurance::AssuranceReceipt,
+    attempt: u32,
+    cleared: Option<&crate::assurance::DeliveryReview>,
+) -> crate::assurance::AssuranceReceipt {
+    use crate::assurance as a;
+    use crate::standin::Role;
+    let mut r = history.clone();
+    r.attempt = attempt;
+    r.tree = cleared.map(|proof| proof.tree.clone());
+    let current = cleared.is_some_and(|proof| {
+        proof.independently_reviewed
+            && !proof.blocked
+            && !proof.approval_required
+            && history.tree.as_deref() == Some(proof.tree.as_str())
+    });
+    let supports = |role| current && history.reviews.iter().any(|check| check.role == role);
+    if r.independence.as_deref() == Some(a::INDEPENDENT)
+        && !supports(Role::Evaluator)
+        && !supports(Role::QeReviewer)
+    {
+        r.independence = None;
+    }
+    for (instrument, role) in [
+        (a::DISTINCT_EVALUATOR, Role::Evaluator),
+        (a::JUDGE, Role::Judge),
+        (a::QE_ACCEPTANCE, Role::QeReviewer),
+    ] {
+        if !supports(role) && r.ran.iter().any(|name| name == instrument) {
+            r.ran.retain(|name| name != instrument);
+            let why =
+                "An earlier gate ran this check. Its approval of this version is unconfirmed.";
+            r.skip(instrument, a::SKIP_ERROR, Some(why.into()));
+        }
+    }
+    // The lift is not another review attempt. Keep the exact per-step facts
+    // on their original receipts rather than stamping them with a new attempt.
+    r.reviews.clear();
+    r
+}
+
 /// Resolve the [`LiftContext`] for `unit` on the actor thread (store access).
 pub(crate) fn lift_context(
     store: &dyn wicked_apps_core::GraphStore,
@@ -1927,7 +1982,7 @@ pub(crate) fn lift_context(
         base_commit: session.base_commit.clone(),
         delivered_trees: session.delivered_trees.clone(),
         revision_of: session.revision_of.clone(),
-        assurance: delivery_receipt(session, &units),
+        assurance: lift_candidates(store, session, &units),
         gateway_dir: crate::actor::armed_gateway_dir(),
         floor_overrides: overridden_floors(session, &units),
     })
@@ -2631,12 +2686,8 @@ fn require_run_branch(worktree: &Path, repo_root: &Path, run_id: &str) -> Result
     let head_ref = git_string(worktree, &["symbolic-ref", "-q", "HEAD"], &env)
         .ok()
         .filter(|r| !r.is_empty());
-    let expected = [
-        format!("refs/heads/{}", crate::repo::worktree_branch(run_id)),
-        format!("refs/heads/wicked/{run_id}"),
-    ];
     match head_ref {
-        Some(r) if expected.contains(&r) => Ok(()),
+        Some(r) if on_run_branch(&r, run_id) => Ok(()),
         Some(r) => Err(format!(
             "the worktree's HEAD is attached to `{r}`, not the run branch `{}`",
             crate::repo::worktree_branch(run_id)
@@ -2648,8 +2699,17 @@ fn require_run_branch(worktree: &Path, repo_root: &Path, run_id: &str) -> Result
     }
 }
 
-/// What the deliver command may proceed with once the lift cleared it.
+fn on_run_branch(reference: &str, run_id: &str) -> bool {
+    reference == format!("refs/heads/{}", crate::repo::worktree_branch(run_id))
+        || reference == format!("refs/heads/wicked/{run_id}")
+}
+
+/// What the deliver command may proceed with once the lift and review clear it.
 pub(crate) struct LiftClearance {
+    /// Still a candidate until the command returns a trusted send verdict.
+    pub(crate) bypass: Option<crate::assurance::DeliveryBypass>,
+    /// The actual subject, including when a floor override supplies no verified tree.
+    pub(crate) snapshot: crate::worktree_guard::WorktreeSnapshot,
     /// The re-verify report when the repository's checks RAN on the current tree and passed —
     /// the unit's evidence. `None` when the current tree IS the recorded verified tree.
     pub checks: Option<crate::repo_checks::RepoChecksReport>,
@@ -2674,12 +2734,18 @@ pub(crate) struct LiftClearance {
 #[derive(Debug)]
 pub(crate) struct LiftRefusal {
     pub text: String,
+    /// Only a previously approved subject that no longer matches after lift.
+    pub stale_delivery_opening: Option<u32>,
     pub checks: Option<Box<crate::repo_checks::RepoChecksReport>>,
 }
 
 impl From<String> for LiftRefusal {
     fn from(text: String) -> Self {
-        LiftRefusal { text, checks: None }
+        LiftRefusal {
+            text,
+            stale_delivery_opening: None,
+            checks: None,
+        }
     }
 }
 
@@ -2726,6 +2792,268 @@ fn lockfile_drift(worktree: &Path, git_dir: &Path, from: &str, to: &str) -> Vec<
     }
 }
 
+/// The worker checks steering rules, then asks the actor for review.
+/// The actor must never wait on its own command channel.
+pub(crate) fn lift_and_reverify_authorized<F: FnOnce() -> Result<(), LiftRefusal>>(
+    ctx: &LiftContext,
+    run_id: &str,
+    ord: u32,
+    attempt: u32,
+    emit: &dyn Fn(CoreEvent),
+    tx: &std::sync::mpsc::Sender<crate::command::Command>,
+    conditions: (
+        Option<&crate::assurance::DeliveryDecision>,
+        Option<crate::assurance::DeliveryApprovalView>,
+        impl FnOnce(&LiftClearance) -> Result<F, LiftRefusal>,
+    ),
+) -> Result<LiftClearance, LiftRefusal> {
+    // A lift can change the tree or its history, lose review coverage or
+    // fail a repository check. Publish the small ordered event group
+    // once the worker knows the outcome, including on every refusal path.
+    let events = std::cell::RefCell::new(Vec::new());
+    let result = checked_lift(
+        ctx,
+        run_id,
+        ord,
+        attempt,
+        &|event| events.borrow_mut().push(event),
+        tx,
+        conditions,
+    );
+    for mut event in events.into_inner() {
+        if let (
+            CoreEvent::DeliverLiftEvaluated {
+                assurance,
+                tree_after,
+                ..
+            },
+            Ok((_, proof)),
+        ) = (&mut event, &result)
+        {
+            if tree_after.as_ref().is_none_or(|tree| tree == &proof.tree) {
+                *assurance = lift_receipt(&ctx.assurance, attempt, Some(proof));
+            }
+        }
+        emit(event);
+    }
+    result.map(|(clearance, _)| clearance)
+}
+
+fn checked_lift<F: FnOnce() -> Result<(), LiftRefusal>>(
+    ctx: &LiftContext,
+    run_id: &str,
+    ord: u32,
+    attempt: u32,
+    emit: &dyn Fn(CoreEvent),
+    tx: &std::sync::mpsc::Sender<crate::command::Command>,
+    conditions: (
+        Option<&crate::assurance::DeliveryDecision>,
+        Option<crate::assurance::DeliveryApprovalView>,
+        impl FnOnce(&LiftClearance) -> Result<F, LiftRefusal>,
+    ),
+) -> Result<(LiftClearance, crate::assurance::DeliveryReview), LiftRefusal> {
+    fn ask<T>(
+        tx: &std::sync::mpsc::Sender<crate::command::Command>,
+        active: &impl Fn() -> Result<(), LiftRefusal>,
+        command: impl FnOnce(std::sync::mpsc::Sender<anyhow::Result<T>>) -> crate::command::Command,
+    ) -> Result<T, LiftRefusal> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let unavailable = || {
+            "deliver: could not confirm the current delivery review. Nothing was pushed. \
+             Retry delivery when the engine is available."
+                .to_string()
+        };
+        let (reply, rx) = channel();
+        tx.send(command(reply)).map_err(|_| unavailable())?;
+        let start = Instant::now();
+        loop {
+            active()?;
+            let remaining = Duration::from_secs(30)
+                .checked_sub(start.elapsed())
+                .ok_or_else(unavailable)?;
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Ok(answer)) => return Ok(answer),
+                Err(RecvTimeoutError::Timeout) => continue,
+                _ => return Err(unavailable().into()),
+            }
+        }
+    }
+
+    let active = || -> Result<(), LiftRefusal> {
+        if ctx
+            .stop
+            .as_ref()
+            .and_then(crate::repo_checks::FloorStop::reason)
+            .is_some()
+        {
+            return Err("deliver: this attempt stopped. Nothing was pushed."
+                .to_string()
+                .into());
+        }
+        Ok(())
+    };
+    active()?;
+    let mut clearance = lift_and_reverify(ctx, run_id, ord, attempt, emit)?;
+    let (approval, bypass_at_dispatch, current_rules) = conditions;
+    active()?;
+    let confirm_rules = current_rules(&clearance)?;
+    let subject = &clearance.snapshot;
+    active()?;
+    let review = ask(tx, &active, |reply| {
+        crate::command::Command::DeliveryReview {
+            run_id: run_id.to_owned(),
+            tree: subject.tree.clone(),
+            reply,
+        }
+    })?;
+    // A lift can advance HEAD even when it preserves every file.
+    delivery_allowed(&review, &subject.tree, &subject.head, ord, approval)?;
+    active()?;
+    let setting = confirm_bypass(&review, approval.is_some(), bypass_at_dispatch, || {
+        ask(tx, &active, |reply| {
+            crate::command::Command::DeliveryApproval {
+                change: None,
+                reply,
+            }
+        })
+    })?;
+
+    // The worktree may change while the actor answers. Include forced index
+    // paths, fail on an incomplete traversal and recheck the original pin.
+    active()?;
+    let same = pinned_git_dir(&ctx.worktree, &ctx.repo_root)
+        .and_then(|dir| crate::worktree_guard::snapshot_through_strict(&ctx.worktree, &dir))
+        .is_ok_and(|now| {
+            now.tree == subject.tree
+                && now.head == subject.head
+                && now.head_ref == subject.head_ref
+                && now.git_dir == subject.git_dir
+                && now
+                    .head_ref
+                    .as_deref()
+                    .is_some_and(|r| on_run_branch(r, run_id))
+        });
+    if !same {
+        return Err(
+            "deliver: could not confirm the same worktree after review. Nothing was \
+                    pushed. Check the run branch and its contents before retrying delivery."
+                .to_string()
+                .into(),
+        );
+    }
+    active()?;
+    confirm_rules()?;
+    active()?;
+    clearance.bypass = setting.map(|s| crate::assurance::DeliveryBypass {
+        ord,
+        attempt,
+        tree: subject.tree.clone(),
+        head: subject.head.clone(),
+        setting: crate::assurance::DeliverySetting::DeliveryApproval,
+        required: s.required,
+        sequence: s.sequence,
+    });
+    Ok((clearance, review))
+}
+
+/// Only a send relying on the switch needs another read. Never infer
+/// permission from a missing approval or a change of the switch mid-lift.
+fn confirm_bypass(
+    review: &crate::assurance::DeliveryReview,
+    approved: bool,
+    dispatch: Option<crate::assurance::DeliveryApprovalView>,
+    current: impl FnOnce() -> Result<crate::assurance::DeliveryApprovalView, LiftRefusal>,
+) -> Result<Option<crate::assurance::DeliveryApprovalView>, LiftRefusal> {
+    if approved || review.independently_reviewed {
+        return Ok(None);
+    }
+    let changed = || {
+        "deliver: could not confirm the same delivery approval setting. Nothing was pushed. Review this delivery again.".to_string()
+    };
+    let s = dispatch
+        .filter(|s| !s.required && s.sequence != 0)
+        .ok_or_else(changed)?;
+    if review.blocked
+        || review.required
+        || review.approval_required
+        || !review.bypass_enabled
+        || current()? != s
+    {
+        return Err(changed().into());
+    }
+    Ok(Some(s))
+}
+
+/// The same command and output as the fold, after stale results have been
+/// rejected. A policy decision, process exit or untrusted URL alone is no send.
+pub(crate) fn record_bypass(
+    run: &mut crate::assurance::RunAssurance,
+    record: Option<&crate::assurance::DeliveryBypass>,
+    ord: u32,
+    cmd: Option<&[String]>,
+    output: &crate::workflow::StepOutput,
+) -> bool {
+    let Some(r) = record else {
+        return false;
+    };
+    if output.status != crate::workflow::StepStatus::Ok
+        || r.ord != ord
+        || r.attempt != output.attempt
+        || r.required
+        || r.sequence == 0
+        || r.tree.is_empty()
+        || r.head.is_empty()
+        || run
+            .delivery_decision
+            .as_ref()
+            .is_some_and(|d| d.ord == ord && d.approved)
+        || !matches!(
+            cmd.and_then(deliver_nonce)
+                .and_then(|nonce| trusted_outcome(&output.output, &nonce)),
+            Some("pr" | "pushed")
+        )
+        || run.delivery_bypasses.contains(r)
+    {
+        return false;
+    }
+    run.delivery_bypasses.push(r.clone());
+    true
+}
+
+fn delivery_allowed(
+    review: &crate::assurance::DeliveryReview,
+    tree: &str,
+    head: &str,
+    ord: u32,
+    approval: Option<&crate::assurance::DeliveryDecision>,
+) -> Result<(), LiftRefusal> {
+    let mut stale_delivery_opening = None;
+    let reason = if review.tree != tree {
+        "the delivery review returned a different tree. Check the work and retry delivery."
+    } else if review.blocked {
+        "the required review does not cover this version. Review this version before delivery."
+    } else if approval.is_some_and(|d| !d.approved || !d.covers(ord, tree, head)) {
+        stale_delivery_opening = approval
+            .filter(|d| {
+                d.approved
+                    && d.ord == ord
+                    && d.opening != 0
+                    && d.head.as_deref().is_some_and(|h| !h.is_empty())
+            })
+            .map(|d| d.opening);
+        "the work or commit history changed after approval. Review this version and approve again."
+    } else if review.approval_required && approval.is_none() {
+        "this version needs your approval before delivery."
+    } else {
+        return Ok(());
+    };
+    Err(LiftRefusal {
+        text: format!("deliver: {reason} Nothing was pushed."),
+        stale_delivery_opening,
+        checks: None,
+    })
+}
+
 /// Lift + re-verify for the deliver unit, off the actor thread, emitting the record through
 /// `emit`. THE RULE (F-433-001): whatever the lift concluded, the command may run only when the
 /// worktree's CURRENT tree is a tree the repository's own checks have certified — the tree the
@@ -2737,7 +3065,7 @@ fn lockfile_drift(worktree: &Path, git_dir: &Path, from: &str, to: &str) -> Vec<
 /// for the last two). A retry after a failed re-verify (the branch already on the tip ⇒
 /// `unchanged`), an operator's by-hand rebase, or a run resumed onto an edited worktree all land
 /// here with a tree ≠ the verified one — and are re-checked, not waved through.
-pub(crate) fn lift_and_reverify(
+fn lift_and_reverify(
     ctx: &LiftContext,
     run_id: &str,
     ord: u32,
@@ -2849,9 +3177,11 @@ pub(crate) fn lift_and_reverify(
             short(&now.tree)
         );
         return Ok(LiftClearance {
+            bypass: None,
             checks: None,
             verified_base: pin,
-            verified_tree: Some(now.tree),
+            verified_tree: Some(now.tree.clone()),
+            snapshot: now,
             reused: Some(reused),
         });
     }
@@ -2963,9 +3293,11 @@ pub(crate) fn lift_and_reverify(
                     );
                     eprintln!("wicked-core: deliver for unit {ord}: {reused}");
                     return Ok(LiftClearance {
+                        bypass: None,
                         checks: None,
                         verified_base: pin.clone(),
                         verified_tree: None,
+                        snapshot: now,
                         reused: Some(reused),
                     });
                 }
@@ -3035,7 +3367,7 @@ pub(crate) fn lift_and_reverify(
                 restarted: r.restarted.clone(),
             });
         }
-        Err(LiftRefusal { text, checks: None })
+        Err(LiftRefusal::from(text))
     };
     if !checks.passed {
         // The failed floor rides the refusal: the unit records it, and the deliver gate offers the
@@ -3095,10 +3427,28 @@ pub(crate) fn lift_and_reverify(
             ),
         );
     }
+    // The worktree was measured on both sides of the repository checks.
+    // Record their actual subject at the source so every reader, including
+    // the job history, can identify which version passed.
+    if checks
+        .tree
+        .as_deref()
+        .is_some_and(|tree| tree != after.tree)
+    {
+        return refuse(
+            &checks,
+            "deliver: repository check evidence belongs to another tree. Nothing was pushed."
+                .into(),
+        );
+    }
+    let mut checks = checks;
+    checks.tree = Some(after.tree.clone());
     Ok(LiftClearance {
+        bypass: None,
         checks: Some(checks),
         verified_base: pin,
-        verified_tree: Some(after.tree),
+        verified_tree: Some(after.tree.clone()),
+        snapshot: after,
         reused: None,
     })
 }
@@ -5919,6 +6269,7 @@ mod tests {
             "an overridden tree is never recorded as verified"
         );
         assert_eq!(c.verified_base.as_deref(), Some(tip.as_str()));
+        assert_eq!(c.snapshot.tree, key.tree);
         let note = c.reused.expect("the reuse is said");
         assert!(
             note.starts_with("checks reused from deliver: same tree"),
@@ -5990,6 +6341,474 @@ mod tests {
         }
     }
 
+    fn delivery_approval(tree: &str, head: &str) -> crate::assurance::DeliveryDecision {
+        crate::assurance::DeliveryDecision {
+            tree: tree.into(),
+            head: Some(head.into()),
+            ord: 5,
+            opening: 1,
+            approved: true,
+        }
+    }
+
+    fn review_requiring_approval(tree: &str) -> crate::assurance::DeliveryReview {
+        crate::assurance::DeliveryReview {
+            tree: tree.to_owned(),
+            required: false,
+            independently_reviewed: false,
+            approval_required: true,
+            bypass_enabled: false,
+            blocked: false,
+        }
+    }
+
+    #[test]
+    fn lift_history_cannot_become_approval_by_copying_a_different_tree() {
+        use crate::assurance as a;
+        use crate::standin::Role;
+        let mut run = crate::actor::sessions_detail_fold_tests::session("job");
+        run.verified_tree = Some("before".into());
+        run.assurance.roles = Some(vec![]);
+        let mut unit = crate::domain::WorkUnit::pending("job:check", "job", 4, "check");
+        unit.status = crate::domain::UnitStatus::Done;
+        unit.last_attempt = Some(1);
+        let mut gate = a::AssuranceReceipt::for_run(&run.assurance, 1);
+        gate.tree = run.verified_tree.clone();
+        gate.roles = Some(vec![a::RoleRecord::real(Role::Evaluator, "codex", 4, 1)]);
+        for name in [
+            a::DISTINCT_EVALUATOR,
+            a::JUDGE,
+            a::QE_ACCEPTANCE,
+            a::REPO_CHECKS,
+            a::OPERATOR_JUDGE,
+        ] {
+            gate.ran(name);
+        }
+        gate.skip(a::JUDGE, a::SKIP_NO_DISTINCT_SEAT, None);
+        unit.assurance = Some(gate.clone());
+        let units = [unit];
+        let store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+        let history = lift_candidates(&store, &run, &units);
+        assert_eq!(history.independence.as_deref(), Some(a::INDEPENDENT));
+        assert!(history.reviews.is_empty());
+        let report = LiftReport {
+            outcome: LiftOutcome::Lifted,
+            tree_before: run.verified_tree.clone(),
+            tree_after: Some("after".into()),
+            ..LiftReport::skipped("test")
+        };
+        let CoreEvent::DeliverLiftEvaluated {
+            assurance,
+            tree_after,
+            ..
+        } = report.to_event("job", 5, 3, &history)
+        else {
+            unreachable!()
+        };
+        assert_eq!(tree_after.as_deref(), Some("after"));
+        assert_eq!(assurance.attempt, 3);
+        assert!(assurance.tree.is_none());
+        assert!(assurance.independence.is_none());
+        assert_eq!(assurance.roles, gate.roles);
+        assert_eq!(assurance.ran, [a::REPO_CHECKS, a::OPERATOR_JUDGE]);
+        assert!(assurance
+            .skipped
+            .iter()
+            .any(|s| s.instrument == a::JUDGE && s.reason == a::SKIP_NO_DISTINCT_SEAT));
+        assert!(assurance
+            .skipped
+            .iter()
+            .any(|s| s.instrument == a::DISTINCT_EVALUATOR && s.reason == a::SKIP_ERROR));
+
+        // Even an unrelated valid review on the same tree cannot supply a
+        // missing typed decision for an old instrument.
+        let mut proof = review_requiring_approval("before");
+        proof.approval_required = false;
+        proof.independently_reviewed = true;
+        let projected = lift_receipt(&history, 3, Some(&proof));
+        assert_eq!(projected.ran, assurance.ran);
+        assert!(projected.independence.is_none());
+        assert_eq!(units[0].assurance.as_ref(), Some(&gate));
+        assert_eq!(history, delivery_receipt(&run, &units));
+    }
+
+    #[test]
+    fn lift_claim_waits_for_actor_and_exact_final_snapshot() {
+        use crate::assurance as a;
+        use crate::standin::Role;
+        use std::sync::{mpsc::channel, Mutex};
+        let run = "lift-claim";
+        let (clone, wt) = stale_base_layout(run);
+        let subject = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let approval = delivery_approval(&subject.tree, &subject.head);
+        let tree = subject.tree;
+        let mut ctx = ctx_for(&clone, &wt, Some(tree.clone()));
+        ctx.assurance.tree = Some(tree.clone());
+        ctx.assurance.independence = Some(a::INDEPENDENT.into());
+        ctx.assurance.ran(a::DISTINCT_EVALUATOR);
+        ctx.assurance.ran(a::JUDGE);
+        // Only an evaluator made it through the actor's typed candidate check.
+        ctx.assurance.reviews.push(a::ReviewCheck {
+            role: Role::Evaluator,
+            ord: 2,
+            attempt: 1,
+            seat: Some("codex".into()),
+            method: a::ReviewMethod::OtherAgent,
+            outcome: a::ReviewOutcome::Pass,
+            accepted: true,
+            subject: Some("saved-materials".into()),
+        });
+        // A fresh whole-job decision for another tree cannot validate the
+        // old instrument. Approval bypass alone cannot validate it either.
+        for (subject, bypass) in [("other-tree", false), (tree.as_str(), true)] {
+            let mut proof = review_requiring_approval(subject);
+            proof.approval_required = false;
+            proof.independently_reviewed = !bypass;
+            proof.bypass_enabled = bypass;
+            let r = lift_receipt(&ctx.assurance, 3, Some(&proof));
+            assert_eq!(r.tree.as_deref(), Some(subject));
+            assert!(r.independence.is_none() && r.ran.is_empty());
+        }
+
+        for (independent, changed) in [(false, false), (true, false), (true, true)] {
+            let (tx, rx) = channel();
+            let events = Mutex::new(Vec::new());
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    lift_and_reverify_authorized(
+                        &ctx,
+                        run,
+                        5,
+                        3,
+                        &|event| events.lock().unwrap().push(event),
+                        &tx,
+                        (Some(&approval), None, |_| Ok(|| Ok(()))),
+                    )
+                });
+                let crate::command::Command::DeliveryReview {
+                    tree: sent, reply, ..
+                } = rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("no review request")
+                };
+                assert_eq!(sent, tree);
+                assert!(events.lock().unwrap().is_empty());
+                if changed {
+                    std::fs::write(wt.join("src/unreviewed.ts"), "export const change = 1;\n")
+                        .unwrap();
+                }
+                let mut proof = review_requiring_approval(&sent);
+                proof.approval_required = !independent;
+                proof.independently_reviewed = independent;
+                reply.send(Ok(proof)).unwrap();
+                worker.join().unwrap()
+            });
+            assert_eq!(result.is_ok(), !changed);
+            let mut lifts = events
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e {
+                    CoreEvent::DeliverLiftEvaluated { assurance, .. } => Some(assurance),
+                    _ => None,
+                });
+            let r = lifts.next().expect("one lift, even on refusal");
+            assert!(lifts.next().is_none());
+            assert_eq!(r.tree.as_deref(), (!changed).then_some(tree.as_str()));
+            let supported = independent && !changed;
+            assert_eq!(
+                r.independence.as_deref(),
+                supported.then_some(a::INDEPENDENT)
+            );
+            assert_eq!(r.ran.iter().any(|i| i == a::DISTINCT_EVALUATOR), supported);
+            assert!(!r.ran.iter().any(|i| i == a::JUDGE));
+            assert!(r.reviews.is_empty());
+        }
+    }
+
+    #[test]
+    fn delivery_bypass_requires_the_same_switch_at_the_actual_send() {
+        use crate::assurance::DeliveryApprovalView;
+        let s = DeliveryApprovalView {
+            required: false,
+            sequence: 1,
+        };
+        let mut proof = review_requiring_approval("tree");
+        proof.approval_required = false;
+        proof.bypass_enabled = true;
+        let check = |view| confirm_bypass(&proof, false, Some(s), || Ok(view));
+        assert_eq!(check(s).unwrap(), Some(s));
+        // Toggling off and on while the lift runs also invalidates dispatch.
+        assert!(check(DeliveryApprovalView { sequence: 3, ..s }).is_err());
+        assert!(check(DeliveryApprovalView {
+            required: true,
+            sequence: 2
+        })
+        .is_err());
+        assert!(confirm_bypass(&proof, false, None, || unreachable!()).is_err());
+        assert!(confirm_bypass(&proof, false, Some(s), || Err("unavailable"
+            .to_string()
+            .into()))
+        .is_err());
+        assert_eq!(
+            confirm_bypass(&proof, true, Some(s), || unreachable!()).unwrap(),
+            None
+        );
+        proof.independently_reviewed = true;
+        assert_eq!(
+            confirm_bypass(&proof, false, Some(s), || unreachable!()).unwrap(),
+            None
+        );
+        proof.independently_reviewed = false;
+        proof.blocked = true;
+        assert!(confirm_bypass(&proof, false, Some(s), || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn delivery_bypass_records_only_trusted_sends_and_survives_readback() {
+        use crate::assurance::{DeliveryBypass, DeliverySetting, RunAssurance};
+        use crate::workflow::{StepOutput, StepStatus};
+        let mut run = RunAssurance::default();
+        let old = serde_json::to_value(&run).unwrap();
+        assert!(old.get("deliveryBypasses").is_none());
+        assert_eq!(serde_json::from_value::<RunAssurance>(old).unwrap(), run);
+        let record = DeliveryBypass {
+            ord: 5,
+            attempt: 0,
+            tree: "a".repeat(40),
+            head: "b".repeat(40),
+            setting: DeliverySetting::DeliveryApproval,
+            required: false,
+            sequence: 7,
+        };
+        let handoff = crate::workflow::UnitEvidence {
+            delivery_bypass: Some(Box::new(record.clone())),
+            ..Default::default()
+        };
+        let mut untrusted = serde_json::to_value(&handoff).unwrap();
+        assert!(untrusted.get("delivery_bypass").is_none());
+        untrusted["delivery_bypass"] = serde_json::to_value(&record).unwrap();
+        assert!(
+            serde_json::from_value::<crate::workflow::UnitEvidence>(untrusted)
+                .unwrap()
+                .delivery_bypass
+                .is_none()
+        );
+        let cmd = ["DELIVER_NONCE=0123456789abcdef".to_owned()];
+        let mut out = StepOutput {
+            run_id: "test".into(),
+            unit_ix: 4,
+            attempt: 0,
+            output: "deliver: OUTCOME 0123456789abcdef pr".into(),
+            status: StepStatus::Failed,
+            usage: None,
+            files: vec![],
+            tools: vec![],
+            governed: false,
+        };
+        let save = |r: &mut RunAssurance, o: &StepOutput| {
+            record_bypass(r, Some(&record), 5, Some(&cmd), o)
+        };
+        assert!(!save(&mut run, &out));
+        out.status = StepStatus::Ok;
+        assert!(!record_bypass(&mut run, None, 5, Some(&cmd), &out));
+        assert!(!record_bypass(&mut run, Some(&record), 5, None, &out));
+        run.delivery_decision = Some(delivery_approval(&record.tree, &record.head));
+        assert!(!save(&mut run, &out));
+        run.delivery_decision = None;
+        for text in [
+            "success",
+            "deliver: OUTCOME ffffffffffffffff pr",
+            "deliver: OUTCOME 0123456789abcdef pr\ndeliver: OUTCOME 0123456789abcdef rejected",
+        ] {
+            out.output = text.into();
+            assert!(!save(&mut run, &out));
+        }
+        assert!(run.delivery_bypasses.is_empty());
+        for verdict in ["pr", "pushed"] {
+            let mut sent = run.clone();
+            out.output = format!("deliver: OUTCOME 0123456789abcdef {verdict}");
+            assert!(save(&mut sent, &out));
+            assert!(!save(&mut sent, &out));
+            let wire = serde_json::to_value(&sent).unwrap();
+            assert_eq!(
+                wire["deliveryBypasses"],
+                serde_json::json!([{"ord":5,"attempt":0,"tree":record.tree,"head":record.head,"setting":"delivery_approval","required":false,"sequence":7}])
+            );
+            assert_eq!(serde_json::from_value::<RunAssurance>(wire).unwrap(), sent);
+        }
+    }
+
+    #[test]
+    fn delivery_review_binds_the_approval_even_if_bypass_is_enabled() {
+        let tree = "a".repeat(40);
+        let other = "b".repeat(40);
+        let head = "c".repeat(40);
+        let approved = delivery_approval(&tree, &head);
+        let stale = delivery_approval(&other, &head);
+        let mut review = review_requiring_approval(&tree);
+        assert!(delivery_allowed(&review, &tree, &head, 5, Some(&approved)).is_ok());
+        assert!(delivery_allowed(&review, &tree, &head, 5, None).is_err());
+        assert!(delivery_allowed(&review, &other, &head, 5, Some(&stale)).is_err());
+        review.approval_required = false;
+        review.bypass_enabled = true;
+        assert!(delivery_allowed(&review, &tree, &head, 5, None).is_ok());
+        assert!(delivery_allowed(&review, &tree, &head, 5, Some(&stale)).is_err());
+        assert!(delivery_allowed(&review, &tree, &other, 5, Some(&approved)).is_err());
+        review.bypass_enabled = false;
+        review.required = true;
+        review.blocked = true;
+        assert!(delivery_allowed(&review, &tree, &head, 5, Some(&approved)).is_err());
+        review.blocked = false;
+        review.independently_reviewed = true;
+        assert!(delivery_allowed(&review, &tree, &head, 5, None).is_ok());
+        assert!(delivery_allowed(&review, &tree, &head, 5, Some(&stale)).is_err());
+        assert!(delivery_allowed(&review, &tree, &other, 5, Some(&approved)).is_err());
+    }
+
+    #[test]
+    fn only_a_changed_approved_delivery_requests_a_new_opening() {
+        let mut review = review_requiring_approval("tree");
+        let decision = delivery_approval("tree", "before");
+        let refused = |r: &crate::assurance::DeliveryReview, ord, approval| {
+            delivery_allowed(r, "tree", "after", ord, approval)
+                .unwrap_err()
+                .stale_delivery_opening
+        };
+        assert_eq!(refused(&review, 5, Some(&decision)), Some(1));
+        assert_eq!(refused(&review, 6, Some(&decision)), None);
+        assert_eq!(refused(&review, 5, None), None);
+        let mut pending = decision.clone();
+        pending.approved = false;
+        assert_eq!(refused(&review, 5, Some(&pending)), None);
+        review.blocked = true;
+        assert_eq!(refused(&review, 5, Some(&decision)), None);
+        review.blocked = false;
+        review.tree = "other".into();
+        assert_eq!(refused(&review, 5, Some(&decision)), None);
+        let message =
+            LiftRefusal::from("the work or commit history changed after approval".to_string());
+        assert_eq!(message.stale_delivery_opening, None);
+    }
+
+    #[test]
+    fn delivery_needs_the_same_approved_commit_even_when_the_tree_is_identical() {
+        let tree = "a".repeat(40);
+        let head = "b".repeat(40);
+        let review = review_requiring_approval(&tree);
+        let mut record = delivery_approval(&tree, &head);
+        let check = |head: &str, d: &crate::assurance::DeliveryDecision| {
+            delivery_allowed(&review, &tree, head, 5, Some(d))
+        };
+        assert!(check(&head, &record).is_ok());
+        assert!(check(&"c".repeat(40), &record).is_err());
+        assert!(delivery_allowed(&review, &tree, &head, 6, Some(&record)).is_err());
+        record.approved = false;
+        assert!(check(&head, &record).is_err());
+        record.approved = true;
+        record.opening = 0;
+        assert!(check(&head, &record).is_err());
+
+        let legacy: crate::assurance::DeliveryDecision =
+            serde_json::from_value(serde_json::json!({
+                "tree": tree.as_str(), "ord": 5, "opening": 1, "approved": true
+            }))
+            .unwrap();
+        assert!(legacy.head.is_none());
+        assert!(check(&head, &legacy).is_err());
+    }
+
+    #[test]
+    fn delivery_review_rechecks_the_worktree_and_rules_after_the_actor_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        let run = "approval-tree";
+        let (clone, wt) = stale_base_layout(run);
+        let subject = crate::worktree_guard::snapshot(&wt, &clone).unwrap();
+        let approval = delivery_approval(&subject.tree, &subject.head);
+        let tree = subject.tree;
+        let ctx = ctx_for(&clone, &wt, Some(tree.clone()));
+        for (change, new_rule) in [(false, false), (false, true), (true, false)] {
+            let policy = AtomicBool::new(false);
+            let (tx, rx) = channel();
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    lift_and_reverify_authorized(
+                        &ctx,
+                        run,
+                        5,
+                        0,
+                        &|_| {},
+                        &tx,
+                        (Some(&approval), None, |_| {
+                            let baseline = policy.load(Ordering::SeqCst);
+                            let policy = &policy;
+                            Ok(move || {
+                                if policy.load(Ordering::SeqCst) != baseline {
+                                    return Err("policy changed before send".to_string().into());
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )
+                });
+                let crate::command::Command::DeliveryReview {
+                    run_id,
+                    tree: sent,
+                    reply,
+                } = rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("expected a single review request");
+                };
+                assert_eq!(run_id, run);
+                assert_eq!(sent, tree);
+                policy.store(new_rule, Ordering::SeqCst);
+                if change {
+                    std::fs::write(wt.join("src/unreviewed.ts"), "export const change = 1;\n")
+                        .unwrap();
+                }
+                reply.send(Ok(review_requiring_approval(&sent))).unwrap();
+                worker.join().unwrap()
+            });
+            if change {
+                let held = result.err().expect("an edit during review must hold");
+                assert!(held.contains("same worktree"));
+                assert!(
+                    held.checks.is_none(),
+                    "there is no failed floor to override"
+                );
+            } else if new_rule {
+                let held = result.err().expect("the first rule appeared during review");
+                assert!(held.contains("policy changed before send"));
+                assert!(held.checks.is_none());
+            } else {
+                let cleared = result.expect("existing approval of this exact tree");
+                assert_eq!(cleared.verified_tree.as_deref(), Some(tree.as_str()));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn delivery_review_stops_before_a_lift_when_cancelled() {
+        let mut ctx = ctx_for(Path::new("unused"), Path::new("unused"), None);
+        ctx.stop = Some(crate::repo_checks::FloorStop::new(|| Some("cancelled")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let refusal = lift_and_reverify_authorized(
+            &ctx,
+            "stopped",
+            1,
+            0,
+            &|_| {},
+            &tx,
+            (None, None, |_| Ok(|| Ok(()))),
+        )
+        .err()
+        .expect("cancelled");
+        assert!(refusal.contains("attempt stopped"));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// The fast path: the worktree's tree IS the tree the run verified — no checks, clearance.
     #[test]
     fn a_tree_that_matches_the_verified_tree_needs_no_checks() {
@@ -6022,10 +6841,13 @@ mod tests {
         let emit = |ev: CoreEvent| events.borrow_mut().push(ev);
         let result = lift_and_reverify(&ctx, "verified-mismatch", 5, 0, &emit);
         match result {
-            Ok(c) => assert!(
-                c.checks.is_some(),
-                "unchanged + unverified tree ⇒ the checks ran (and passed vacuously)"
-            ),
+            Ok(c) => {
+                assert!(
+                    c.checks.is_some(),
+                    "unchanged + unverified tree ⇒ the checks ran (and passed vacuously)"
+                );
+                assert_eq!(c.verified_tree.as_deref(), Some(c.snapshot.tree.as_str()));
+            }
             Err(e) => assert!(
                 e.contains("is not the tree the run verified"),
                 "a refusal names why the checks ran: {e}"

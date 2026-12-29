@@ -206,6 +206,7 @@ pub(super) fn after_pass(
                 // pages left both seats authors and no reviewer could be seated). Earlier passes'
                 // authorship stays on the record in their events.
                 u.authored_by.clear();
+                u.review_edits.clear();
                 u.authored_binaries.clear();
                 u.author_probe = None;
                 // (core#1543) …and so are the providers the previous page's launches called: a

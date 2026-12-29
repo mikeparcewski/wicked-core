@@ -64,6 +64,27 @@ pub(crate) fn refuse_use_stand_ins(
             session.id
         );
     }
+    // Distribution can hold an evaluator later than the cursor. A QE
+    // hold after execution instead lives on the unit. Other post-run
+    // holds retry the judge, which is separate from the required review.
+    let held = match (cursor, &session.assurance.pending_stand_in) {
+        (Some(u), _) if qe_reviewer_held(u) => Some((crate::standin::Role::QeReviewer, u.ord)),
+        (_, Some(p)) => Some((p.role, p.ord)),
+        // Before a seat ran, a distribution hold was for evaluator or
+        // party exclusion. Both require another agent at the strict floor.
+        (Some(u), None) if u.last_attempt.is_none() => {
+            Some((crate::standin::Role::Evaluator, u.ord))
+        }
+        _ => None,
+    };
+    if let Some((role, ord)) = held {
+        if crate::assurance::bom::needs_real_seat(&session.assurance, role) {
+            anyhow::bail!(
+                "{}",
+                crate::assurance::bom::explanation(&session.assurance, ord)
+            );
+        }
+    }
     if scope != crate::standin::SCOPE_JOB && scope != crate::standin::SCOPE_ALWAYS {
         anyhow::bail!(
             "action `{}` needs scope `job` or `always`, not `{scope}`",
@@ -191,6 +212,7 @@ pub(crate) fn answer(
     run_id: &str,
     grant: Option<&str>,
     actor: Option<&str>,
+    retry: Option<RetryPlan>,
 ) -> anyhow::Result<Answered> {
     if let Some(scope) = grant {
         let consent = crate::standin::StandInConsent {
@@ -228,7 +250,7 @@ pub(crate) fn answer(
         // Best effort: whatever keeps a later unit from being re-seated now (still short, no seat its
         // skills admit, a launch instance the registry does not carry) must not block the grant the held
         // check is waiting on; that unit meets its own gate when it comes up.
-        if let Err(e) = reroute(store, events, session) {
+        if let Err(e) = reroute(store, events, session, None) {
             eprintln!(
                 "wicked-core: run {run_id}: the later units were not re-seated at the grant ({e:#}); \
                  each keeps its seat until its own gate"
@@ -236,7 +258,7 @@ pub(crate) fn answer(
         }
         Ok(())
     } else {
-        reroute(store, events, session)
+        reroute(store, events, session, retry)
     };
     match routed {
         Ok(()) => {
@@ -261,22 +283,25 @@ pub(crate) fn answer(
     }
 }
 
-/// Route the plan again over the run's roster (in its order) and contract, and re-seat every
-/// unit that has not run: its seat, template and routing, and any stand-in it now has, persisted
-/// on the contract and announced before anything dispatches.
-fn reroute(
-    store: &mut dyn GraphStore,
-    events: &mut crate::event_log::EventSink,
-    session: &mut AgentSession,
-) -> anyhow::Result<()> {
-    let run_id = session.id.clone();
-    let mut units = crate::domain::session_units(store, &run_id)?;
+/// A typed stand-in shortage is a valid retry: the hold opens again.
+/// Other routing failures refuse the answer before the opening is spent.
+pub(crate) struct RetryPlan {
+    roster: Vec<crate::AgenticCli>,
+    dists: Result<Vec<crate::distribute::Distribution>, StandInNeeded>,
+}
+
+pub(super) fn prepare_retry(
+    session: &AgentSession,
+    units: &[WorkUnit],
+) -> anyhow::Result<RetryPlan> {
     // (codex r1 B16) The launch's own records when the plan state kept them (a team run's
     // `team_plan.roster`: instances and launch overrides as admitted); otherwise the run's keys over
     // the registry, as the dispatch resolves them.
     let launch = super::launch_roster(session)?;
     let roster: Vec<crate::AgenticCli> = if launch.is_empty() {
-        let registry = crate::registry_roster();
+        // Routing requires classed records only. Resolving login commands
+        // here would prepare seat directories while reading the gate.
+        let registry = crate::registry_records_classed();
         session
             .clis
             .iter()
@@ -287,16 +312,52 @@ fn reroute(
     };
     // The run's live benches stand: consent is no evidence that a credential recovered (a bench
     // lifts through its own re-probe).
-    let dists = crate::distribute::distribute_units_on_benched(
-        &units,
+    let dists = match crate::distribute::distribute_units_on_benched(
+        units,
         &roster,
-        &run_id,
+        &session.id,
         &session.benched_seats,
         &session.assurance,
-    )?;
+    ) {
+        Ok(dists) => Ok(dists),
+        Err(e) => Err(e.downcast::<StandInNeeded>()?),
+    };
+    Ok(RetryPlan { roster, dists })
+}
+
+/// Route the plan again over the run's roster (in its order) and contract, and re-seat every
+/// unit that has not run: its seat, template and routing, and any stand-in it now has, persisted
+/// on the contract and announced before anything dispatches.
+fn reroute(
+    store: &mut dyn GraphStore,
+    events: &mut crate::event_log::EventSink,
+    session: &mut AgentSession,
+    retry: Option<RetryPlan>,
+) -> anyhow::Result<()> {
+    let run_id = session.id.clone();
+    let mut units = crate::domain::session_units(store, &run_id)?;
+    let RetryPlan { roster, dists } = match retry {
+        Some(plan) => plan,
+        None => prepare_retry(session, &units)?,
+    };
+    let dists = dists?;
     let mut changed = Vec::new();
-    for (u, d) in units.iter_mut().zip(dists) {
-        if u.tool_cmd.is_some() || u.last_attempt.is_some() {
+    for (ix, (u, d)) in units.iter_mut().zip(dists).enumerate() {
+        if u.last_attempt.is_some() {
+            continue;
+        }
+        // The recorded question, answer and seating events retain the history.
+        // This is an unstarted unit, so no check actually failed. Do not offer a
+        // spent stand-in choice again at a following plan or consent gate.
+        let settled = ix == session.unit_ix && session.team_plan.is_some() && gate_open(Some(u));
+        if settled {
+            u.denial_reason = None;
+            u.denial = None;
+        }
+        if u.tool_cmd.is_some() {
+            if settled {
+                changed.push(u.to_node());
+            }
             continue;
         }
         if let Some(b) = &d.stand_in {
@@ -349,7 +410,7 @@ pub(crate) fn reserve_team(
         return Ok(Vec::new());
     };
     let run = &session.assurance;
-    if need == 0 || !si::active(run) || run.stand_in.is_none() || run.reduced() {
+    if need == 0 || !si::can_route(run, role) {
         return Ok(Vec::new());
     }
     if matches!(
@@ -423,7 +484,7 @@ pub(crate) fn reserve_team(
         real: Vec::new(),
         bases,
         builder_model: None,
-        consent: run.stand_in.as_ref(),
+        authorized: si::can_route(run, role),
         reason,
         scope,
         taken: &taken,
@@ -647,6 +708,8 @@ mod reserve_team_tests {
         s.clis = clis.iter().map(|c| c.to_string()).collect();
         s.status = SessionStatus::Executing;
         s.assurance = si::LaunchStandIn {
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             review_models: Default::default(),
             aware: true,
             parties: Vec::new(),
@@ -889,7 +952,8 @@ mod reserve_team_tests {
             assert_eq!((s.binding.ord, s.binding.attempt), (Some(3), Some(1)));
             assert!(s.label.contains("stood in for the council"), "{}", s.label);
             assert!(
-                s.label.contains("only Claude Code was picked for this job"),
+                s.label
+                    .contains("only Claude Code was available for this part of the job"),
                 "{}",
                 s.label
             );

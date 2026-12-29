@@ -365,6 +365,300 @@ fn approve_at_the_turn_gate_applies_the_held_edit_before_choosing_the_cursor_uni
     );
 }
 
+fn at_turn(run: &str, steps: Vec<Value>) -> Rig {
+    let dir = tmp_dir(run);
+    let mut rig = spawn(dir.join("estate.db").to_str().unwrap());
+    rig.core.launch_run(spec(run, steps)).unwrap();
+    rig.tap.until("opening", |seen| awaiting(seen, run) >= 1);
+    rig
+}
+
+fn message(id: &str) -> PlanSteps {
+    let mut step = answer(id);
+    step["instructions"] = json!("Explain where that fetch is cancelled.");
+    step["budget_secs"] = json!(120);
+    plan(json!({"steps": [step]}))
+}
+
+#[test]
+fn chat_turn_appends_once_and_rejects_late_openings_and_spent_requests() {
+    let run = "atomic";
+    let mut rig = at_turn(run, vec![answer("answer-1")]);
+    let first = rig.core.gate_actions(run).unwrap().unwrap();
+    let seq = first.gate_seq.unwrap();
+    assert_eq!(first.gate_kind, "terminal");
+    let mut turn = message("answer-2");
+    turn.steps[0].prompt_only = Some(true);
+    rig.core
+        .continue_chat_turn(run, turn, "turn-2", first.ord, seq, Some("operator".into()))
+        .unwrap();
+    rig.tap
+        .until("second opening", |seen| awaiting(seen, run) >= 2);
+    let second = rig.core.gate_actions(run).unwrap().unwrap();
+    let next_seq = second.gate_seq.unwrap();
+    assert!(next_seq > seq);
+    // An old tab, the old opening with today's ord, and a spent id at today's opening.
+    for (ord, opening, request) in [
+        (first.ord, seq, "late"),
+        (second.ord, seq, "stale"),
+        (second.ord, next_seq, "turn-2"),
+    ] {
+        let error = rig
+            .core
+            .continue_chat_turn(run, message("answer-3"), request, ord, opening, None)
+            .unwrap_err();
+        assert!(error.to_string().starts_with("gate_changed:"), "{error}");
+    }
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), second);
+    let view = rig.core.session_detail(run).unwrap().unwrap();
+    assert_eq!(view.units.len(), 2);
+    assert!(view.units[1].prompt_only);
+    let state = view.session.team_plan.unwrap();
+    assert_eq!(state.accepted_rev, 2);
+    assert_eq!(state.edit_requests, ["turn-2"]);
+    assert!(state.edits.is_empty());
+    // A normal human approve still closes the run. No refused next message runs later.
+    assert_eq!(
+        rig.core.confirm_gate(run, approve()).unwrap(),
+        SessionStatus::Completed
+    );
+    rig.tap.until("completed", |seen| completed(seen, run));
+    assert_eq!(dispatched_ords(&rig.tap.seen, run), [(1, 0), (2, 0)]);
+    rig.tap.until("accepted edit", |_| {
+        of_type(&rig.bus, run, ACCEPTED).len() >= 2
+    });
+    rig.tap.until("edit proposed", |_| {
+        of_type(&rig.bus, run, PROPOSED).len() >= 2
+    });
+    assert_eq!(of_type(&rig.bus, run, ACCEPTED).len(), 2);
+    assert_eq!(of_type(&rig.bus, run, PROPOSED).len(), 2);
+}
+
+#[test]
+fn chat_turn_refusals_leave_no_held_step_and_do_not_spend_the_request() {
+    let run = "refused";
+    let mut rig = at_turn(run, vec![answer("answer-1")]);
+    let first = rig.core.gate_actions(run).unwrap().unwrap();
+    let seq = first.gate_seq.unwrap();
+    let mut unsafe_step = message("answer-2");
+    unsafe_step.steps[0].executes_code = Some(true);
+    for (proposal, ord, opening) in [
+        (message("answer-2"), 1, 0),
+        (message("answer-2"), 1, seq + 1),
+        (message("answer-2"), 2, seq),
+        (message("answer-4"), 1, seq),
+        (unsafe_step, 1, seq),
+        (
+            plan(json!({"steps": [answer("answer-2"), answer("answer-3")]})),
+            1,
+            seq,
+        ),
+    ] {
+        rig.core
+            .continue_chat_turn(run, proposal, "retry", ord, opening, None)
+            .unwrap_err();
+    }
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), first);
+    let view = rig.core.session_detail(run).unwrap().unwrap();
+    let state = view.session.team_plan.unwrap();
+    assert_eq!(view.units.len(), 1);
+    assert!(state.edits.is_empty() && state.edit_requests.is_empty());
+    assert_eq!(state.accepted_rev, 1);
+    rig.core
+        .continue_chat_turn(run, message("answer-2"), "retry", 1, seq, None)
+        .unwrap();
+    rig.tap
+        .until("retried opening", |seen| awaiting(seen, run) >= 2);
+    assert_eq!(dispatched_ords(&rig.tap.seen, run), [(1, 0), (2, 0)]);
+    assert_eq!(
+        rig.core.confirm_gate(run, HumanDecision::Reject).unwrap(),
+        SessionStatus::Cancelled
+    );
+    let error = rig
+        .core
+        .continue_chat_turn(run, message("answer-3"), "after-stop", 2, seq + 1, None)
+        .unwrap_err();
+    assert!(error.to_string().starts_with("gate_changed:"));
+}
+
+#[test]
+fn chat_turn_counts_answers_not_intervening_research_and_protects_other_terminal_gates() {
+    let run = "mixed";
+    let mut rig = at_turn(run, vec![answer("answer-1")]);
+    let research = json!({"catalog": "understand", "id": "research"});
+    let edit = plan(json!({"steps": [research, answer("answer-2")]}));
+    rig.core.propose_plan(run, edit, "operator-edit").unwrap();
+    rig.core.confirm_gate(run, approve()).unwrap();
+    rig.tap
+        .until("answer after research", |seen| awaiting(seen, run) >= 2);
+    let gate = rig.core.gate_actions(run).unwrap().unwrap();
+    assert_eq!(gate.ord, 3);
+    // The latest ordinal is not the turn count. A stale client that sends the
+    // same answer label twice must re-read, without spending this request id.
+    let duplicate = rig
+        .core
+        .continue_chat_turn(
+            run,
+            message("answer-2"),
+            "msg",
+            gate.ord,
+            gate.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert!(duplicate.to_string().starts_with("gate_changed:"));
+    rig.core
+        .continue_chat_turn(
+            run,
+            message("answer-3"),
+            "msg",
+            gate.ord,
+            gate.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap();
+    rig.tap
+        .until("third answer", |seen| awaiting(seen, run) >= 3);
+    let view = rig.core.session_detail(run).unwrap().unwrap();
+    let ids: Vec<_> = view.units.iter().map(|u| u.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "mixed:answer-1",
+            "mixed:research",
+            "mixed:answer-2",
+            "mixed:answer-3"
+        ]
+    );
+    assert_eq!(
+        dispatched_ords(&rig.tap.seen, run),
+        [(1, 0), (2, 0), (3, 0), (4, 0)]
+    );
+
+    // A real terminal approval after a different step still needs the person.
+    let run = "research";
+    let rig = at_turn(run, vec![answer("research")]);
+    let gate = rig.core.gate_actions(run).unwrap().unwrap();
+    rig.core
+        .continue_chat_turn(
+            run,
+            message("answer-1"),
+            "msg",
+            gate.ord,
+            gate.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), gate);
+    assert_eq!(
+        rig.core.confirm_gate(run, approve()).unwrap(),
+        SessionStatus::Completed
+    );
+}
+
+#[test]
+fn chat_turn_respects_a_fixed_answer_only_plan() {
+    let run = "fixed";
+    let mut step = answer("answer-1");
+    step["answer_only"] = json!(true);
+    let rig = at_turn(run, vec![step]);
+    let gate = rig.core.gate_actions(run).unwrap().unwrap();
+    let error = rig
+        .core
+        .continue_chat_turn(
+            run,
+            message("answer-2"),
+            "extra",
+            gate.ord,
+            gate.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("answer_only"), "{error}");
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), gate);
+    let state = rig
+        .core
+        .session_detail(run)
+        .unwrap()
+        .unwrap()
+        .session
+        .team_plan
+        .unwrap();
+    assert!(state.edits.is_empty() && state.edit_requests.is_empty());
+    assert_eq!(
+        rig.core.confirm_gate(run, approve()).unwrap(),
+        SessionStatus::Completed
+    );
+}
+
+#[test]
+fn chat_turn_does_not_approve_a_real_def_gate_or_another_humans_held_edit() {
+    let run = "handoff";
+    let mut rig = at_turn(run, vec![answer("answer-1"), answer("answer-2")]);
+    let other = rig.core.gate_actions(run).unwrap().unwrap();
+    assert_eq!(other.gate_kind, "def");
+    rig.core
+        .continue_chat_turn(
+            run,
+            message("answer-3"),
+            "msg",
+            other.ord,
+            other.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), other);
+    rig.core.confirm_gate(run, approve()).unwrap();
+    rig.tap.until("terminal", |seen| awaiting(seen, run) >= 2);
+    let terminal = rig.core.gate_actions(run).unwrap().unwrap();
+    assert_eq!(terminal.ord, other.ord);
+    // Same ord, new opening. A late message must not approve it.
+    assert_ne!(terminal.gate_seq, other.gate_seq);
+    rig.core
+        .continue_chat_turn(
+            run,
+            message("answer-3"),
+            "msg",
+            other.ord,
+            other.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(rig.core.gate_actions(run).unwrap().unwrap(), terminal);
+    let before = rig.core.session_detail(run).unwrap().unwrap();
+    assert!(before.session.team_plan.unwrap().edit_requests.is_empty());
+    rig.core
+        .propose_plan(run, message("answer-3"), "operator-edit")
+        .unwrap();
+    rig.core
+        .continue_chat_turn(
+            run,
+            message("answer-3"),
+            "msg",
+            terminal.ord,
+            terminal.gate_seq.unwrap(),
+            None,
+        )
+        .unwrap_err();
+    let state = rig
+        .core
+        .session_detail(run)
+        .unwrap()
+        .unwrap()
+        .session
+        .team_plan
+        .unwrap();
+    assert_eq!(state.edit_requests, ["operator-edit"]);
+    assert_eq!(state.edits.len(), 1);
+    rig.core.confirm_gate(run, approve()).unwrap();
+    rig.tap
+        .until("human edit ran", |seen| awaiting(seen, run) >= 3);
+    assert_eq!(
+        dispatched_ords(&rig.tap.seen, run),
+        [(1, 0), (2, 0), (3, 0)]
+    );
+}
+
 /// Control: nothing held — approving the terminal gate finalizes the run exactly as before.
 #[test]
 fn approve_at_the_turn_gate_with_nothing_held_finalizes_as_before() {

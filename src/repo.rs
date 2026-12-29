@@ -8681,6 +8681,7 @@ mod tests {
             nodes: vec![crate::campaign::CampaignNode {
                 node_id: "lint".into(),
                 run_spec: crate::campaign::RunSpec {
+                    review: Default::default(),
                     problem: "p".into(),
                     clis: vec![],
                     entity_mode: crate::scope::EntityMode::Shared,
@@ -8689,6 +8690,7 @@ mod tests {
                     workflow_id: None,
                     skip_qe_acceptance_reason: None,
                     force_qe_acceptance: false,
+                    project_id: None,
                 },
             }],
             edges: vec![],

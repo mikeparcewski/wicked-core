@@ -190,6 +190,7 @@ fn cnode(id: &str, hc: HumanConfirm) -> CampaignNode {
     CampaignNode {
         node_id: id.to_string(),
         run_spec: RunSpec {
+            review: Default::default(),
             problem: format!("do {id}"),
             clis: vec![cli("a"), cli("b")],
             entity_mode: EntityMode::Shared,
@@ -198,6 +199,7 @@ fn cnode(id: &str, hc: HumanConfirm) -> CampaignNode {
             workflow_id: None,
             skip_qe_acceptance_reason: None,
             force_qe_acceptance: false,
+            project_id: None,
         },
     }
 }
@@ -263,6 +265,49 @@ fn running_count(core: &Core, id: &str) -> usize {
         .flatten()
         .map(|c| c.running_count())
         .unwrap_or(0)
+}
+
+// ── A node's project: filed before it works, and refused by name when it cannot be ──
+#[test]
+fn a_node_is_filed_in_its_project_or_fails() {
+    let (ctl, h) = make_runner(true);
+    let db = tmp_db("project");
+    let core = spawn(&db, ctl);
+    let project = core.project_create("alpha", None).unwrap().id;
+    let c = "camp-project";
+    let with = |id: &str, project: Option<&str>| {
+        let mut n = cnode(id, HumanConfirm::None);
+        n.run_spec.project_id = project.map(str::to_string);
+        n
+    };
+    core.launch_campaign(CampaignDef {
+        id: c.into(),
+        name: "projects".into(),
+        nodes: vec![
+            with("filed", Some(&project)),
+            with("unfiled", None),
+            with("unknown", Some("no-such-project")),
+        ],
+        edges: vec![],
+        policy: FailurePolicy::ContinueIndependent,
+        max_concurrency: 3,
+        denial_gate: Default::default(),
+    })
+    .expect("launch");
+    assert!(wait_node(&core, c, "filed", NodeStatus::Completed));
+    assert!(wait_node(&core, c, "unfiled", NodeStatus::Completed));
+    assert!(wait_node(&core, c, "unknown", NodeStatus::Failed));
+    assert!(
+        !h.ran.lock().unwrap().contains(&rid(c, "unknown")),
+        "a node whose project is unknown never works unfiled"
+    );
+    let store = open_store(Some(&db)).unwrap();
+    let runs: Vec<String> = wicked_core::list_members(&store, &project)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.member_ref)
+        .collect();
+    assert_eq!(runs, vec![rid(c, "filed")]);
 }
 
 // ── SC-C2 — the §1 example: wave-1 concurrency + dependent dispatch as deps clear ──

@@ -296,6 +296,7 @@ fn settle_in(
         }),
         None,
         None,
+        None,
     )
     .expect("a report")
 }

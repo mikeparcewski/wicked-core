@@ -4043,7 +4043,7 @@ fn keys(spec: &LaunchSpec) -> Vec<&str> {
 #[test]
 fn a_chosen_primary_is_rotated_first_and_recorded_chosen() {
     let mut spec = pick_spec(vec![cli("a"), cli("b"), cli("c")], Some("c"));
-    let pick = super::pick_primary(&mut spec, true)
+    let pick = super::pick_primary(&mut spec, true, &[])
         .unwrap()
         .expect("a pick");
     assert_eq!(
@@ -4053,7 +4053,7 @@ fn a_chosen_primary_is_rotated_first_and_recorded_chosen() {
     assert_eq!(keys(&spec), ["c", "a", "b"]);
     // A legacy run honours a choice too (the roster order is what it runs on).
     let mut legacy = pick_spec(vec![cli("a"), cli("b")], Some("b"));
-    let pick = super::pick_primary(&mut legacy, false)
+    let pick = super::pick_primary(&mut legacy, false, &[])
         .unwrap()
         .expect("a pick");
     assert_eq!(pick.selection, "chosen");
@@ -4064,7 +4064,7 @@ fn a_chosen_primary_is_rotated_first_and_recorded_chosen() {
 #[test]
 fn a_primary_not_on_the_roster_refuses_the_launch() {
     let mut spec = pick_spec(vec![cli("a"), cli("b")], Some("zed"));
-    let err = super::pick_primary(&mut spec, true).unwrap_err();
+    let err = super::pick_primary(&mut spec, true, &[]).unwrap_err();
     assert_eq!(
         err.to_string(),
         "primary seat `zed` is not on the roster [a, b]"
@@ -4078,11 +4078,11 @@ fn a_ballot_only_seat_is_never_the_primary() {
     let mut voter = cli("v");
     voter.seat_eligible_for_work = false;
     let mut spec = pick_spec(vec![cli("a"), voter.clone()], Some("v"));
-    let err = super::pick_primary(&mut spec, true).unwrap_err();
+    let err = super::pick_primary(&mut spec, true, &[]).unwrap_err();
     assert!(err.to_string().contains("ballot-only"), "{err}");
     for _ in 0..8 {
         let mut spec = pick_spec(vec![voter.clone(), cli("a")], None);
-        let pick = super::pick_primary(&mut spec, true)
+        let pick = super::pick_primary(&mut spec, true, &[])
             .unwrap()
             .expect("a pick");
         assert_eq!(pick.cli, "a", "only the work-eligible seat is drawn");
@@ -4093,7 +4093,9 @@ fn a_ballot_only_seat_is_never_the_primary() {
 #[test]
 fn a_legacy_run_without_a_choice_keeps_its_roster_and_records_no_pick() {
     let mut spec = pick_spec(vec![cli("b"), cli("a")], None);
-    assert!(super::pick_primary(&mut spec, false).unwrap().is_none());
+    assert!(super::pick_primary(&mut spec, false, &[])
+        .unwrap()
+        .is_none());
     assert_eq!(keys(&spec), ["b", "a"]);
 }
 
@@ -4106,7 +4108,7 @@ fn a_team_run_without_a_choice_draws_every_seat_at_random_and_rotates_it_first()
     for i in 0..300 {
         let mut spec = pick_spec(vec![cli("a"), cli("b"), cli("c")], None);
         spec.session_id = format!("r{i}");
-        let pick = super::pick_primary(&mut spec, true)
+        let pick = super::pick_primary(&mut spec, true, &[])
             .unwrap()
             .expect("a pick");
         assert_eq!(pick.selection, "random");
@@ -4130,7 +4132,7 @@ fn a_team_run_without_a_choice_draws_every_seat_at_random_and_rotates_it_first()
     for i in 0..50 {
         let mut spec = pick_spec(vec![unusable.clone(), cli("b")], None);
         spec.session_id = format!("u{i}");
-        let pick = super::pick_primary(&mut spec, true)
+        let pick = super::pick_primary(&mut spec, true, &[])
             .unwrap()
             .expect("a pick");
         assert_eq!(
@@ -4149,4 +4151,44 @@ fn the_seeded_draw_is_a_pure_function_of_seed_and_run() {
     assert!(a < 3);
     let differs = (0..50).any(|i| super::seeded_index(3, &format!("r{i}"), "s1") != a);
     assert!(differs, "the run id moves the draw");
+}
+
+#[test]
+fn lead_selection_obeys_the_governed_bench_even_when_the_seat_can_vote() {
+    let roster = vec![cli("opencode"), cli("claude"), cli("agy")];
+    let bench = crate::distribute::host_floor_benched_with(&roster, true, |c| {
+        (c.key == "opencode").then(|| crate::distribute::HOST_FLOOR_BENCH.to_string())
+    });
+    assert!(bench[0].governed_only);
+    let mut spec = pick_spec(roster.clone(), None);
+    let pick = super::pick_primary(&mut spec, true, &bench)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick.cli, "claude");
+    assert_eq!(pick.selection, "random");
+    assert_eq!(keys(&spec), ["claude", "opencode", "agy"]);
+    let mut chosen = pick_spec(roster, Some("opencode"));
+    let err = super::pick_primary(&mut chosen, true, &bench).unwrap_err();
+    assert!(err.to_string().contains("unavailable"));
+    assert_eq!(keys(&chosen), ["opencode", "claude", "agy"]);
+    let mut blocked = pick_spec(vec![cli("opencode")], None);
+    assert!(super::pick_primary(&mut blocked, true, &bench)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_helper_cannot_lead_when_the_first_other_worker_is_benched() {
+    let mut spec = pick_spec(vec![cli("a"), cli("b"), cli("c")], None);
+    spec.helper_gate_seats = vec!["b".into()];
+    let bench = crate::distribute::host_floor_benched_with(&spec.clis, true, |c| {
+        (c.key == "a").then(|| "blocked".to_string())
+    });
+    let pick = super::pick_primary(&mut spec, true, &bench)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick.cli, "c");
+    assert_eq!(keys(&spec), ["c", "a", "b"]);
+    spec.clis.remove(0);
+    assert!(super::pick_primary(&mut spec, true, &bench).is_err());
 }

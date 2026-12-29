@@ -1895,6 +1895,8 @@ fn publish_spec(
         helper_gate_seats: Vec::new(),
         rigor_profile: None,
         stand_in: crate::standin::LaunchStandIn {
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             review_models: Default::default(),
             aware,
             parties: Vec::new(),
@@ -2153,6 +2155,7 @@ fn the_turn_and_the_publish_still_refuse_the_one_seat_word_and_one_seat() {
 #[test]
 fn a_campaign_node_naming_the_solo_turn_is_refused() {
     let node = crate::campaign::RunSpec {
+        review: Default::default(),
         problem: "change the app".into(),
         clis: vec![],
         entity_mode: crate::scope::EntityMode::Shared,
@@ -2161,6 +2164,7 @@ fn a_campaign_node_naming_the_solo_turn_is_refused() {
         workflow_id: Some(APPS_TURN_SOLO.into()),
         skip_qe_acceptance_reason: None,
         force_qe_acceptance: false,
+        project_id: None,
     };
     let ls = node
         .to_launch_spec("run-campaign".into(), &Default::default())

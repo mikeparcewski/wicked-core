@@ -1,7 +1,7 @@
 //! DES-L9 F1 arm (BC-58; crew #549 / #550) through the REAL engine: a `deliver` Tool unit that
 //! REFUSES (exit 1 with the script's own `deliver: …` line) parks the run at an `escalation` gate on
 //! that unit — with `human_confirm: None`, the API default that used to fall straight through to
-//! `sessionFailed` and reap the tree — and Approve re-runs the phase (no second deliver gate); once
+//! `sessionFailed` and reap the tree — and retry opens a fresh delivery gate. Once
 //! the cause is fixed the run completes. And the additive `LaunchSpec.base_ref` (BC-59): the mint
 //! bases a fresh worktree on `origin/<base_ref>` and says so on `runBaseResolved`; an unresolvable
 //! ref fails the launch loudly by name.
@@ -342,7 +342,8 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
         "The deliver phase refused: deliver: identity mismatch"
     };
     assert!(
-        parked.3.starts_with(expected_head) && parked.3.contains("no second deliver gate"),
+        parked.3.starts_with(expected_head)
+            && parked.3.contains("Git delivery requires fresh approval"),
         "{}",
         parked.3
     );
@@ -398,7 +399,7 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
         return;
     }
 
-    // (3) Fix the identity, approve → the phase re-runs (attempt 1) and the run completes.
+    // (3) The retry itself cannot authorize a second send.
     std::fs::write(&flag, "fixed\n").unwrap();
     core.confirm_gate(
         sid,
@@ -408,6 +409,25 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
         },
     )
     .expect("approve the escalation gate");
+    let retry = drain_until(&events, |ev| {
+        matches!(ev, CoreEvent::AwaitingHuman { session, .. } if session == sid)
+            || is_terminal(ev, sid)
+    });
+    assert!(retry.iter().any(|ev| matches!(
+        ev, CoreEvent::AwaitingHuman { session, gate_kind, .. }
+            if session == sid && gate_kind == "deliver"
+    )));
+    assert!(!retry
+        .iter()
+        .any(|ev| matches!(ev, CoreEvent::UnitDispatched { ord: 1, .. })));
+    core.confirm_gate(
+        sid,
+        HumanDecision::Approve {
+            amend: None,
+            amend_scope: AmendScope::default(),
+        },
+    )
+    .expect("approve the fresh delivery gate");
     assert!(
         wait_status(&core, sid, SessionStatus::Completed),
         "the re-run deliver phase completes the run"

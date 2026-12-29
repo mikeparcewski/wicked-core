@@ -9,6 +9,8 @@
 //! gateway lease, a log the engine could not read, a CLI that never reached its route — is
 //! UNOBSERVED: it proves nothing, and nothing is ever re-admitted on it.
 
+pub(crate) mod claude;
+
 /// An observed provider: the upstream endpoint the gateway sent a launch's requests to.
 pub(crate) type Provider = String;
 
@@ -43,6 +45,7 @@ pub(crate) fn providers_of(
 pub(crate) struct LaunchReceipt {
     pub(crate) seat: String,
     pub(crate) providers: Option<Vec<Provider>>,
+    model: Option<claude::Launch>,
 }
 
 thread_local! {
@@ -219,7 +222,16 @@ pub(crate) fn approval_is_independent(seat: &str) -> bool {
 }
 
 /// The carrier's half: record what a launch it ran on this thread was observed calling.
+#[cfg(test)]
 pub(crate) fn record_receipt(seat: &str, providers: Option<Vec<Provider>>) {
+    record_launch(seat, providers, None);
+}
+
+pub(crate) fn record_launch(
+    seat: &str,
+    providers: Option<Vec<Provider>>,
+    model: Option<claude::Launch>,
+) {
     if let Some(ps) = providers.as_ref().filter(|p| !p.is_empty()) {
         LAST_SEEN
             .lock()
@@ -231,6 +243,7 @@ pub(crate) fn record_receipt(seat: &str, providers: Option<Vec<Provider>>) {
         r.borrow_mut().push(LaunchReceipt {
             seat: seat.to_string(),
             providers,
+            model,
         })
     });
 }
@@ -382,10 +395,12 @@ mod tests {
             LaunchReceipt {
                 seat: "codex".into(),
                 providers: None,
+                model: None,
             },
             LaunchReceipt {
                 seat: "codex".into(),
                 providers: Some(vec!["a".into()]),
+                model: None,
             },
         ];
         let m = observed_for(&mixed, "codex");

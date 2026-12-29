@@ -111,6 +111,7 @@ impl OutputAdapter for Passthrough {
 /// delta, so it never panics and never blocks the run.
 #[derive(Default)]
 pub(crate) struct ClaudeStreamJson {
+    response: Option<std::sync::Arc<std::sync::Mutex<crate::observed_provider::claude::Stream>>>,
     /// Whether any assistant text delta was emitted this run — gates the terminal `result` fallback.
     emitted_text: bool,
     /// The last assistant text block emitted, so a failed turn's `result` is not repeated.
@@ -204,7 +205,13 @@ impl OutputAdapter for ClaudeStreamJson {
         if line.trim().is_empty() {
             return AdapterOut::default();
         }
-        let v: serde_json::Value = match serde_json::from_str(line) {
+        let parsed = serde_json::from_str::<serde_json::Value>(line);
+        if let Some(tap) = &self.response {
+            if let Ok(mut stream) = tap.lock() {
+                stream.observe(parsed.as_ref().ok());
+            }
+        }
+        let v = match parsed {
             Ok(v) => v,
             // version drift / non-JSON line → degrade to passthrough (fail-safe, never panic/block).
             Err(_) => {
@@ -4108,6 +4115,10 @@ impl WrappedCliStepRunner {
         // posture, whose `-c` allowlist would otherwise drop it on a read-only unit.
         if seat_cli == wicked_apps_core::spawn::SeatCli::Codex {
             apply_seat_posture(&mut argv, &codex_shell_pins());
+            apply_seat_posture(
+                &mut argv,
+                &wicked_council::dispatch::codex_exec_approval_pin(&invocation),
+            );
         }
         // (DES-STANDIN-001 §3.4, core#1881) A stand-in on the HOST floor runs in its base's CLI
         // home, where the base's credential lives: it keeps no session there and reads no
@@ -4290,8 +4301,16 @@ impl WrappedCliStepRunner {
                     self.tx.clone(),
                 )
             };
+            let response = (is_claude && claude_stream_mode(&argv)).then(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::observed_provider::claude::Stream::default(),
+                ))
+            });
             let mut adapter: Box<dyn OutputAdapter> = if is_claude {
-                Box::new(ClaudeStreamJson::with_activity(activity()).with_skill_use(skill_use()))
+                let mut stream =
+                    ClaudeStreamJson::with_activity(activity()).with_skill_use(skill_use());
+                stream.response = response.clone();
+                Box::new(stream)
             } else if codex_json {
                 Box::new(CodexJsonl::with_activity(activity()).with_skill_use(skill_use()))
             } else if pi_json {
@@ -5407,9 +5426,16 @@ impl WrappedCliStepRunner {
                     &observation.records,
                 );
             }
-            crate::observed_provider::record_receipt(&cli_key, observed);
             let mut bounded = bounded;
             fail_closed_on_unrecorded_refusal(&mut bounded, unrecorded_refusal);
+            let expected = headless.as_ref().and_then(|(_, id, _)| id.as_deref());
+            let model = response.and_then(|tap| {
+                if !matches!(&bounded, Ok((0, ..))) || (container && expected.is_none()) {
+                    return None;
+                }
+                tap.lock().ok()?.launch(input, expected)
+            });
+            crate::observed_provider::record_launch(&cli_key, observed, model);
             // The process's own exit code, before any settle below rewrites it.
             let raw_exit = bounded.as_ref().ok().map(|r| r.0);
             // agy's own --print-timeout cut the turn off (it exits 0, its stream says SUCCESS,
@@ -10258,8 +10284,13 @@ pub(crate) fn prior_context_prefix(prior_outputs: &[crate::workflow::PriorUnitOu
 /// marked. No per-output floor: the shares never sum past the budget (the wrapped carrier's prompt
 /// is ONE argv argument, `MAX_ARG_STRLEN` 128 KiB on Linux).
 pub(crate) fn clip_prior_output(output: &str, count: usize) -> String {
+    let (head, tail) = prior_output_budget(count);
+    crate::cli_runner::clip_head_tail(output.to_string(), head, tail)
+}
+
+pub(crate) fn prior_output_budget(count: usize) -> (usize, usize) {
     let share = (PRIOR_CONTEXT_BUDGET / count.max(1)).min(48 * 1024);
-    crate::cli_runner::clip_head_tail(output.to_string(), share / 2, share - share / 2)
+    (share / 2, share - share / 2)
 }
 
 /// (core#754) The total bytes of prior unit output one prompt carries (~24k tokens).
@@ -19695,6 +19726,174 @@ mod tests {
         acc
     }
 
+    #[test]
+    fn response_model_requires_a_single_matching_current_launch() {
+        use crate::observed_provider::{claude, record_launch, take_receipts};
+        let mut input = parented_judge_input();
+        input.run_id = "r".into();
+        input.unit = WorkUnit::pending("r:u1", "r", 1, "review");
+        input.unit.role = crate::workflow::PhaseRole::Evaluator;
+        input.unit.assigned_cli = Some("claude".into());
+        input.process_gen = Some(uuid::Uuid::from_u128(1));
+        input.launch_seq = 1;
+        input.attempt = 1;
+        let (_, full, first, second, _) = HEADLESS_FIXTURES[0];
+        for capture in [full, first, second] {
+            let tap = std::sync::Arc::new(std::sync::Mutex::new(claude::Stream::default()));
+            let mut adapter = ClaudeStreamJson {
+                response: Some(tap.clone()),
+                ..Default::default()
+            };
+            let a = drive(&mut adapter, &capture.lines().collect::<Vec<_>>());
+            let out = StepOutput {
+                run_id: input.run_id.clone(),
+                unit_ix: input.unit_ix,
+                attempt: input.attempt,
+                output: format!("{}\n", a.text.join("\n")),
+                status: StepStatus::Ok,
+                usage: a.usage,
+                files: a.files,
+                tools: a.tools,
+                governed: false,
+            };
+            let init: serde_json::Value =
+                serde_json::from_str(capture.lines().next().unwrap()).unwrap();
+            let sid = init["session_id"].as_str().unwrap();
+            let tap = tap.lock().unwrap();
+            let wrong = uuid::Uuid::nil().to_string();
+            assert!(tap.launch(&input, Some(&wrong)).is_none());
+            let launch = tap.launch(&input, Some(sid)).unwrap();
+            take_receipts();
+            record_launch("claude", None, Some(launch));
+            let receipts = take_receipts();
+            assert_eq!(
+                claude::executed(&receipts, &input, &out).as_deref(),
+                Some("claude-sonnet-4-5")
+            );
+            assert!(claude::executed(&take_receipts(), &input, &out).is_none());
+
+            let def = crate::preset::builtin_preset_def("plan");
+            let steps = crate::plan::plan_from_def(&def, "", "r");
+            for (ix, phase) in ["scope", "plan"].into_iter().enumerate() {
+                let mut turn = input.clone();
+                turn.unit = steps[ix].clone();
+                turn.unit_ix = ix;
+                turn.launch_seq = 2 + ix as u64;
+                turn.unit.assigned_cli = Some("claude".into());
+                turn.unit.last_attempt = Some(turn.attempt);
+                turn.unit.gathered_by.push("claude".into());
+                assert_eq!(turn.unit.phase_id(), Some(phase));
+                assert!(!crate::pipeline::authors_by_dispatch(&turn.unit));
+                let mut reply = out.clone();
+                reply.unit_ix = ix;
+                record_launch("claude", None, tap.launch(&turn, Some(sid)));
+                let seen = take_receipts();
+                assert_eq!(
+                    claude::executed(&seen, &turn, &reply).as_deref(),
+                    Some("claude-sonnet-4-5")
+                );
+                reply.output.push('!');
+                assert!(claude::executed(&seen, &turn, &reply).is_none());
+                turn.unit.id = "other:scope".into();
+                assert!(tap.launch(&turn, Some(sid)).is_none());
+                turn.unit.id = "r:pa-scope".into();
+                assert!(tap.launch(&turn, Some(sid)).is_none());
+                turn.unit.id = format!("r:{phase}");
+                turn.unit.catalog = Some("architecture".into());
+                assert!(tap.launch(&turn, Some(sid)).is_none());
+            }
+            let multiple = [receipts.clone(), receipts.clone()].concat();
+            assert!(claude::executed(&multiple, &input, &out).is_none());
+            let mut other = input.clone();
+            other.launch_seq += 1;
+            assert!(claude::executed(&receipts, &other, &out).is_none());
+            other = input.clone();
+            other.process_gen = Some(uuid::Uuid::from_u128(2));
+            assert!(claude::executed(&receipts, &other, &out).is_none());
+            other = input.clone();
+            other.unit.assigned_cli = Some("claude#2".to_owned());
+            assert!(claude::executed(&receipts, &other, &out).is_none());
+            other = input.clone();
+            other.unit.qe_review_session = Some("qe".into());
+            assert!(tap.launch(&other, None).is_none());
+            let mut stale = out.clone();
+            stale.attempt += 1;
+            assert!(claude::executed(&receipts, &input, &stale).is_none());
+            stale = out.clone();
+            stale.output.push('!');
+            assert!(claude::executed(&receipts, &input, &stale).is_none());
+            stale = out.clone();
+            stale.status = StepStatus::Failed;
+            assert!(claude::executed(&receipts, &input, &stale).is_none());
+        }
+    }
+
+    #[test]
+    fn response_model_never_inferred_from_an_ambiguous_stream() {
+        use crate::observed_provider::claude::Stream;
+        use serde_json::{json, Value};
+        let mut input = parented_judge_input();
+        input.run_id = "r".into();
+        input.unit = WorkUnit::pending("r:u1", "r", 1, "author");
+        input.unit.role = crate::workflow::PhaseRole::Creator;
+        input.unit.assigned_cli = Some("claude".into());
+        input.process_gen = Some(uuid::Uuid::from_u128(1));
+        input.launch_seq = 1;
+        let (_, _, first, second, _) = HEADLESS_FIXTURES[0];
+        let frames = |capture: &str| {
+            capture
+                .lines()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let observed = |events: &[Value]| {
+            let mut tap = Stream::default();
+            for event in events {
+                tap.observe(Some(event));
+            }
+            tap.launch(&input, None).is_some()
+        };
+        let mut clean = frames(second);
+        clean[0]["model"] = json!("requested-alias");
+        assert!(observed(&clean));
+        let dated = second.replace("claude-sonnet-4-5", "claude-sonnet-4-5-20250929");
+        assert!(observed(&frames(&dated)));
+        assert!(!observed(&frames(
+            &second.replace("claude-sonnet-4-5", "sonnet")
+        )));
+        assert!(!observed(&clean[..2]));
+        assert!(!observed(&[clean[0].clone(), clean[2].clone()]));
+        for (index, path, value) in [
+            (1, "/parent_tool_use_id", json!("helper")),
+            (1, "/message/model", Value::Null),
+            (1, "/message/model", json!("claude-opus-4-5")),
+            (1, "/message/role", json!("user")),
+            (1, "/message/id", json!("")),
+            (2, "/session_id", json!(uuid::Uuid::from_u128(2))),
+            (2, "/result", json!("I used claude-sonnet-4-5")),
+            (2, "/subagent_stats/spawned", json!(1)),
+            (2, "/is_error", json!(true)),
+            (2, "/modelUsage/claude-sonnet-4-5/outputTokens", json!(0)),
+            (
+                2,
+                "/modelUsage/claude-sonnet-4-5/canonicalModel",
+                json!("sonnet"),
+            ),
+        ] {
+            let mut changed = clean.clone();
+            *changed[index].pointer_mut(path).unwrap() = value;
+            assert!(!observed(&changed), "{path}");
+        }
+        let mut mixed = frames(first);
+        mixed[1]["message"]["model"] = json!("claude-opus-4-5");
+        assert!(!observed(&mixed));
+        let mut mixed = clean.clone();
+        mixed[2]["modelUsage"]["claude-opus-4-5"] = json!({"outputTokens": 9});
+        assert!(!observed(&mixed));
+        clean.push(json!({"type":"assistant"}));
+        assert!(!observed(&clean));
+    }
+
     /// Full tool-loop turns and two captures of the same resumed session, straight from containers.
     const HEADLESS_FIXTURES: &[(SeatCli, &str, &str, &str, &str)] = &[
         (
@@ -22673,11 +22872,18 @@ mod tests {
                         "{tail} (read-only {read_only}): codex must be pinned non-login: {argv:?}"
                     )
                 });
+            let never = args
+                .windows(2)
+                .position(|w| *w[0] == "-c" && *w[1] == "approval_policy=\"never\"")
+                .unwrap_or_else(|| {
+                    panic!("{tail} (read-only {read_only}): codex must never ask: {argv:?}")
+                });
             assert_eq!(args[0].as_str(), "exec", "{argv:?}");
             let guard = args.iter().position(|a| a.as_str() == "--");
             assert_eq!(guard.is_some(), guarded, "{tail}: {argv:?}");
             if let Some(guard) = guard {
                 assert!(at < guard, "the pin stays in exec's option scope: {argv:?}");
+                assert!(never < guard, "so does the approval pin: {argv:?}");
             }
             if read_only {
                 assert!(

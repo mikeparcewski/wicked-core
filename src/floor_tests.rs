@@ -7018,6 +7018,7 @@ fn fold_rework_after_red(
     }
     let mut seen = Vec::new();
     let outcome = crate::pipeline::apply_and_finish_unit(
+        None,
         &mut store,
         unit,
         "did step one again",

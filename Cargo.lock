@@ -3608,9 +3608,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-core"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abadde3590a23c2558078a73f6486857de80f5c6d07c26b662485171aecfe096"
+checksum = "16266b51eb10f18267398698a89cef07a507ade599b1f5a7ffcedfd8d32e2cb0"
 dependencies = [
  "async-trait",
  "regex",
@@ -3621,9 +3621,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-knowledge"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bcd2e91ca5a37ed713e3c6ebc93b79f0bba8ec940f523a8b522e30d5d8bb2e9"
+checksum = "0954d31c35df42328a7ab487aa58e02715891ea6ac0fb22865f86b8a15d5f98a"
 dependencies = [
  "anyhow",
  "serde",
@@ -3638,9 +3638,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-memory"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3070ba7cd294e08bce5409dcb668ac800e615c20e61c5c2c1e3a67015ff6abed"
+checksum = "818cb1fe70292a799a9ebbbd3628c6896b4f5b122205077560dbed2835b2901f"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3656,9 +3656,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-memory-api"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da2ad6c132f14d304769fe368048108a551a92b351f2f42cf37e715278a3f794"
+checksum = "9e1876353e407ecbeb58a913a4310564df8134bd0934ebfcd8c9b619ce375ca5"
 dependencies = [
  "serde",
  "wicked-estate-memory-core",
@@ -3666,9 +3666,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-memory-core"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aac94a864d4dfd1c622eef3939a61eab2e3d2ca53aa4f6878f2cbab1db88055"
+checksum = "1688716cefa7246ba2f9ef47454a31f30e3a730f01ac8334539fe405c0587d41"
 dependencies = [
  "gaoya",
  "serde",
@@ -3679,9 +3679,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-observe"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f43aa69febe7463e7df79ba599f8ce4ed53aae241873b7d01fe4745a5b1a463"
+checksum = "f6216a1e0c4e00067e0ed96fb6dc06f16150255da22f2d6315ccc025e83b0b1f"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -3690,9 +3690,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-overlay"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "503e777d86701f06eddb7c31632c2afec6dbb4152674e36c3754ca5806448b82"
+checksum = "f4ab90be4533ab2165b37c20b924b1f3f2621a9275fb1737ab8b2a20ef378e83"
 dependencies = [
  "rusqlite",
  "tokio",
@@ -3702,9 +3702,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-rank"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fe8a564c05e24f775885c7c2d75dbc9bd08dfc7c9253749087b4b39eebce414"
+checksum = "a51953d27d2620a244e29bc02ea1927da2aa13a6094b187f467609c404a9596a"
 dependencies = [
  "petgraph",
  "serde",
@@ -3713,9 +3713,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-retrieve"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62b01092a3aac59dab5adf93d0aa9618305d87f17c5182fbb655e03f5ee3df57"
+checksum = "3f41d0ea6288f6dc8a6d40ae3c9f067e72f6e4d4a0395422d0f4bf74aaa0acfc"
 dependencies = [
  "model2vec-rs",
  "serde",
@@ -3727,9 +3727,9 @@ dependencies = [
 
 [[package]]
 name = "wicked-estate-store"
-version = "0.40.0"
+version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efdda4f575b2f2a4695a9ff01e927512100c15c3b7506ac03e2bd7e20fc6311c"
+checksum = "6b7e4b99ef818e840271b73d0a52231767a5a3452a78618d338ae838e52d17c5"
 dependencies = [
  "async-trait",
  "deadpool",

@@ -155,6 +155,11 @@ pub struct TeamPlanState {
     /// reads `false` (that run's plans are decided as they were).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_evaluator: bool,
+    /// The run's plans owe a review after their LAST step that writes, not just a review somewhere
+    /// ([`crate::plan::review_last_writer`]). Stamped at launch with `requires_evaluator`; a state
+    /// persisted before this reads `false`, so a run already started keeps its plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviews_last_write: bool,
     /// (core#960) The run's assurance contract enforces QE acceptance, stamped at launch from
     /// the persisted contract, including any operator or standing skip. Every code plan this run
     /// decides owes a test step whatever its band ([`crate::plan::FloorInput::requires_qe`]).
@@ -1330,7 +1335,11 @@ pub(crate) fn decide(
             power_absorbs: &prior.power_absorbs,
             qe_phases: &prior.qe_phases,
         },
-    ) {
+    )
+    .and_then(|f| match prior.reviews_last_write {
+        true => crate::plan::review_last_writer(crate::catalog::catalog(), f, &[]),
+        false => Ok(f),
+    }) {
         Ok(f) => f,
         Err(r) => return refuse(events, refusal_text(&r)),
     };
@@ -1585,14 +1594,16 @@ pub(crate) fn worst_case_floor_additions(
     plan: &PlanSteps,
     deliver_step: Option<&PlanStep>,
     requires_qe: bool,
+    reviews_last_write: bool,
 ) -> Vec<String> {
     // A plan the launch refuses for two deliver sources is counted as authored (it never runs).
     let plan = with_default_ids(&with_deliver(plan, deliver_step).unwrap_or_else(|_| plan.clone()));
-    crate::plan::worst_case_floor_additions(
+    crate::plan::launch_floor_additions(
         crate::catalog::catalog(),
         &plan,
         deliver_step.is_some(),
         requires_qe,
+        reviews_last_write,
     )
 }
 
@@ -3361,7 +3372,7 @@ mod tests {
     #[test]
     fn worst_case_floor_additions_are_the_top_band_types_the_plan_lacks() {
         let adds = |v: serde_json::Value, d: Option<&PlanStep>, requires_qe: bool| {
-            worst_case_floor_additions(&plan(v), d, requires_qe)
+            worst_case_floor_additions(&plan(v), d, requires_qe, true)
         };
         for requires_qe in [false, true] {
             let expected = if requires_qe {
