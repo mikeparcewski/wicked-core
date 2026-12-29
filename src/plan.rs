@@ -2654,11 +2654,15 @@ mod tests {
     fn registered_report_review_preserves_original_steps_and_gate_order() {
         use crate::assurance::ReviewMinimum;
         use crate::workflow::PhaseRole;
+        let root = std::env::current_dir().unwrap().join("reports");
+        let report = root.join("report.json");
         for analyze in [false, true] {
-            for file in [None, Some("/tmp/reports/report.json")] {
+            for file in [None, Some(report.to_str().unwrap())] {
                 let mut session = crate::actor::sessions_detail_fold_tests::session("r");
                 if file.is_some() {
-                    session.extra_write_roots.push("/tmp/reports".into());
+                    session
+                        .extra_write_roots
+                        .push(root.to_str().unwrap().into());
                 }
                 let def = report_fixture(analyze, file);
                 let mut units = plan_from_def(&def, "brief", "r");
