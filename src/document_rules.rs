@@ -528,7 +528,7 @@ fn row(
 }
 
 /// The ids put to the reviewer of this run's document, for the engine tests.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn asked_ids(db: &str, session: &AgentSession, units: &[WorkUnit]) -> Vec<String> {
     let parts = declared(session).expect("a document").expect("readable");
     let due = due(db, session, units, &parts).expect("rules");
