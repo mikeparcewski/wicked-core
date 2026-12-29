@@ -126,6 +126,8 @@ pub(crate) enum Command {
         /// (DES-CATALOG-002 §4.6) The gate the answer expects ([`crate::workflow::GateExpect`]);
         /// `None` from callers that expect nothing (today's rule).
         expect: Option<crate::workflow::GateExpect>,
+        /// A chat reply travels with its versioned approve. Never queue it as a held edit.
+        next_turn: Option<crate::plan_gate::HeldEdit>,
         reply: Sender<anyhow::Result<SessionStatus>>,
     },
     /// (DES-CATALOG-002 §2.4) Internal: the lead's off-actor re-plan of a plan-gate send-back
@@ -192,6 +194,29 @@ pub(crate) enum Command {
         reply: Sender<anyhow::Result<Vec<RepoEntry>>>,
     },
     // ── Projects (DES-PROJECT-001) — single-writer control facts, like repos ────────
+    JobDecision {
+        run_id: String,
+        about: crate::assurance::validation::About,
+        reply: Sender<anyhow::Result<Option<crate::assurance::validation::JobDecision>>>,
+    },
+    WorkflowBom {
+        run_id: String,
+        reply: Sender<anyhow::Result<Option<crate::assurance::bom::WorkflowBom>>>,
+    },
+    DeliveryReview {
+        run_id: String,
+        tree: String,
+        reply: Sender<anyhow::Result<crate::assurance::DeliveryReview>>,
+    },
+    DeliveryApproval {
+        change: Option<(bool, u32, String)>,
+        reply: Sender<anyhow::Result<crate::assurance::DeliveryApprovalView>>,
+    },
+    ReviewMinimum {
+        project_id: Option<String>,
+        change: Option<(bool, u32, String)>,
+        reply: Sender<anyhow::Result<crate::assurance::ReviewMinimumView>>,
+    },
     /// Create a project (validates the name, mints the id + scope, persists).
     ProjectCreate {
         name: String,
@@ -323,6 +348,8 @@ pub(crate) enum Command {
         output: StepOutput,
         /// The layer-2 judge's verdict, attributed to the seat that rendered it (core#431).
         agent_verdict: Option<crate::validator::AgentVerdict>,
+        /// Final selected judge only. Older workers and boolean-only transports supply none.
+        judge_decision: Option<crate::validator::JudgeDecision>,
         /// Engine-derived evidence gathered on the worker thread after the seat's work (F-036
         /// worktree guard outcome, F-039 repo-checks report) — folded into the gate beside the
         /// output. `Default` (nothing gathered) for Tool units and pre-evidence payloads.
@@ -623,7 +650,18 @@ pub(crate) enum Command {
         run_id: String,
         ord: u32,
         new_cli: Option<String>,
+        /// The launcher's watchdog found this worker silent: its seat is out for the run and the
+        /// engine picks the next one (`new_cli` is `None`). `None` = a person's reassign.
+        silent: Option<crate::SilentWorker>,
         reply: Sender<anyhow::Result<()>>,
+    },
+    /// A person brings a seat back that this run took out for silence. The reply carries why it is
+    /// still out, when it is out for another reason too.
+    ReturnSeat {
+        run_id: String,
+        cli: String,
+        by: String,
+        reply: Sender<anyhow::Result<Option<String>>>,
     },
     /// Internal — posted back from the async re-council thread when `ReassignUnit { new_cli: None }`
     /// finishes. The actor applies the new assignment and re-dispatches.
@@ -810,6 +848,11 @@ impl Command {
             Command::SetRepoSeatBaseImage { .. } => "SetRepoSeatBaseImage",
             Command::SetRepoSeatMemory { .. } => "SetRepoSeatMemory",
             Command::ListRepos { .. } => "ListRepos",
+            Command::JobDecision { .. } => "JobDecision",
+            Command::WorkflowBom { .. } => "WorkflowBom",
+            Command::DeliveryReview { .. } => "DeliveryReview",
+            Command::DeliveryApproval { .. } => "DeliveryApproval",
+            Command::ReviewMinimum { .. } => "ReviewMinimum",
             Command::ProjectCreate { .. } => "ProjectCreate",
             Command::ProjectUpdate { .. } => "ProjectUpdate",
             Command::ProjectMemberAttach { .. } => "ProjectMemberAttach",
@@ -865,6 +908,7 @@ impl Command {
             Command::SetRunContext { .. } => "SetRunContext",
             Command::InjectWorkerMessage { .. } => "InjectWorkerMessage",
             Command::ReassignUnit { .. } => "ReassignUnit",
+            Command::ReturnSeat { .. } => "ReturnSeat",
             Command::ReassignReady { .. } => "ReassignReady",
             Command::Shutdown => "Shutdown",
             Command::TeamPublished { .. } => "TeamPublished",

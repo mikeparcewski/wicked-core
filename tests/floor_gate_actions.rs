@@ -1011,6 +1011,10 @@ fn accept_suggestion_applies_the_evaluators_edit_and_reworks_the_creator() {
         return;
     };
     assert!(suggestion.starts_with("refs/wicked/suggestions/"));
+    let original_reviewer = core.session_detail(sid).unwrap().unwrap().units[3]
+        .assigned_cli
+        .clone()
+        .expect("the agent that supplied the edit");
     core.confirm_gate(sid, escalation("accept_suggestion"))
         .expect("accept the suggestion");
     let second = until_settled(&events, sid);
@@ -1034,6 +1038,19 @@ fn accept_suggestion_applies_the_evaluators_edit_and_reworks_the_creator() {
         "the creator's floor judges the adopted tree (a tree no floor of the unit had judged): \
          {f:?}"
     );
+    let after = core.session_detail(sid).unwrap().unwrap();
+    assert!(
+        after.units[2].work_authors().contains(&original_reviewer),
+        "the reviewer who supplied the accepted edit is a maker of the revised work"
+    );
+    if let Some(receipt) = &after.units[3].assurance {
+        assert!(
+            !receipt.reviews.iter().any(|review| review.accepted
+                && review.seat.as_ref() == Some(&original_reviewer)
+                && review.method == wicked_core::assurance::ReviewMethod::OtherAgent),
+            "the maker cannot independently sign off on the accepted edit"
+        );
+    }
     // The adopted edit is in the tree the run carries forward.
     let views = core.sessions_detail().expect("sessions");
     let wt = views

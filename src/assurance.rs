@@ -20,6 +20,59 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod bom;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryDecision {
+    pub tree: String,
+    /// The commit under the presented worktree. Older tree-only decisions
+    /// remain readable but require a new approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub ord: u32,
+    pub opening: u32,
+    pub approved: bool,
+}
+
+/// Installation setting in force for a verified send. This historical
+/// record grants no permission for another attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryBypass {
+    pub ord: u32,
+    pub attempt: u32,
+    /// The subject cleared by the worker immediately before the command.
+    pub tree: String,
+    pub head: String,
+    pub setting: DeliverySetting,
+    pub required: bool,
+    pub sequence: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliverySetting {
+    DeliveryApproval,
+}
+
+impl DeliveryDecision {
+    pub(crate) fn covers(&self, ord: u32, tree: &str, head: &str) -> bool {
+        self.ord == ord
+            && self.opening != 0
+            && self.tree == tree
+            && !head.is_empty()
+            && self.head.as_deref() == Some(head)
+    }
+}
+
+mod minimum;
+pub use minimum::ReviewMinimum;
+pub(crate) mod review;
+pub(crate) mod review_policy;
+pub mod validation;
+pub use review::{DeliveryReview, ReviewCheck, ReviewMethod, ReviewOutcome};
+pub use review_policy::{
+    DeliveryApprovalView, ReviewMinimumView, ReviewPolicy, ReviewRelease, RuleOff,
+};
+
 /// An evaluator unit never runs on the seat that built what it checks.
 pub const DISTINCT_EVALUATOR: &str = "distinct_evaluator";
 /// A pinned gate's semantic judge runs (on a seat distinct from the work's author).
@@ -388,6 +441,37 @@ pub const MODE_REDUCED: &str = "reduced";
 /// [`Default`]: `full` with [`DEFAULT_REQUIRED`] (fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAssurance {
+    /// The strongest policy this run has reached. This is separate from a requested review.
+    #[serde(
+        default,
+        rename = "reviewMinimum",
+        skip_serializing_if = "ReviewMinimum::is_default"
+    )]
+    pub review_minimum: ReviewMinimum,
+    /// Membership and policy cursors are private to the session store, never sent to other users.
+    #[serde(skip)]
+    pub review_snapshot: Option<Box<ReviewPolicy>>,
+    /// Who released this job's historical other-agent requirement.
+    /// The private policy snapshot decides whether it still applies.
+    #[serde(
+        default,
+        rename = "reviewReleased",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_released: Option<ReviewRelease>,
+    /// A decision applies only to the tree and branch tip shown at that gate opening.
+    #[serde(
+        default,
+        rename = "deliveryDecision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delivery_decision: Option<DeliveryDecision>,
+    #[serde(
+        default,
+        rename = "deliveryBypasses",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub delivery_bypasses: Vec<DeliveryBypass>,
     /// `full` | `reduced`.
     pub mode: String,
     /// The instruments the workflow requires (before any waiver), in [`INSTRUMENTS`] order.
@@ -424,6 +508,13 @@ pub struct RunAssurance {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub stand_in_aware: bool,
+    /// Keep an interactive draft open when its last eligible evaluator runs out of quota.
+    #[serde(
+        default,
+        rename = "pauseOnReviewerQuota",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub pause_on_reviewer_quota: bool,
     /// (§3.8) Seats that authored the work under review: never seated for real in an
     /// independent role of the run, and still on the roster, so a stand-in can be based on them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -431,6 +522,12 @@ pub struct RunAssurance {
     /// (§3.8) The human consent to stand-ins, from the launch or a mid-run grant.
     #[serde(default, rename = "standIn", skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<crate::standin::StandInConsent>,
+    #[serde(
+        default,
+        rename = "reviewRouting",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_routing: Option<crate::standin::ReviewRouting>,
     /// Account-specific alternatives as observed at launch. Stand-ins never acquire independence
     /// from these model choices.
     #[serde(
@@ -738,12 +835,19 @@ impl RunAssurance {
                 tree: None,
             });
         Self {
+            review_minimum: ReviewMinimum::default(),
+            review_snapshot: None,
+            review_released: None,
+            delivery_decision: None,
+            delivery_bypasses: Vec::new(),
             mode: if reduced { MODE_REDUCED } else { MODE_FULL }.to_string(),
             required,
             qe,
             floor_overrides: Vec::new(),
             apps: None,
             stand_in_aware: false,
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             parties: Vec::new(),
             stand_in: None,
             review_models: Default::default(),
@@ -845,6 +949,31 @@ pub struct SkippedInstrument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AssuranceReceipt {
+    /// What actually ran. Assignment and bench records remain separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executing_seat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_changed: Option<bool>,
+    /// Which report this gate consulted. An unchanged tree can reuse an
+    /// earlier report. A partial recheck need not have one source attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_checks_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_checks_digest: Option<String>,
+    /// The unit executor's actual response model at this attempt, when known.
+    /// Judges, floor rechecks and the aggregate delivery receipt never inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<String>,
+    /// Default assignment route. No operator is attributed to this field.
+    #[serde(
+        default,
+        rename = "reviewRouting",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_routing: Option<crate::standin::ReviewRouting>,
+    /// Observed review decisions for this attempt. Older and unreviewed work carry no proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<ReviewCheck>,
     pub mode: String,
     pub required: Vec<String>,
     pub ran: Vec<String>,
@@ -898,6 +1027,7 @@ impl AssuranceReceipt {
         let mut r = Self {
             mode: run.mode.clone(),
             required: run.required.clone(),
+            review_routing: run.review_routing,
             attempt,
             qe: run.qe.clone().map(Box::new),
             ..Default::default()
@@ -1327,5 +1457,25 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(r, RunAssurance::default());
+    }
+}
+
+#[cfg(test)]
+mod response_model_tests {
+    use super::AssuranceReceipt;
+
+    #[test]
+    fn response_model_is_optional_and_is_not_a_request_or_role() {
+        let old = serde_json::to_value(AssuranceReceipt::default()).unwrap();
+        assert!(old.get("observedModel").is_none());
+        let mut gate: AssuranceReceipt = serde_json::from_value(old).unwrap();
+        assert_eq!(gate.observed_model, None);
+        gate.observed_model = Some("claude-sonnet-4-5-20250929".into());
+        let wire = serde_json::to_value(&gate).unwrap();
+        assert_eq!(wire["observedModel"], "claude-sonnet-4-5-20250929");
+        assert_eq!(
+            serde_json::from_value::<AssuranceReceipt>(wire).unwrap(),
+            gate
+        );
     }
 }

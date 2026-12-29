@@ -71,6 +71,15 @@ pub(crate) fn started(run_id: &str, unit_ix: usize, attempt: u32) {
     });
 }
 
+/// On the actor: is a worker still out on `attempt` of the unit at `unit_ix`?
+pub(crate) fn is_out(run_id: &str, unit_ix: usize, attempt: u32) -> bool {
+    OUT.with(|o| {
+        o.borrow()
+            .get(&key(run_id, unit_ix, attempt))
+            .is_some_and(|out| out.count > 0)
+    })
+}
+
 /// On the actor, at a reassign of the unit at `unit_ix` (its `ord` is `ord`) running `attempt`:
 /// is a worker out on it? If so it is superseded now, and the frame will name `attempt`.
 pub(crate) fn supersede(run_id: &str, unit_ix: usize, ord: u32, attempt: u32) -> bool {

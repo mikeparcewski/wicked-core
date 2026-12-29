@@ -1,2 +1,0 @@
-category: changed
-The AI helpers that ship with the engine are now Claude Code 2.1.358, Codex 0.180.0, OpenCode 2.6.7, GitHub Copilot CLI 1.0.129 and Pi 1.11.0. The first run after the upgrade builds their new images once. Codex still runs without stopping for approvals. If your organization does not allow that, Codex says so and uses the policy your organization requires. Scheduled automations, new in OpenCode, are switched off for governed work.

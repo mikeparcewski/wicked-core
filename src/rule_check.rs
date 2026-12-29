@@ -309,6 +309,9 @@ pub struct RuleVerdict {
     /// SHA-256 (64 hex) of the evidence the verdict read; absent on a fact row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_key: Option<String>,
+    /// Fingerprint of the operator answer carried from another step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_source: Option<String>,
     /// (DES-RULE-CHECK-001 rev 2) Who reached the verdict, kept through the cache. Absent on rows
     /// recorded before it existed (a cached one of those is ruled again, never guessed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +398,15 @@ pub struct RuleSkip {
     /// before this field: never carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rulings_rev: Option<String>,
+}
+
+impl RuleSkip {
+    /// References a decision for audit only. Never use this to authorize a skip.
+    pub(crate) fn source(&self) -> Option<String> {
+        serde_json::to_string(self)
+            .ok()
+            .map(|record| digest(&["operator-skip-v1", &record]))
+    }
 }
 
 /// One attempt's rule check: every in-force rule's row, plus how the check ran.
@@ -606,16 +618,7 @@ impl RuleCheckReport {
 
     /// The hold an unchecked rule casts: every unchecked rule and why.
     pub fn hold(&self) -> Option<crate::domain::UnitDenial> {
-        let open: Vec<&RuleVerdict> = self
-            .rows
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.status,
-                    RuleStatus::Unchecked | RuleStatus::Waived | RuleStatus::Disputed
-                ) && !r.reported_only()
-            })
-            .collect();
+        let open: Vec<&RuleVerdict> = self.rows.iter().filter(|r| r.awaits_answer()).collect();
         if open.is_empty() {
             // The check could not run at all (the store or the diff could not be read): no rule
             // got a verdict, so the gate holds on that.
@@ -928,13 +931,18 @@ pub fn canonical_key(r: &ConformanceRule) -> String {
 }
 
 fn facets_of(r: &ConformanceRule) -> String {
-    serde_json::json!({
+    let mut facets = serde_json::json!({
         "applies_to": r.applies_to,
         "excludes": r.excludes,
         "targets": r.targets,
         "trigger": r.trigger,
-    })
-    .to_string()
+    });
+    // Keep the existing identity of a rule with no policy effect. A new
+    // effect, including a deny, must never reuse the earlier decision.
+    if let Some(effect) = r.effect.as_ref() {
+        facets["effect"] = serde_json::json!(effect);
+    }
+    facets.to_string()
 }
 
 /// The floor's result as evidence, stable across re-runs of the same tree: each check's name and
@@ -3558,6 +3566,27 @@ pub fn check(
     judge: &dyn RuleJudge,
     machine: &dyn MachineCheck,
 ) -> RuleCheckReport {
+    check_with_history(input, judge, machine, &[], false)
+}
+
+fn subject_key(input: &CheckInput<'_>, floor: &str) -> String {
+    digest_bytes(&[
+        b"carry",
+        &input.change.raw,
+        floor.as_bytes(),
+        serde_json::to_string(input.facts)
+            .unwrap_or_default()
+            .as_bytes(),
+    ])
+}
+
+pub(crate) fn check_with_history(
+    input: &CheckInput<'_>,
+    judge: &dyn RuleJudge,
+    machine: &dyn MachineCheck,
+    standing: &[crate::assurance::bom::decisions::Answer<'_>],
+    verified_floor: bool,
+) -> RuleCheckReport {
     let started = Instant::now();
     let by_id: BTreeMap<&str, &ConformanceRule> =
         input.rules.iter().map(|r| (r.id.as_str(), r)).collect();
@@ -3608,14 +3637,7 @@ pub fn check(
     };
     // (core#1493) The carry key: everything the judge reads except the person's instructions.
     let carry_key: Option<String> = match input.stage {
-        CheckStage::Review => Some(digest_bytes(&[
-            b"carry",
-            &input.change.raw,
-            floor.as_bytes(),
-            serde_json::to_string(input.facts)
-                .unwrap_or_default()
-                .as_bytes(),
-        ])),
+        CheckStage::Review => Some(subject_key(input, floor)),
         CheckStage::Delivery => None,
     };
     let mut carry_keys: BTreeMap<String, String> = BTreeMap::new();
@@ -3768,6 +3790,46 @@ pub fn check(
         if let Some(rc) = &rule_carry {
             carry_keys.insert(rule.id.clone(), rc.clone());
         }
+        // At the final pre-send check, resolve a recorded human ruling before
+        // asking a judge. Recompute what the person saw. Only an additional
+        // successful floor on the same tree can supplement an absent floor.
+        // Never transfer a process judgment, machine obligation or PR-text ruling.
+        if input.stage == CheckStage::Review
+            && !standing.is_empty()
+            && input.creator_records.is_some()
+            && !is_machine
+            && !deliverable
+            && !matches!(pack, Some(PackKind::Process(_)))
+            && rule_carry.is_some()
+        {
+            let without_floor = (verified_floor && !floor.is_empty())
+                .then(|| digest(&[&subject_key(input, ""), &match_note(m, input.stage)]));
+            if let Some(a) = standing.iter().find(|a| {
+                let s = a.skip;
+                a.change_key == this_change
+                    && s.rule_id == rule.id
+                    && s.rule_key == rk
+                    && s.carry_key.is_some()
+                    && (s.carry_key == rule_carry || s.carry_key == without_floor)
+            }) {
+                let s = a.skip;
+                let why = format!(
+                    "skipped by {} at unit {} (recorded decision {}): {}",
+                    s.by,
+                    s.ord.unwrap_or_default(),
+                    a.occurrence,
+                    s.reason
+                );
+                rows.insert(
+                    rule.id.clone(),
+                    RuleVerdict {
+                        skip_source: s.source(),
+                        ..row(RuleStatus::Skipped, RuleHow::Operator, why, None, Some(ek))
+                    },
+                );
+                continue;
+            }
+        }
         // (core#1374) Own skips also answer a re-check of the same seat's output.
         // (core#1345) A retry keeps a change-only skip unless the person rules on that rule again.
         if let Some((s, context)) = input.skips.iter().rev().find_map(|s| {
@@ -3842,7 +3904,10 @@ pub fn check(
             );
             rows.insert(
                 rule.id.clone(),
-                row(RuleStatus::Skipped, RuleHow::Operator, why, None, Some(ek)),
+                RuleVerdict {
+                    skip_source: s.source(),
+                    ..row(RuleStatus::Skipped, RuleHow::Operator, why, None, Some(ek))
+                },
             );
             continue;
         }
@@ -5116,6 +5181,7 @@ fn deferred_row(id: &str, rule_key: String, why: &str, skips: &[RuleSkip]) -> Ru
         rule_id: id.to_string(),
         status,
         how,
+        origin: skip.map(|_| RuleOrigin::Operator),
         reason,
         cite: None,
         judge: None,
@@ -5590,6 +5656,9 @@ fn stack_block(facts: &str, by_change: bool) -> Option<String> {
         "{head}\n  STACK-{tag} BEGIN\n{facts}\n  STACK-{tag} END\n"
     ))
 }
+
+#[path = "reviewer_rules.rs"]
+pub(crate) mod reviewer_rules;
 
 #[cfg(test)]
 #[path = "rule_check_tests.rs"]

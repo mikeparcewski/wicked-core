@@ -100,6 +100,41 @@ impl StandInConsent {
     }
 }
 
+/// A default assignment policy, distinct from somebody's explicit consent.
+/// An old run with no routing policy keeps its original behavior.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewRouting {
+    Automatic,
+    JudgeOnly,
+}
+
+/// A role can use an existing human choice or a permitted automatic assignment.
+/// It still has to pass that role's own admission checks and the review floor.
+/// Do not use routing to fill a council, monitor, or explicitly excluded party.
+pub(crate) fn can_route(run: &crate::assurance::RunAssurance, role: Role) -> bool {
+    if !active(run) || run.reduced() || crate::assurance::bom::needs_real_seat(run, role) {
+        return false;
+    }
+    if run.stand_in.is_some() {
+        return true;
+    }
+    if let Some(app) = &run.apps {
+        return !app.publish()
+            && !app.solo()
+            && run.review_routing == Some(ReviewRouting::JudgeOnly)
+            && role == Role::Judge;
+    }
+    match run.review_routing {
+        Some(ReviewRouting::Automatic) => matches!(
+            role,
+            Role::Evaluator | Role::Judge | Role::QeReviewer | Role::RuleJudge
+        ),
+        Some(ReviewRouting::JudgeOnly) => role == Role::Judge,
+        None => false,
+    }
+}
+
 /// (§3.8) The launch's stand-in facts, as the launcher sent them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchStandIn {
@@ -113,6 +148,9 @@ pub struct LaunchStandIn {
     pub parties: Vec<String>,
     /// A human's consent, built by the launcher's server.
     pub consent: Option<StandInConsent>,
+    pub review_routing: Option<ReviewRouting>,
+    /// Ask for help on exhausted evaluator quota. Independent of routing and consent.
+    pub pause_on_reviewer_quota: bool,
 }
 
 impl LaunchStandIn {
@@ -120,6 +158,12 @@ impl LaunchStandIn {
     /// reduced assurance are mutually exclusive (with or without consent), and consent or parties
     /// on a launch that is not `standInAware` would be silently dropped, so they are refused.
     pub fn validate(&self, reduced_assurance: bool) -> Result<(), String> {
+        if self.review_routing.is_some() && (!self.aware || self.consent.is_some()) {
+            return Err(
+                "reviewRouting requires standInAware and cannot supply a person's standIn consent"
+                    .into(),
+            );
+        }
         if self.aware && reduced_assurance {
             return Err(
                 "a standInAware launch cannot also be reduced-assurance: stand-ins replace the \
@@ -164,6 +208,7 @@ impl LaunchStandIn {
         &self,
         mut run: crate::assurance::RunAssurance,
     ) -> crate::assurance::RunAssurance {
+        run.pause_on_reviewer_quota = self.pause_on_reviewer_quota;
         run.stand_in_aware = self.aware;
         if self.aware {
             let mut parties: Vec<String> = Vec::new();
@@ -175,6 +220,7 @@ impl LaunchStandIn {
             }
             run.parties = parties;
             run.stand_in = self.consent.clone();
+            run.review_routing = self.review_routing;
             run.review_models.clone_from(&self.review_models);
             run.roles = Some(Vec::new());
         }
@@ -204,11 +250,12 @@ pub fn refuse_forged_stand_ins(raw: &[serde_json::Value]) -> Result<(), String> 
     Ok(())
 }
 
-/// (§3.7) Why a role was stood in, as data: built from facts, never parsed from words. The first
-/// three kinds are also the preflight's reason ([`crate::independence::ShortReason`]).
+/// (§3.7) Role and preflight reasons are built from facts, never parsed from words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reason {
+    /// Preflight only. A stand-in cannot satisfy this requirement.
+    ReviewRequired,
     OnlyOneHelper {
         cli: String,
     },
@@ -239,7 +286,13 @@ impl Reason {
     /// `signed_in` field keeps its wire name; it counts the job's helpers.)
     pub fn words(&self) -> String {
         match self {
-            Reason::OnlyOneHelper { cli } => format!("only {cli} was picked for this job"),
+            Reason::ReviewRequired => {
+                "This job needs a review by another agent. Add an eligible reviewer to the job."
+                    .into()
+            }
+            Reason::OnlyOneHelper { cli } => {
+                format!("only {cli} was available for this part of the job")
+            }
             Reason::AllParties { seats } => format!(
                 "every helper picked for this job ({}) built or reviewed this work",
                 seats.join(", ")
@@ -319,7 +372,7 @@ impl StandInBinding {
     }
 }
 
-/// The binding a unit on seat `seat` runs on, when the run is stand-in-aware, has consent, and
+/// The binding a unit on seat `seat` runs on, when the run admits that role and
 /// the seat is one of the run's OWN recorded bindings. A `~` key the run never minted is no
 /// stand-in (fail closed: every fence then reads it as its base).
 pub(crate) fn binding_for<'a>(
@@ -327,10 +380,9 @@ pub(crate) fn binding_for<'a>(
     seat: Option<&str>,
 ) -> Option<&'a StandInBinding> {
     let seat = seat.filter(|s| seat_id::is_stand_in(s))?;
-    if !active(run) || run.stand_in.is_none() {
-        return None;
-    }
-    run.stand_ins.iter().find(|b| b.key == seat)
+    run.stand_ins
+        .iter()
+        .find(|b| b.key == seat && can_route(run, b.role))
 }
 
 /// (§3.2) Where a binding applies: the role's unit, attempt, subject and evidence.
@@ -380,7 +432,7 @@ pub(crate) struct FillRequest<'a> {
     /// short), in preference order.
     pub bases: Vec<String>,
     pub builder_model: Option<&'a str>,
-    pub consent: Option<&'a StandInConsent>,
+    pub authorized: bool,
     pub reason: Reason,
     pub scope: BindingScope,
     /// The run's bindings so far, so slots never repeat.
@@ -502,7 +554,7 @@ pub(crate) fn fill(req: FillRequest<'_>) -> Fill {
             ),
         );
     }
-    let Some(_) = req.consent else {
+    if !req.authorized {
         return Fill::NeedConsent(Shortfall {
             role: req.role,
             need: req.need,
@@ -563,7 +615,7 @@ pub(crate) fn judge_offer(
     run_seats: &[String],
     benched: &[crate::domain::BenchedSeat],
 ) -> Option<StandInBinding> {
-    if !active(run) || run.stand_in.is_none() || run.reduced() {
+    if !can_route(run, Role::Judge) {
         return None;
     }
     if unit.tool_cmd.is_some() {
@@ -581,7 +633,7 @@ pub(crate) fn judge_offer(
         real: Vec::new(),
         bases: vec![base],
         builder_model: None,
-        consent: run.stand_in.as_ref(),
+        authorized: can_route(run, Role::Judge),
         reason,
         scope: BindingScope {
             ord: Some(unit.ord),
@@ -611,6 +663,48 @@ pub(crate) fn judge_offer(
     }
 }
 
+/// (core#1965) The deliver step as its rule check's stand-in reads it: one view per seat that
+/// authored the delivered work, in author order, each `unit` itself as an agent unit on that seat.
+/// The deliver step is the engine's own command, so it has no seat of its own for [`judge_offer`]
+/// to stand in for: the helper left to judge the rules deferred to it is one that wrote the work.
+/// Empty for any other unit, and when no agent authored the work. [`judge_offer`] still decides on
+/// each view (consented, aware, not reduced, base not benched), and the rule check on the seat (never
+/// one the launch excluded).
+pub(crate) fn delivery_judge_units(
+    units: &[crate::domain::WorkUnit],
+    unit: &crate::domain::WorkUnit,
+) -> Vec<crate::domain::WorkUnit> {
+    if !crate::deliver_lift::is_deliver_unit(unit) {
+        return Vec::new();
+    }
+    let mut views: Vec<crate::domain::WorkUnit> = Vec::new();
+    for author in crate::pipeline::fallback_work_authors(units, unit.ord) {
+        let base = seat_id::credential(&author);
+        if views
+            .iter()
+            .any(|v| v.assigned_cli.as_deref() == Some(base))
+        {
+            continue;
+        }
+        let mut view = unit.clone();
+        view.tool_cmd = None;
+        view.assigned_cli = Some(base.to_string());
+        // What the author ran, so the stand-in's model is chosen against the builder's.
+        view.assigned_invocation = units
+            .iter()
+            .rev()
+            .filter(|u| crate::pipeline::fallback_author_unit(u, unit.ord))
+            .find(|u| {
+                u.assigned_cli
+                    .as_deref()
+                    .is_some_and(|k| seat_id::credential(k) == base)
+            })
+            .and_then(|u| u.assigned_invocation.clone());
+        views.push(view);
+    }
+    views
+}
+
 /// (rejudge readiness) What the judge's stand-in path would do for `unit` NOW, for the human-facing
 /// re-judge readiness ([`crate::cli_runner::rejudge_seats_for`]): the offer dispatch would mint
 /// ([`judge_offer`], the same call), or — on a stand-in-aware run with no consent yet — the key it
@@ -637,7 +731,7 @@ pub(crate) fn judge_readiness(
     if !active(run) || run.reduced() || unit.tool_cmd.is_some() {
         return JudgeStandInReadiness::None;
     }
-    if run.stand_in.is_some() {
+    if can_route(run, Role::Judge) {
         return match judge_offer(run, unit, attempt, roster, run_seats, benched) {
             Some(b) => JudgeStandInReadiness::Offer(Box::new(b)),
             None => JudgeStandInReadiness::None,
@@ -697,7 +791,21 @@ pub(crate) fn reason_from_run(
 ) -> Reason {
     let credentials: std::collections::BTreeSet<&str> =
         run_seats.iter().map(|k| seat_id::credential(k)).collect();
-    match benched.first() {
+    // A launch exclusion says nothing about a mid-run loss. Only evidence of another
+    // selected credential failing on this run supports naming a helper that stopped.
+    let lost = benched.iter().find(|b| {
+        let key = seat_id::credential(&b.cli);
+        !b.governed_only
+            && matches!(
+                b.source.as_str(),
+                "worker" | "judge" | "ballot" | crate::actor::SILENCE_BENCH_SOURCE
+            )
+            && !b.reason.trim().is_empty()
+            && !key.trim().is_empty()
+            && key != seat_id::credential(base)
+            && credentials.contains(key)
+    });
+    match lost {
         Some(b) => Reason::LostMidRun {
             seat: display_name(roster, &b.cli),
             cause: b.reason.clone(),
@@ -1043,7 +1151,9 @@ pub(crate) const PREFACE_LABEL: &str = "[stand-in reviewer — read this first]"
 /// another reviewer's) reasoning. The work itself (the earlier non-verdict units' outputs) is kept
 /// by position, not by label (`dispatch_unit_with`): its label names a seat, which no list can.
 pub(crate) fn packet_keeps(label: &str) -> bool {
-    const ENGINE_RECORDS: [&str; 3] = [
+    const ENGINE_RECORDS: [&str; 4] = [
+        // (59 part B) The rules this reviewer is asked about, by id, and the files it reads.
+        "[steering rules — unit ",
         "[review checklist — unit ",
         "[operator rulings — unit ",
         "[floor record — unit ",
@@ -1061,7 +1171,7 @@ pub(crate) fn packet_keeps(label: &str) -> bool {
 }
 
 /// (§3.7) The stamp's label: who stood in, on what, and why ("Claude Code stood in for the
-/// review, using Claude Code's default model: only Claude Code was picked for this job").
+/// review, using Claude Code's default model: only Claude Code was available for this part of the job").
 pub(crate) fn label(binding: &StandInBinding, display: &str) -> String {
     let model = match (&binding.model, &binding.builder_model) {
         (Some(m), Some(b)) if m != b => format!("using another model ({m})"),
@@ -1151,7 +1261,7 @@ mod tests {
             real: real.iter().map(|s| s.to_string()).collect(),
             bases: bases.iter().map(|s| s.to_string()).collect(),
             builder_model: None,
-            consent,
+            authorized: consent.is_some(),
             reason: Reason::OnlyOneHelper {
                 cli: "Claude Code".into(),
             },
@@ -1414,7 +1524,9 @@ mod tests {
             replaced: None,
         };
         assert!(judge_offer(&run, &unit, 1, &[], &[], &[bench("claude")]).is_none());
-        let lost = judge_offer(&run, &unit, 1, &[], &[], &[bench("codex")]).expect("claude is up");
+        let seats = ["claude".into(), "codex".into()];
+        let lost =
+            judge_offer(&run, &unit, 1, &[], &seats, &[bench("codex")]).expect("claude is up");
         assert_eq!(
             lost.reason,
             Reason::LostMidRun {
@@ -1424,12 +1536,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_launch_exclusion_is_not_a_mid_run_loss() {
+        let launch = crate::domain::BenchedSeat {
+            cli: "codex".into(),
+            reason: "signed out".into(),
+            source: "launcher".into(),
+            governed_only: false,
+            benched_until: None,
+            strikes: 0,
+            replaced: None,
+        };
+        let seats = ["claude".into(), "codex".into()];
+        let short = Reason::HelpersShort {
+            signed_in: 2,
+            need: 1,
+            have: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(&short).unwrap(),
+            serde_json::json!({"kind":"helpers_short","signed_in":2,"need":1,"have":0})
+        );
+        for (cli, source, reason, governed) in [
+            ("codex", "launcher", "signed out", false),
+            ("codex", "launcher", "host floor", true),
+            ("codex", "worker", "host floor", true),
+            ("codex", "unknown", "quota_exhausted", false),
+            ("codex", "worker", " ", false),
+            ("other", "worker", "quota_exhausted", false),
+            ("claude~2", "judge", "quota_exhausted", false),
+        ] {
+            let bench = crate::domain::BenchedSeat {
+                cli: cli.into(),
+                source: source.into(),
+                reason: reason.into(),
+                governed_only: governed,
+                ..launch.clone()
+            };
+            assert_eq!(reason_from_run(&[], &seats, &[bench], "claude"), short);
+        }
+        assert_eq!(
+            reason_from_run(&[], &seats[..1], std::slice::from_ref(&launch), "claude"),
+            Reason::OnlyOneHelper {
+                cli: "claude".into()
+            }
+        );
+        let seats = ["claude".into(), "codex".into(), "pi".into()];
+        for source in [
+            "judge",
+            "worker",
+            "ballot",
+            crate::actor::SILENCE_BENCH_SOURCE,
+        ] {
+            let late = crate::domain::BenchedSeat {
+                cli: "pi".into(),
+                source: source.into(),
+                reason: "timed_out".into(),
+                ..launch.clone()
+            };
+            assert_eq!(
+                reason_from_run(&[], &seats, &[launch.clone(), late], "claude"),
+                Reason::LostMidRun {
+                    seat: "pi".into(),
+                    cause: "timed_out".into()
+                }
+            );
+        }
+    }
+
     /// (core#1862) Every context label `dispatch_unit_with` hands a seat today, classified: the
     /// engine's records are kept, everything carrying someone's reasoning or communications is
     /// dropped, and a label nobody classified (a block added later) is dropped by default.
     #[test]
     fn the_stand_in_packet_is_an_allow_list_of_engine_records() {
         let kept = [
+            "[steering rules — unit 3]".to_string(),
             "[review checklist — unit 3]".to_string(),
             "[operator rulings — unit 3]".to_string(),
             "[floor record — unit 2]".to_string(),
@@ -1471,7 +1652,10 @@ mod tests {
         let one = Reason::OnlyOneHelper {
             cli: "Claude Code".into(),
         };
-        assert_eq!(one.words(), "only Claude Code was picked for this job");
+        assert_eq!(
+            one.words(),
+            "only Claude Code was available for this part of the job"
+        );
         let short = Reason::HelpersShort {
             signed_in: 2,
             need: 2,

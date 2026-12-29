@@ -24,7 +24,7 @@
 //! eligible seat for a unit ([`crate::skills_snapshot::SkillsError::NoEligibleSeat`],
 //! [`crate::NoEligibleSeat`]).
 
-use wicked_council::AgenticCli;
+use wicked_council::{types::SeatHealth, AgenticCli};
 
 use crate::domain::{BenchedSeat, PoolSeating, RoutingInfo, WorkUnit};
 use crate::skills_snapshot::{SeatRequirement, SkillsError, SkillsSnapshot, NONPORTABLE_SEAT};
@@ -449,20 +449,27 @@ pub(crate) fn distribute_units_against_benched(
     )
 }
 
-/// The seats of `clis` a run may still route to: eligible for WORK (core#572 — a ballot-only
-/// seat is never seated, evaluator included), not in `benched`, and not declared unusable by
-/// the launcher's health probe ([`AgenticCli::health`]). Pure; the ONE eligibility rule routing,
-/// the evaluator≠creator reassignment, the failover ladder and the judge/triage seat selection
-/// all read (F-7R2-006).
+/// Common availability for launch, automatic replacement and triage. Each
+/// caller keeps its role checks and roster order. A saved key has no health reading.
+pub(crate) fn seat_available(key: &str, health: Option<&SeatHealth>, benched: bool) -> bool {
+    !benched && health.map_or_else(|| !requires_health(key), |h| h.usable)
+}
+
+fn requires_health(key: &str) -> bool {
+    key.split('#').next() == Some("agy")
+}
+
+/// Only work seats may be routed at launch, including to an evaluator (core#572).
 pub(crate) fn eligible_seats<'a>(
     clis: &'a [AgenticCli],
     benched: &[BenchedSeat],
 ) -> Vec<&'a AgenticCli> {
     clis.iter()
         .filter(|c| c.seat_eligible_for_work)
-        .filter(|c| !benched.iter().any(|b| b.cli == c.key))
-        .filter(|c| c.health.as_ref().is_none_or(|h| h.usable))
-        .filter(|c| !agy_unproven(c))
+        .filter(|c| {
+            let on_bench = benched.iter().any(|b| b.cli == c.key);
+            seat_available(&c.key, c.health.as_ref(), on_bench)
+        })
         .collect()
 }
 
@@ -471,7 +478,7 @@ pub(crate) fn eligible_seats<'a>(
 /// or judge target. Every other seat keeps "no reading = usable". agy has no read-only lever and a
 /// soft-denied turn exits 0, so an unproven agy is never the seat that rotates in.
 pub(crate) fn agy_unproven(c: &AgenticCli) -> bool {
-    c.key.split('#').next() == Some("agy") && !c.health.as_ref().is_some_and(|h| h.usable)
+    requires_health(&c.key) && !c.health.as_ref().is_some_and(|h| h.usable)
 }
 
 /// (F-EDIT-5 / F-LEARN-3, core#769) Why a codex seat is benched for a worktree-bound run.
@@ -967,13 +974,18 @@ pub(crate) fn distribute_seated_bound(
     } else {
         &[]
     };
+    // A strict prose run also needs the model-distinct pick. Every registered
+    // definition sets structured_description on its first unit.
+    let prose_review = crate::assurance::bom::requires_other(assurance)
+        && matches!(units, [writer, check]
+            if !writer.structured_description && check.catalog.as_deref() == Some("critique"));
     let (mut same_seat, same_cli_instance) = enforce_evaluator_distinct(
         units,
         &mut dists,
         &still_eligible,
         clis,
         &candidates,
-        team_run,
+        team_run || prose_review,
         pa.as_deref(),
         parties,
     );
@@ -984,8 +996,8 @@ pub(crate) fn distribute_seated_bound(
             .filter(|(u, _)| crate::pipeline::authors_by_dispatch(u))
             .map(|(_, d)| d.assigned_cli.clone())
             .collect();
-        // A reassignment cannot clear the earlier writer's conflict.
-        for unit in units.iter().filter(|u| crate::pipeline::authors_work(u)) {
+        // A floor fix or retained edit can belong to a non-writing step.
+        for unit in units.iter().filter(|u| u.tool_cmd.is_none()) {
             authors.extend(unit.authored_by.iter().cloned());
         }
         for (unit, dist) in units.iter().zip(&dists) {
@@ -997,6 +1009,21 @@ pub(crate) fn distribute_seated_bound(
                     anyhow::bail!("unit {} requires reviewer CLI '{key}', which must be distinct from the helpers that built its work", unit.ord);
                 }
             }
+        }
+    }
+    if crate::assurance::bom::requires_other(assurance) {
+        if let Some(ord) = same_seat
+            .iter()
+            .chain(same_cli_instance.iter())
+            .find(|ord| {
+                units.iter().any(|u| {
+                    u.ord == **ord
+                        && u.tool_cmd.is_none()
+                        && u.role == crate::workflow::PhaseRole::Evaluator
+                })
+            })
+        {
+            anyhow::bail!("{}", crate::assurance::bom::explanation(assurance, *ord));
         }
     }
     let allow_same_seat = !assurance.enforces(crate::assurance::DISTINCT_EVALUATOR)
@@ -1041,7 +1068,7 @@ pub(crate) fn distribute_seated_bound(
                 real: Vec::new(),
                 bases: vec![base],
                 builder_model: None,
-                consent: assurance.stand_in.as_ref(),
+                authorized: crate::standin::can_route(assurance, role),
                 reason: reason.clone(),
                 scope: crate::standin::BindingScope {
                     ord: Some(u.ord),
@@ -1430,10 +1457,14 @@ pub(crate) fn seat_admits_unit(unit: &WorkUnit, key: &str, invocation: Option<St
     if unit.tool_cmd.is_some() {
         return true;
     }
-    unit.reviewer_seat
-        .as_deref()
-        .is_none_or(|reviewer| reviewer == key)
+    reviewer_mismatch(unit, key).is_none()
         && seat_admits_skill(unit.skill_ref.as_deref(), key, invocation)
+}
+
+/// The requested reviewer is an exact seat. Another instance or a stand-in
+/// cannot fill an explicit choice. Return the requested key for refusal messages.
+pub(crate) fn reviewer_mismatch<'a>(unit: &'a WorkUnit, key: &str) -> Option<&'a str> {
+    unit.reviewer_seat.as_deref().filter(|seat| *seat != key)
 }
 
 /// [`seat_admits_unit`] for a skill-bearing unit, by its skill alone: no skill, no routing
@@ -1630,6 +1661,18 @@ fn enforce_evaluator_distinct(
         let forbidden = |k: &String| {
             !evaluator_seat_admitted(k, &|b| builder_clis.contains(b), parties, clis)
                 || gathered.contains(k)
+                || (crate::plan::is_report_check(u)
+                    && !clis.iter().any(|candidate| {
+                        &candidate.key == k
+                            && gathered.iter().all(|author| {
+                                clis.iter().any(|writer| {
+                                    &writer.key == author
+                                        && crate::assurance::review::report_reviewer(
+                                            writer, candidate,
+                                        )
+                                })
+                            })
+                    }))
         };
         if matches!(u.stage, StageKind::Review | StageKind::Test) && forbidden(&d.assigned_cli) {
             let admits = |k: &String| match candidates {
@@ -1847,6 +1890,38 @@ mod tests {
         assert_eq!(keys, ["agy#3", "codex"]);
     }
 
+    #[test]
+    fn seat_availability_preserves_unknown_health_and_bench_precedence() {
+        let ready = SeatHealth::usable();
+        let down = SeatHealth::unusable("signed out");
+        for (key, unknown) in [
+            ("codex", true),
+            ("claude#2", true),
+            ("agy", false),
+            ("agy#2", false),
+        ] {
+            assert_eq!(seat_available(key, None, false), unknown);
+            assert!(seat_available(key, Some(&ready), false));
+            assert!(!seat_available(key, Some(&down), false));
+            for reading in [None, Some(&ready), Some(&down)] {
+                assert!(!seat_available(key, reading, true));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_reviewer_requires_the_exact_instance_for_agent_work() {
+        let mut unit = WorkUnit::pending("r:check", "r", 1, "check");
+        assert!(seat_admits_unit(&unit, "other", None));
+        unit.reviewer_seat = Some("claude#2".into());
+        assert!(seat_admits_unit(&unit, "claude#2", None));
+        for other in ["claude", "claude#3", "claude#2~1"] {
+            assert!(!seat_admits_unit(&unit, other, None));
+        }
+        unit.tool_cmd = Some(vec!["true".into()]);
+        assert!(seat_admits_unit(&unit, "other", None));
+    }
+
     fn seat(key: &str) -> AgenticCli {
         AgenticCli {
             key: key.into(),
@@ -1985,10 +2060,15 @@ mod tests {
     fn selected_reviewer_can_still_run_a_read_only_check() {
         let roster = selected_review_roster();
         for step in ["test", "review"] {
-            let units = selected_review_plan(step, false);
+            let mut units = selected_review_plan(step, false);
             let plan = distribute_units_against(&units, &roster[..2], "pick", None).unwrap();
             assert_eq!(seats_of(&plan), ["claude", "codex", "codex"], "{step}");
             assert!(!crate::pipeline::authors_by_dispatch(&units[1]));
+
+            // A clean read can share the reviewer. A recorded fix cannot.
+            units[1].authored_by.push("codex".into());
+            let conflict = distribute_units_against(&units, &roster, "pick", None).unwrap_err();
+            assert!(conflict.to_string().contains("distinct from the helpers"));
         }
     }
 
@@ -4329,6 +4409,8 @@ mod tests {
 
     fn aware(consent: bool, parties: &[&str]) -> crate::assurance::RunAssurance {
         crate::standin::LaunchStandIn {
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             review_models: Default::default(),
             aware: true,
             parties: parties.iter().map(|p| p.to_string()).collect(),
@@ -4895,6 +4977,37 @@ mod tests {
             "{}",
             no.benched
         );
+    }
+
+    #[test]
+    fn unbound_plan_can_route_a_fresh_evaluator_without_waiving_consent() {
+        let def = crate::preset::builtin_preset_def("plan");
+        let units = crate::plan::plan_from_def(&def, "", "r");
+        let seats = [seat_running("claude", "claude")];
+        let route = |run: &crate::assurance::RunAssurance| {
+            distribute_seated(&units, &seats, "r", None, &[], run)
+        };
+        let mut run = aware(false, &[]);
+        run.review_models.insert(
+            "claude".into(),
+            crate::standin::ReviewModels {
+                default_model: "claude-sonnet-4-5".into(),
+                models: vec!["claude-sonnet-4-5".into(), "claude-opus-4-5".into()],
+            },
+        );
+        let err = route(&run).unwrap_err();
+        assert_eq!(err.downcast_ref::<StandInNeeded>().unwrap().ords, [3]);
+        run.review_routing = Some(crate::standin::ReviewRouting::Automatic);
+        let picks = route(&run).unwrap();
+        assert!(picks[..2].iter().all(|d| d.assigned_cli == "claude"));
+        let offer = picks[2].stand_in.as_ref().unwrap();
+        assert_eq!(offer.role, crate::standin::Role::Evaluator);
+        assert_eq!(offer.model.as_deref(), Some("claude-opus-4-5"));
+        run.review_minimum = crate::assurance::ReviewMinimum::OtherAgent;
+        assert!(route(&run)
+            .unwrap_err()
+            .to_string()
+            .contains("REVIEW_REQUIRED"));
     }
 
     /// T-R4 (no consent): the same run is refused with the typed `StandInNeeded` naming the

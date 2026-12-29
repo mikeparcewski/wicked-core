@@ -987,6 +987,7 @@ fn planning_and_a_late_distribution_never_drop_an_accepted_block() {
         None,
         false,
         &crate::assurance::QeOverride::Auto,
+        None,
     )
     .expect("pre-distribute");
     // The actor accepts a set while distribution holds its snapshot.
@@ -1117,7 +1118,7 @@ const SEAT_BUILDERS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "validator.rs",
-        "judge_on_stand_in",
+        "judge_on_stand_in_with_decision",
         1,
         "under the per-unit Stamping runner (the stand-in gate judge, DES-STANDIN-001 §3.6)",
     ),

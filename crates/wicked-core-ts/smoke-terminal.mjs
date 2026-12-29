@@ -83,9 +83,9 @@ async function roleTerminal() {
   console.log(`[child:terminal] db=${dbPath} cwd=${cwd}`)
 
   const core = Core.spawnStub(dbPath)
-  // Deliberately NOT held/closed: proving exit-on-its-own (SIG-2) — the unref'd tsfn must let the
-  // process end on its own after main returns, with no process.exit and no sub.close().
-  core.subscribe(onEvent)
+  // Keep the subscription alive through the final event. Garbage collection stops its pump.
+  // Leave it open to prove the unref'd handle lets the process exit on its own (SIG-2).
+  const subscription = core.subscribe(onEvent)
 
   // 1) open a `cat` PTY (ungoverned operator shell). `cat` with no args echoes stdin → stdout.
   const openPromise = core.openTerminal(cwd, ['cat'], 80, 24, false)
@@ -111,6 +111,7 @@ async function roleTerminal() {
   const cl = await core.closeTerminal(id)
   assert(cl === 'ok', `closeTerminal should resolve "ok", got ${cl}`)
   const exited = await waitFor((e) => e.type === 'terminalExited' && e.id === id, 'terminalExited')
+  assert(typeof subscription.close === 'function', 'subscription must stay live through terminalExited')
   console.log(`[child:terminal] EXITED-OK id=${exited.id} status=${JSON.stringify(exited.status ?? null)}`)
 
   console.log(`[child:terminal] event stream: ${events.map((e) => e.type).join(' → ')}`)

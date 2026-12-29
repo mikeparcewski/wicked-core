@@ -76,6 +76,7 @@ use crate::acp_runner::ElicitationMaps;
 use crate::bus::{deterministic_key, BusDb, BusEmit, CORE_DOMAIN};
 use crate::command::Command;
 use crate::scope::EntityMode;
+use crate::validator::JudgeDecision;
 use crate::workflow::{DeltaSink, StepInput, StepOutput, StepRunner, StepStatus};
 use wicked_apps_core::HardenedCommand;
 
@@ -271,6 +272,8 @@ struct CompletedTask {
     output: String,
     status: String,
     agent_verdict: Option<AgentVerdictWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judge_decision: Option<JudgeDecision>,
     // (DES-STUDIO-COCKPIT-001 §3 B3/B4) The runner's adapter usage/files ride the bus so the armed
     // (exec-mediated) daemon path emits `CliUsage`/`DataUsed` just like the in-process path. `#[serde(default)]`
     // keeps older payloads (no usage/files) parseable — absent ⇒ silent (passthrough seats).
@@ -300,6 +303,46 @@ struct CompletedTask {
     /// Launch sequence number echoed from `DispatchedTask`. `0` on pre-DES-002 payloads.
     #[serde(default)]
     launch_seq: u64,
+}
+
+impl CompletedTask {
+    // Recovery has the original dispatch. Its identity must agree in full.
+    fn current_success(&self, dispatch: Option<&DispatchedTask>) -> bool {
+        self.status == "ok"
+            && self.process_gen.is_some()
+            && dispatch.is_none_or(|sent| {
+                sent.run_id == self.run_id
+                    && sent.unit_ix == self.unit_ix
+                    && sent.attempt == self.attempt
+                    && sent.process_gen == self.process_gen
+                    && sent.launch_seq == self.launch_seq
+            })
+    }
+
+    fn checked_evidence(&self, dispatch: Option<&DispatchedTask>) -> crate::workflow::UnitEvidence {
+        let mut evidence = self.evidence.clone();
+        if !self.current_success(dispatch)
+            || self.launch_seq == 0
+            || self.process_gen.is_some_and(|id| id.is_nil())
+        {
+            evidence.observed_model = None;
+        }
+        evidence
+    }
+
+    fn observed_decision(&self, dispatch: Option<&DispatchedTask>) -> Option<JudgeDecision> {
+        let decision = self.judge_decision?;
+        if !self.current_success(dispatch) {
+            return None;
+        }
+        let wire = self.agent_verdict.as_ref()?;
+        matching_decision(
+            wire.pass,
+            wire.judge_cli.as_deref(),
+            wire.seat_failure.is_some(),
+            Some(decision),
+        )
+    }
 }
 
 /// The wire form of the `(pass, reasoning)` agent verdict `ApplyStepResult` carries.
@@ -348,6 +391,21 @@ impl From<crate::validator::AgentVerdict> for AgentVerdictWire {
             judge_fallback: v.judge_fallback,
         }
     }
+}
+
+// Keep the observation with the selected answer throughout retries and fallback.
+// A bus gate-evaluation answer supplies a boolean only, so it has no observation.
+type SelectedJudge = (crate::validator::AgentVerdict, Option<JudgeDecision>);
+
+fn matching_decision(
+    pass: bool,
+    seat: Option<&str>,
+    failed: bool,
+    decision: Option<JudgeDecision>,
+) -> Option<JudgeDecision> {
+    decision.filter(|d| {
+        !failed && seat.is_some_and(|s| !s.trim().is_empty()) && pass == (*d == JudgeDecision::Pass)
+    })
 }
 
 fn status_to_str(s: StepStatus) -> &'static str {
@@ -584,13 +642,10 @@ fn agent_judge_with_bus(
     input: &StepInput,
     exec_bus: Option<&str>,
     wire_excluded: &[String],
-) -> (
-    anyhow::Result<crate::validator::AgentVerdict>,
-    Vec<(String, String)>,
-) {
+) -> (anyhow::Result<SelectedJudge>, Vec<(String, String)>) {
     let Some(bus) = gate_eval_bus_db(exec_bus) else {
         // (core#1413) The judge serves the run whose unit it gates.
-        return crate::validator::agent_validate_with_refusals(
+        let (answer, refused) = crate::validator::agent_validate_with_decision(
             criterion,
             work,
             excluded,
@@ -598,6 +653,7 @@ fn agent_judge_with_bus(
             runner,
             Some(&crate::validator::Asking::of(input)),
         );
+        return (answer.map(|(v, d)| (v, Some(d))), refused);
     };
     let mut eligible = crate::validator::distinct_judge_keys(excluded, roster);
     eligible.sort_by_key(|k| crate::observed_provider::known_to_share(k));
@@ -635,7 +691,7 @@ fn agent_judge_with_bus(
             );
         }
     }
-    (Ok(verdict), Vec::new())
+    (Ok((verdict, None)), Vec::new())
 }
 
 // ── The shared execute+judge core (reused by BOTH the in-process worker AND the cli-runner) ──────────
@@ -762,11 +818,10 @@ pub(crate) fn clip_review_target(s: String) -> String {
     clip_head_tail(s, REVIEW_TARGET_HEAD, REVIEW_TARGET_TAIL)
 }
 
-/// [`clip_review_target`] with an explicit head and tail budget (core#754: the prior-context block
-/// shares one total budget across every prior output).
-pub(crate) fn clip_head_tail(s: String, head: usize, tail: usize) -> String {
+/// Byte boundaries shared by prompt clipping and the recorded handoff.
+pub(crate) fn retained_bounds(s: &str, head: usize, tail: usize) -> (usize, usize) {
     if s.len() <= head + tail {
-        return s;
+        return (s.len(), s.len());
     }
     let mut head_end = head;
     while !s.is_char_boundary(head_end) {
@@ -775,6 +830,14 @@ pub(crate) fn clip_head_tail(s: String, head: usize, tail: usize) -> String {
     let mut tail_start = s.len() - tail;
     while !s.is_char_boundary(tail_start) {
         tail_start += 1;
+    }
+    (head_end, tail_start)
+}
+
+pub(crate) fn clip_head_tail(s: String, head: usize, tail: usize) -> String {
+    let (head_end, tail_start) = retained_bounds(&s, head, tail);
+    if head_end == tail_start {
+        return s;
     }
     format!(
         "{}\n[...elided by harness: {} bytes of the creator's output omitted; head and tail \
@@ -1359,7 +1422,7 @@ pub(crate) fn rule_check_applies(input: &StepInput, output: &StepOutput) -> bool
         && input.unit.tool_cmd.is_none()
         && input.unit.member_step.is_none()
         && !crate::deliver_lift::is_deliver_unit(&input.unit)
-        && input.workdir.is_some()
+        && (input.workdir.is_some() || input.unit.document_review.is_some())
         && input
             .governance
             .as_ref()
@@ -2625,6 +2688,7 @@ fn settle_rule_disputes(
 /// (SWAP 6) What the deliver step's rule check needs, resolved on the actor thread (it holds the
 /// store): the rule store, the run's facts, the judge pool and the creators to keep out of it.
 pub(crate) struct DeliveryRuleCtx {
+    pub held_rules: Option<crate::assurance::bom::decisions::HeldRules>,
     pub run_id: String,
     pub db_path: String,
     pub project: Option<String>,
@@ -2654,26 +2718,105 @@ pub(crate) struct DeliveryRuleCtx {
 /// description to show (a revision's comment, push-only, Azure DevOps) writes nothing.
 pub(crate) const DELIVER_TEXT_ENV: &str = "WICKED_DELIVER_TEXT_OUT";
 
+/// (core#1965) The stand-in the deliver step's rule check may run on: the run's judge offer
+/// ([`crate::standin::judge_offer`]) on the first seat that authored the work and is on the pool
+/// (the run's own seats, usable and not benched), as at review. Read from the run's store
+/// READ-ONLY, off the actor, before the check: the deliver step runs alone, so no slot moves, and
+/// the fold confirms the key against the same offer or drops every verdict it gave. `None` (the
+/// rules hold, as before) when the work's authorship is not known or the run offers none.
+fn delivery_judge_stand_in(ctx: &DeliveryRuleCtx) -> Option<crate::AgenticCli> {
+    delivery_judge_binding(ctx).map(|(_, seat)| seat)
+}
+
+#[path = "delivery_rule_guard.rs"]
+pub(crate) mod delivery_guard;
+
+fn delivery_judge_binding(
+    ctx: &DeliveryRuleCtx,
+) -> Option<(crate::standin::StandInBinding, crate::AgenticCli)> {
+    let store = wicked_apps_core::open_store_ro(Some(&ctx.db_path)).ok()?;
+    let session = crate::domain::get_session(&store, &ctx.run_id).ok()??;
+    let units = crate::domain::session_units(&store, &ctx.run_id).ok()?;
+    let unit = units.get(session.unit_ix)?;
+    let provenance_known = !ctx.creators.is_empty() && ctx.creator_bins.is_some();
+    crate::standin::delivery_judge_units(&units, unit)
+        .iter()
+        .filter(|u| {
+            ctx.pool
+                .iter()
+                .any(|c| Some(c.key.as_str()) == u.assigned_cli.as_deref())
+        })
+        .find_map(|u| {
+            let offer = crate::standin::judge_offer(
+                &session.assurance,
+                u,
+                session.attempt,
+                &ctx.registry,
+                &session.clis,
+                &session.benched_seats,
+            );
+            rule_judge_stand_in(
+                offer.as_ref(),
+                provenance_known,
+                &ctx.exclude_seats,
+                &ctx.pool,
+                &ctx.registry,
+            )
+            .zip(offer)
+            .map(|(seat, binding)| (binding, seat))
+        })
+}
+
 /// (SWAP 6) The deliver step's rule check: every rule deferred to delivery (by recorded fact,
 /// [`crate::rule_check::delivery_only`]) judged against the pull request's text the delivery
 /// handed back ([`DELIVER_TEXT_ENV`]; never a commit message), on a seat distinct from the
-/// creators. Broken denies, unchecked holds, as at review; a check that cannot run names each
+/// creators, or (core#1965) on the run's judge stand-in once no such seat is left, labelled as
+/// one. Broken denies, unchecked holds, as at review; a check that cannot run names each
 /// deferred rule unchecked ([`crate::rule_check::delivery_unchecked`]). `None` when no rule is
 /// deferred to delivery.
 pub(crate) fn delivery_rule_check(
     ctx: &DeliveryRuleCtx,
     _workdir: &std::path::Path,
 ) -> Option<crate::rule_check::RuleCheckReport> {
+    // The text the delivery PUBLISHED, as its own command wrote it: never a commit message.
+    let text = std::fs::read_to_string(&ctx.text_out)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "the delivery did not hand back the pull request text it published ({DELIVER_TEXT_ENV})"
+            )
+        });
+    if !ctx.deferred.is_empty() && text.is_ok() {
+        let _ = std::fs::remove_file(&ctx.text_out);
+    }
+    delivery_rule_check_on(ctx, text)
+}
+
+/// [`delivery_rule_check`] on a text already at hand: the one just published, or the exact one a
+/// delivery that worked recorded ([`crate::published_delivery`]), when only the rules are asked
+/// again. `Err` = why there is no text to judge: every deferred rule is held.
+pub(crate) fn delivery_rule_check_on(
+    ctx: &DeliveryRuleCtx,
+    text: Result<String, String>,
+) -> Option<crate::rule_check::RuleCheckReport> {
     if ctx.deferred.is_empty() {
         return None;
     }
+    // Prior change checks never excuse a different PR-text check.
+    let skips: Vec<_> = ctx
+        .skips
+        .iter()
+        .filter(|s| s.carry_key.is_none())
+        .cloned()
+        .collect();
     // (e2e-1105 F4c) A check that cannot run still names each deferred rule as unchecked, so the
     // gate can be answered rule by rule: re-checked, or skipped with a reason.
     let held = |rules: Option<&[wicked_governance::ConformanceRule]>, why: String| {
         Some(crate::rule_check::delivery_unchecked(
             rules,
             &ctx.deferred,
-            &ctx.skips,
+            &skips,
             &why,
         ))
     };
@@ -2686,21 +2829,18 @@ pub(crate) fn delivery_rule_check(
             )
         }
     };
-    // The text the delivery PUBLISHED, as its own command wrote it: never a commit message.
-    let text = match std::fs::read_to_string(&ctx.text_out) {
-        Ok(t) if !t.trim().is_empty() => t,
-        _ => {
+    let text = match text {
+        Ok(t) => t,
+        Err(why) => {
             return held(
                 Some(&rules),
                 format!(
-                    "the delivery did not hand back the pull request text it published ({DELIVER_TEXT_ENV}), \
-                     so {} rule(s) deferred to delivery could not be checked",
+                    "{why}, so {} rule(s) deferred to delivery could not be checked",
                     ctx.deferred.len()
                 ),
             )
         }
     };
-    let _ = std::fs::remove_file(&ctx.text_out);
     let change = crate::rule_check::Change {
         diff: text.clone(),
         paths: Vec::new(),
@@ -2720,6 +2860,13 @@ pub(crate) fn delivery_rule_check(
         &ctx.registry,
         false,
     );
+    // (core#1965) As at review: alone when no real seat is left, else the fallback once every real
+    // seat is lost at run time.
+    let stand_in = delivery_judge_stand_in(ctx).filter(|c| !seats.contains(&c.key));
+    let (seats, no_seat) = match &stand_in {
+        Some(c) if seats.is_empty() => (vec![c.key.clone()], None),
+        _ => (seats, no_seat),
+    };
     let facts =
         crate::rule_check::job_facts(&[], ctx.project.as_deref(), ctx.repo.as_deref(), &change);
     // (core#2189) A delivery context exists only on a run with in-process governance (team).
@@ -2729,7 +2876,7 @@ pub(crate) fn delivery_rule_check(
         runner: &*ctx.runner,
         asking: Some(&asking),
         creator_providers: &ctx.creator_providers,
-        stand_in: None,
+        stand_in: stand_in.as_ref(),
     };
     let report = crate::rule_check::check(
         &crate::rule_check::CheckInput {
@@ -2740,7 +2887,7 @@ pub(crate) fn delivery_rule_check(
             change: &change,
             floor: None,
             prior: ctx.prior.as_ref(),
-            skips: &ctx.skips,
+            skips: &skips,
             seats: &seats,
             no_seat: no_seat.as_deref(),
             base: &ctx.base,
@@ -3013,6 +3160,7 @@ fn run_rule_check(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -3042,6 +3190,7 @@ fn run_rule_check_standing_in(
         None,
         None,
         Some(stand_in),
+        None,
     )
 }
 
@@ -3052,6 +3201,15 @@ pub(crate) struct Settle<'a> {
     pub council: Option<&'a CouncilCtx<'a>>,
     /// (crew#972) The run's own unbenched seats: only they can sit on a council or arbitrate.
     pub council_pool: &'a [crate::AgenticCli],
+}
+
+/// The exact material verified by delivery_guard, never a second read of a moving checkout.
+struct DeliveryFacts<'a> {
+    run: &'a crate::domain::AgentSession,
+    prior_same: bool,
+    change: crate::rule_check::Change,
+    standing: &'a [crate::assurance::bom::decisions::Answer<'a>],
+    subject: &'a str,
 }
 
 /// [`run_rule_check`], then (DES-RULE-CHECK-001 rev 2) the settle step on the reviewer's output.
@@ -3068,7 +3226,15 @@ fn run_rule_check_with(
     settle: Option<Settle<'_>>,
     stop: Option<crate::repo_checks::FloorStop>,
     stand_in: Option<&crate::standin::StandInBinding>,
+    delivery: Option<DeliveryFacts<'_>>,
 ) -> Option<crate::rule_check::RuleCheckReport> {
+    // (59 part B) A document has no worktree and no base: its own reviewer's report is read.
+    if let Some(review) = input.unit.document_review.as_ref() {
+        let output = settle.as_ref().map_or("", |s| s.reviewer_output);
+        return Some(crate::document_rules::check(
+            input, review, creators, output,
+        ));
+    }
     let wd = std::path::Path::new(input.workdir.as_deref()?);
     let gov = input.governance.as_ref()?;
     let baseline = input.unit.worktree_baseline.as_ref();
@@ -3100,7 +3266,20 @@ fn run_rule_check_with(
     let git_dir = baseline
         .and_then(|b| b.git_dir.as_deref())
         .map(std::path::Path::new);
-    let change = match crate::rule_check::worktree_diff(wd, git_dir, &base) {
+    let (delivery_run, prior_same_delivery, standing, verified, subject) = match delivery {
+        Some(d) => (
+            Some(d.run),
+            d.prior_same,
+            d.standing,
+            Some(d.change),
+            Some(d.subject),
+        ),
+        None => (None, false, &[][..], None, None),
+    };
+    let change = match verified
+        .map(Ok)
+        .unwrap_or_else(|| crate::rule_check::worktree_diff(wd, git_dir, &base))
+    {
         Ok(c) => c,
         Err(e) => {
             return held(format!(
@@ -3230,7 +3409,25 @@ fn run_rule_check_with(
         no_agent_creator,
     );
     let prior = input.unit.rule_check.clone().map(|mut p| {
-        p.rows.retain(|r| exclusions.may_reuse(r, registry));
+        p.rows.retain(|r| {
+            // Keep open disputes on their existing hold path. Only the delivery's own
+            // prior rows can use its stand-in, never another gate's settled answers.
+            if crate::deliver_lift::is_deliver_unit(&input.unit)
+                && r.status != crate::rule_check::RuleStatus::Disputed
+                && r.judges()
+                    .any(wicked_apps_core::spawn::seat_id::is_stand_in)
+            {
+                return prior_same_delivery
+                    && stand_in_alone
+                    && delivery_run
+                        .zip(stand_in)
+                        .zip(stand_in_seat.as_ref())
+                        .is_some_and(|((job, offer), seat)| {
+                            same_delivery_judge(input, job, offer, seat, r)
+                        });
+            }
+            exclusions.may_reuse(r, registry)
+        });
         p
     });
     let settled: Vec<crate::rule_check::RuleVerdict> = input
@@ -3273,7 +3470,12 @@ fn run_rule_check_with(
     // engine's own record of this step (process rules), and the creator steps' records (POL-2101's
     // record clause, read from the run's store read-only, as the rules are). Neither reaches the
     // change's judge.
-    let engine_record = engine_record(input, floor, settle.as_ref().map(|s| s.reviewer_output));
+    let engine_record = engine_record_on(
+        input,
+        floor,
+        settle.as_ref().map(|s| s.reviewer_output),
+        subject,
+    );
     let creator_records = match creator_records(&gov.db_path, &input.run_id, input.unit.ord) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -3331,7 +3533,7 @@ fn run_rule_check_with(
         "rule check: judging the steering rules",
         FLOOR_HEARTBEAT_EVERY,
         || {
-            crate::rule_check::check(
+            crate::rule_check::check_with_history(
                 &crate::rule_check::CheckInput {
                     seat_attempt: Some(
                         input
@@ -3373,6 +3575,16 @@ fn run_rule_check_with(
                     head_floor: floor.map(|r| r.passed),
                     snapshot: change.tree.as_deref(),
                 },
+                standing,
+                floor.is_some_and(|f| {
+                    f.passed
+                        && f.waived.is_empty()
+                        && f.skipped.is_empty()
+                        && !f.checks.is_empty()
+                        && f.checks.iter().all(|c| c.passed())
+                        && f.tree.is_some()
+                        && f.tree == change.tree
+                }),
             )
         },
     );
@@ -3515,19 +3727,35 @@ fn judged_attempt(input: &StepInput) -> u32 {
 /// the rulings, the checklist, the floor record), the floor's runs on this tree (argv and exit
 /// code) and the reviewer's own output. No creator prose; it is what the engine records, and it
 /// says what it does not.
+#[cfg(test)]
 pub(crate) fn engine_record(
     input: &StepInput,
     floor: Option<&crate::repo_checks::RepoChecksReport>,
     reviewer_output: Option<&str>,
 ) -> String {
+    engine_record_on(input, floor, reviewer_output, None)
+}
+
+fn engine_record_on(
+    input: &StepInput,
+    floor: Option<&crate::repo_checks::RepoChecksReport>,
+    reviewer_output: Option<&str>,
+    delivery_subject: Option<&str>,
+) -> String {
     let u = &input.unit;
+    // A pre-send recheck is not a new authoring attempt. Use its frozen material,
+    // including producer attempts, intent and tree, rather than a dispatch number.
+    let identity = match delivery_subject {
+        Some(subject) => format!("delivery subject {subject}"),
+        None => format!("attempt {}", judged_attempt(input)),
+    };
     let mut s = format!(
-        "Step: unit {} (`{}`), attempt {}. Review round {} of this unit. Sent back to the creator \
+        "Step: unit {} (`{}`), {}. Review round {} of this unit. Sent back to the creator \
          so far: {} (the engine's rework cap is {}; a FAIL past it opens the review adjudication \
          gate for the person).\n",
         u.ord,
         u.phase_id().unwrap_or("review"),
-        judged_attempt(input),
+        identity,
         u.review_rounds.len() + 1,
         crate::review_context::sent_back_count(&u.review_rounds),
         crate::review_context::MAX_REVIEW_SENDBACKS
@@ -3762,6 +3990,66 @@ impl JudgeExclusions {
     }
 }
 
+/// A prior rule answer, not a fresh seat. The delivery guard matches the work and
+/// the caller requires an admitted stand-in with no real judge left. The rule engine
+/// still compares the exact rule and evidence keys and marks reuse as Cache.
+fn same_delivery_judge(
+    input: &StepInput,
+    job: &crate::domain::AgentSession,
+    offer: &crate::standin::StandInBinding,
+    seat: &crate::AgenticCli,
+    row: &crate::rule_check::RuleVerdict,
+) -> bool {
+    use crate::rule_check::{RuleHow, RuleOrigin, RuleStatus};
+    use crate::standin as si;
+    let run = &job.assurance;
+    let Some(old) = si::binding_for(run, row.judge.as_deref()) else {
+        return false;
+    };
+    if job.id != input.run_id
+        || job.id != input.unit.session_id
+        || job.unit_ix != input.unit_ix
+        || job.attempt != input.attempt
+        || !si::can_route(run, si::Role::Judge)
+        || offer.role != si::Role::Judge
+        || offer.state != si::STATE_SEATED
+        || offer.abandoned
+        || offer.ord != Some(input.unit.ord)
+        || offer.attempt != Some(input.attempt)
+        || old.role != si::Role::RuleJudge
+        || old.state != si::STATE_ANSWERED
+        || old.abandoned
+        || old.ord != offer.ord
+        || old.attempt.is_none_or(|a| a >= input.attempt)
+        || old.invocation.trim().is_empty()
+        || old.slot == 0
+        || old.slot >= offer.slot
+        || old.key != si::binding_key(&old.base, old.slot)
+        || run.stand_ins.iter().filter(|b| b.key == old.key).count() != 1
+    {
+        return false;
+    }
+    // Compare the saved model selection only. This is no evidence of independence
+    // or of the model a provider ultimately served.
+    old.base == offer.base
+        && old.model == offer.model
+        && old.builder_model == offer.builder_model
+        && seat.key == offer.key
+        && si::pinned_model(&seat.headless_invocation) == offer.model
+        && launches_its_own_binary(seat, &invocation_identity(&seat.headless_invocation))
+        && row.judge_ids == record_identities(seat)
+        && matches!(
+            row.status,
+            RuleStatus::Kept | RuleStatus::Broken | RuleStatus::NotApplicable
+        )
+        && matches!(row.how, RuleHow::Judge | RuleHow::Cache)
+        && row.origin == Some(RuleOrigin::Judge)
+        && row.council.is_none()
+        && row.record_judge.is_none()
+        && row.record_unsettled.is_none()
+        && row.evidence_key.is_some()
+}
+
 /// (crew#1394) Whether the run's record shows, read whole and strictly, that no AGENT wrote code in
 /// it: no unit of the run (at any status or ord, this one included, so a loop's reset author still
 /// counts) is an agent code-writing step (a creator, or a phase declaring `executes_code`); no unit
@@ -3918,18 +4206,7 @@ fn creator_records(
     Ok(out)
 }
 
-/// `run_roster` — the RUN's configured seat keys (`AgentSession::clis`): the judge is drawn from
-/// the registry seats the launcher actually configured for this run (review of #449, RT-1), not
-/// from every registry record; empty = no intersection (the bus path, tests). `bench` — the
-/// run's BENCHED seats with their reasons (`AgentSession::benched_seats`, F-7R2-006): never a
-/// judge — except a seat benched for governed work only (`BenchedSeat::governed_only`, C5: the
-/// judge is ungoverned), which this drops first — and named in a fallback judge's disclosure (operator ruling 2026-10-14). `work_authors` —
-/// for an evaluator unit, every seat that authored the work its judge reads
-/// ([`crate::pipeline::work_authors`]): never a judge of it; `author_binaries` — the binaries
-/// they ran ([`JudgeFallbackCtx::author_binaries`]).
-///
-/// `exec_bus` — the bus exec mediation resolved for this unit (`None` off exec): the pinned judge
-/// publishes its evaluation request there ([`gate_eval_bus_db`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_unit_and_judge(
     runner: &Arc<dyn StepRunner>,
@@ -3950,6 +4227,59 @@ pub(crate) fn run_unit_and_judge(
     Option<crate::validator::AgentVerdict>,
     crate::workflow::UnitEvidence,
 ) {
+    let (output, verdict, evidence, _) = run_unit_and_judge_with_decision(
+        runner,
+        input,
+        agent_review_target,
+        emit_delta,
+        run_roster,
+        bench,
+        work_authors,
+        author_binaries,
+        exec_bus,
+        team,
+        rule_council,
+        stop,
+        stand_in_judge,
+    );
+    (output, verdict, evidence)
+}
+
+type JudgedStep = (
+    StepOutput,
+    Option<crate::validator::AgentVerdict>,
+    crate::workflow::UnitEvidence,
+    Option<JudgeDecision>,
+);
+
+/// `run_roster` — the RUN's configured seat keys (`AgentSession::clis`): the judge is drawn from
+/// the registry seats the launcher actually configured for this run (review of #449, RT-1), not
+/// from every registry record; empty = no intersection (the bus path, tests). `bench` — the
+/// run's BENCHED seats with their reasons (`AgentSession::benched_seats`, F-7R2-006): never a
+/// judge — except a seat benched for governed work only (`BenchedSeat::governed_only`, C5: the
+/// judge is ungoverned), which this drops first — and named in a fallback judge's disclosure (operator ruling 2026-10-14). `work_authors` —
+/// for an evaluator unit, every seat that authored the work its judge reads
+/// ([`crate::pipeline::work_authors`]): never a judge of it; `author_binaries` — the binaries
+/// they ran ([`JudgeFallbackCtx::author_binaries`]).
+///
+/// `exec_bus` — the bus exec mediation resolved for this unit (`None` off exec): the pinned judge
+/// publishes its evaluation request there ([`gate_eval_bus_db`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_unit_and_judge_with_decision(
+    runner: &Arc<dyn StepRunner>,
+    input: &StepInput,
+    agent_review_target: Option<&str>,
+    emit_delta: &DeltaSink,
+    run_roster: &[String],
+    bench: &[crate::domain::BenchedSeat],
+    work_authors: &[String],
+    author_binaries: Option<&[String]>,
+    exec_bus: Option<&str>,
+    team: Option<&crate::team::runner::TeamRunner>,
+    rule_council: Option<&CouncilCtx<'_>>,
+    stop: Option<crate::repo_checks::FloorStop>,
+    stand_in_judge: Option<&crate::standin::JudgeStandIn>,
+) -> JudgedStep {
     // (operator ruling 2026-10-14) The fallback judge seats, read from the registry per call —
     // only for a run the caller knows (its roster): the bus worker knows neither roster nor
     // bench, and its judge is the evaluator daemon's.
@@ -3963,7 +4293,7 @@ pub(crate) fn run_unit_and_judge(
     let bench = &crate::domain::ungoverned_bench(bench);
     let benched: Vec<String> = bench.iter().map(|b| b.cli.clone()).collect();
     let pool = judge_fallback_pool(&registry);
-    run_unit_and_judge_on(
+    run_unit_and_judge_on_with_decision(
         runner,
         input,
         agent_review_target,
@@ -4531,14 +4861,10 @@ fn run_unit_and_judge_standing_in(
     run_roster: &[String],
     bench: &[crate::domain::BenchedSeat],
     stand_in: &crate::standin::JudgeStandIn,
-) -> (
-    StepOutput,
-    Option<crate::validator::AgentVerdict>,
-    crate::workflow::UnitEvidence,
-) {
+) -> JudgedStep {
     let bench = &crate::domain::ungoverned_bench(bench);
     let benched: Vec<String> = bench.iter().map(|b| b.cli.clone()).collect();
-    run_unit_and_judge_on(
+    run_unit_and_judge_on_with_decision(
         runner,
         input,
         None,
@@ -4837,7 +5163,7 @@ pub(crate) fn unit_team_monitors(unit: &crate::domain::WorkUnit) -> Vec<String> 
 
 /// (rejudge) The judge seats the engine's own selection would draw from NOW for `unit`'s gate, and
 /// every run seat it would not, with why — the readiness of a [`crate::workflow::HumanDecision::Rejudge`].
-/// The same exclusions the judge applies ([`run_unit_and_judge_on`]): the work's authors and the
+/// The same exclusions the judge applies ([`run_unit_and_judge_on_with_decision`]): the work's authors and the
 /// launch exclusion, the team monitors its ledger names, the pinned validator's author on a pinned
 /// gate, an evaluator unit's creators (re-admitted only when nothing else is left, as the rotation
 /// does), seats that share an author's binary, the run's bench and seats the launcher found
@@ -5834,7 +6160,7 @@ enum FallbackJudge {
     /// No fallback seat may judge this unit: the caller keeps the pre-ruling verdict (the hold).
     NoCandidate,
     /// A fallback seat answered: its verdict (labelled), or its verdict-less answer (escalates).
-    Answered(crate::validator::AgentVerdict),
+    Answered(SelectedJudge),
     /// Every fallback seat failed as a seat (or errored): the hold stands, naming them too.
     Failed(Vec<String>),
 }
@@ -5898,7 +6224,7 @@ fn fallback_judge(
         let Some(seat) = candidates.iter().find(|c| &c.key == key) else {
             continue;
         };
-        let (verdict, refused) = crate::validator::agent_validate_with_refusals(
+        let (verdict, refused) = crate::validator::agent_validate_with_decision(
             criterion,
             work,
             excluded,
@@ -5908,12 +6234,12 @@ fn fallback_judge(
         );
         note_refusals(&refused);
         match verdict {
-            Ok(mut av) => {
+            Ok((mut av, decision)) => {
                 let fb = disclosure(av.judge_cli.as_deref().unwrap_or(key));
                 engine_note(emit_delta, &fb.label);
                 eprintln!("wicked-core: {} (operator ruling 2026-10-14)", fb.label);
                 av.judge_fallback = Some(fb);
-                return FallbackJudge::Answered(av);
+                return FallbackJudge::Answered((av, Some(decision)));
             }
             Err(e) => {
                 // (core#1543, coord codex-check 2 on #1547) The same search as the rotation's: a
@@ -5930,7 +6256,7 @@ fn fallback_judge(
                     let mut av = crate::validator::AgentVerdict::from_judge_error(who, e);
                     av.reasoning = format!("{} — {}", fb.label, av.reasoning);
                     av.judge_fallback = Some(fb);
-                    return FallbackJudge::Answered(av);
+                    return FallbackJudge::Answered((av, None));
                 }
                 match e.downcast_ref::<crate::validator::JudgeUnavailable>() {
                     Some(u) => {
@@ -5958,16 +6284,17 @@ fn held_with_fallback_failures(
     held: crate::validator::AgentVerdict,
     preferred_refusals: Vec<String>,
     fallback: FallbackJudge,
-) -> crate::validator::AgentVerdict {
+) -> SelectedJudge {
     match fallback {
-        FallbackJudge::NoCandidate => held,
+        FallbackJudge::NoCandidate => (held, None),
         FallbackJudge::Answered(av) => av,
         FallbackJudge::Failed(more) => {
             let mut refusals = preferred_refusals;
             refusals.extend(more);
-            crate::validator::AgentVerdict::from_judge_error(
-                who,
-                crate::validator::JudgeUnavailable { refusals }.into(),
+            let error = crate::validator::JudgeUnavailable { refusals };
+            (
+                crate::validator::AgentVerdict::from_judge_error(who, error.into()),
+                None,
             )
         }
     }
@@ -5992,7 +6319,7 @@ fn judge_error_or_fallback(
     note_refusals: &RefusalSink<'_>,
     emit_delta: &DeltaSink,
     asking: Option<&crate::validator::Asking>,
-) -> crate::validator::AgentVerdict {
+) -> SelectedJudge {
     // (core#1543) The rotation ran out of INDEPENDENT judges: the ladder continues the same search
     // over the fallback seats; only when it runs out too does the gate hold.
     let independent = e
@@ -6003,13 +6330,16 @@ fn judge_error_or_fallback(
         .map(|u| u.refusals.clone())
         .or_else(|| independent.as_ref().map(|ni| ni.refusals.clone()))
     else {
-        return crate::validator::AgentVerdict::from_judge_error(who, e);
+        return (
+            crate::validator::AgentVerdict::from_judge_error(who, e),
+            None,
+        );
     };
     let held = crate::validator::AgentVerdict::from_judge_error(who, e);
     // A seat that wrote a verdict and exited non-zero ends the search with the hold, as before —
     // also beside same-provider approvals (codex confirmation on #1547).
     if !only_seat_refusals(&refusals, refused) {
-        return held;
+        return (held, None);
     }
     let (preferred, reason) = match &independent {
         Some(ni) => (
@@ -6029,7 +6359,7 @@ fn judge_error_or_fallback(
             &tried,
         )
     }) else {
-        return held;
+        return (held, None);
     };
     let fb = fallback_judge(
         who,
@@ -6342,6 +6672,7 @@ fn floor_live(plan: &FloorPlan, emit_delta: &DeltaSink) -> crate::repo_checks::R
     plan.finish(report, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_unit_and_judge_on(
     runner: &Arc<dyn StepRunner>,
@@ -6360,13 +6691,43 @@ fn run_unit_and_judge_on(
     Option<crate::validator::AgentVerdict>,
     crate::workflow::UnitEvidence,
 ) {
+    let (output, verdict, evidence, _) = run_unit_and_judge_on_with_decision(
+        runner,
+        input,
+        agent_review_target,
+        emit_delta,
+        roster,
+        run_roster,
+        benched,
+        fallback,
+        exec_bus,
+        team,
+        stop,
+    );
+    (output, verdict, evidence)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_unit_and_judge_on_with_decision(
+    runner: &Arc<dyn StepRunner>,
+    input: &StepInput,
+    agent_review_target: Option<&str>,
+    emit_delta: &DeltaSink,
+    roster: &[crate::AgenticCli],
+    run_roster: &[String],
+    benched: &[String],
+    fallback: JudgeFallbackCtx<'_>,
+    exec_bus: Option<&str>,
+    team: Option<&crate::team::runner::TeamRunner>,
+    stop: Option<crate::repo_checks::FloorStop>,
+) -> JudgedStep {
     // (program context-block-core) THE choke point: every seat this unit launches — the unit, its
     // power turns, its judges, its rule judge, its QE reviewer, its floor fix — carries the run's
     // context block in force at its launch (`run_context::Stamping`).
     let runner = &crate::run_context::Stamping::wrap(runner.clone(), &input.run_id, input.unit.ord);
     // (power-speed-2) The scope the unit's early floor runs in: it is joined where the floor's
     // result is read, and in any case before this returns.
-    let (output, verdict, mut evidence) = std::thread::scope(|scope| {
+    let (output, verdict, mut evidence, decision) = std::thread::scope(|scope| {
         run_unit_and_judge_in(
             scope,
             runner,
@@ -6399,7 +6760,23 @@ fn run_unit_and_judge_on(
             });
         }
     }
-    (output, verdict, evidence)
+    let current = output.status == StepStatus::Ok
+        && output.run_id == input.run_id
+        && output.unit_ix == input.unit_ix
+        && output.attempt == input.attempt;
+    if !current {
+        evidence.observed_model = None;
+    }
+    let decision = decision.filter(|_| current);
+    let decision = verdict.as_ref().and_then(|v| {
+        matching_decision(
+            v.pass,
+            v.judge_cli.as_deref(),
+            v.seat_failure.is_some(),
+            decision,
+        )
+    });
+    (output, verdict, evidence, decision)
 }
 
 /// (core#1396) A known tree, including the no-workdir case. An unreadable tree has no identity.
@@ -6536,11 +6913,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
     exec_bus: Option<&str>,
     team: Option<&crate::team::runner::TeamRunner>,
     stop: Option<crate::repo_checks::FloorStop>,
-) -> (
-    StepOutput,
-    Option<crate::validator::AgentVerdict>,
-    crate::workflow::UnitEvidence,
-) {
+) -> JudgedStep {
     // (DES-QE-EVERY-SEAT) This attempt's start, before its executor turn: a QE run that turn names
     // must have been created at or after it (no grace; a resumed run is bound by its id instead).
     // Never the worktree baseline, which a resume or redrive keeps from an earlier attempt.
@@ -6585,6 +6958,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     team: snap,
                     ..Default::default()
                 },
+                None,
             );
         }
     };
@@ -6751,6 +7125,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
         .filter(|j| !j.consumed && floor_rerun.is_none());
     // (core#1543) The receipts of THIS unit's own launch, read back below.
     crate::observed_provider::take_receipts();
+    let mut single_turn = false;
     let output = match floor_rerun {
         Some(r) => {
             engine_note(
@@ -6816,6 +7191,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         arm,
                     ),
                     None => {
+                        single_turn = true;
                         runner.run_unit_streaming(advised.as_ref().unwrap_or(input), emit_delta)
                     }
                 }
@@ -6827,14 +7203,19 @@ fn run_unit_and_judge_in<'scope, 'env>(
     // completed its work. It folds as a completed turn, so a FAIL is judged as a FAIL — the gate, or
     // a send-back — and is never failed over to another seat that might say PASS.
     // (core#1543) The providers the unit's own launch was observed calling.
+    let mut observed_model = None;
     let mut work_observed = if floor_rerun.is_some() || rejudge.is_some() {
         crate::observed_provider::Observed {
             providers: input.unit.observed_providers.clone(),
             complete: !input.unit.providers_unobserved && !input.unit.observed_providers.is_empty(),
         }
     } else {
+        let receipts = crate::observed_provider::take_receipts();
+        if single_turn {
+            observed_model = crate::observed_provider::claude::executed(&receipts, input, &output);
+        }
         crate::observed_provider::observed_for(
-            &crate::observed_provider::take_receipts(),
+            &receipts,
             input.unit.assigned_cli.as_deref().unwrap_or("claude"),
         )
     };
@@ -7115,6 +7496,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                 team: team_snapshot,
                 ..Default::default()
             },
+            None,
         );
     }
     // The seats the team's ledger names as authors/corroborators of a finding (DES-001 §6.2): a
@@ -7455,14 +7837,14 @@ fn run_unit_and_judge_in<'scope, 'env>(
     // `None` with no offer, or a base with no record (fail closed: no invocation, no judge).
     // (core#1413, core#2189) Every judge of this unit serves its run, and recalls in its scope.
     let asking = crate::validator::Asking::of(input);
-    let stand_in_judge_on = |criterion: &str| -> Option<crate::validator::AgentVerdict> {
+    let stand_in_judge_on = |criterion: &str| -> Option<SelectedJudge> {
         let b = stand_in_offer?;
         let work = stand_in_work.as_deref()?;
         let template = crate::standin::resolve(&[], roster, &b.key)?;
         let invocation = crate::standin::binding_invocation(b, &template)?;
         let (verdict, refused) =
             with_floor_heartbeat(emit_delta, JUDGE_NOTE, FLOOR_HEARTBEAT_EVERY, || {
-                crate::validator::judge_on_stand_in(
+                crate::validator::judge_on_stand_in_with_decision(
                     b,
                     &invocation,
                     criterion,
@@ -7472,13 +7854,17 @@ fn run_unit_and_judge_in<'scope, 'env>(
                 )
             });
         note_refusals(&refused);
-        Some(verdict.unwrap_or_else(|e| {
-            crate::validator::AgentVerdict::from_judge_error("stand-in judge", e)
-        }))
+        Some(match verdict {
+            Ok((v, decision)) => (v, Some(decision)),
+            Err(e) => (
+                crate::validator::AgentVerdict::from_judge_error("stand-in judge", e),
+                None,
+            ),
+        })
     };
     let agent_verdict = if output.status == StepStatus::Ok && input.workdir.is_some() {
         // (core#1540) Both transports reach the pinned path's admission and disclosures.
-        let pinned: Option<crate::validator::AgentVerdict> = 'pinned: {
+        let pinned: Option<SelectedJudge> = 'pinned: {
             let Some(v) = input.unit.validator.as_ref().filter(|v| v.approved) else {
                 break 'pinned None;
             };
@@ -7765,7 +8151,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
             // A judge that ANSWERED without a verdict is not a failed seat: it escalates to the
             // human (operator ruling, revised), never the skip.
             let all_failed = match &verdict {
-                Ok(av) => av.seat_failure.is_some(),
+                Ok((av, _)) => av.seat_failure.is_some(),
                 Err(e) => e
                     .downcast_ref::<crate::validator::JudgeNoVerdict>()
                     .is_none(),
@@ -7792,15 +8178,16 @@ fn run_unit_and_judge_in<'scope, 'env>(
             }
             Some(match verdict {
                 // Carries the judge seat + distinctness for `gateEvaluated` (core#431).
-                Ok(av) => {
+                Ok((av, decision)) => {
                     let seat = av.judge_cli.clone();
-                    disclose_creator_judge(
+                    let av = disclose_creator_judge(
                         av,
                         seat,
                         creator_fallback.as_deref(),
                         &creator_ids,
                         emit_delta,
-                    )
+                    );
+                    (av, decision)
                 }
                 // (core#954, codex r1) A creator that answered without a verdict is disclosed too.
                 Err(e)
@@ -7811,13 +8198,14 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     let seat = e
                         .downcast_ref::<crate::validator::JudgeNoVerdict>()
                         .map(|nv| nv.seat.clone());
-                    disclose_creator_judge(
+                    let av = disclose_creator_judge(
                         crate::validator::AgentVerdict::from_judge_error("agent validator", e),
                         seat,
                         creator_fallback.as_deref(),
                         &creator_ids,
                         emit_delta,
-                    )
+                    );
+                    (av, None)
                 }
                 // (core#772) Every judge seat failed as a seat ⇒ a seat-failure denial, not a
                 // REJECT; any other error keeps the fail-closed REJECT shape. (operator ruling
@@ -7842,8 +8230,9 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     // (DES-STANDIN-001 §3.6) Every real judge failed as a seat and no fallback
                     // answered: a consented stand-in judges. A verdict-less answer stays the
                     // human's.
-                    let lost = v.judge_cli.is_none()
-                        && v.seat_failure
+                    let lost = v.0.judge_cli.is_none()
+                        && v.0
+                            .seat_failure
                             .as_deref()
                             .is_some_and(|f| !f.contains(crate::validator::JUDGE_NO_VERDICT));
                     if lost {
@@ -7992,7 +8381,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                 let (mut verdict, mut refused) =
                     with_floor_heartbeat(emit_delta, JUDGE_NOTE, FLOOR_HEARTBEAT_EVERY, || {
                         // (core#1057, DES-TEAMING-002 T0) Only pinned judges use the exec bus.
-                        crate::validator::agent_validate_with_refusals(
+                        crate::validator::agent_validate_with_decision(
                             &criterion,
                             work_for_agent,
                             &excluded,
@@ -8019,7 +8408,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
                     roster = run_x.as_slice();
                     let (retried, refusals) =
                         with_floor_heartbeat(emit_delta, JUDGE_NOTE, FLOOR_HEARTBEAT_EVERY, || {
-                            crate::validator::agent_validate_with_refusals(
+                            crate::validator::agent_validate_with_decision(
                                 &criterion,
                                 work_for_agent,
                                 &excluded,
@@ -8033,15 +8422,16 @@ fn run_unit_and_judge_in<'scope, 'env>(
                 }
                 note_refusals(&refused);
                 Some(match verdict {
-                    Ok(av) => {
+                    Ok((av, decision)) => {
                         let seat = av.judge_cli.clone();
-                        disclose_creator_judge(
+                        let av = disclose_creator_judge(
                             av,
                             seat,
                             creator_fallback.as_deref(),
                             &creator_ids,
                             emit_delta,
-                        )
+                        );
+                        (av, Some(decision))
                     }
                     // (core#954, codex r1) A creator that answered without a verdict is disclosed too.
                     Err(e)
@@ -8052,13 +8442,14 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         let seat = e
                             .downcast_ref::<crate::validator::JudgeNoVerdict>()
                             .map(|nv| nv.seat.clone());
-                        disclose_creator_judge(
+                        let av = disclose_creator_judge(
                             crate::validator::AgentVerdict::from_judge_error("default judge", e),
                             seat,
                             creator_fallback.as_deref(),
                             &creator_ids,
                             emit_delta,
-                        )
+                        );
+                        (av, None)
                     }
                     Err(e) => {
                         let v = judge_error_or_fallback(
@@ -8080,8 +8471,9 @@ fn run_unit_and_judge_in<'scope, 'env>(
                         // As on the pinned path: every real judge failed as a seat and no
                         // fallback answered, so the consented stand-in judges. A verdict-less
                         // answer stays the human's.
-                        let lost = v.judge_cli.is_none()
-                            && v.seat_failure
+                        let lost = v.0.judge_cli.is_none()
+                            && v.0
+                                .seat_failure
                                 .as_deref()
                                 .is_some_and(|f| !f.contains(crate::validator::JUDGE_NO_VERDICT));
                         if lost {
@@ -8138,6 +8530,10 @@ fn run_unit_and_judge_in<'scope, 'env>(
         }
     } else {
         None
+    };
+    let (agent_verdict, judge_decision) = match agent_verdict {
+        Some((v, decision)) => (Some(v), decision),
+        None => (None, None),
     };
     let agent_verdict = agent_verdict.map(|av| {
         disclose_monitor_judge(
@@ -8210,6 +8606,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
             }),
             stop.clone(),
             fallback.stand_in_judge.and_then(|j| j.offer.as_ref()),
+            None,
         )
     } else {
         None
@@ -8322,6 +8719,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
     let evidence = crate::workflow::UnitEvidence {
         write_set: None,
         observed_providers: work_observed.known().map(<[String]>::to_vec),
+        observed_model,
         worktree_guard,
         repo_checks,
         verified_tree,
@@ -8340,15 +8738,18 @@ fn run_unit_and_judge_in<'scope, 'env>(
         demo_take: None,
         editor_conformance: None,
         draft_render: None,
-        // Read by `run_unit_and_judge_on`, after every way out of this function.
+        // Read by `run_unit_and_judge_on_with_decision`, after every way out of this function.
         worktree_clean: None,
         tree_after_failure: None,
         phase_scope: None,
         pinned_validator: None,
         creator_paths: None,
+        published: None,
+        delivery_bypass: None,
+        stale_delivery_opening: None,
         fold_handoff: None,
     };
-    (output, agent_verdict, evidence)
+    (output, agent_verdict, evidence, judge_decision)
 }
 
 // ── The actor-thread publish seam (thread-local — dispatch_unit consults it) ─────────────────────────
@@ -8908,7 +9309,8 @@ fn run_cli_runner(
                                 tools: completed.tools.clone(),
                                 governed: completed.governed,
                             };
-                            let evidence = completed.evidence.clone();
+                            let judge_decision = completed.observed_decision(Some(&task));
+                            let evidence = completed.checked_evidence(Some(&task));
                             let agent_verdict = completed
                                 .agent_verdict
                                 .map(crate::validator::AgentVerdict::from);
@@ -8917,6 +9319,7 @@ fn run_cli_runner(
                                 .send(Command::ApplyStepResult {
                                     output,
                                     agent_verdict,
+                                    judge_decision,
                                     evidence: Box::new(evidence),
                                     process_gen: task.process_gen,
                                     launch_seq: task.launch_seq,
@@ -8954,6 +9357,7 @@ fn run_cli_runner(
                             .send(Command::ApplyStepResult {
                                 output: failed_output,
                                 agent_verdict: None,
+                                judge_decision: None,
                                 evidence: Default::default(),
                                 process_gen: task.process_gen,
                                 launch_seq: task.launch_seq,
@@ -9024,6 +9428,7 @@ fn run_cli_runner(
                             .send(Command::ApplyStepResult {
                                 output: failed_output,
                                 agent_verdict: None,
+                                judge_decision: None,
                                 evidence: Default::default(),
                                 process_gen: task.process_gen,
                                 launch_seq: task.launch_seq,
@@ -9099,32 +9504,33 @@ fn run_cli_runner(
                         });
                     }
                 };
-                let (output, agent_verdict, evidence) = run_unit_and_judge(
-                    &runner,
-                    &input,
-                    task.agent_review_target.as_deref(),
-                    &emit_delta,
-                    // Neither the run's roster nor its bench is on the `DispatchedTask` wire
-                    // (F-7R2-006): the bus-mediated judge picks from the whole registry roster.
-                    &[],
-                    &[],
-                    &[],
-                    None,
-                    // Exec mediation's judge publishes over the bus this consumer runs on.
-                    Some(db.path()),
-                    // T5: the SAME attempt-runner seam as the in-process worker.
-                    team.as_ref(),
-                    // (DES-RULE-CHECK-001 rev 2) No roster, bench or authors on this path: its
-                    // rule check cannot establish creators, so it convenes no council (a dispute
-                    // holds) — fail-closed.
-                    None,
-                    // The floor stops on this task's launch identity, read from the actor's maps
-                    // exactly as an in-process worker's floor is (core#1533).
-                    crate::actor::launch_stop(&lifecycle_maps, &task.run_id, task.launch_seq),
-                    // (DES-STANDIN-001 §3.6) No run facts on the wire: no stand-in judge here (a
-                    // missing judge holds, fail-closed).
-                    None,
-                );
+                let (output, agent_verdict, evidence, judge_decision) =
+                    run_unit_and_judge_with_decision(
+                        &runner,
+                        &input,
+                        task.agent_review_target.as_deref(),
+                        &emit_delta,
+                        // Neither the run's roster nor its bench is on the `DispatchedTask` wire
+                        // (F-7R2-006): the bus-mediated judge picks from the whole registry roster.
+                        &[],
+                        &[],
+                        &[],
+                        None,
+                        // Exec mediation's judge publishes over the bus this consumer runs on.
+                        Some(db.path()),
+                        // T5: the SAME attempt-runner seam as the in-process worker.
+                        team.as_ref(),
+                        // (DES-RULE-CHECK-001 rev 2) No roster, bench or authors on this path: its
+                        // rule check cannot establish creators, so it convenes no council (a dispute
+                        // holds) — fail-closed.
+                        None,
+                        // The floor stops on this task's launch identity, read from the actor's maps
+                        // exactly as an in-process worker's floor is (core#1533).
+                        crate::actor::launch_stop(&lifecycle_maps, &task.run_id, task.launch_seq),
+                        // (DES-STANDIN-001 §3.6) No run facts on the wire: no stand-in judge here (a
+                        // missing judge holds, fail-closed).
+                        None,
+                    );
                 let completed = CompletedTask {
                     run_id: output.run_id.clone(),
                     unit_ix: output.unit_ix,
@@ -9132,6 +9538,7 @@ fn run_cli_runner(
                     output: output.output.clone(),
                     status: status_to_str(output.status).to_string(),
                     agent_verdict: agent_verdict.map(AgentVerdictWire::from),
+                    judge_decision,
                     usage: output.usage.clone(),
                     files: output.files.clone(),
                     tools: output.tools.clone(),
@@ -9253,6 +9660,8 @@ fn run_task_completed_poller(
                     persist_cursor(&db, &consumer_name, floor);
                     continue;
                 }
+                let judge_decision = task.observed_decision(None);
+                let evidence = task.checked_evidence(None);
                 let output = StepOutput {
                     run_id: task.run_id,
                     unit_ix: task.unit_ix,
@@ -9265,7 +9674,6 @@ fn run_task_completed_poller(
                     governed: task.governed,
                 };
                 let agent_verdict = task.agent_verdict.map(crate::validator::AgentVerdict::from);
-                let evidence = task.evidence.clone();
                 // Reach the actor via the command channel (self_tx write-back). Gate cursor advance
                 // on the ack so a crash between dequeue and commit leaves the cursor behind for
                 // redelivery (T7-g invariant). A closed channel ⇒ actor is gone → exit.
@@ -9274,6 +9682,7 @@ fn run_task_completed_poller(
                     .send(Command::ApplyStepResult {
                         output,
                         agent_verdict,
+                        judge_decision,
                         evidence: Box::new(evidence),
                         process_gen: task.process_gen,
                         launch_seq: task.launch_seq,
@@ -9297,6 +9706,84 @@ fn run_task_completed_poller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_never_infers_a_decision_from_a_legacy_or_contradictory_verdict() {
+        let mut task: CompletedTask = serde_json::from_value(serde_json::json!({
+            "run_id":"r", "unit_ix":0, "attempt":1, "status":"ok", "output":"work",
+            "process_gen":uuid::Uuid::new_v4(), "launch_seq":2,
+            "agent_verdict":{"pass":false,"reasoning":"REJECT","judge_cli":"judge"}
+        }))
+        .unwrap();
+        assert_eq!(task.observed_decision(None), None);
+        assert!(serde_json::to_value(&task)
+            .unwrap()
+            .get("judge_decision")
+            .is_none());
+        for d in [JudgeDecision::Reject, JudgeDecision::Unavailable] {
+            task.judge_decision = Some(d);
+            let wire = serde_json::to_vec(&task).unwrap();
+            let round_trip: CompletedTask = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(round_trip.observed_decision(None), Some(d));
+        }
+        task.judge_decision = Some(JudgeDecision::Pass);
+        assert_eq!(task.observed_decision(None), None);
+        task.agent_verdict.as_mut().unwrap().pass = true;
+        assert_eq!(task.observed_decision(None), Some(JudgeDecision::Pass));
+        let mut sent: DispatchedTask = serde_json::from_value(serde_json::json!({
+            "run_id":"r", "unit_ix":0, "attempt":1, "workflow_id":"check",
+            "entity_mode":EntityMode::Shared, "process_gen":task.process_gen, "launch_seq":2,
+            "unit":crate::domain::WorkUnit::pending("r:u", "r", 1, "review"),
+        }))
+        .unwrap();
+        assert_eq!(
+            task.observed_decision(Some(&sent)),
+            Some(JudgeDecision::Pass)
+        );
+        sent.attempt = 2;
+        assert_eq!(task.observed_decision(Some(&sent)), None);
+        sent.attempt = 1;
+        sent.launch_seq = 3;
+        assert_eq!(task.observed_decision(Some(&sent)), None);
+        task.status = "unknown".into();
+        assert_eq!(task.observed_decision(None), None);
+        task.status = "ok".into();
+        task.agent_verdict.as_mut().unwrap().judge_cli = None;
+        assert_eq!(task.observed_decision(None), None);
+    }
+
+    #[test]
+    fn response_model_on_bus_belongs_to_the_matching_success_only() {
+        let mut task: CompletedTask = serde_json::from_value(serde_json::json!({
+            "run_id":"r", "unit_ix":0, "attempt":1, "status":"ok", "output":"answer",
+            "process_gen":uuid::Uuid::from_u128(1), "launch_seq":2
+        }))
+        .unwrap();
+        assert_eq!(task.checked_evidence(None).observed_model, None);
+        let evidence = serde_json::to_value(&task.evidence).unwrap();
+        assert!(evidence.get("observed_model").is_none());
+        task.evidence.observed_model = Some("claude-sonnet-4-5".into());
+        let wire = serde_json::to_vec(&task).unwrap();
+        let mut task: CompletedTask = serde_json::from_slice(&wire).unwrap();
+        let mut sent: DispatchedTask = serde_json::from_value(serde_json::json!({
+            "run_id":"r", "unit_ix":0, "attempt":1, "workflow_id":"check",
+            "entity_mode":EntityMode::Shared, "process_gen":task.process_gen, "launch_seq":2,
+            "unit":crate::domain::WorkUnit::pending("r:u", "r", 1, "review"),
+        }))
+        .unwrap();
+        assert_eq!(task.checked_evidence(None), task.evidence);
+        assert_eq!(task.checked_evidence(Some(&sent)), task.evidence);
+        sent.launch_seq = 3;
+        assert_eq!(task.checked_evidence(Some(&sent)).observed_model, None);
+        sent.launch_seq = 2;
+        sent.attempt = 2;
+        assert_eq!(task.checked_evidence(Some(&sent)).observed_model, None);
+        task.status = "unknown".into();
+        assert_eq!(task.checked_evidence(None).observed_model, None);
+        task.status = "ok".into();
+        task.process_gen = None;
+        assert_eq!(task.checked_evidence(None).observed_model, None);
+    }
 
     fn report_input(workdir: &std::path::Path) -> StepInput {
         let mut unit = crate::domain::WorkUnit::pending("r:report", "r", 3, "check the report");
@@ -9417,22 +9904,24 @@ mod tests {
             inner: ReportRunner::default(),
             providers: vec![("codex".into(), input.unit.observed_providers.clone())],
         });
-        let ((_, verdict, evidence), requests) = with_bus_responder("claude", false, |bus| {
-            run_unit_and_judge_on(
-                &runner,
-                &input,
-                None,
-                &|_| {},
-                &roster,
-                &run,
-                &[],
-                JudgeFallbackCtx::default(),
-                Some(bus),
-                None,
-                None,
-            )
-        });
+        let ((_, verdict, evidence, decision), requests) =
+            with_bus_responder("claude", false, |bus| {
+                run_unit_and_judge_on_with_decision(
+                    &runner,
+                    &input,
+                    None,
+                    &|_| {},
+                    &roster,
+                    &run,
+                    &[],
+                    JudgeFallbackCtx::default(),
+                    Some(bus),
+                    None,
+                    None,
+                )
+            });
         assert_eq!(requests.len(), 1);
+        assert_eq!(decision, None);
         assert_eq!(requests[0].eligible_seats, vec!["claude"]);
         assert_eq!(ready.first(), requests[0].eligible_seats.first());
         assert!(evidence.judge_skipped.is_none());
@@ -9525,7 +10014,9 @@ mod tests {
                     .unwrap_err()
                     .is::<crate::validator::NoIndependentJudge>());
             } else {
-                assert!(!verdict.unwrap().pass);
+                let (verdict, decision) = verdict.unwrap();
+                assert!(!verdict.pass);
+                assert_eq!(decision, None);
             }
         }
     }
@@ -9671,8 +10162,14 @@ mod tests {
         for (word, pass) in [("PASS", true), ("REJECT", false)] {
             let (input, stand_in) = pinned_on_claude(&dir);
             let (r, runner) = stand_in_runner(word);
-            let (_, v, evidence) =
+            let (_, v, evidence, decision) =
                 run_unit_and_judge_standing_in(&runner, &input, &roster, &run, &[], &stand_in);
+            let expected = if pass {
+                JudgeDecision::Pass
+            } else {
+                JudgeDecision::Reject
+            };
+            assert_eq!(decision, Some(expected));
             let v = v.expect("the stand-in judged");
             assert_eq!(v.judge_cli.as_deref(), Some("claude~1"), "{v:?}");
             assert_eq!(v.pass, pass, "{v:?}");
@@ -9686,8 +10183,9 @@ mod tests {
             aware: true,
             offer: None,
         };
-        let (_, v, evidence) =
+        let (_, v, evidence, decision) =
             run_unit_and_judge_standing_in(&runner, &input, &roster, &run, &[], &unconsented);
+        assert_eq!(decision, None);
         assert!(v.is_none(), "{v:?}");
         assert!(evidence.judge_skipped.is_some());
         assert!(
@@ -9708,7 +10206,7 @@ mod tests {
         ];
         let run = vec!["claude".to_string(), "codex".to_string()];
         let (r, runner) = stand_in_runner("PASS");
-        let (_, v, _) = run_unit_and_judge_standing_in(
+        let (_, v, _, _) = run_unit_and_judge_standing_in(
             &runner,
             &input,
             &roster,
@@ -9737,7 +10235,7 @@ mod tests {
         ];
         let run = vec!["claude".to_string()];
         let (r, runner) = stand_in_runner("PASS");
-        let (_, v, evidence) =
+        let (_, v, evidence, _) =
             run_unit_and_judge_standing_in(&runner, &input, &roster, &run, &[], &stand_in);
         let v = v.expect("the stand-in judged");
         assert_eq!(v.judge_cli.as_deref(), Some("claude~1"), "{v:?}");
@@ -9762,7 +10260,7 @@ mod tests {
         ];
         let run = vec!["claude".to_string(), "codex".to_string()];
         let (r, runner) = stand_in_runner("PASS");
-        let (_, v, _) =
+        let (_, v, _, _) =
             run_unit_and_judge_standing_in(&runner, &input, &roster, &run, &[], &stand_in);
         let v = v.expect("the stand-in judged");
         assert_eq!(v.judge_cli.as_deref(), Some("claude~1"), "{v:?}");
@@ -14007,7 +14505,8 @@ mod tests {
             noop,
             None,
         ) {
-            FallbackJudge::Answered(av) => {
+            FallbackJudge::Answered((av, decision)) => {
+                assert_eq!(decision, Some(JudgeDecision::Pass));
                 assert_eq!(av.judge_cli.as_deref(), Some("agy"), "{av:?}");
                 assert!(av.pass);
             }
@@ -14081,7 +14580,7 @@ mod tests {
         let refused = vec![("codex".to_string(), "REJECT\nbroken\nREJECT".to_string())];
         let noop_refusals = |_: &[(String, String)]| {};
         let noop: &DeltaSink = &|_: &str| {};
-        let v = judge_error_or_fallback(
+        let (v, decision) = judge_error_or_fallback(
             "agent validator",
             e,
             &refused,
@@ -14106,6 +14605,7 @@ mod tests {
             noop,
             None,
         );
+        assert_eq!(decision, None);
         assert!(!v.pass && v.judge_cli.is_none(), "{v:?}");
         assert!(
             v.seat_failure

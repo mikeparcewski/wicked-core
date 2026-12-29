@@ -27,7 +27,7 @@ use wicked_council::types::{Category, Confidence, Dispatcher, InputMode, Vote};
 use wicked_council::{AgenticCli, CouncilTask};
 
 #[cfg(unix)]
-use wicked_core::{AmendScope, HumanDecision};
+use wicked_core::{AmendScope, GateExpect, HumanDecision};
 use wicked_core::{
     Core, CoreEvent, HumanConfirm, LaunchSpec, RepoSpec, SessionStatus, StepInput, StepOutput,
     StepRunner, StepStatus,
@@ -184,6 +184,80 @@ fn core_for(name: &str) -> (Core, Ran) {
     (core, ran)
 }
 
+// Hosted Unix runners must prove the floor actually ran. Elsewhere retain the
+// existing explicit no-boundary assertions (notably nested sandbox-exec).
+fn require_boundary() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos")) && std::env::var_os("CI").is_some()
+}
+
+// The source-scan case has no run. Exercise the same real validator boundary
+// there and in each runtime case. A launcher name alone does not prove it ran.
+fn prove_boundary() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use wicked_core::{
+            run_validator_reporting, DeterministicValidator, SandboxLevel, ValidatorOutcome,
+        };
+        if !require_boundary() {
+            return;
+        }
+        // The macOS validator explicitly allows writes throughout TMPDIR.
+        // Put the negative control in Cargo's separate integration-test scratch.
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(scratch).unwrap();
+        let root = scratch.join(format!(
+            "w6-proof-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let inside = root.join("inside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(root.join("control"), "readable").unwrap();
+        let v = DeterministicValidator {
+            criterion: "write inside, read but cannot write outside".into(),
+            script: "test -r ../control && touch written && ! touch ../escaped".into(),
+            approved: false,
+        }
+        .approve();
+        let (outcome, level) = run_validator_reporting(&v, &inside, None).unwrap();
+        assert_eq!(
+            (outcome, level),
+            (ValidatorOutcome::Passed, SandboxLevel::Sandboxed)
+        );
+        assert!(inside.join("written").is_file());
+        assert!(!root.join("escaped").try_exists().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+        eprintln!("w6: verified validator containment");
+    }
+}
+
+fn prove_floor(events: &[CoreEvent], id: &str) {
+    if require_boundary() {
+        let mut creator = false;
+        for ev in events {
+            if let CoreEvent::RepoChecksEvaluated {
+                session,
+                ord,
+                passed,
+                sandbox_level,
+                sandbox_error,
+                detect_error,
+                outcome,
+                ..
+            } = ev
+            {
+                assert_eq!(session, id);
+                assert_eq!(sandbox_level, "sandboxed");
+                assert!(sandbox_error.is_none() && detect_error.is_none());
+                assert!(*passed && outcome == "passed", "{id} unit {ord}: {outcome}");
+                creator |= *ord == 1;
+            }
+        }
+        assert!(creator, "no sandboxed creator floor recorded for {id}");
+    }
+}
+
 const WAIT_BUDGET: Duration = Duration::from_secs(180);
 
 fn wait_status(core: &Core, run_id: &str, want: SessionStatus) -> bool {
@@ -261,6 +335,7 @@ fn gate_for(events: &[CoreEvent], want_session: &str, want_ord: u32) -> Gate {
 /// (F-7R2-005) — exactly what this test is about; a def would change the posture under test.
 #[test]
 fn a_changed_tree_gets_the_default_floor_and_judge_an_unchanged_one_is_honestly_ungated() {
+    prove_boundary();
     let repo = make_git_repo("floor");
     let (core, ran) = core_for("floor");
     let entry = core
@@ -328,6 +403,7 @@ fn a_changed_tree_gets_the_default_floor_and_judge_an_unchanged_one_is_honestly_
     // (1) The unit that CHANGED the tree: the default floor armed — `repoChecksEvaluated` exists
     // for it (checks ran, or the host could not arm an OS sandbox and the record says so) — and
     // a judge distinct from the creator rendered the verdict. Never `ungated`.
+    prove_floor(&evs, run_id);
     let checks_for_1 = evs.iter().find_map(|ev| match ev {
         CoreEvent::RepoChecksEvaluated {
             session,
@@ -640,6 +716,88 @@ fn wait_terminal(core: &Core, run_id: &str) -> Option<SessionStatus> {
     None
 }
 
+// These fixtures have a creator and a Tool verifier. Neither their two available
+// seats nor auto_deliver is independent review. Answer only this run's current,
+// numbered delivery opening (or its script's retry), exactly as a client would.
+#[cfg(unix)]
+fn answer_fixture_gate(core: &Core, id: &str, events: &[CoreEvent], retry: bool) {
+    let (kind, intent, reviewed) = if retry {
+        ("escalation", "retry", 3)
+    } else {
+        ("deliver", "deliver", 2)
+    };
+    let view = core.session_detail(id).unwrap().expect("the fixture run");
+    let unit = &view.units[view.session.unit_ix];
+    assert_eq!((unit.ord, unit.phase_id()), (3, Some("deliver")));
+    assert!(unit.tool_cmd.is_some());
+    let gate = core.gate_actions(id).unwrap().expect("a live gate");
+    assert_eq!((gate.ord, gate.gate_kind.as_str()), (3, kind));
+    let seq = gate.gate_seq.expect("a numbered gate");
+    assert!(seq > 0);
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| matches!(e, CoreEvent::AwaitingHuman { session, .. } if session == id));
+    assert!(matches!(last, Some(CoreEvent::AwaitingHuman {
+        ord: 3, reviewing_ord: Some(ord), gate_kind, gate_seq, ..
+    }) if *ord == reviewed && gate_kind == kind && *gate_seq == seq));
+    assert!(
+        gate.actions
+            .iter()
+            .any(|a| a.action == "approve" && a.intent == intent),
+        "{gate:?}"
+    );
+    core.confirm_gate_expecting(
+        id,
+        HumanDecision::Approve {
+            amend: None,
+            amend_scope: AmendScope::default(),
+        },
+        Some("fixture-operator".into()),
+        Some(GateExpect {
+            ord: Some(3),
+            plan_rev: gate.plan_rev,
+            gate_seq: Some(seq),
+        }),
+    )
+    .expect("the offered answer still matches this opening");
+}
+
+// Preserve the original unsupported-sandbox path before any answer. A card
+// before dispatch is not the script refusal these fixtures are exercising.
+#[cfg(unix)]
+fn first_delivery(
+    core: &Core,
+    id: &str,
+    events: &std::sync::mpsc::Receiver<CoreEvent>,
+) -> (Option<SessionStatus>, Vec<CoreEvent>) {
+    prove_boundary();
+    let first = wait_terminal(core, id);
+    let mut seen = drain(events);
+    prove_floor(&seen, id);
+    if seen.iter().any(|e| {
+        matches!(
+            e,
+            CoreEvent::RepoChecksEvaluated {
+                sandbox_error: Some(_),
+                ..
+            }
+        )
+    }) {
+        return (first, seen);
+    }
+    assert_eq!(first, Some(SessionStatus::AwaitingHuman));
+    assert!(!seen.iter().any(|e| matches!(e,
+        CoreEvent::UnitDispatched { session, ord: 3, .. } if session == id)));
+    answer_fixture_gate(core, id, &seen, false);
+    let status = wait_terminal(core, id);
+    seen.extend(drain(events));
+    prove_floor(&seen, id);
+    assert!(seen.iter().any(|e| matches!(e,
+        CoreEvent::UnitDispatched { session, ord: 3, attempt: 0, .. } if session == id)));
+    (status, seen)
+}
+
 #[cfg(unix)]
 #[test]
 fn deliver_reverify_runs_the_baseline_diff_floor_against_the_run_base_2e() {
@@ -722,8 +880,7 @@ fn deliver_reverify_runs_the_baseline_diff_floor_against_the_run_base_2e() {
         qe_acceptance: Default::default(),
     })
     .expect("launch");
-    let status = wait_terminal(&core, run_id);
-    let evs = drain(&events);
+    let (status, evs) = first_delivery(&core, run_id, &events);
     let frames: Vec<(u32, bool, Option<String>)> = evs
         .iter()
         .filter_map(|ev| match ev {
@@ -912,6 +1069,7 @@ struct Run2124 {
     origin: PathBuf,
     run_id: String,
     status: Option<SessionStatus>,
+    stopped: Vec<CoreEvent>,
 }
 
 #[cfg(unix)]
@@ -1014,8 +1172,7 @@ impl Run2124 {
             qe_acceptance: Default::default(),
         })
         .expect("launch");
-        let status = wait_terminal(&core, &run_id);
-        let evs = drain(&events);
+        let (status, evs) = first_delivery(&core, &run_id, &events);
         if evs.iter().any(|ev| {
             matches!(
                 ev,
@@ -1034,7 +1191,22 @@ impl Run2124 {
             let _ = std::fs::remove_dir_all(&origin);
             return None;
         }
+        // A waiting card alone could be the initial approval, or a guard refusal.
+        let expected = match deliver {
+            REFUSING_DELIVER => Some("deliver: the push was refused"),
+            FOLLOW_UP_DELIVER => Some("deliver: the pull request could not be opened"),
+            _ => None,
+        };
+        if let Some(refusal) = expected {
+            assert!(
+                evs.iter().any(|e| matches!(e,
+                CoreEvent::StepFailed { session, ord: 3, attempt: 0, detail, .. }
+                if session == &run_id && detail.contains(refusal))),
+                "the first delivery command must refuse: {refusal}"
+            );
+        }
         Some(Run2124 {
+            stopped: evs,
             core,
             events,
             repo,
@@ -1100,63 +1272,29 @@ impl Run2124 {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// The deliver unit is parked at a gate; the operator approves the retry and the run stops
-    /// again (terminal, or parked). Answers the events seen meanwhile.
+    /// The refusal offers a retry. The fresh delivery gate then asks separately
+    /// about the new subject. An escalation answer alone cannot dispatch it.
     fn approve_retry(&self) -> Vec<CoreEvent> {
-        self.core
-            .confirm_gate(
-                &self.run_id,
-                HumanDecision::Approve {
-                    amend: None,
-                    amend_scope: AmendScope::default(),
-                },
-            )
-            .expect("approve the retry");
-        // Only a stop after the unit was dispatched again counts: an event left from the first
-        // stop must not end the wait before the retry ran.
-        let mut redispatched = false;
-        let mut seen = Vec::new();
-        let start = Instant::now();
-        while start.elapsed() < WAIT_BUDGET {
-            match self.events.recv_timeout(Duration::from_millis(400)) {
-                Ok(ev) => {
-                    match &ev {
-                        CoreEvent::UnitDispatched {
-                            session, attempt, ..
-                        } if *session == self.run_id && *attempt >= 1 => redispatched = true,
-                        CoreEvent::AwaitingHuman { session, .. }
-                            if *session == self.run_id && redispatched =>
-                        {
-                            seen.push(ev);
-                            return seen;
-                        }
-                        _ => {}
-                    }
-                    seen.push(ev);
-                }
-                Err(_) => {
-                    let ended = self.core.sessions_detail().ok().and_then(|views| {
-                        views
-                            .into_iter()
-                            .find(|v| v.session.id == self.run_id)
-                            .map(|v| v.session.status)
-                    });
-                    if redispatched
-                        && matches!(
-                            ended,
-                            Some(
-                                SessionStatus::Completed
-                                    | SessionStatus::Failed
-                                    | SessionStatus::Cancelled
-                            )
-                        )
-                    {
-                        return seen;
-                    }
-                }
-            }
-        }
-        panic!("the retried deliver never stopped again: {seen:?}");
+        let id = &self.run_id;
+        answer_fixture_gate(&self.core, id, &self.stopped, true);
+        assert_eq!(
+            wait_terminal(&self.core, id),
+            Some(SessionStatus::AwaitingHuman)
+        );
+        let mut seen = drain(&self.events);
+        assert!(!seen.iter().any(|e| matches!(e,
+            CoreEvent::UnitDispatched { session, .. } if session == id)));
+        answer_fixture_gate(&self.core, id, &seen, false);
+        let status = wait_terminal(&self.core, id);
+        seen.extend(drain(&self.events));
+        assert!(matches!(
+            status,
+            Some(SessionStatus::Completed | SessionStatus::AwaitingHuman)
+        ));
+        assert!(seen.iter().any(|e| matches!(e,
+            CoreEvent::UnitDispatched { session, ord: 3, attempt: n, .. }
+            if session == id && *n == 1)));
+        seen
     }
 }
 
@@ -1207,14 +1345,16 @@ const RUN_BASE_READER: &str =
 /// branch, then refuse, as `deliver.ts` does, with "nothing to deliver" once the branch holds
 /// nothing `origin` lacks, else as a push that failed. Both park the run at the deliver gate.
 #[cfg(unix)]
-const REFUSING_DELIVER: &str = "git fetch -q origin && git rebase -q origin/HEAD && \
+const REFUSING_DELIVER: &str =
+    "echo entered >> \"$(git rev-parse --git-path w6-script)\" || exit 97; \
+    git fetch -q origin && git rebase -q origin/HEAD && \
     if [ -z \"$(git rev-list origin/HEAD..HEAD)\" ]; then echo 'deliver: nothing to deliver'; \
     else echo 'deliver: the push was refused'; fi; exit 1";
 
 /// core#2124 R-B: a deliver retried after the run's pull request merged. The first attempt moves
 /// the run onto main's tip and fails (its base is that tip: the branch moved and holds the run's
 /// commit). The pull request then merges (`merge`), and the operator retries: the lift pins main's
-/// new tip, which now holds the run's commit, and the script says there is nothing to deliver.
+/// new tip, which now holds the run's commit. The guard refuses the empty change before the script.
 /// The run's diff still names only its own file; before the R-B fold the retry recorded main's
 /// tip as the base and the diff went empty.
 #[cfg(unix)]
@@ -1235,15 +1375,30 @@ fn a_retry_after_the_merge_keeps_the_run_diff(name: &str, merge: impl Fn(&Run212
     );
     assert_eq!(run.diff(), "src/fix.txt");
     merge(&run, &branch);
-    let evs = format!("{:?}", run.approve_retry());
-    let tail: String = evs
-        .chars()
-        .skip(evs.chars().count().saturating_sub(6000))
-        .collect();
-    assert!(
-        evs.contains("nothing to deliver"),
-        "the retry ran the deliver script and it found nothing to deliver: {tail}"
-    );
+    // The first line of this synthetic script appends once on every actual
+    // invocation. Its witness is in the disposable worktree's private Git
+    // directory so it neither changes the tested tree nor travels on push.
+    let dir = Command::new("git")
+        .arg("-C")
+        .arg(run.worktree(&branch))
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .unwrap();
+    assert!(dir.status.success());
+    let marker = PathBuf::from(String::from_utf8(dir.stdout).unwrap().trim()).join("w6-script");
+    assert_eq!(std::fs::read(&marker).unwrap(), b"entered\n");
+    let refs = || {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&run.origin)
+            .args(["show-ref", "--head"])
+            .output()
+            .unwrap();
+        assert!(output.status.success() && !output.stdout.is_empty());
+        output.stdout
+    };
+    let before = refs();
+    let retry = run.approve_retry();
     assert_eq!(
         run.diff(),
         "src/fix.txt",
@@ -1251,6 +1406,94 @@ fn a_retry_after_the_merge_keeps_the_run_diff(name: &str, merge: impl Fn(&Run212
     );
     let (after, _) = run.base_and_branch();
     assert_eq!(after, tip, "the retry moved nothing");
+    // The only two retry fixtures here have already merged, so there is no
+    // current change to judge. Never count a string in ToolExecutorDispatched.cmd
+    // as script output. The rule guard stops this attempt before the shell.
+    let id = &run.run_id;
+    let view = run.core.session_detail(id).unwrap().unwrap();
+    assert_eq!(view.session.status, SessionStatus::AwaitingHuman);
+    let unit = &view.units[view.session.unit_ix];
+    assert_eq!(
+        (unit.ord, unit.phase_id(), unit.last_attempt),
+        (3, Some("deliver"), Some(1))
+    );
+    assert_eq!(unit.status, wicked_core::UnitStatus::Rejected);
+    assert_eq!(unit.denial.as_ref().unwrap().source, "deliver_refusal");
+    let held = unit.denials_behind.as_ref().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].source, "rules_unchecked");
+    let note = unit.rule_check.as_ref().unwrap().note.as_deref().unwrap();
+    assert_eq!(note, "Rule RVWL-1001 requires a current result for this change. Review this version before delivery.");
+    let gate = run.core.gate_actions(id).unwrap().unwrap();
+    assert_eq!((gate.ord, gate.gate_kind.as_str()), (3, "escalation"));
+    assert!(gate.actions.iter().any(|a| a.action == "retry_rules"));
+    let mut chain = Vec::new();
+    let mut output = String::new();
+    for e in &retry {
+        match e {
+            CoreEvent::UnitDispatched {
+                session,
+                ord: 3,
+                attempt: 1,
+                ..
+            } if session == id => chain.push("attempt"),
+            CoreEvent::UnitOutputDelta {
+                session,
+                ord: 3,
+                attempt: 1,
+                text,
+            } if session == id => output.push_str(text),
+            CoreEvent::UnitOutputCaptured {
+                session,
+                ord: 3,
+                attempt: 1,
+                step_status,
+                output_bytes,
+                ..
+            } if session == id => {
+                assert_eq!(step_status, "failed");
+                assert_eq!(*output_bytes, output.len());
+                chain.push("captured");
+            }
+            CoreEvent::StepFailed {
+                session,
+                ord: 3,
+                attempt: 1,
+                detail,
+                failure_kind: wicked_core::StepFailureKind::WorkerError,
+            } if session == id => {
+                assert_eq!(detail, &output);
+                assert!(detail.contains(note) && detail.ends_with("Nothing was pushed."));
+                chain.push("refused");
+            }
+            CoreEvent::AwaitingHuman {
+                session,
+                ord: 3,
+                reviewing_ord: Some(3),
+                prompt,
+                gate_kind,
+                gate_seq,
+                ..
+            } if session == id && gate_kind == "escalation" => {
+                assert_eq!(Some(*gate_seq), gate.gate_seq);
+                assert!(prompt.starts_with(&output));
+                chain.push("held");
+            }
+            CoreEvent::UnitDone { session, ord: 3 } | CoreEvent::SessionCompleted { session }
+                if session == id =>
+            {
+                panic!("the refused send cannot complete")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(chain, ["attempt", "captured", "refused", "held"]);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"entered\n");
+    assert_eq!(refs(), before);
+    assert_eq!(
+        run.rev(&format!("{branch}^{{tree}}")),
+        run.rev("origin/HEAD^{tree}")
+    );
 }
 
 /// A fixture push to the bare remote (`land_giphy_bump`'s hermetic shape).
@@ -1433,7 +1676,10 @@ fn retry_a_follow_up_after(
     std::fs::write(wt.join("src/b.txt"), "the follow-up\n").unwrap();
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "the follow-up"]);
-    let evs = format!("{:?}", run.approve_retry());
+    let retry = run.approve_retry();
+    assert!(retry.iter().any(|e| matches!(e,
+        CoreEvent::UnitDone { session, ord: 3 } if session == &run.run_id)));
+    let evs = format!("{retry:?}");
     Some((run, tip, branch, evs))
 }
 
@@ -1697,6 +1943,7 @@ fn a_follow_up_after_a_merge_beside_another_pull_request_moves_the_base_2131() {
 /// engine calls — or defines — it again. Text scan of `src/`, like `spawn_audit`.
 #[test]
 fn run_forcing_install_has_no_caller_and_no_definition() {
+    prove_boundary();
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read src") {
             let p = entry.expect("entry").path();

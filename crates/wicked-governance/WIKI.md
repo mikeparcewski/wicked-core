@@ -1,15 +1,14 @@
-# The architecture wiki → Steering
+# The architecture wiki is now part of Steering
 
-**Moved: this guide is now [STEERING.md](./STEERING.md).**
+Older references to the architecture wiki describe rules imported from
+documents in Git. Open **Governance → Steering** in Studio for rules on a
+Crew service. For a local example, [import the testing starter](README.md#inspect-three-example-rules).
 
-"The architecture wiki" was the original name of the doc-ingest lane of what is now
-**Steering** — the unified governance surface: one steering-rule model across seven steering
-types (architecture, development, security, testing, operations, compliance, design-ux),
-managed from wicked-studio's Steering section and the `wicked-core rules` CLI.
+- [Steering](STEERING.md) covers authoring, selection, recall and effects.
+- [Evaluation](TESTING.md) shows which example actions the rules catch.
+- [Retirement](docs/break-glass-kill-switch.md) explains how to check the
+  original manifest and verify every target, including pending API work.
 
-Nothing you knew is invalidated — the doc format, the `rules
-ingest/fanout/relink/drift/recall/scoreboard/retire` verbs, the kill switch, and the
-`wiki:`-prefixed recall scopes (live store data; the prefix is historical) all carry over.
-See [STEERING.md](./STEERING.md) for the full operator guide, including what changed: the
-merged rule/policy model, the seven types, the four management flows, and the two
-first-class authoring lanes.
+An existing `wiki:` prefix identifies a recall scope. Keep it when looking
+up older material. Check the actual rule ID, source and effect before
+assuming an imported document can block a job.

@@ -229,6 +229,11 @@ impl ElicitationMaps {
         Some((rx, message, options, prop_key.to_string()))
     }
 
+    /// Whether a worker of `run_id` waits for a person's answer to an in-turn question.
+    pub(crate) fn waits(&self, run_id: &str) -> bool {
+        self.pending.values().any(|e| e.run_id == run_id)
+    }
+
     /// Remove a registration from `pending` and `run_index`.
     ///
     /// Called AFTER `ElicitationResolved` has been emitted (happy path) or
@@ -3371,6 +3376,7 @@ mod tests {
             worker_failed_clis: Vec::new(),
             content_refused_clis: Vec::new(),
             authored_by: Vec::new(),
+            review_edits: Vec::new(),
             authored_binaries: Vec::new(),
             observed_providers: Vec::new(),
             providers_unobserved: false,
@@ -3428,6 +3434,7 @@ mod tests {
             rule_skips: Vec::new(),
             changed_code: None,
             rule_carried_skips: Vec::new(),
+            document_review: None,
             rule_councils: 0,
             editor_conformance: None,
             draft_render: None,

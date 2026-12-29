@@ -107,6 +107,7 @@ pub(crate) fn preview_plan(
             deliver_step: deliver_step.cloned(),
             // (core#934, codex r1) The launch's contract floor, so the preview matches it.
             requires_evaluator,
+            reviews_last_write: requires_evaluator,
             requires_qe,
             ..super::TeamPlanState::default()
         },

@@ -984,6 +984,68 @@ pub(crate) fn changed_since_readonly(
     )
 }
 
+/// Capture the commit and worktree presented together at a delivery gate.
+/// The source branch and object store stay untouched. Require a real commit
+/// that still matches the snapshot when the content read finishes.
+pub(crate) fn delivery_snapshot_readonly(
+    worktree: &Path,
+    repo_root: &Path,
+) -> anyhow::Result<WorktreeSnapshot> {
+    let git_dir = pinned_git_dir(worktree, repo_root)?;
+    with_scratch_objects(worktree, &git_dir, |worktree, git_dir, objects| {
+        let now = snapshot_through_inner(worktree, git_dir, objects, TreeRead::Strict)?;
+        let head = git_string(
+            worktree,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            &[("GIT_DIR", git_dir), ("GIT_WORK_TREE", worktree)],
+        )?;
+        anyhow::ensure!(
+            !head.is_empty() && now.head == head,
+            "delivery HEAD changed"
+        );
+        Ok(now)
+    })
+}
+
+/// A generic Tool owes no review only when the managed checkout still has
+/// exactly its original content. A clean status alone misses a new commit.
+/// Use the delivery reader's strict, read-only snapshot and check staged work too.
+pub(crate) fn tool_changed_from_base(
+    worktree: &Path,
+    repo_root: &Path,
+    base: &str,
+) -> anyhow::Result<bool> {
+    let now = delivery_snapshot_readonly(worktree, repo_root)?;
+    if now.head != base {
+        return Ok(true);
+    }
+    let git_dir = now
+        .git_dir
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no pinned Git directory"))?;
+    let env = [("GIT_DIR", Path::new(git_dir)), ("GIT_WORK_TREE", worktree)];
+    // base already matched the verified commit above.
+    let tree = git_string(
+        worktree,
+        &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+        &env,
+    )?;
+    Ok(tree != now.tree
+        || !git(
+            worktree,
+            &[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                base,
+                "--",
+            ],
+            &env,
+        )?
+        .is_empty())
+}
+
 /// Read-only content tree pinned to the registered repository, as [`snapshot`] pins its snapshot.
 pub(crate) fn snapshot_readonly(worktree: &Path, repo_root: &Path) -> anyhow::Result<String> {
     let git_dir = pinned_git_dir(worktree, repo_root)?;
@@ -2450,6 +2512,28 @@ pub(crate) mod tests {
             "refs/heads/wicked/restore-ref"
         );
         assert!(compare(&wt, &before).unwrap().is_none());
+    }
+
+    #[test]
+    fn strict_tool_proof_catches_added_staged_and_committed_work() {
+        let wt = creator_worktree("strict-tool");
+        let repo = repo_of(&wt);
+        let base = run_git(&wt, &["rev-parse", "HEAD"]);
+        let changed = || tool_changed_from_base(&wt, &repo, &base).unwrap();
+        assert!(changed());
+        run_git(&wt, &["restore", "src/a.ts"]);
+        std::fs::remove_file(wt.join("src/b.ts")).unwrap();
+        assert!(!changed());
+        let path = wt.join("src/a.ts");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"staged").unwrap();
+        run_git(&wt, &["add", "src/a.ts"]);
+        std::fs::write(&path, original).unwrap();
+        assert!(changed());
+        run_git(&wt, &["commit", "-qm", "tool work"]);
+        run_git(&wt, &["restore", "src/a.ts"]);
+        assert!(changed());
+        assert!(tool_changed_from_base(&wt, &repo.join("missing"), &base).is_err());
     }
 
     #[test]

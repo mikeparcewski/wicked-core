@@ -586,7 +586,10 @@ pub(crate) fn candidates(
     let providers = crate::pipeline::work_author_providers(units, unit.ord);
     let invocation = |k: &str| seat_invocation(units, unit, k);
     let pool = reviewer_pool(session, units, unit);
-    let is_author = |k: &str| qe_seat_authored(k, None, &authors, &providers);
+    let is_author = |k: &str| {
+        crate::assurance::bom::edits::conflict(units, unit, k, None).is_some()
+            || qe_seat_authored(k, None, &authors, &providers)
+    };
     let same_cli = |k: &str| authors.iter().any(|a| a != k && seat_key(a) == seat_key(k));
     let executor = unit.assigned_cli.as_deref();
     let seat = |k: &str, basis: &str| QeReviewerSeat {
@@ -705,7 +708,10 @@ pub(crate) fn stand_in_reviewer(
 ) -> Option<(QeReviewerSeat, crate::standin::StandInBinding)> {
     use crate::standin as si;
     let run = &session.assurance;
-    let consent = run.stand_in.as_ref()?;
+    let authorized = si::can_route(run, si::Role::QeReviewer);
+    if !authorized {
+        return None;
+    }
     let bases = stand_in_bases(session, units, unit);
     let base = bases.first()?.clone();
     let template = seat_invocation(units, unit, &base)
@@ -723,7 +729,7 @@ pub(crate) fn stand_in_reviewer(
                 real: Vec::new(),
                 bases,
                 builder_model: None,
-                consent: Some(consent),
+                authorized,
                 reason,
                 scope: si::BindingScope {
                     ord: Some(unit.ord),
@@ -775,7 +781,7 @@ pub(crate) fn stand_in_hold(
     unit: &WorkUnit,
     review: &QeReview,
 ) -> bool {
-    session.assurance.stand_in.is_none()
+    !crate::standin::can_route(&session.assurance, crate::standin::Role::QeReviewer)
         && review.outcome == OUTCOME_UNAVAILABLE
         && review
             .attempts

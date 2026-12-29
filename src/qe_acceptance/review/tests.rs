@@ -2647,6 +2647,8 @@ fn two_seats_of_one_step_send_tool_frames_with_their_own_cli() {
 /// The run's contract as a stand-in-aware launch persists it (`LaunchStandIn::apply`).
 fn aware(mut s: AgentSession, consent: bool) -> AgentSession {
     s.assurance = crate::standin::LaunchStandIn {
+        pause_on_reviewer_quota: false,
+        review_routing: None,
         review_models: Default::default(),
         aware: true,
         parties: Vec::new(),

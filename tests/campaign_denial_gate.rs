@@ -114,6 +114,7 @@ fn node(id: &str, hc: HumanConfirm, workflow_id: Option<&str>) -> CampaignNode {
     CampaignNode {
         node_id: id.to_string(),
         run_spec: RunSpec {
+            review: Default::default(),
             problem: format!("do {id}"),
             clis: vec![cli("a"), cli("b")],
             entity_mode: EntityMode::Shared,
@@ -122,6 +123,7 @@ fn node(id: &str, hc: HumanConfirm, workflow_id: Option<&str>) -> CampaignNode {
             workflow_id: workflow_id.map(str::to_string),
             skip_qe_acceptance_reason: None,
             force_qe_acceptance: false,
+            project_id: None,
         },
     }
 }

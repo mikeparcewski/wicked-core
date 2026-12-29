@@ -78,6 +78,24 @@ fn err<E: std::fmt::Display>(e: E) -> napi::Error {
     napi::Error::from_reason(e.to_string())
 }
 
+// Option<String> also accepts null, which could turn a malformed project write
+// into an installation-wide change. Only omission selects the wider scope.
+fn review_minimum_project(id: JsUnknown) -> napi::Result<Option<String>> {
+    match id.get_type()? {
+        ValueType::Undefined => Ok(None),
+        ValueType::String => Ok(Some(id.coerce_to_string()?.into_utf8()?.into_owned()?)),
+        _ => Err(err("projectId must be a string or omitted")),
+    }
+}
+
+// N-API's direct u32 conversion can truncate or wrap a stale sequence.
+fn review_policy_sequence(value: f64) -> napi::Result<u32> {
+    if !(0.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+        return Err(err("expectedSequence must be an unsigned 32-bit integer"));
+    }
+    Ok(value as u32)
+}
+
 /// Wall-clock now in unix seconds (for repo registration timestamps).
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -892,6 +910,11 @@ pub struct LaunchOptions {
     /// and the run behaves exactly as before, reduced assurance included; `true` with
     /// `reducedAssurance` REJECTS the launch.
     pub stand_in_aware: Option<bool>,
+    /// Pause if an evaluator hits quota and no eligible replacement remains. Defaults to false.
+    pub pause_on_reviewer_quota: Option<bool>,
+    /// Review routing for this run. Omit for existing behavior. Cannot accompany `standInJson`.
+    #[napi(ts_type = "'automatic' | 'judge_only'")]
+    pub review_routing: Option<String>,
     /// (DES-STANDIN-001 §3.8) Seats that authored the work under review: never seated for real in
     /// an independent role, still on the roster so a stand-in can be based on them. Only with
     /// `standInAware`.
@@ -985,6 +1008,20 @@ fn consider_rules_at(db_path: &str, query_json: &str) -> Result<String, String> 
     serde_json::to_string(&c).map_err(|e| e.to_string())
 }
 
+fn parse_review_routing(
+    value: Option<&str>,
+    has_consent: bool,
+) -> napi::Result<Option<wicked_core::ReviewRouting>> {
+    use wicked_core::ReviewRouting;
+    match value {
+        None => Ok(None),
+        Some(_) if has_consent => Err(err("cannot combine reviewRouting with standInJson")),
+        Some("automatic") => Ok(Some(ReviewRouting::Automatic)),
+        Some("judge_only") => Ok(Some(ReviewRouting::JudgeOnly)),
+        Some(_) => Err(err("reviewRouting must be automatic or judge_only")),
+    }
+}
+
 fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
     // (DES-STANDIN-001 §3.3, T-R14) A roster never hands in a stand-in: refused before typing,
     // which would drop an unknown `standIn` field silently.
@@ -995,6 +1032,11 @@ fn build_spec(o: LaunchOptions) -> napi::Result<LaunchSpec> {
         .map_err(|e| err(format!("clisJson is not a valid AgenticCli array: {e}")))?;
     let stand_in = wicked_core::LaunchStandIn {
         aware: o.stand_in_aware.unwrap_or(false),
+        pause_on_reviewer_quota: o.pause_on_reviewer_quota.unwrap_or(false),
+        review_routing: parse_review_routing(
+            o.review_routing.as_deref(),
+            o.stand_in_json.is_some(),
+        )?,
         review_models: o
             .stand_in_models_json
             .as_deref()
@@ -1079,6 +1121,15 @@ fn parse_plan(json: &str) -> napi::Result<wicked_core::PlanSteps> {
     serde_json::from_str(json).map_err(|e| err(format!("planJson is not a valid plan: {e}")))
 }
 
+// JS numbers must identify the exact opening. Never round or wrap one onto it.
+fn chat_opening_number(value: f64) -> napi::Result<u32> {
+    let n = value as u32;
+    if n == 0 || f64::from(n) != value {
+        return Err(err("a chat opening needs positive integer ord and gateSeq"));
+    }
+    Ok(n)
+}
+
 /// The decision `confirmGate` builds when it is handed `planJson` (an edit at a `plan_approval`
 /// gate): it requires `approve=true` and `action` omitted or `edit_plan`. `amend` beside it is the
 /// operator's NOTE to the steps the edited plan releases (crew#1139; [`Core::supports_plan_gate_note`]):
@@ -1135,8 +1186,51 @@ pub struct Core {
     db_path: String,
 }
 
+fn session_json(view: &wicked_core::SessionView) -> napi::Result<serde_json::Value> {
+    let units = view
+        .units
+        .iter()
+        .map(|u| -> napi::Result<_> {
+            let mut value = serde_json::to_value(u).map_err(err)?;
+            value["work_authors"] = serde_json::to_value(u.work_authors()).map_err(err)?;
+            Ok(value)
+        })
+        .collect::<napi::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "session": serde_json::to_value(&view.session).map_err(err)?,
+        "units": units,
+        "cursor_review_excluded_seats": view.cursor_review_excluded_seats(),
+    }))
+}
+
 #[napi]
 impl Core {
+    #[napi]
+    pub fn supports_job_decision() -> bool {
+        true
+    }
+
+    /// One read-only judgment about a job, step, delivery, app or document.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn job_decision(&self, run_id: String, about_json: String) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let about = serde_json::from_str(&about_json).map_err(err)?;
+            let answer = core.job_decision(&run_id, about).map_err(err)?;
+            serde_json::to_string(&answer).map_err(err)
+        })
+    }
+
+    /// Query a job's saved plan and proof without loading its transcript into the caller.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn workflow_bom(&self, run_id: String) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let bom = core.workflow_bom(&run_id).map_err(err)?;
+            serde_json::to_string(&bom).map_err(err)
+        })
+    }
+
     /// Spawn the store actor over the estate db at `path` with the PRODUCTION engine (real council
     /// dispatcher + real wrapped-CLI step runner — runs actual agentic CLIs). The actor lives until
     /// every handle is dropped.
@@ -1270,6 +1364,36 @@ impl Core {
         true
     }
 
+    /// Check before sending `reviewRouting`. Older addons silently drop unknown launch fields.
+    #[napi]
+    pub fn supports_review_routing() -> bool {
+        true
+    }
+
+    /// A document with an agent review step must have a matching reviewed manifest.
+    #[napi]
+    pub fn supports_document_review() -> bool {
+        true
+    }
+
+    /// An explicit judgment can accept a current independent evaluator's answer.
+    #[napi]
+    pub fn supports_person_as_judge() -> bool {
+        true
+    }
+
+    /// An interactive launch can opt into a hold on exhausted reviewer quota.
+    #[napi]
+    pub fn supports_reviewer_quota_pause() -> bool {
+        true
+    }
+
+    /// Check before sending per-node review settings to launchCampaign.
+    #[napi]
+    pub fn supports_campaign_review_routing() -> bool {
+        true
+    }
+
     #[napi]
     pub fn supports_helper_gates() -> bool {
         true
@@ -1277,6 +1401,12 @@ impl Core {
 
     #[napi]
     pub fn supports_rigor_profiles() -> bool {
+        true
+    }
+
+    /// (item 40) Whether this addon has `reassignSilentUnit` and `returnSeat`.
+    #[napi]
+    pub fn supports_silent_seats() -> bool {
         true
     }
 
@@ -1912,6 +2042,27 @@ impl Core {
             // (DES-TEAMING-002 T3) Approve a `plan_approval` gate WITH AN EDIT: `planJson` is the
             // edited plan (`action` omitted or `edit_plan`, `approve=true`). The engine accepts it
             // as the next rev or, refused, re-opens the gate.
+            if action.as_deref() == Some("release_review") {
+                // The host verifies a person's approval permission. Never
+                // infer a principal kind from the text of the audit label.
+                if !approve
+                    || amend.is_some()
+                    || amend_scope.is_some()
+                    || plan_json.is_some()
+                    || expect_plan_rev.is_some()
+                    || expect_ord.is_none()
+                    || expect_gate_seq.is_none()
+                    || actor.as_deref().is_none_or(|a| a.trim().is_empty())
+                {
+                    return Err(err(anyhow::anyhow!(
+                        "release_review requires a named approver, approve=true, ord and gateSeq only"
+                    )));
+                }
+                return core
+                    .confirm_gate_expecting(&run_id, HumanDecision::ReleaseReview, actor, expect)
+                    .map(status_token)
+                    .map_err(err);
+            }
             if let Some(json) = plan_json.as_deref() {
                 let decision = edit_decision(
                     approve,
@@ -2178,11 +2329,14 @@ impl Core {
     /// Validate + launch a campaign — a DAG of Runs (DES-CAMPAIGN-001). `defJson` is a
     /// `CampaignDef` JSON object in the engine wire shape (snake_case): `{ id, name?, nodes:
     /// [{ node_id, run_spec: { problem, clis, entity_mode, human_confirm?, repo_ref?,
-    /// workflow_id? } }], edges?: [{ from, to, condition? }], policy?, max_concurrency,
+    /// workflow_id?, stand_in_aware?, review_routing?, stand_in_models?, parties? } }],
+    /// edges?: [{ from, to, condition? }], policy?, max_concurrency,
     /// denial_gate?: "hold" | "auto_reject" }` — `denial_gate` (DES-L1 PR-1D, core#484) says what
     /// an unattended campaign does when a node parks at the engine's ESCALATION gate: `hold`
     /// (default) waits for a human, `auto_reject` answers it with Reject (the node cancels, its
     /// dependents follow the edge rule); def / run-level gates always hold.
+    /// On aware nodes, omit review_routing to ask, or use "automatic" or "judge_only".
+    /// No human consent is implied. Model entries use { defaultModel, models } by seat.
     /// Resolves to the campaign id. Fire-and-forget: independent nodes dispatch immediately and
     /// progress arrives as the `campaign*` CoreEvents — `subscribe()` first. Rejects a cycle /
     /// empty / duplicate-edge / unknown-edge-endpoint def at launch, before anything persists.
@@ -2269,11 +2423,7 @@ impl Core {
             // `null` (which would hand the UI a malformed row it can't distinguish from real data).
             let mut arr: Vec<serde_json::Value> = Vec::with_capacity(views.len());
             for v in &views {
-                arr.push(serde_json::json!({
-                    "session": serde_json::to_value(&v.session).map_err(err)?,
-                    "units": serde_json::to_value(&v.units).map_err(err)?,
-                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
-                }));
+                arr.push(session_json(v)?);
             }
             serde_json::to_string(&arr).map_err(err)
         })
@@ -2287,11 +2437,7 @@ impl Core {
         let core = self.inner.clone();
         task(move || {
             let view = match core.session_detail(&run_id).map_err(err)? {
-                Some(v) => serde_json::json!({
-                    "session": serde_json::to_value(&v.session).map_err(err)?,
-                    "units": serde_json::to_value(&v.units).map_err(err)?,
-                    "cursor_review_excluded_seats": v.cursor_review_excluded_seats(),
-                }),
+                Some(v) => session_json(&v)?,
                 None => serde_json::Value::Null,
             };
             serde_json::to_string(&view).map_err(err)
@@ -2428,7 +2574,7 @@ impl Core {
 
     /// (studio#1170, crew#1512) Every answer the run's open gate takes NOW, as a JSON
     /// `GateActions` object `{ord, gateKind, planRev?, gateSeq?, actions: [{action, intent, note,
-    /// noteIntent?, seats?, rules?, needsPlanRev?}]}`, or `null` when the run is not awaiting a
+    /// noteIntent?, seats?, rules?, needsPlanRev?, ruleOff?:{by,at,sequence,projectId?}}]}`, or `null` when the run is not awaiting a
     /// human. Each listed answer is one `confirmGate` (or, for `reassign`, `reassignUnit` then
     /// approve) accepts; nothing else is — except at an Apps publish's consent gate, judged on the
     /// QE record's tree, where a tree changed since the QE PASS is refused on answer
@@ -2719,6 +2865,33 @@ impl Core {
     ) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();
         task(move || propose_plan_json(&core, &run_id, &plan_json, &request_id))
+    }
+
+    /// Answer the numbered terminal chat gate and append one answer step in one actor command.
+    /// Returns the session status. On `gate_changed:` re-read the gate, never retry as two calls.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn continue_chat_turn(
+        &self,
+        run_id: String,
+        plan_json: String,
+        request_id: String,
+        expect_ord: f64,
+        expect_gate_seq: f64,
+        actor: Option<String>,
+    ) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            core.continue_chat_turn(
+                &run_id,
+                parse_plan(&plan_json)?,
+                &request_id,
+                chat_opening_number(expect_ord)?,
+                chat_opening_number(expect_gate_seq)?,
+                actor,
+            )
+            .map(status_token)
+            .map_err(err)
+        })
     }
 
     // ── Projects (DES-PROJECT-001) ─────────────────────────────────────────────
@@ -3077,6 +3250,96 @@ impl Core {
                 Some(n) => n as usize,
             };
             scoreboard_json(&db_path, docs_dir.as_deref(), cap)
+        })
+    }
+
+    /// Read the review minimum for a project or omit `projectId` for the installation.
+    /// Resolves to JSON with `required`, `sequence` and `effectiveRequired`.
+    #[napi(
+        ts_args_type = "projectId?: string",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn review_minimum(&self, project_id: JsUnknown) -> napi::Result<AsyncTask<CoreTask>> {
+        let project_id = review_minimum_project(project_id)?;
+        let core = self.inner.clone();
+        Ok(task(move || {
+            let view = core.review_minimum(project_id.as_deref()).map_err(err)?;
+            serde_json::to_string(&view).map_err(err)
+        }))
+    }
+
+    /// Save a review minimum using the sequence returned by `reviewMinimum`.
+    /// The host must authorize the administrator and supply their `actorId`.
+    /// Returns the updated view as JSON. A stale sequence rejects with `REVIEW_POLICY_STALE`.
+    #[napi(
+        ts_args_type = "required: boolean, expectedSequence: number, actorId: string, projectId?: string",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn set_review_minimum(
+        &self,
+        required: bool,
+        expected_sequence: f64,
+        actor_id: String,
+        project_id: JsUnknown,
+    ) -> napi::Result<AsyncTask<CoreTask>> {
+        let project_id = review_minimum_project(project_id)?;
+        let core = self.inner.clone();
+        Ok(task(move || {
+            let view = core
+                .set_review_minimum(
+                    required,
+                    review_policy_sequence(expected_sequence)?,
+                    &actor_id,
+                    project_id.as_deref(),
+                )
+                .map_err(err)?;
+            serde_json::to_string(&view).map_err(err)
+        }))
+    }
+
+    /// Check the run's review against the exact Git tree ready for delivery.
+    /// Resolves to JSON with `tree` and booleans `required`, `independentlyReviewed`,
+    /// `approvalRequired`, `bypassEnabled` and `blocked`. This check never approves delivery.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn delivery_review(&self, run_id: String, tree: String) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let view = core.delivery_review(&run_id, &tree).map_err(err)?;
+            serde_json::to_string(&view).map_err(err)
+        })
+    }
+
+    /// Read the installation's human approval requirement for delivery without another agent's review.
+    /// Resolves to JSON with `required` and `sequence`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn delivery_approval(&self) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let view = core.delivery_approval().map_err(err)?;
+            serde_json::to_string(&view).map_err(err)
+        })
+    }
+
+    /// Save the installation's delivery approval requirement using the sequence from `deliveryApproval`.
+    /// The host must authorize the administrator and supply their `actorId`.
+    /// Returns the updated view as JSON. A stale sequence rejects with `REVIEW_POLICY_STALE`.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn set_delivery_approval(
+        &self,
+        required: bool,
+        expected_sequence: f64,
+        actor_id: String,
+    ) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let view = core
+                .set_delivery_approval(
+                    required,
+                    review_policy_sequence(expected_sequence)?,
+                    &actor_id,
+                )
+                .map_err(err)?;
+            serde_json::to_string(&view).map_err(err)
         })
     }
 
@@ -3912,6 +4175,46 @@ impl Core {
             Ok("ok".to_string())
         })
     }
+
+    /// (item 40) The launcher found the worker of unit `ord` SILENT past its limit: stop it, take its seat out
+    /// for this run (`seatBenched {source: 'silence'}`) and go on with the next eligible seat, or pause at the
+    /// dead-seat gate when there is none. `seat` and `attempt` (`session.attempt`) name the worker it saw:
+    /// rejects, and changes nothing, unless exactly that one still runs the current unit and waits for no
+    /// person's answer. A person's own move is `reassignUnit`, which takes no seat out.
+    #[napi]
+    pub fn reassign_silent_unit(
+        &self,
+        run_id: String,
+        ord: u32,
+        seat: String,
+        attempt: u32,
+        silent_ms: f64,
+    ) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let worker = wicked_core::SilentWorker {
+                seat,
+                attempt,
+                // A float cast saturates: a negative or odd number reads as 0, never wraps.
+                silent_ms: silent_ms as u64,
+            };
+            core.reassign_silent_unit(&run_id, ord, worker)
+                .map_err(err)?;
+            Ok("ok".to_string())
+        })
+    }
+
+    /// (item 40) A PERSON (`by`, authorized by the launcher) brings back a seat this run took out for silence
+    /// (`seatBenchLifted {by}`). Moves and answers nothing. Resolves to JSON: `null`, or the reason the seat is
+    /// still out (signed out, quota, excluded): that hold is not cleared. Rejects when it is not out for silence.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn return_seat(&self, run_id: String, cli: String, by: String) -> AsyncTask<CoreTask> {
+        let core = self.inner.clone();
+        task(move || {
+            let still_out = core.return_seat(&run_id, &cli, &by).map_err(err)?;
+            serde_json::to_string(&still_out).map_err(err)
+        })
+    }
 }
 
 // ── the live-event subscription handle ─────────────────────────────────────────
@@ -4126,6 +4429,28 @@ mod tests {
                     .contains("seatsJson is not a valid QE reviewer seat array"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn review_routing_is_optional_and_never_combined_with_consent() {
+        use wicked_core::ReviewRouting::{Automatic, JudgeOnly};
+        for consent in [false, true] {
+            assert!(matches!(parse_review_routing(None, consent), Ok(None)));
+        }
+        assert!(matches!(
+            parse_review_routing(Some("automatic"), false),
+            Ok(Some(Automatic))
+        ));
+        assert!(matches!(
+            parse_review_routing(Some("judge_only"), false),
+            Ok(Some(JudgeOnly))
+        ));
+        for mode in ["automatic", "judge_only"] {
+            assert!(parse_review_routing(Some(mode), true).is_err());
+        }
+        for bad in ["", " automatic", "judgeOnly", "always", "unknown"] {
+            assert!(parse_review_routing(Some(bad), false).is_err());
         }
     }
 
@@ -4429,6 +4754,14 @@ mod tests {
         assert_eq!(shadow["scope"], format!("project:{}", project.id));
         for key in ["title", "summary", "use_when"] {
             assert!(shadow.get(key).is_none(), "{key} on {shadow}");
+        }
+    }
+
+    #[test]
+    fn chat_turn_opening_numbers_cannot_wrap_or_round() {
+        assert_eq!(chat_opening_number(7.0).unwrap(), 7);
+        for bad in [0.0, -1.0, 1.5, f64::NAN, f64::INFINITY, 4_294_967_297.0] {
+            assert!(chat_opening_number(bad).is_err());
         }
     }
 
@@ -5461,6 +5794,7 @@ mod tests {
                 ord: 2,
                 cli: s(),
                 reason: s(),
+                by: None,
             },
             "seatBenchLifted",
             &["type", "session", "ord", "cli", "reason"],

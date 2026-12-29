@@ -158,6 +158,8 @@ fn spec(sid: &str, stand_in: LaunchStandIn) -> LaunchSpec {
 
 fn aware(consent: Option<StandInConsent>) -> LaunchStandIn {
     LaunchStandIn {
+        pause_on_reviewer_quota: false,
+        review_routing: None,
         review_models: Default::default(),
         aware: true,
         parties: Vec::new(),
@@ -233,6 +235,68 @@ fn review_receipt(evs: &[CoreEvent], sid: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("the review's gateEvaluated: {evs:?}"))
 }
 
+#[test]
+fn actual_evaluator_verdict_is_recorded_for_the_current_work_only() {
+    for (name, second, automatic) in [
+        ("actual-one", false, false),
+        ("actual-two", true, false),
+        ("auto-one", false, true),
+        ("auto-two", true, true),
+    ] {
+        let (core, _) = engine(name);
+        let def = r#"{"id":"explicit-review","phases":[
+            {"id":"build","kind":"build","role":"creator","gate":"auto"},
+            {"id":"review","kind":"review","role":"evaluator","gate":"auto","depends_on":["build"]}]}"#;
+        core.register_workflow(def).unwrap();
+        let ev = core.subscribe();
+        let mut policy = aware((!automatic).then(consent));
+        if automatic {
+            policy.review_routing = Some(wicked_core::ReviewRouting::Automatic);
+        }
+        let mut launch = spec(name, policy);
+        launch.workflow = Some("explicit-review".into());
+        if second {
+            launch.clis.push(cli("codex"));
+        }
+        core.launch_run(launch).unwrap();
+        let evs = collect_until(&ev, Duration::from_secs(30), ends(name));
+        let r = review_receipt(&evs, name);
+        if automatic {
+            assert_eq!(r["reviewRouting"], "automatic", "{r}");
+            let saved = session(name, name).unwrap();
+            assert_eq!(
+                saved.assurance.review_routing,
+                Some(wicked_core::ReviewRouting::Automatic)
+            );
+            assert!(saved.assurance.stand_in.is_none());
+        } else {
+            assert!(r.get("reviewRouting").is_none());
+        }
+        let review = &r["reviews"][0];
+        assert_eq!(review["role"], "evaluator", "{r}");
+        assert_eq!(
+            review["seat"],
+            if second { "codex" } else { "claude~1" },
+            "{r}"
+        );
+        assert_eq!(
+            review["method"],
+            if second {
+                "other_agent"
+            } else {
+                "fresh_session"
+            },
+            "{r}"
+        );
+        assert_eq!(review["ord"], 2);
+        assert_eq!(review["attempt"], r["attempt"]);
+        assert_eq!(review["outcome"], "pass");
+        assert_eq!(review["accepted"], true);
+        assert_eq!(review["subject"].as_str().unwrap().len(), 64);
+        assert!(!review.to_string().contains(BUILT_MARKER));
+    }
+}
+
 /// T-R4 (with consent): the review is seated on the stand-in `claude~1`, announced
 /// (`standInSeated`) and distributed `stand_in` before it runs, runs on claude's own template with
 /// the stand-in preface first in its context, and its receipt is canonical (`roles`,
@@ -305,6 +369,9 @@ fn a_one_seat_aware_run_with_consent_reviews_on_a_stand_in() {
     assert_eq!(r["roles"][0]["filled"], "stand_in", "{r}");
     assert_eq!(r["roles"][0]["state"], "answered", "{r}");
     assert_eq!(r["roles"][0]["seat"], "claude~1", "{r}");
+    // The registered phase is neutral. The launch stamped a seat and the output
+    // contains PASS, but there was no evaluator contract. Never infer approval.
+    assert!(r.get("reviews").is_none(), "{r}");
     // The conservative legacy projection: never ran, a null evaluator, skipped `stand_in`.
     assert!(
         !r["ran"]
@@ -582,6 +649,8 @@ fn aware_and_reduced_or_consent_without_aware_is_refused_at_launch() {
     let s = spec(
         "standin-consent-unaware",
         LaunchStandIn {
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             review_models: Default::default(),
             aware: false,
             parties: Vec::new(),

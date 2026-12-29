@@ -226,6 +226,8 @@ fn spec(sid: &str, repo_ref: &str, def: &str, consent: Option<StandInConsent>) -
         helper_gate_seats: Vec::new(),
         rigor_profile: None,
         stand_in: LaunchStandIn {
+            pause_on_reviewer_quota: false,
+            review_routing: None,
             review_models: Default::default(),
             aware: true,
             parties: Vec::new(),
@@ -427,6 +429,17 @@ fn a_one_cli_judge_uses_the_alternate_model_and_discloses_the_stand_in() {
     let events = collect_until(&ev, ends(sid));
     let receipt = fix_receipt(&events, sid);
     assert_eq!(judge_role(&receipt)["filled"], "stand_in", "{receipt}");
+    let review = &receipt["reviews"][0];
+    assert_eq!(review["role"], "judge");
+    assert_eq!(review["outcome"], "pass");
+    assert_eq!(
+        review["method"], "fresh_session",
+        "a requested model is not proof of execution"
+    );
+    assert_eq!(review["seat"], "claude~1");
+    assert_eq!(review["ord"], 1);
+    assert_eq!(review["attempt"], receipt["attempt"]);
+    assert_eq!(review["subject"].as_str().unwrap().len(), 64);
     let calls = rig.stand_in_invocations.lock().unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].contains(" --model=alternate-review "), "{calls:?}");
@@ -466,6 +479,13 @@ fn t_r5_a_pinned_stand_in_judge_passes_on_pass_and_denies_on_reject() {
         assert_eq!(fixes, 1, "{word}");
         let r = fix_receipt(&evs, &sid);
         assert_eq!(judge_role(&r)["filled"], "stand_in", "{word}: {r}");
+        let actual = &r["reviews"][0];
+        assert_eq!(
+            actual["outcome"],
+            if pass { "pass" } else { "changes_requested" }
+        );
+        assert_eq!(actual["method"], "fresh_session");
+        assert_eq!(actual["accepted"], pass);
         let gated = evs.iter().find_map(|e| match e {
             CoreEvent::GateEvaluated {
                 session,

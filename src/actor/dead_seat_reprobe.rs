@@ -108,6 +108,7 @@ pub(super) fn fold(
                 amend_scope: Default::default(),
             },
             actor: Some(crate::power::BENCH_REPROBE_ACTOR.to_string()),
+            next_turn: None,
             expect: Some(GateExpect {
                 ord: Some(unit.ord),
                 plan_rev: None,
@@ -151,6 +152,7 @@ pub(super) fn fold_bench_reprobes(
                         ord,
                         cli,
                         reason,
+                        by: None,
                     }
                 }
                 crate::seat_bench::Applied::Rebenched {
@@ -326,7 +328,7 @@ mod tests {
         );
         assert!(matches!(
             erx.try_recv().unwrap(),
-            CoreEvent::SeatBenchLifted { session, ord: 7, cli, reason }
+            CoreEvent::SeatBenchLifted { session, ord: 7, cli, reason, by: None }
                 if session == run_id && cli == "codex" && reason == "not_logged_in"
         ));
         match rx.try_recv().expect("approve queued") {

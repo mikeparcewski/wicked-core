@@ -144,6 +144,7 @@ fn fold_on(
     };
     let output = crate::workflow::stub_output(&units[0]);
     let outcome = apply_and_finish_unit(
+        None,
         &mut store,
         &mut units[0],
         &output,
@@ -450,6 +451,7 @@ fn fold_review_after_build(
     };
     let output = crate::workflow::stub_output(review);
     let outcome = apply_and_finish_unit(
+        None,
         &mut store,
         review,
         &output,
@@ -672,6 +674,7 @@ fn a_rule_check_stand_in_after_a_send_back_keeps_its_verdict_2044() {
     };
     let output = crate::workflow::stub_output(&units[0]);
     apply_and_finish_unit(
+        None,
         &mut store,
         &mut units[0],
         &output,
@@ -852,4 +855,118 @@ fn an_offered_stand_in_the_rule_check_never_asked_is_not_recorded() {
         .as_ref()
         .and_then(|r| r.roles.as_ref())
         .is_some_and(|roles| roles.iter().any(|r| r.role == "rule_judge")));
+}
+
+/// core#1965: the fold on a deliver step whose rule check KEPT its rule on `key`, on a consented
+/// run whose work `a` wrote. Whether it was approved, and the run's stand-ins.
+fn fold_delivery_on(sid: &str, key: &str) -> (bool, Vec<crate::standin::StandInBinding>) {
+    use wicked_apps_core::ToNode;
+    let mut store = wicked_apps_core::open_store(Some(":memory:")).unwrap();
+    let mut sink = |_e: CoreEvent| {};
+    let Planned {
+        units,
+        workflow_id,
+        cli_keys,
+        ..
+    } = plan_and_distribute(
+        &mut store,
+        &[cli("a"), cli("b")],
+        "Do step one.",
+        EntityMode::Shared,
+        sid,
+        crate::domain::HumanConfirm::None,
+        false,
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        &mut sink,
+        None,
+        false,
+        false,
+        Vec::new(),
+        None,
+        false,
+        &crate::assurance::QeOverride::Auto,
+    )
+    .expect("plan");
+    let mut s = crate::domain::get_session(&store, sid).unwrap().unwrap();
+    s.assurance = crate::standin::LaunchStandIn {
+        review_models: Default::default(),
+        aware: true,
+        consent: Some(crate::standin::StandInConsent {
+            scope: crate::standin::SCOPE_JOB.into(),
+            by: "local (human)".into(),
+            at: 1,
+            via: "launch".into(),
+        }),
+        ..Default::default()
+    }
+    .apply(s.assurance);
+    crate::domain::put_node(&mut store, s.to_node()).unwrap();
+    let mut wrote = units[0].clone();
+    wrote.stage = crate::domain::StageKind::Build;
+    wrote.assigned_cli = Some("a".into());
+    crate::domain::put_node(&mut store, wrote.to_node()).unwrap();
+    let mut deliver = crate::domain::WorkUnit::pending(
+        format!("{sid}:deliver"),
+        sid,
+        units.len() as u32 + 1,
+        "deliver",
+    );
+    deliver.tool_cmd = Some(vec!["true".into()]);
+    crate::domain::put_node(&mut store, deliver.to_node()).unwrap();
+    let mut kept = row("K", RuleStatus::Kept, RuleHow::Judge, "Fixes 17");
+    kept.judge = Some(key.into());
+    let evidence = crate::workflow::UnitEvidence {
+        rule_check: Some(RuleCheckReport {
+            rows: vec![kept],
+            seats: vec![key.into()],
+            calls: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let output = crate::workflow::stub_output(&deliver);
+    let outcome = apply_and_finish_unit(
+        None,
+        &mut store,
+        &mut deliver,
+        &output,
+        &workflow_id,
+        EntityMode::Shared,
+        sid,
+        0,
+        false,
+        false,
+        &cli_keys,
+        None,
+        &evidence,
+        &mut |_e| {},
+        None,
+    )
+    .expect("apply");
+    let session = crate::domain::get_session(&store, sid).unwrap().unwrap();
+    (outcome.approved, session.assurance.stand_ins)
+}
+
+/// core#1965: the fold counts a delivery's stand-in only as the run's own offer on a seat that
+/// wrote the work, and records it. Another slot, or a helper that wrote nothing, keeps no verdict.
+#[test]
+fn a_delivery_stand_in_counts_only_as_the_runs_offer_on_an_author_1965() {
+    let (approved, stand_ins) = fold_delivery_on("rc-delivery", "a~1");
+    assert!(approved);
+    assert_eq!(stand_ins.len(), 1);
+    assert_eq!(stand_ins[0].key, "a~1");
+    assert_eq!(stand_ins[0].role, crate::standin::Role::RuleJudge);
+    assert_eq!(stand_ins[0].state, crate::standin::STATE_ANSWERED);
+    for (sid, key) in [("rc-delivery-slot", "a~7"), ("rc-delivery-other", "b~1")] {
+        let (approved, stand_ins) = fold_delivery_on(sid, key);
+        assert!(!approved, "{key}");
+        assert!(stand_ins.is_empty(), "{key}: {stand_ins:?}");
+    }
 }

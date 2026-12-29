@@ -143,6 +143,7 @@ fn node(id: &str, workflow: &str, skip: Option<&str>, force: bool) -> CampaignNo
     CampaignNode {
         node_id: id.into(),
         run_spec: RunSpec {
+            review: Default::default(),
             problem: "Fix the thing.".into(),
             clis: vec![cli("codex"), cli("claude")],
             entity_mode: EntityMode::Shared,
@@ -151,6 +152,7 @@ fn node(id: &str, workflow: &str, skip: Option<&str>, force: bool) -> CampaignNo
             workflow_id: Some(workflow.into()),
             skip_qe_acceptance_reason: skip.map(str::to_string),
             force_qe_acceptance: force,
+            project_id: None,
         },
     }
 }

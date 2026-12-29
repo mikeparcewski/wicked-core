@@ -177,6 +177,10 @@ export interface LaunchOptions {
    * `reducedAssurance` REJECTS the launch.
    */
   standInAware?: boolean
+  /** Pause if an evaluator hits quota and no eligible replacement remains. Defaults to false. */
+  pauseOnReviewerQuota?: boolean
+  /** Review routing for this run. Omit for existing behavior. Cannot accompany `standInJson`. */
+  reviewRouting?: 'automatic' | 'judge_only'
   /**
    * (DES-STANDIN-001 §3.8) Seats that authored the work under review: never seated for real in
    * an independent role, still on the roster so a stand-in can be based on them. Only with
@@ -241,6 +245,11 @@ export interface LaunchOptions {
  * council + wrapped-CLI subprocesses) or [`Core::spawn_stub`] (deterministic offline engine).
  */
 export declare class Core {
+  static supportsJobDecision(): boolean
+  /** One read-only judgment about a job, step, delivery, app or document. */
+  jobDecision(runId: string, aboutJson: string): Promise<string>
+  /** Query a job's saved plan and proof without loading its transcript into the caller. */
+  workflowBom(runId: string): Promise<string>
   /**
    * Spawn the store actor over the estate db at `path` with the PRODUCTION engine (real council
    * dispatcher + real wrapped-CLI step runner — runs actual agentic CLIs). The actor lives until
@@ -334,8 +343,20 @@ export declare class Core {
    * ignores `power` (napi drops an undeclared field), so a launcher keys on this first.
    */
   static supportsPowerMode(): boolean
+  /** Check before sending `reviewRouting`. Older addons silently drop unknown launch fields. */
+  static supportsReviewRouting(): boolean
+  /** A document with an agent review step must have a matching reviewed manifest. */
+  static supportsDocumentReview(): boolean
+  /** An explicit judgment can accept a current independent evaluator's answer. */
+  static supportsPersonAsJudge(): boolean
+  /** An interactive launch can opt into a hold on exhausted reviewer quota. */
+  static supportsReviewerQuotaPause(): boolean
+  /** Check before sending per-node review settings to launchCampaign. */
+  static supportsCampaignReviewRouting(): boolean
   static supportsHelperGates(): boolean
   static supportsRigorProfiles(): boolean
+  /** (item 40) Whether this addon has `reassignSilentUnit` and `returnSeat`. */
+  static supportsSilentSeats(): boolean
   /**
    * (J6 C1b) Whether this addon carries a domain-extraction run's scope (`LaunchOptions.scopeJson`).
    * An older addon drops the field (napi ignores an undeclared one), and its engine runs the old
@@ -630,11 +651,14 @@ export declare class Core {
    * Validate + launch a campaign — a DAG of Runs (DES-CAMPAIGN-001). `defJson` is a
    * `CampaignDef` JSON object in the engine wire shape (snake_case): `{ id, name?, nodes:
    * [{ node_id, run_spec: { problem, clis, entity_mode, human_confirm?, repo_ref?,
-   * workflow_id? } }], edges?: [{ from, to, condition? }], policy?, max_concurrency,
+   * workflow_id?, stand_in_aware?, review_routing?, stand_in_models?, parties? } }],
+   * edges?: [{ from, to, condition? }], policy?, max_concurrency,
    * denial_gate?: "hold" | "auto_reject" }` — `denial_gate` (DES-L1 PR-1D, core#484) says what
    * an unattended campaign does when a node parks at the engine's ESCALATION gate: `hold`
    * (default) waits for a human, `auto_reject` answers it with Reject (the node cancels, its
    * dependents follow the edge rule); def / run-level gates always hold.
+   * On aware nodes, omit review_routing to ask, or use "automatic" or "judge_only".
+   * No human consent is implied. Model entries use { defaultModel, models } by seat.
    * Resolves to the campaign id. Fire-and-forget: independent nodes dispatch immediately and
    * progress arrives as the `campaign*` CoreEvents — `subscribe()` first. Rejects a cycle /
    * empty / duplicate-edge / unknown-edge-endpoint def at launch, before anything persists.
@@ -753,7 +777,7 @@ export declare class Core {
   /**
    * (studio#1170, crew#1512) Every answer the run's open gate takes NOW, as a JSON
    * `GateActions` object `{ord, gateKind, planRev?, gateSeq?, actions: [{action, intent, note,
-   * noteIntent?, seats?, rules?, needsPlanRev?}]}`, or `null` when the run is not awaiting a
+   * noteIntent?, seats?, rules?, needsPlanRev?, ruleOff?:{by,at,sequence,projectId?}}]}`, or `null` when the run is not awaiting a
    * human. Each listed answer is one `confirmGate` (or, for `reassign`, `reassignUnit` then
    * approve) accepts; nothing else is — except at an Apps publish's consent gate, judged on the
    * QE record's tree, where a tree changed since the QE PASS is refused on answer
@@ -904,6 +928,11 @@ export declare class Core {
    */
   proposePlan(runId: string, planJson: string, requestId: string): Promise<string>
   /**
+   * Answer the numbered terminal chat gate and append one answer step in one actor command.
+   * Returns the session status. On `gate_changed:` re-read the gate, never retry as two calls.
+   */
+  continueChatTurn(runId: string, planJson: string, requestId: string, expectOrd: number, expectGateSeq: number, actor?: string | undefined | null): Promise<string>
+  /**
    * Create a project. Resolves to the persisted `Project` as a JSON object
    * (`{ id, name, description, status, scope, created_at, updated_at }`). Rejects on an
    * empty/overlong name or a name already used by an ACTIVE project (the API's 409).
@@ -1026,6 +1055,34 @@ export declare class Core {
    * `rules drift`'s job.
    */
   governanceScoreboard(docsDir?: string | undefined | null, ambiguityCap?: number | undefined | null): Promise<string>
+  /**
+   * Read the review minimum for a project or omit `projectId` for the installation.
+   * Resolves to JSON with `required`, `sequence` and `effectiveRequired`.
+   */
+  reviewMinimum(projectId?: string): Promise<string>
+  /**
+   * Save a review minimum using the sequence returned by `reviewMinimum`.
+   * The host must authorize the administrator and supply their `actorId`.
+   * Returns the updated view as JSON. A stale sequence rejects with `REVIEW_POLICY_STALE`.
+   */
+  setReviewMinimum(required: boolean, expectedSequence: number, actorId: string, projectId?: string): Promise<string>
+  /**
+   * Check the run's review against the exact Git tree ready for delivery.
+   * Resolves to JSON with `tree` and booleans `required`, `independentlyReviewed`,
+   * `approvalRequired`, `bypassEnabled` and `blocked`. This check never approves delivery.
+   */
+  deliveryReview(runId: string, tree: string): Promise<string>
+  /**
+   * Read the installation's human approval requirement for delivery without another agent's review.
+   * Resolves to JSON with `required` and `sequence`.
+   */
+  deliveryApproval(): Promise<string>
+  /**
+   * Save the installation's delivery approval requirement using the sequence from `deliveryApproval`.
+   * The host must authorize the administrator and supply their `actorId`.
+   * Returns the updated view as JSON. A stale sequence rejects with `REVIEW_POLICY_STALE`.
+   */
+  setDeliveryApproval(required: boolean, expectedSequence: number, actorId: string): Promise<string>
   /**
    * Upsert a governance policy. `policy_json` is a JSON-serialized `Policy` object
    * (fields: id, kind, applies_to, effect, trigger, severity, criteria, rule, obligations).
@@ -1512,6 +1569,20 @@ export declare class Core {
    * dispatching it (the attempt does not move); approving the gate then runs it once, there.
    */
   reassignUnit(runId: string, ord: number, newCli?: string | undefined | null): Promise<unknown>
+  /**
+   * (item 40) The launcher found the worker of unit `ord` SILENT past its limit: stop it, take its seat out
+   * for this run (`seatBenched {source: 'silence'}`) and go on with the next eligible seat, or pause at the
+   * dead-seat gate when there is none. `seat` and `attempt` (`session.attempt`) name the worker it saw:
+   * rejects, and changes nothing, unless exactly that one still runs the current unit and waits for no
+   * person's answer. A person's own move is `reassignUnit`, which takes no seat out.
+   */
+  reassignSilentUnit(runId: string, ord: number, seat: string, attempt: number, silentMs: number): Promise<unknown>
+  /**
+   * (item 40) A PERSON (`by`, authorized by the launcher) brings back a seat this run took out for silence
+   * (`seatBenchLifted {by}`). Moves and answers nothing. Resolves to JSON: `null`, or the reason the seat is
+   * still out (signed out, quota, excluded): that hold is not cleared. Rejects when it is not out for silence.
+   */
+  returnSeat(runId: string, cli: string, by: string): Promise<string>
 }
 /**
  * A live event subscription returned by [`Core::subscribe`]. Owns the FIFO pump thread + its
@@ -1638,6 +1709,8 @@ export declare class Subscription {
  * 'judge'`; `reason` the persisted bench reason, e.g. 'quota_exhausted (no success in the run)').
  * Emitted once per seat, when the bench is added; a later unit planned on that seat is re-seated
  * before it runs (`unitReassigned`). A launcher can keep the seat out of its next launches.
+ * `source: 'silence'` (additive): the launcher found it silent (`reassignSilentUnit`). Such a bench never
+ * lifts by itself; `returnSeat`, a person's, lifts it: seatBenchLifted then carries `by`.
  * TR-W1b (additive): a CREATOR floor's repoChecksEvaluated carries `changed: {status, path}[]` —
  * every path the unit changed (its dispatch baseline tree against the tree the checks ran on,
  * repo-relative, `git diff-tree --name-status` statuses, any way of editing) — capped at 200, and

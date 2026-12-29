@@ -85,6 +85,29 @@ impl StepRunner for Hold {
     }
 }
 
+/// [`Hold`], with a PA that rates a repo-less run in the lowest band: only the assurance contract,
+/// never the risk band, can then add a step.
+struct HoldLowRisk(Hold);
+impl StepRunner for HoldLowRisk {
+    fn run_unit(&self, input: &StepInput) -> StepOutput {
+        let mut out = self.0.run_unit(input);
+        if input.unit.id.ends_with(":pa-scope") {
+            out.output = r#"RISK {"score":5,"reasons":["internal"]}"#.into();
+        }
+        out
+    }
+}
+
+fn spawn_low_risk(db: &str) -> Rig {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let core = Core::spawn_with_engine(
+        db.to_string(),
+        Arc::new(StubDispatcher),
+        Arc::new(HoldLowRisk(Hold(gate.clone()))),
+    );
+    Rig { core, gate }
+}
+
 fn cli(key: &str) -> AgenticCli {
     AgenticCli {
         key: key.into(),
@@ -575,6 +598,7 @@ fn e_a_campaign_node_naming_a_preset_launches_it() {
         nodes: vec![CampaignNode {
             node_id: "n1".into(),
             run_spec: RunSpec {
+                review: Default::default(),
                 problem: "add SSO login".into(),
                 clis: vec![cli("a"), cli("b")],
                 entity_mode: EntityMode::Shared,
@@ -583,6 +607,7 @@ fn e_a_campaign_node_naming_a_preset_launches_it() {
                 workflow_id: Some("my-flow".into()),
                 skip_qe_acceptance_reason: None,
                 force_qe_acceptance: false,
+                project_id: None,
             },
         }],
         name: "camp".into(),
@@ -2040,4 +2065,267 @@ fn review_change_verdict_judges_the_review_not_the_change() {
     for (id, s) in [("review", &review), ("semantic", &semantic)] {
         assert!(!s.contains('\n'), "{id}: single-line by pty contract");
     }
+}
+
+/// The built-in workflows that keep a result and author no reviewer, as a lowest-risk launch plans
+/// them: the floor's `critique` is the only step added after the PA's `pa-scope`.
+const KEPT_RESULTS: [(&str, &[&str]); 6] = [
+    (
+        "capture-learnings",
+        &["pa-scope", "churn", "hotspots", "capture", "critique"],
+    ),
+    (
+        "demo-human-review",
+        &["pa-scope", "probe", "plan", "critique", "record"],
+    ),
+    (
+        "interactive-chat",
+        &[
+            "pa-scope",
+            "understand",
+            "revise",
+            "measure-pages",
+            "critique",
+        ],
+    ),
+    (
+        "interactive-draft",
+        &["pa-scope", "draft", "measure-pages", "critique"],
+    ),
+    ("interactive-edit", &["pa-scope", "edit", "critique"]),
+    (
+        "steering-author",
+        &["pa-scope", "analyze", "propose", "critique"],
+    ),
+];
+
+fn ids_of(run: &str, units: &[WorkUnit]) -> Vec<String> {
+    rows(run, units).into_iter().map(|r| r.0).collect()
+}
+
+/// A result that is kept is reviewed at any risk: each of the six, a saved copy of it, and its
+/// preview plan the same steps, reviewer included. Reduced assurance, the person's own opt-in,
+/// still plans the workflow without the review.
+#[test]
+fn a_kept_result_is_reviewed_at_the_lowest_risk() {
+    let dir = tmp_dir("kept");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let rig = spawn_low_risk(&db);
+    let launch = |run: &str, workflow: &str, reduced: bool| {
+        let mut s = spec(run, workflow, None);
+        s.reduced_assurance = reduced;
+        rig.core.launch_run(s).unwrap();
+        ids_of(run, &units_of(&rig.core, run))
+    };
+    for (ix, (name, want)) in KEPT_RESULTS.iter().enumerate() {
+        let steps = wicked_core::builtin_presets()
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .unwrap()
+            .1;
+        let preview = rig
+            .core
+            .preview_plan(
+                wicked_core::PlanSteps {
+                    steps: steps.clone(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+                HumanConfirm::None,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let shown: Vec<&str> = preview.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(shown, *want, "{name}: the preview shows the review");
+
+        // A demo launch needs a recording folder prepared by its launcher; its preview is above.
+        if *name == "demo-human-review" {
+            continue;
+        }
+        let run = format!("rk{ix}");
+        assert_eq!(launch(&run, name, false), *want, "{name}");
+        let units = units_of(&rig.core, &run);
+        let review = units
+            .iter()
+            .find(|u| u.catalog.as_deref() == Some("critique"))
+            .unwrap();
+        assert_eq!(row(&run, review).2, "evaluator", "{name}");
+
+        let copy = format!("my-{name}");
+        put(&rig.core, &copy, None, steps);
+        assert_eq!(
+            launch(&format!("rc{ix}"), &copy, false),
+            *want,
+            "{name}: a saved copy"
+        );
+
+        let without: Vec<&str> = want.iter().copied().filter(|s| *s != "critique").collect();
+        assert_eq!(
+            launch(&format!("rr{ix}"), name, true),
+            without,
+            "{name}: reduced assurance"
+        );
+    }
+}
+
+/// A person's own workflow that keeps a result is reviewed too; a read-only chat gets no reviewer.
+#[test]
+fn an_own_workflow_is_reviewed_and_a_read_only_chat_is_not() {
+    let dir = tmp_dir("own");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let rig = spawn_low_risk(&db);
+    put(
+        &rig.core,
+        "my-letter",
+        None,
+        vec![
+            step("understand", "read", &[]),
+            step("produce", "letter", &["read"]),
+        ],
+    );
+    rig.core
+        .launch_run(spec("rown", "my-letter", None))
+        .unwrap();
+    assert_eq!(
+        ids_of("rown", &units_of(&rig.core, "rown")),
+        ["pa-scope", "read", "letter", "critique"]
+    );
+    rig.core.launch_run(spec("rchat", "chat", None)).unwrap();
+    let chat = units_of(&rig.core, "rchat");
+    assert!(
+        rows("rchat", &chat).iter().all(|r| r.2 != "evaluator"),
+        "{:?}",
+        rows("rchat", &chat)
+    );
+}
+
+/// "build, review, build again": the second change is reviewed too, in a person's own workflow and in
+/// its preview. Reduced assurance plans it as written.
+#[test]
+fn a_change_after_the_review_is_reviewed_again() {
+    let dir = tmp_dir("late");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let rig = spawn_low_risk(&db);
+    let steps = vec![
+        step("produce", "draft", &[]),
+        step("critique", "check", &["draft"]),
+        step("produce", "redraft", &["check"]),
+    ];
+    let want = ["pa-scope", "draft", "check", "redraft", "critique"];
+    let preview = rig
+        .core
+        .preview_plan(
+            wicked_core::PlanSteps {
+                steps: steps.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+            HumanConfirm::None,
+        )
+        .unwrap();
+    let shown: Vec<&str> = preview.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(shown, want);
+    put(&rig.core, "my-redraft", None, steps);
+    rig.core
+        .launch_run(spec("rlate", "my-redraft", None))
+        .unwrap();
+    assert_eq!(ids_of("rlate", &units_of(&rig.core, "rlate")), want);
+    let mut reduced = spec("rlatered", "my-redraft", None);
+    reduced.reduced_assurance = true;
+    rig.core.launch_run(reduced).unwrap();
+    assert_eq!(
+        ids_of("rlatered", &units_of(&rig.core, "rlatered")),
+        want[..4]
+    );
+}
+
+#[test]
+fn a_reduced_redraft_observes_the_minimum_without_adding_review_to_chat() {
+    let dir = tmp_dir("required-redraft");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let rig = spawn_low_risk(&db);
+    put(
+        &rig.core,
+        "required-redraft",
+        None,
+        vec![
+            step("produce", "draft", &[]),
+            step("critique", "check", &["draft"]),
+            step("produce", "redraft", &["check"]),
+        ],
+    );
+    rig.core.set_review_minimum(true, 0, "admin", None).unwrap();
+    let mut reduced = spec("rrequired", "required-redraft", None);
+    reduced.reduced_assurance = true;
+    rig.core.launch_run(reduced).unwrap();
+    assert_eq!(
+        ids_of("rrequired", &units_of(&rig.core, "rrequired")),
+        ["pa-scope", "draft", "check", "redraft", "critique"]
+    );
+    let mut read = spec("rread", "chat", None);
+    read.reduced_assurance = true;
+    rig.core.launch_run(read).unwrap();
+    let chat = units_of(&rig.core, "rread");
+    assert!(rows("rread", &chat).iter().all(|r| r.2 != "evaluator"));
+}
+
+/// A run saved before the rule keeps its plan: its state says nothing about the last writer.
+#[test]
+fn a_run_started_before_the_rule_is_not_held_to_it() {
+    let mut now = serde_json::to_value(wicked_core::TeamPlanState {
+        requires_evaluator: true,
+        reviews_last_write: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(now
+        .as_object_mut()
+        .unwrap()
+        .remove("reviews_last_write")
+        .is_some());
+    let old: wicked_core::TeamPlanState = serde_json::from_value(now).unwrap();
+    assert_eq!(
+        (old.requires_evaluator, old.reviews_last_write),
+        (true, false)
+    );
+}
+
+/// The answer is stored with the run at launch, so a run keeps the plan it started with across a
+/// restart: the review of a full launch, and its absence on a reduced one.
+#[test]
+fn a_running_job_keeps_its_plan_across_a_restart() {
+    let dir = tmp_dir("kept-restart");
+    let db = dir.join("estate.db").to_str().unwrap().to_string();
+    let read = |rig: &Rig, run: &str| {
+        let ids = ids_of(run, &units_of(&rig.core, run));
+        let owed = rig
+            .core
+            .sessions_detail()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.session.id == run)
+            .and_then(|v| v.session.team_plan)
+            .expect("a plan launch keeps its plan state")
+            .requires_evaluator;
+        (ids, owed)
+    };
+    let before = {
+        let rig = spawn_low_risk(&db);
+        rig.core
+            .launch_run(spec("rfull", "interactive-edit", None))
+            .unwrap();
+        let mut reduced = spec("rred", "interactive-edit", None);
+        reduced.reduced_assurance = true;
+        rig.core.launch_run(reduced).unwrap();
+        [read(&rig, "rfull"), read(&rig, "rred")]
+    };
+    assert_eq!(before[0].0, ["pa-scope", "edit", "critique"]);
+    assert_eq!(before[1].0, ["pa-scope", "edit"]);
+    assert_eq!((before[0].1, before[1].1), (true, false));
+    std::thread::sleep(Duration::from_millis(300));
+    let rig = spawn_low_risk(&db);
+    assert_eq!([read(&rig, "rfull"), read(&rig, "rred")], before);
 }

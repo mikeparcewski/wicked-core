@@ -303,6 +303,13 @@ impl Registry {
         self.entries.get(id).is_some_and(|p| p.opened)
     }
 
+    /// Whether this attempt of the unit waits for a person: a question of its own is shown or queued.
+    pub(crate) fn waits(&self, run: &str, ord: u32, attempt: u32) -> bool {
+        self.entries
+            .values()
+            .any(|p| p.run_id == run && p.ord == ord && p.attempt == attempt)
+    }
+
     /// Remove every ask for a terminal run, tearing down only the one shown to the operator.
     pub(crate) fn close_run(&mut self, run: &str) -> Vec<CoreEvent> {
         let ids: Vec<_> = self
@@ -708,6 +715,21 @@ mod tests {
             assert_eq!(records[1]["reason"], reason);
             assert!(records[3]["heldMs"].is_u64());
         }
+    }
+
+    /// A question still behind an older attempt's one counts: its worker waits for the person too.
+    #[test]
+    fn a_queued_question_of_this_attempt_waits() {
+        let mut registry = Registry::default();
+        registry.open(unit("run"), request());
+        let mut newer = unit("run");
+        newer.attempt += 1;
+        let (ord, attempt) = (newer.ord, newer.attempt);
+        let (queued, shown) = registry.open(newer, request());
+        assert!(shown.is_none() && !registry.is_open(&queued.elicitation_id));
+        assert!(registry.waits("run", ord, attempt));
+        assert!(!registry.waits("run", ord, attempt + 1));
+        assert!(!registry.waits("run", ord + 1, attempt) && !registry.waits("other", ord, attempt));
     }
 
     #[test]

@@ -767,8 +767,40 @@ pub fn bench_seat(benched: &mut Vec<BenchedSeat>, mut seat: BenchedSeat) -> bool
     if wicked_apps_core::spawn::seat_id::is_stand_in(&seat.cli) {
         seat.cli = wicked_apps_core::spawn::seat_id::credential(&seat.cli).to_string();
     }
-    let seat = crate::seat_bench::stamp(seat, crate::seat_bench::now_ms());
+    let mut seat = crate::seat_bench::stamp(seat, crate::seat_bench::now_ms());
+    // A silence bench lifts only by a person, any other bench only in its own way: a seat that has
+    // both keeps both, the other one on top (`actor::silent_seat`).
+    let silent = |b: &BenchedSeat| b.source == crate::actor::SILENCE_BENCH_SOURCE;
+    let has_silence =
+        |b: &BenchedSeat| std::iter::successors(Some(b), |b| b.replaced.as_deref()).any(silent);
     match benched.iter_mut().find(|b| b.cli == seat.cli) {
+        Some(existing) if silent(&seat) || silent(existing) => {
+            if has_silence(existing) && has_silence(&seat) {
+                // Two copies of one run's list: the one that knows the other bench too is kept.
+                let more = silent(existing) && !silent(&seat);
+                if more {
+                    *existing = seat;
+                }
+                return more;
+            }
+            if silent(&seat) && !existing.governed_only {
+                seat.replaced = existing.replaced.take();
+                existing.replaced = Some(Box::new(seat));
+            } else if silent(existing) && seat.governed_only {
+                if existing.replaced.is_some() {
+                    return false;
+                }
+                existing.replaced = Some(Box::new(seat));
+            } else {
+                let under = std::mem::replace(existing, seat);
+                let mut slot = &mut existing.replaced;
+                while let Some(b) = slot {
+                    slot = &mut b.replaced;
+                }
+                *slot = Some(Box::new(under));
+            }
+            true
+        }
         Some(existing) if existing.governed_only && !seat.governed_only => {
             // (PRODUCT-WORKS J4, core#1479) Under a bench that can lift (quota or sign-in), the
             // replaced one is kept, so the lift puts the seat back under it
@@ -931,6 +963,17 @@ pub fn transcript_bench_reason(
     }
 }
 
+impl AgentSession {
+    /// The accepted revision a dispatch would stamp now. Pending proposals
+    /// and jobs without a team plan do not introduce a revision.
+    pub(crate) fn dispatch_revision(&self) -> Option<u32> {
+        self.team_plan
+            .as_ref()
+            .map(|t| t.accepted_rev)
+            .filter(|r| *r > 0)
+    }
+}
+
 impl ToNode for AgentSession {
     fn node_kind() -> &'static str {
         AGENT_SESSION
@@ -949,6 +992,12 @@ impl ToNode for AgentSession {
         {
             node.metadata = map;
         }
+        if let Some(snapshot) = self.assurance.review_snapshot.as_ref() {
+            node.metadata.insert(
+                "review_snapshot".into(),
+                serde_json::to_value(snapshot).expect("review snapshot serializes"),
+            );
+        }
         node
     }
 }
@@ -959,8 +1008,20 @@ impl FromNode for AgentSession {
             NodeKind::Other(k) if k == AGENT_SESSION => {}
             other => anyhow::bail!("expected NodeKind::Other({AGENT_SESSION:?}), got {other:?}"),
         }
-        serde_json::from_value(serde_json::Value::Object(node.metadata.clone()))
-            .map_err(|e| anyhow::anyhow!("node {} is not a valid AgentSession: {e}", node.name))
+        let mut run: Self = serde_json::from_value(serde_json::Value::Object(
+            node.metadata.clone(),
+        ))
+        .map_err(|e| anyhow::anyhow!("node {} is not a valid AgentSession: {e}", node.name))?;
+        if let Some(stored) = node.metadata.get("review_snapshot") {
+            let snapshot: Box<crate::assurance::ReviewPolicy> =
+                serde_json::from_value(stored.clone())?;
+            anyhow::ensure!(
+                snapshot.minimum == run.assurance.review_minimum,
+                "inconsistent review minimum"
+            );
+            run.assurance.review_snapshot = Some(snapshot);
+        }
+        Ok(run)
     }
 }
 
@@ -1178,6 +1239,72 @@ fn is_zero_u32(n: &u32) -> bool {
 pub struct AdviceScope {
     pub attempt: u32,
     pub kind: String,
+}
+
+/// Exact overlap in a later creator result, never an assertion about intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOverlap {
+    NoOverlap,
+    /// Shared individual lines, with no consecutive block established.
+    IsolatedLines(u32),
+    WholeFile,
+    Partial,
+    Unresolved,
+}
+
+/// Internal binding. Ranges index only unchanged runs of actual reviewer bytes
+/// in the returned amendment. No source, human note or file content is copied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReturnedText {
+    pub(crate) scope: String,
+    pub(crate) answer: String,
+    pub(crate) forwarded: String,
+    pub(crate) end: usize,
+    pub(crate) spans: Vec<(usize, usize)>,
+    pub(crate) target: Option<String>,
+    pub(crate) observed: Option<String>,
+}
+
+/// A reviewer's actual proposed change, linked before the review is rewound.
+/// This records the source attempt and exact change without copying the patch.
+/// A finding with no edit does not add a maker to the work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewEdit {
+    pub ord: u32,
+    pub attempt: Option<u32>,
+    pub seat: String,
+    pub before: String,
+    pub after: String,
+    /// Explicit operator acceptance only. A builder can independently land the same edit.
+    pub accepted: bool,
+    /// First recipient attempt and the attempt, if any, with a witnessed result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchanged_attempt: Option<u32>,
+    /// When present these are the creator's before/after trees. The transfer
+    /// is an exclusion, never an accepted edit or proof the reviewer wrote a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<ReviewOverlap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) returned: Option<ReturnedText>,
+    // Internal evidence. The public BOM projects the recipient's facts only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) source: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) probe_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) binaries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) providers_unobserved: bool,
 }
 
 /// A unit of distributed work, persisted as `Node(Other(WORK_UNIT))`. Plan creates it `Pending`;
@@ -1427,6 +1554,8 @@ pub struct WorkUnit {
     /// test and security-review units were dispatched onto claude, then codex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authored_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_edits: Vec<ReviewEdit>,
     /// (operator ruling 2026-10-14, the fallback judge) The BINARY each of those dispatches actually
     /// ran — the launcher's own resolution of the seat and the invocation it was dispatched with
     /// (`cli_runner::launched_identity`), stamped beside [`Self::authored_by`] and never cleared, so
@@ -1759,6 +1888,10 @@ pub struct WorkUnit {
     /// ([`crate::rule_check::CheckInput::carried`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_carried_skips: Vec<crate::rule_check::RuleSkip>,
+    /// (59 part B) What this attempt's reviewer was asked about a document's steering rules, and the
+    /// digest of each file it was given. Set at dispatch; `None` on every other unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_review: Option<crate::document_rules::DocumentReview>,
     /// (DES-RULE-CHECK-001 rev 2) Rule councils this unit's attempts have convened: each one is
     /// charged here by the actor BEFORE it starts (`Command::ReserveRuleCouncil`), never reset, so
     /// an attempt that is superseded or never folds still spent it. The run's budget is their sum.
@@ -1911,9 +2044,20 @@ pub struct QeReviewAttempt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tool_activity: bool,
     /// The unit attempt the turn ran in — its decisions log lives under that attempt's dir, which
-    /// a floor re-run's carried record still names.
-    #[serde(default)]
+    /// a floor re-run's carried record still names. The first attempt is
+    /// zero. Never decode a missing historical field as an executed turn.
+    #[serde(
+        default = "missing_qe_attempt",
+        skip_serializing_if = "qe_attempt_unknown"
+    )]
     pub attempt: u32,
+}
+
+fn missing_qe_attempt() -> u32 {
+    u32::MAX
+}
+pub(crate) fn qe_attempt_unknown(value: &u32) -> bool {
+    *value == missing_qe_attempt()
 }
 
 /// Lifecycle status of a [`WorkUnit`].
@@ -2125,6 +2269,7 @@ impl WorkUnit {
             worker_failed_clis: Vec::new(),
             content_refused_clis: Vec::new(),
             authored_by: Vec::new(),
+            review_edits: Vec::new(),
             authored_binaries: Vec::new(),
             observed_providers: Vec::new(),
             providers_unobserved: false,
@@ -2180,6 +2325,7 @@ impl WorkUnit {
             rule_skips: Vec::new(),
             changed_code: None,
             rule_carried_skips: Vec::new(),
+            document_review: None,
             rule_councils: 0,
             editor_conformance: None,
             draft_render: None,
@@ -2308,21 +2454,44 @@ pub fn get_session(
 
 /// Read every [`WorkUnit`] belonging to `session_id`, ordered by `ord`.
 pub fn session_units(store: &dyn GraphRead, session_id: &str) -> anyhow::Result<Vec<WorkUnit>> {
+    read_session_units(store, session_id, false)
+}
+
+/// A damaged unit must not silently drop an author from a review.
+pub(crate) fn review_units(
+    store: &dyn GraphRead,
+    session_id: &str,
+) -> anyhow::Result<Vec<WorkUnit>> {
+    read_session_units(store, session_id, true)
+}
+
+fn read_session_units(
+    store: &dyn GraphRead,
+    session_id: &str,
+    strict: bool,
+) -> anyhow::Result<Vec<WorkUnit>> {
     // (core#1346) Another run's unit is skipped on its raw `session_id` before it is decoded: a
     // per-run read decodes this run's units only. A node without the field is decoded and judged
     // on the decoded id, as before.
-    let mut units: Vec<WorkUnit> = run_unit_nodes(store, session_id)?
-        .iter()
-        .filter(|n| {
-            n.metadata
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .is_none_or(|id| id == session_id)
-        })
-        .filter_map(|n| WorkUnit::from_node(n).ok())
-        .filter(|u| u.session_id == session_id)
-        .collect();
+    let mut units = Vec::new();
+    for n in run_unit_nodes(store, session_id)? {
+        if n.metadata
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id != session_id)
+        {
+            continue;
+        }
+        match WorkUnit::from_node(&n) {
+            Ok(u) if u.session_id == session_id => units.push(u),
+            Err(err) if strict => anyhow::bail!("cannot verify the authors of this run: {err}"),
+            _ => {}
+        }
+    }
     units.sort_by_key(|u| u.ord);
+    if strict && units.windows(2).any(|w| w[0].ord == w[1].ord) {
+        anyhow::bail!("ambiguous step ordering in the review record");
+    }
     Ok(units)
 }
 

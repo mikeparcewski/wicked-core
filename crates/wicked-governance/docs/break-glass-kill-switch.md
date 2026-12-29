@@ -1,20 +1,20 @@
-# Break-glass: the bad-rule kill switch (AW-24 / arch-R22)
+# Retire a bad rule and verify every copy
 
-**When to use this:** a mis-authored rule or deny policy is denying (or obligating) every
-governed run that recalls it, and you need it withdrawn from the whole estate NOW — not just
-from the store in front of you.
+Use this procedure when a rule imported by `wicked-core rules fanout`
+needs to stop applying. Retiring a rule preserves its history. It can
+still appear in the audit record or in knowledge with a retirement marker.
 
-**Who:** an OPERATOR, always. No agent self-retirement — R8's authorship contract applies in
-reverse: workers argue against a rule in the run transcript; only a human retires it. Crew's
-retire routes are audited (`governance.rule.retired` / `governance.policy.retired` audit events);
-the CLI below is an operator terminal command.
+Have an authorized person identify the exact rule, affected scope and
+original manifest. Review each target before changing it. The local CLI
+uses the invoking account’s file access. For a running Crew service,
+governance writes require **admin** trust with sign-in required. Use
+a personal token and [HTTPS or an SSH tunnel](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md#give-a-teammate-access)
+from another computer.
 
-**What "retire" means:** retire, not delete (FINDING-038). The node survives, marked
-`retired: true`, so past decisions citing the id stay explicable; it just stops being selected
-and recalled. The knowledge rationale keeps its text behind a `[RETIRED …]` marker for the same
-reason.
-
----
+The [retirement command](../../../src/bin/wicked-core.rs#L3055) can write
+a receipt while an API change is still pending. Keep the manifest, receipt
+and subsequent service response together. Verify each store named in the
+manifest before resuming affected work.
 
 ## Why one command must touch three stores
 
@@ -31,32 +31,39 @@ Retiring only the copy in front of you leaves the others silently serving a with
 The fan-out **manifest** (keyed on the stable `PAT-`/`POL-` ids) is the map of where every copy
 landed — so retirement is manifest-keyed too, and ONE op reaches every lane.
 
-## The drill (rehearsed — transcript in `../evidence/aw24-kill-switch-drill/`)
+## Procedure
 
-### 1. Identify the rule and the manifest that imported it
+### 1. Confirm the manifest and targets
 
-The manifest is the receipt `rules fanout` wrote (e.g. `fanout-manifest.json` next to your
-import runbook; the seed corpus's copy is `../seed/evidence/fanout-manifest.json`). Confirm the
-id is in it:
-
-```sh
-python3 -c "import json;m=json.load(open('fanout-manifest.json'));print(sorted(m['rules']),sorted(m['policies']))"
-```
-
-### 2. (Optional) preview what the estate currently serves
+Use the manifest from the import that populated **these** stores. A seed
+example or [past drill](../evidence/aw24-kill-switch-drill/transcript.md)
+is useful for comparison only. Work in a separate directory and keep
+sensitive store paths private. The examples use `fanout-manifest.json`
+and a fresh `retire-receipt.json`. Check the target paths in the manifest
+as well as the IDs.
 
 ```sh
-wicked-core rules recall --db <enforcement-db> --json   # the gate's view
-wicked-core rules recall --db <repo-graph-db>  --json   # the worker MCP's view
+python3 -c 'import json
+m = json.load(open("fanout-manifest.json"))
+print(sorted(m["rules"]), sorted(m["policies"]))'
 ```
 
-On a crew-daemon store, use the daemon's preview instead:
-`GET <crew>/api/v1/governance/rules/preview`.
+### 2. Check current recall
+
+On local stores, set `RULES_DB` to each enforcement and discovery path in
+turn and inspect the response. Set `RULE_ID` to the exact identifier.
+
+```sh
+wicked-core rules recall --db "${RULES_DB:?Set the store path}" --json
+```
+
+On Crew use `GET /api/v1/governance/rules/preview`. If you cannot confirm
+the rule or the target, reconcile the manifest before proceeding.
 
 ### 3. Pull the switch
 
 ```sh
-wicked-core rules retire --id PAT-XXXX --manifest fanout-manifest.json --out retire-receipt.json
+wicked-core rules retire --id "${RULE_ID:?Set the rule ID}" --manifest fanout-manifest.json --out retire-receipt.json
 ```
 
 - Multiple `--id` flags retire several rules in one op.
@@ -67,7 +74,7 @@ wicked-core rules retire --id PAT-XXXX --manifest fanout-manifest.json --out ret
   (`doc_missing`), then
 
   ```sh
-  wicked-core rules retire --doc <path/as/the/manifest/records/it> --manifest fanout-manifest.json
+  wicked-core rules retire --doc "${DOC_PATH:?Set the source path from the manifest}" --manifest fanout-manifest.json --out "${RECEIPT:?Set a new receipt path}"
   ```
 
   selects every rule the manifest derived from that doc (path component only — the `@sha` /
@@ -80,9 +87,10 @@ What the one op does per id:
 1. **enforcement** — cli store: retired here, then re-opened FRESH (read-only, the gate hook's
    own open) and verified gone from `recall_rules`. Daemon-held store: NEVER CLI-written
    (single-writer invariant) — the receipt records the pending action:
-   `DELETE <crew>/api/v1/governance/rules/<id>` (policies:
-   `DELETE <crew>/api/v1/governance/policies/<id>`), verify via
-   `GET <crew>/api/v1/governance/rules/preview`.
+   `DELETE /api/v1/governance/rules/:id`. Replace `:id` with the selected ID.
+   The [legacy policy endpoint](https://github.com/mikeparcewski/wicked-crew/blob/main/packages/crew/src/api/routes.ts#L11332)
+   can return `410` and direct you to the rules endpoint. Verify via
+   `GET /api/v1/governance/rules/preview`.
 2. **discovery** — every graph db the manifest ROW names (a `scope: workspace` rule retires in
    every repo replica), each verified gone from recall the same way.
 3. **knowledge** — the rationale chunk (`rule-rationale/<ID>`) is re-written with a
@@ -114,16 +122,19 @@ with `status` (`retired` / `already_retired` / `absent` / `pending` / `failed`) 
 
 ### 5. Confirm through the consumer read path
 
+Repeat the read on each affected local store. The following check should
+print `False` for the ID you selected. A read error needs investigation.
+
 ```sh
-wicked-core rules recall --db <enforcement-db> --json | python3 -c "import json,sys;r=json.load(sys.stdin);print('PAT-XXXX' in [x['id'] for x in r['rules']])"
-# → False
+wicked-core rules recall --db "${RULES_DB:?Set the store path}" --json |
+  python3 -c 'import json,sys
+rules = json.load(sys.stdin)["rules"]
+print(any(r["id"] == sys.argv[1] for r in rules))' "${RULE_ID:?Set the rule ID}"
 ```
 
-The next governed run's gate recall no longer loads the rule; the worker's `rules.recall` no
-longer lists it; a `knowledge.recall` that still surfaces the rationale shows the `[RETIRED …]`
-marker instead of presenting it as current doctrine.
-
----
+Check the service’s preview and the worker’s `rules.recall` as well.
+If `knowledge.recall` returns the rationale, look for the retirement
+marker. Recheck the next governed run for an obsolete decision.
 
 ## Failure modes this design refuses
 
@@ -141,15 +152,16 @@ marker instead of presenting it as current doctrine.
 
 ## Rehearsal policy
 
-Re-run the drill whenever the retire/fanout modules or the manifest shape change — it is ONE
-command, end-to-end on temp stores, with every verification going through the real consumer
-surfaces (the gate's recall funnel, the installed estate MCP's `rules.recall` /
-`knowledge.recall`, `rules drift`):
+After changing retirement or fanout, review [the rehearsal script](../evidence/aw24-kill-switch-drill/drill.sh)
+before using it. It starts an MCP process and writes scratch stores.
+From the Core repository root, use a built CLI, Python 3 and a compatible
+`wicked-estate-mcp` on `PATH`.
 
 ```sh
-WICKED_CORE_BIN=<built wicked-core> bash ../evidence/aw24-kill-switch-drill/drill.sh
+work=$(mktemp -d) || exit 1
+DRILL_DIR="$work" WICKED_CORE_BIN="$PWD/target/debug/wicked-core" \
+  bash crates/wicked-governance/evidence/aw24-kill-switch-drill/drill.sh
 ```
 
-The committed transcript + artifacts of the last rehearsal live in
-`../evidence/aw24-kill-switch-drill/`. A break-glass path that was never rehearsed is a
-break-glass path that fails during the incident.
+Review that rehearsal’s receipt and readbacks. The committed transcript
+records a previous exercise.

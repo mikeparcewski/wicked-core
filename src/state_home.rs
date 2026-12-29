@@ -560,6 +560,17 @@ pub(crate) fn read_rules_around_snapshot(
     handed_gen: &str,
     spell: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<Vec<String>, String> {
+    read_rules_with_lstat(state_home, handed_gen, spell, |p| {
+        std::fs::symlink_metadata(p)
+    })
+}
+
+fn read_rules_with_lstat(
+    state_home: &Path,
+    handed_gen: &str,
+    spell: &dyn Fn(&Path) -> Option<String>,
+    lstat: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Vec<String>, String> {
     let registry = registry().map_err(|e| format!("the state-home registry is unusable ({e})"))?;
     let skills = registry
         .skills_entry()
@@ -572,6 +583,27 @@ pub(crate) fn read_rules_around_snapshot(
         .as_deref()
         .ok_or("the skills root has no `read_slot`")?;
 
+    // A rename between listing and lstat can retire a registered temporary
+    // name. Only an independently emitted static deny can cover that race.
+    let inspect = |dir: &Path, name: &str, may_vanish: bool| {
+        let path = dir.join(name);
+        let gone = |e: &std::io::Error| may_vanish && e.kind() == std::io::ErrorKind::NotFound;
+        // Recheck once. A replacement already visible must pass the same kind
+        // check as any other entry, including the prohibition on unexpected links.
+        let observed = match lstat(&path) {
+            Err(e) if gone(&e) => lstat(&path),
+            other => other,
+        };
+        match observed {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if gone(&e) => Ok(None),
+            Err(e) => Err(format!(
+                "cannot inspect `{name}` under {} to check the Read fence ({e})",
+                dir.display()
+            )),
+        }
+    };
+
     // (a) Every top-level entry must be classified — fail closed on anything else — AND must be
     // on disk what the registry declares it to be (codex round 6): the rule emitted below follows
     // the DECLARED kind, so a directory named like a registered file (or a symlink of any name)
@@ -583,7 +615,13 @@ pub(crate) fn read_rules_around_snapshot(
         let Some(entry) = registry.classify(&name) else {
             return Err(unclassified(state_home, &name));
         };
-        check_entry_kind(state_home, &name, entry)?;
+        // Registered files and sidecars are denied even if absent. Never
+        // apply this exception to directories or the root carrying the read slot.
+        let replaceable = entry.read_slot.is_none()
+            && matches!(entry.kind.as_str(), "file" | "file-with-sidecars");
+        if let Some(meta) = inspect(state_home, &name, replaceable)? {
+            check_entry_kind(state_home, &name, entry, &meta)?;
+        }
     }
     // (b) Every child of the skills root must be the read slot itself or a denied child — by
     // NAME (an exact name, or a registered `<stem>*` pattern: `.staging-*`, `manifest.json.tmp-*`)
@@ -594,19 +632,18 @@ pub(crate) fn read_rules_around_snapshot(
     // real directory (a linked one would list another tree's generations). A recognised TRANSIENT
     // name present at launch — a parked crew mutation — is admitted and denied by its pattern.
     let skills_dir = state_home.join(skills_name);
-    if std::fs::symlink_metadata(&skills_dir).is_ok() {
+    // Listing this directory is mandatory, even if it just disappeared.
+    {
         let root_children = root_patterns(skills);
         for name in list_names(&skills_dir)? {
             if is_os_metadata(&name) {
                 continue;
             }
-            let child = skills_dir.join(&name);
-            let meta = std::fs::symlink_metadata(&child).map_err(|e| {
-                format!(
-                    "cannot inspect `{name}` under {} to check the Read fence ({e})",
-                    skills_dir.display()
-                )
-            })?;
+            let pattern = root_children.iter().find(|p| p.matches(&name));
+            let transient = name != slot && pattern.is_some_and(|p| p.spec.transient);
+            let Some(meta) = inspect(&skills_dir, &name, transient)? else {
+                continue;
+            };
             if name == slot {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(format!(
@@ -619,7 +656,7 @@ pub(crate) fn read_rules_around_snapshot(
                 }
                 continue;
             }
-            let Some(pattern) = root_children.iter().find(|p| p.matches(&name)) else {
+            let Some(pattern) = pattern else {
                 return Err(unclassified(&skills_dir, &name));
             };
             check_child_kind(&skills_dir, &name, &meta, pattern)?;
@@ -642,18 +679,15 @@ pub(crate) fn read_rules_around_snapshot(
             // a `.tmp-current-*` pointer before its rename is a link — judged by lstat; anything
             // else of that name is refused by name rather than denied as if it were what crew
             // writes.
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-                format!(
-                    "cannot inspect `{name}` under {} to check the Read fence ({e})",
-                    slot_dir.display()
-                )
-            })?;
-            check_child_kind(&slot_dir, &name, &meta, pattern)?;
+            if let Some(meta) = inspect(&slot_dir, &name, pattern.spec.transient)? {
+                check_child_kind(&slot_dir, &name, &meta, pattern)?;
+            }
+            // Even a vanished staging entry gets both exact denies by its listed name.
             siblings.push(path);
             continue;
         }
         if is_generation_name(&name) {
-            match std::fs::symlink_metadata(&path) {
+            match lstat(&path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     return Err(format!(
                         "`{name}` under {} is a symlink where a generation directory is expected; \
@@ -794,14 +828,12 @@ fn push_metadata(
 /// `core.db.events/` sidecar a directory — both covered by the `/**` rule such an entry gets); a
 /// SYMLINK of any classified name is refused whatever it points at — the rule would name the
 /// link, and the worker would read through it. Fail closed, naming the entry.
-fn check_entry_kind(state_home: &Path, name: &str, entry: &Entry) -> Result<(), String> {
-    let path = state_home.join(name);
-    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-        format!(
-            "cannot inspect `{name}` under {} to check the Read fence ({e})",
-            state_home.display()
-        )
-    })?;
+fn check_entry_kind(
+    state_home: &Path,
+    name: &str,
+    entry: &Entry,
+    meta: &std::fs::Metadata,
+) -> Result<(), String> {
     let ft = meta.file_type();
     let refuse = |actual: &str| {
         format!(
@@ -2218,6 +2250,17 @@ mod tests {
         std::fs::create_dir_all(skills.join("baseline")).unwrap();
         std::fs::write(skills.join("manifest.json"), "{}").unwrap();
         std::fs::write(home.join("core.db"), "db").unwrap();
+        for name in [
+            "daemon-launch.tmp",
+            "daemon-chat-advisories.json",
+            "repo-watch.json",
+            "repo-watch.json.tmp-1",
+        ] {
+            std::fs::write(home.join(name), "").unwrap();
+        }
+        std::fs::create_dir(home.join("evals")).unwrap();
+        std::fs::write(home.join("core.db-wal"), "").unwrap();
+        std::fs::create_dir(slot.join("000006")).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("snapshots/000007", skills.join("current")).unwrap();
@@ -2248,6 +2291,77 @@ mod tests {
         );
         // … and nothing names the handed generation.
         assert!(!rules.iter().any(|r| r.contains("000007")), "{rules:?}");
+
+        // Use real listings but control the lstat result deterministically,
+        // including a name that vanished and returned as a different kind.
+        use std::io::ErrorKind::{NotFound, Other, PermissionDenied};
+        let scan = |victim: &Path, error: std::io::ErrorKind, replacement: Option<&Path>| {
+            let first = std::cell::Cell::new(true);
+            read_rules_with_lstat(&home, "000007", &spell, |path| {
+                if path != victim {
+                    return std::fs::symlink_metadata(path);
+                }
+                if !first.replace(false) {
+                    if let Some(new) = replacement {
+                        return std::fs::symlink_metadata(new);
+                    }
+                }
+                Err(error.into())
+            })
+        };
+        for rule in [
+            "daemon-*",
+            "daemon-chat-advisories.json",
+            "repo-watch.json*",
+            "core.db*",
+        ] {
+            assert!(rules.contains(&format!("Read({})", s(&home.join(rule)))));
+        }
+        for path in [
+            home.join("daemon-launch.tmp"),
+            home.join("daemon-chat-advisories.json"),
+            home.join("repo-watch.json"),
+            home.join("repo-watch.json.tmp-1"),
+            home.join("core.db"),
+            home.join("core.db-wal"),
+            skills.join("manifest.json.tmp-1"),
+            skills.join(".staging-x"),
+            slot.join(".staging-2"),
+            #[cfg(unix)]
+            slot.join(".tmp-current-ab"),
+        ] {
+            assert_eq!(scan(&path, NotFound, None).unwrap(), rules, "{path:?}");
+            assert!(
+                scan(&path, PermissionDenied, Some(&path)).is_err(),
+                "{path:?}"
+            );
+            assert!(scan(&path, Other, Some(&path)).is_err(), "{path:?}");
+        }
+        assert!(rules.contains(&format!("Read({})", s(&slot.join(".staging-2")))));
+        let file = home.join("daemon-launch.tmp");
+        assert_eq!(scan(&file, NotFound, Some(&file)).unwrap(), rules);
+        assert!(scan(&file, NotFound, Some(&skills)).is_err());
+        assert!(scan(&slot.join(".staging-2"), NotFound, Some(&file)).is_err());
+        #[cfg(unix)]
+        assert!(scan(&file, NotFound, Some(&skills.join("current"))).is_err());
+        for path in [
+            home.join("evals"),
+            skills.clone(),
+            skills.join("manifest.json"),
+            skills.join("baseline"),
+            slot.clone(),
+            slot.join("000006"),
+            #[cfg(unix)]
+            skills.join("current"),
+        ] {
+            assert!(scan(&path, NotFound, Some(&path)).is_err(), "{path:?}");
+        }
+        let unknown = home.join("interactive-chat-ledger.json.tmp-123");
+        std::fs::write(&unknown, "").unwrap();
+        assert!(scan(&unknown, NotFound, None)
+            .unwrap_err()
+            .contains("not in the state-home registry"));
+        std::fs::remove_file(unknown).unwrap();
 
         // Kind mismatches refuse by name, naming the actual and the declared kind.
         let kind_err = |what: &str, actual: &str| {

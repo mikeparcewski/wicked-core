@@ -106,6 +106,8 @@ mod tests {
             worker_failed_clis: Vec::new(),
             content_refused_clis: Vec::new(),
             authored_by: Vec::new(),
+            review_edits: Vec::new(),
+            document_review: None,
             authored_binaries: Vec::new(),
             observed_providers: Vec::new(),
             providers_unobserved: false,

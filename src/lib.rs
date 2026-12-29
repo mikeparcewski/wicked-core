@@ -53,9 +53,13 @@ mod container_floor;
 mod copilot_account;
 mod decision;
 mod deliver_lift;
+// Read by the delivery's check of its obligations; unused until that lands.
+#[cfg_attr(not(test), allow(dead_code))]
+mod delivery_rules;
 mod diagnostic;
 mod distribute;
 mod docs;
+mod document_rules;
 mod domain;
 mod domain_extraction;
 mod editor_gate;
@@ -157,6 +161,7 @@ mod plan_gate;
 pub mod power;
 mod preset;
 mod project;
+mod published_delivery;
 mod qe_acceptance;
 mod read_model;
 #[cfg(test)]
@@ -416,8 +421,8 @@ pub use bus::{
 pub use campaign::{
     all_campaigns, blocked_by_failure, get_campaign, ready_set, satisfied,
     validate as validate_campaign, Campaign, CampaignDef, CampaignEdge, CampaignGateDecision,
-    CampaignNode, CampaignStatus, DenialGatePolicy, EdgeCondition, FailurePolicy, NodeStatus,
-    RunSpec,
+    CampaignNode, CampaignReview, CampaignStatus, DenialGatePolicy, EdgeCondition, FailurePolicy,
+    NodeStatus, RunSpec,
 };
 pub use cli_runner::{TASK_COMPLETED, TASK_DISPATCHED};
 pub use code_graph::{
@@ -607,7 +612,8 @@ pub use session_runner::PersistentStepRunner;
 pub use sources::{add_node_note, add_source, base_dir, enrich_source, index_docs, ReconDoc};
 pub use standin::{
     refuse_forged_stand_ins, LaunchStandIn, Reason as StandInReason,
-    ReviewModels as StandInReviewModels, Role as StandInRole, StandInBinding, StandInConsent,
+    ReviewModels as StandInReviewModels, ReviewRouting, Role as StandInRole, StandInBinding,
+    StandInConsent,
 };
 pub use state_home::{
     preflight_state_home, StateHomeConfigError, StateHomePreflight, UnregisteredEntry,
@@ -821,6 +827,7 @@ pub fn check_run_tree(
 }
 
 pub use actor::run_editor_conformance;
+pub use actor::silent_seat::SilentWorker;
 pub use editor_conformance::{install_harnesses_settled, shut_down_install_harnesses};
 
 /// (core#1122) What the repo-checks floor holds on disk — the build cache at
@@ -1680,6 +1687,56 @@ impl Core {
         actor: Option<String>,
         expect: Option<crate::workflow::GateExpect>,
     ) -> anyhow::Result<SessionStatus> {
+        self.submit_gate_answer(run_id, decision, actor, expect, None)
+    }
+
+    /// Answer one specific terminal chat opening and append its next answer in one actor command.
+    /// An old opening or a spent request id returns `gate_changed:` without holding an edit.
+    pub fn continue_chat_turn(
+        &self,
+        run_id: &str,
+        plan: PlanSteps,
+        request_id: &str,
+        expect_ord: u32,
+        expect_gate_seq: u32,
+        actor: Option<String>,
+    ) -> anyhow::Result<SessionStatus> {
+        let request_id = request_id.trim();
+        if request_id.is_empty()
+            || plan.touch.is_some()
+            || plan.floor_override.is_some()
+            || plan.monitors.is_some()
+            || plan.steps.len() != 1
+        {
+            anyhow::bail!("a chat turn needs a request id and just one answer step");
+        }
+        self.submit_gate_answer(
+            run_id,
+            HumanDecision::Approve {
+                amend: None,
+                amend_scope: Default::default(),
+            },
+            actor,
+            Some(crate::workflow::GateExpect {
+                ord: Some(expect_ord),
+                plan_rev: None,
+                gate_seq: Some(expect_gate_seq),
+            }),
+            Some(crate::plan_gate::HeldEdit {
+                request_id: request_id.to_string(),
+                steps: plan.steps,
+            }),
+        )
+    }
+
+    fn submit_gate_answer(
+        &self,
+        run_id: &str,
+        decision: HumanDecision,
+        actor: Option<String>,
+        expect: Option<crate::workflow::GateExpect>,
+        next_turn: Option<crate::plan_gate::HeldEdit>,
+    ) -> anyhow::Result<SessionStatus> {
         let (reply, rx) = channel();
         self.tx
             .send(Command::ConfirmGate {
@@ -1687,6 +1744,7 @@ impl Core {
                 decision,
                 actor,
                 expect,
+                next_turn,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
@@ -1746,8 +1804,7 @@ impl Core {
     /// [`Core::confirm_gate`] (and a parked reassign) accepts — except at an Apps publish's consent
     /// gate, judged on the QE record's tree (a tree changed since the QE PASS is refused on answer,
     /// wicked-core#1534). `None` when the run is not awaiting
-    /// a human. Writes nothing to the store (the rejudge probe's seat-directory preparation is
-    /// wicked-core#1522).
+    /// a human. Roster and review checks leave the store and seat directories unchanged.
     ///
     /// (core#1795) Answered off the actor from the read model, in one read transaction, so a gate
     /// card does not queue behind a long command (a worktree snapshot). It goes through the actor
@@ -1991,6 +2048,141 @@ impl Core {
     // ── Projects (DES-PROJECT-001) ───────────────────────────────────────────────
     // Writes go through the actor (the single writer); reads are open_store_ro at the
     // binding layer, exactly like governance reads.
+
+    /// Apply the recorded workflow contract to one subject in a single read snapshot.
+    /// Calling this method cannot approve a gate or deliver work.
+    pub fn job_decision(
+        &self,
+        run_id: &str,
+        about: assurance::validation::About,
+    ) -> anyhow::Result<Option<assurance::validation::JobDecision>> {
+        if let Some(view) = self
+            .run_read_model
+            .read(|s| assurance::validation::job_decision(s, run_id, &about))
+        {
+            if !view.as_ref().is_some_and(|row| row.needs_actions()) {
+                return Ok(view);
+            }
+        }
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::JobDecision {
+                run_id: run_id.to_owned(),
+                about,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
+
+    /// Read the effective workflow contract and evidence from a single snapshot.
+    /// No transcript, command arguments or file contents are returned.
+    pub fn workflow_bom(
+        &self,
+        run_id: &str,
+    ) -> anyhow::Result<Option<assurance::bom::WorkflowBom>> {
+        if let Some(view) = self
+            .run_read_model
+            .read(|s| assurance::bom::read(s, run_id))
+        {
+            return Ok(view);
+        }
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::WorkflowBom {
+                run_id: run_id.to_owned(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
+
+    /// Check the exact tree about to leave this job. The host resolves the tree
+    /// from the final immutable commit and still enforces every other gate.
+    pub fn delivery_review(
+        &self,
+        run_id: &str,
+        tree: &str,
+    ) -> anyhow::Result<assurance::DeliveryReview> {
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::DeliveryReview {
+                run_id: run_id.to_owned(),
+                tree: tree.to_owned(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
+
+    /// A fresh or upgraded installation requires sign-off for work lacking an independent review.
+    pub fn delivery_approval(&self) -> anyhow::Result<assurance::DeliveryApprovalView> {
+        self.delivery_approval_request(None)
+    }
+
+    /// The host authorizes the signed-in administrator, and the actor records the change.
+    pub fn set_delivery_approval(
+        &self,
+        required: bool,
+        expected_sequence: u32,
+        actor_id: &str,
+    ) -> anyhow::Result<assurance::DeliveryApprovalView> {
+        self.delivery_approval_request(Some((required, expected_sequence, actor_id.to_owned())))
+    }
+
+    fn delivery_approval_request(
+        &self,
+        change: Option<(bool, u32, String)>,
+    ) -> anyhow::Result<assurance::DeliveryApprovalView> {
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::DeliveryApproval { change, reply })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
+
+    /// The service-wide or project review minimum, including the service's requirement.
+    pub fn review_minimum(
+        &self,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<assurance::ReviewMinimumView> {
+        self.review_minimum_request(project_id, None)
+    }
+
+    /// Set the review requirement. The host authenticates the administrator.
+    pub fn set_review_minimum(
+        &self,
+        required: bool,
+        expected_sequence: u32,
+        actor_id: &str,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<assurance::ReviewMinimumView> {
+        self.review_minimum_request(
+            project_id,
+            Some((required, expected_sequence, actor_id.to_owned())),
+        )
+    }
+
+    fn review_minimum_request(
+        &self,
+        project_id: Option<&str>,
+        change: Option<(bool, u32, String)>,
+    ) -> anyhow::Result<assurance::ReviewMinimumView> {
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::ReviewMinimum {
+                project_id: project_id.map(str::to_owned),
+                change,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
 
     /// Create a project: validate the name (1–120 chars, unique among active projects), mint the
     /// `proj_<sortable>` id + `project:<id>` scope, persist. Returns the created [`Project`].
@@ -3146,12 +3338,58 @@ impl Core {
         ord: u32,
         new_cli: Option<String>,
     ) -> anyhow::Result<()> {
+        self.reassign(run_id, ord, new_cli, None)
+    }
+
+    /// The launcher found the worker of unit `ord` SILENT past its limit: stop it, take its seat out
+    /// for this run (`seatBenched{source: "silence"}`, never seated again by itself) and go on with
+    /// the next eligible seat. With no such seat the run pauses at the dead-seat gate.
+    ///
+    /// `worker` names what the launcher saw. The call is refused, and nothing changes, unless exactly
+    /// that seat and attempt is still the running worker of the current unit and waits for no
+    /// person's answer. Whether it was silent is the launcher's judgement. A person who wants
+    /// another seat uses [`Self::reassign_unit`], which takes no seat out.
+    pub fn reassign_silent_unit(
+        &self,
+        run_id: &str,
+        ord: u32,
+        worker: SilentWorker,
+    ) -> anyhow::Result<()> {
+        self.reassign(run_id, ord, None, Some(worker))
+    }
+
+    fn reassign(
+        &self,
+        run_id: &str,
+        ord: u32,
+        new_cli: Option<String>,
+        silent: Option<SilentWorker>,
+    ) -> anyhow::Result<()> {
         let (reply, rx) = channel();
         self.tx
             .send(Command::ReassignUnit {
                 run_id: run_id.to_string(),
                 ord,
                 new_cli,
+                silent,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("core actor dropped the reply"))?
+    }
+
+    /// A PERSON (`by`, whom the launcher has authorized) brings a seat back that this run took out for
+    /// silence (`seatBenchLifted{by}`). Later steps may go to it again; nothing is dispatched or
+    /// moved. Only the silence is lifted: `Some(why)` says the seat is still out for another reason
+    /// (signed out, quota, excluded). A seat that is not out for silence is refused.
+    pub fn return_seat(&self, run_id: &str, cli: &str, by: &str) -> anyhow::Result<Option<String>> {
+        let (reply, rx) = channel();
+        self.tx
+            .send(Command::ReturnSeat {
+                run_id: run_id.to_string(),
+                cli: cli.to_string(),
+                by: by.to_string(),
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
