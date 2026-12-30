@@ -2636,8 +2636,8 @@ mod workflow_def_tests {
         assert_eq!(def, back);
     }
 
-    /// The `mcp-server` preset is governed exactly as designed (DES-mcp-server-workflow): nine
-    /// phases in order, one creator (`build`, evidence-floor pin), one verify-floor phase (`test`),
+    /// The `mcp-server` preset is governed exactly as designed (DES-mcp-server-workflow): ten
+    /// phases in order, two creators with evidence-floor pins, one verify-floor phase (`test`),
     /// two cold evaluators after `test`, the `install-plan` dry run (core#820) and an
     /// operator-gated Tool phase `install` that carries no pin (it leaves the tree unchanged, so the
     /// evidence floor would deny it) and runs the choice its gate recorded. No `deliver` phase —
@@ -2655,6 +2655,7 @@ mod workflow_def_tests {
                 "scope",
                 "source-discovery",
                 "design",
+                "scaffold",
                 "build",
                 "test",
                 "security-review",
@@ -2672,17 +2673,24 @@ mod workflow_def_tests {
             .filter(|p| p.executes_code)
             .map(|p| p.id.as_str())
             .collect();
-        assert_eq!(coders, ["build"], "build is the only executes_code phase");
-        let build = phase("build");
-        assert_eq!(build.role, PhaseRole::Creator);
-        assert_eq!(build.validator_pin.as_deref(), Some(FLOOR));
+        assert_eq!(coders, ["scaffold", "build"]);
+        for (id, inputs) in [
+            ("scaffold", ["scope", "design"]),
+            ("build", ["design", "scaffold"]),
+        ] {
+            let creator = phase(id);
+            assert_eq!(creator.validator_pin.as_deref(), Some(FLOOR));
+            assert_eq!(creator.gate, GateSpec::Auto);
+            assert_eq!(creator.depends_on, inputs);
+        }
+        assert_eq!(phase("test").depends_on, vec!["build".to_string()]);
         let creators: Vec<&str> = def
             .phases
             .iter()
             .filter(|p| p.role == PhaseRole::Creator)
             .map(|p| p.id.as_str())
             .collect();
-        assert_eq!(creators, ["build"], "build is the one creator");
+        assert_eq!(creators, ["scaffold", "build"]);
 
         let verified: Vec<&str> = def
             .phases

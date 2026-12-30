@@ -816,6 +816,15 @@ fn the_builtin_feature_steps_are_the_c1_mapping() {
         if name == "mcp-server" {
             let security = want.iter_mut().find(|s| s.id == "security-review").unwrap();
             security.catalog = "security_review".to_string();
+            // The historical mapping had one creator. Keep both on its skill and catalog.
+            let at = want.iter().position(|s| s.id == "build").unwrap();
+            let mut scaffold = want[at].clone();
+            scaffold.id = "scaffold".to_string();
+            scaffold.instructions = Some("The skill's combined build is split across two steps in this run. Generate the stock TypeScript project only. Use the run's Garden launcher and scripts/mcp/scaffold.py with the approved --name, --out and --lang typescript. Add --rest only for the approved REST design. Stop on any collision. Verify the generated package name, scripts, configuration and tests in place. Keep the generated files intact. The engine runs repository checks on the scaffold and provisions the next step from its manifest. Leave implementation and the probe to build. Ignore any printed install instructions. Do not fetch packages, register the server or claim checks you did not run. Report commands, results, relative target, server name and all approved amendments for the builder.".to_string());
+            scaffold.depends_on = Some(vec!["scope".to_string(), "design".to_string()]);
+            want[at].depends_on = Some(vec!["design".to_string(), "scaffold".to_string()]);
+            want[at].instructions = Some("Continue the approved design and amendments in the generated target. The scaffold step already handled generation and any --rest option. Do not repeat that part of the skill. Use mounted dependencies when provided. If an offline seat lacks them, report the blocker without fetching packages. For a converted API, adapt the generated tools, descriptions, names, annotations and classes to the design. Otherwise implement each tool with a zod schema on the same skeleton. Use the one approved secret variable and committed mcp-server.config.json. Include an SPDX header on each source file and enable telemetry exporters only through OTEL_EXPORTER_OTLP_ENDPOINT. Keep the conformance smoke and a contract test for every tool under npm test. Run npm run typecheck, npm run lint, npm test and npm run build. Run the skill's probe against dist/server.js with authorized test inputs. Report commands, exit codes and probe JSON. Leave installation and registration to the separate consent gate.".to_string());
+            want.insert(at, scaffold);
         }
         // (DES-CATALOG-002 §5.1) `migration` gains ONLY its parity steps over its mapping: verify
         // checks parity, and a final `parity` test checks it again after cleanup.
@@ -1350,7 +1359,7 @@ fn m1_bug_launches_the_preset_in_its_order_with_its_gates_and_pins() {
 }
 
 /// M12 (DES-W7-M12, core#649): a launch naming `mcp-server` runs the built-in preset — the def's
-/// nine phases in order under their own ids, each review keeping its specialist skill and raised
+/// ten phases in order under their own ids, each review keeping its specialist skill and raised
 /// gate (security-review supplies the catalog's `security_review` slot), test on the evaluator
 /// role (the bold cell), install-plan and install as Tool `run` steps with install gated
 /// `consent_before`. The PA's `pa-scope` comes first; floor fill may add steps by band.
@@ -1369,6 +1378,7 @@ fn m12_mcp_server_launches_the_preset_with_its_skills_gates_and_consent() {
         "scope",
         "source-discovery",
         "design",
+        "scaffold",
         "build",
         "test",
         "security-review",
@@ -1390,6 +1400,7 @@ fn m12_mcp_server_launches_the_preset_with_its_skills_gates_and_consent() {
             r("scope", "recon", "neutral", h, None),
             r("source-discovery", "recon", "neutral", "auto", None),
             r("design", "recon", "neutral", h, None),
+            r("scaffold", "build", "creator", "auto", f),
             r("build", "build", "creator", "auto", f),
             r("test", "test", "evaluator", v, f),
             r("security-review", "review", "evaluator", h, f),
@@ -1419,10 +1430,14 @@ fn m12_mcp_server_launches_the_preset_with_its_skills_gates_and_consent() {
         skill("observability-review").as_deref(),
         Some("wicked-garden-qe-observability-test-engineer")
     );
-    assert_eq!(
-        skill("build").as_deref(),
-        Some("wicked-garden-mcp-scaffold")
-    );
+    for id in ["scaffold", "build"] {
+        let unit = units.iter().find(|u| u.id == format!("rmcp:{id}")).unwrap();
+        assert_eq!(skill(id).as_deref(), Some("wicked-garden-mcp-scaffold"));
+        assert_eq!(unit.catalog.as_deref(), Some("build"));
+        assert!(unit.default_floor && !unit.worktree_guarded && !unit.pre_build_scope);
+    }
+    let test = units.iter().find(|u| u.id == "rmcp:test").unwrap();
+    assert!(test.repo_checks_floor);
     let install = units.iter().find(|u| u.id == "rmcp:install").unwrap();
     assert_eq!(install.depends_on, vec!["install-plan".to_string()]);
 }

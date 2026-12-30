@@ -388,18 +388,19 @@ fn a_lockless_base_cannot_excuse_a_failure_on_the_head() {
         .command(Tree::Base, &f.repo, "install", "pkg", &s(LOCKLESS), &[])
         .unwrap();
     // Only the innermost install command. The outer wrapper belongs in the pod.
-    let args: Vec<_> = cmd
-        .get_args()
-        .skip_while(|a| *a != "wicked-argv")
-        .skip(1)
-        .map(|a| a.to_str().unwrap())
-        .collect();
+    let mut wrapped = cmd.get_args();
+    assert!(wrapped.any(|arg| arg == "wicked-argv"));
+    let args: Vec<_> = wrapped.map(|a| a.to_str().unwrap()).collect();
     assert_eq!(args.len(), 5);
     assert_eq!(
         &args[..4],
         ["sh", "-c", "printf '%s\\n' \"$1\"; exit 1", "install"]
     );
-    let out = Command::new("/bin/sh").args(&args[1..]).output().unwrap();
+    let out = Command::new("/bin/sh")
+        .hardened()
+        .args(&args[1..])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8(out.stdout).unwrap().contains("head tree"));
     let resolves = f

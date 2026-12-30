@@ -38,11 +38,22 @@
   },
   {
    "catalog": "build",
-   "id": "build",
-   "instructions": "Scaffold the TypeScript server with the skill (--lang typescript) into the target directory. Branch A, with a tools.json from the conversion service: the generated tools ride the skeleton's REST runtime; adapt names, descriptions and annotations to the design. Branch B, without one: write each tool by hand with a zod schema on the same skeleton. Either way: the one secret variable and the committed mcp-server.config.json the design named, the conformance smoke and one contract test per tool under npm test, the typecheck, lint and test scripts present, an SPDX header on every source file, telemetry exporters armed only by OTEL_EXPORTER_OTLP_ENDPOINT. Build it and run the skill's probe; put the probe JSON in your output.",
+   "id": "scaffold",
+   "instructions": "The skill's combined build is split across two steps in this run. Generate the stock TypeScript project only. Use the run's Garden launcher and scripts/mcp/scaffold.py with the approved --name, --out and --lang typescript. Add --rest only for the approved REST design. Stop on any collision. Verify the generated package name, scripts, configuration and tests in place. Keep the generated files intact. The engine runs repository checks on the scaffold and provisions the next step from its manifest. Leave implementation and the probe to build. Ignore any printed install instructions. Do not fetch packages, register the server or claim checks you did not run. Report commands, results, relative target, server name and all approved amendments for the builder.",
    "skill_ref": "wicked-garden-mcp-scaffold",
    "depends_on": [
+    "scope",
     "design"
+   ]
+  },
+  {
+   "catalog": "build",
+   "id": "build",
+   "instructions": "Continue the approved design and amendments in the generated target. The scaffold step already handled generation and any --rest option. Do not repeat that part of the skill. Use mounted dependencies when provided. If an offline seat lacks them, report the blocker without fetching packages. For a converted API, adapt the generated tools, descriptions, names, annotations and classes to the design. Otherwise implement each tool with a zod schema on the same skeleton. Use the one approved secret variable and committed mcp-server.config.json. Include an SPDX header on each source file and enable telemetry exporters only through OTEL_EXPORTER_OTLP_ENDPOINT. Keep the conformance smoke and a contract test for every tool under npm test. Run npm run typecheck, npm run lint, npm test and npm run build. Run the skill's probe against dist/server.js with authorized test inputs. Report commands, exit codes and probe JSON. Leave installation and registration to the separate consent gate.",
+   "skill_ref": "wicked-garden-mcp-scaffold",
+   "depends_on": [
+    "design",
+    "scaffold"
    ]
   },
   {

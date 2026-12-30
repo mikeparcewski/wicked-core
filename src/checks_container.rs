@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use wicked_apps_core::HardenedCommand;
 
 use crate::container_floor::{output_within, Runtime};
-use crate::repo_checks::{RepoCheck, Tree};
+use crate::draft_render::sha256_hex;
+use crate::repo_checks::{RepoCheck, Tree, NPM_LOCKLESS};
 
 /// Which floor runs the checks: `auto` (default), `container` or `sandbox`.
 pub(crate) const RUNNER_ENV: &str = "WICKED_FLOOR_RUNNER";
@@ -640,8 +641,6 @@ pub(crate) fn npm_ci(check: &RepoCheck) -> Option<&[String]> {
     (a.len() >= 2 && a[0] == "npm" && a[1] == "ci").then_some(a.as_slice())
 }
 
-use crate::repo_checks::NPM_LOCKLESS;
-
 fn lockless_argv(argv: &[String]) -> bool {
     argv == NPM_LOCKLESS
 }
@@ -700,11 +699,6 @@ fn posture_of(image_id: &str, deps: Option<&str>) -> String {
         Some(d) => format!("container:{image_id}+{d}"),
         None => format!("container:{image_id}"),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 // ---------------------------------------------------------------------------------------------
