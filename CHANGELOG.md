@@ -14,6 +14,12 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.20.1** — 2026-12-30. Container checks can now test a new npm project before its first lockfile is committed.
+
+  The engine resolves the manifest in a separate pod with install scripts disabled. Checks run offline with read-only dependencies. The checkout stays unchanged. A different resolved lock invalidates earlier results. If the base also lacks a lockfile, a failed check stays failed because the engine cannot establish a comparable baseline.
+
+  The cache record adds optional `lockSha256` and `lockOrigin` fields for engine-resolved installs. Rust callers constructing `CacheUse` directly can fill the new fields with `..Default::default()`.
+
 - **core-ts 0.20.0** — 2026-12-29. Minor release on 0.19.2: it adds launch options, capability methods, an event and two built-in workflows. Install it with `npm install wicked-core-ts` or the exact version. Built against wicked-estate 0.40.1 from crates.io (0.19.2 used 0.40.0).
 
   Added to the API (nothing is removed):
