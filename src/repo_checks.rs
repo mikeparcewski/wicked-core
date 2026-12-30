@@ -2877,6 +2877,17 @@ fn package_manager(worktree: &Path) -> Result<&'static str, String> {
     }
 }
 
+/// The default install when the reviewed tree has no npm lockfile. The container
+/// runner recognizes this exact command and prepares dependencies outside the checkout.
+pub(crate) const NPM_LOCKLESS: &[&str] = &[
+    "npm",
+    "install",
+    "--ignore-scripts",
+    "--no-package-lock",
+    "--no-audit",
+    "--no-fund",
+];
+
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
@@ -3746,14 +3757,7 @@ fn detect_package(worktree: &Path, ctx: &FloorContext) -> Result<Vec<RepoCheck>,
                     // tree and the worktree guard's final comparison would (correctly) deny it
                     // (Copilot on #414).
                     _ => (
-                        s(&[
-                            "npm",
-                            "install",
-                            "--ignore-scripts",
-                            "--no-package-lock",
-                            "--no-audit",
-                            "--no-fund",
-                        ]),
+                        s(NPM_LOCKLESS),
                         format!("package.json ({why}, no lockfile)"),
                     ),
                 };
