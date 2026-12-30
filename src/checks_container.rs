@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use wicked_apps_core::HardenedCommand;
 
 use crate::container_floor::{output_within, Runtime};
-use crate::repo_checks::{RepoCheck, Tree};
+use crate::draft_render::sha256_hex;
+use crate::repo_checks::{RepoCheck, Tree, NPM_LOCKLESS};
 
 /// Which floor runs the checks: `auto` (default), `container` or `sandbox`.
 pub(crate) const RUNNER_ENV: &str = "WICKED_FLOOR_RUNNER";
@@ -238,6 +239,12 @@ pub struct CacheUse {
     /// The fill's duration, when this floor filled it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_ms: Option<u64>,
+    /// Digest of the exact engine-resolved lock used to populate this volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_sha256: Option<String>,
+    /// Resolver, input manifest and tree. Absent for checked-in lockfiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_origin: Option<String>,
 }
 
 impl FloorRunner {
@@ -614,25 +621,84 @@ fn side(tree: Tree) -> &'static str {
     }
 }
 
-/// (core#2159) The dirs of the acceptance floor's own `npm ci` install among `detected`.
+/// Only the engine's own installs may resolve a missing lockfile.
 pub(crate) fn resolve_dirs(detected: &[RepoCheck]) -> Vec<String> {
     detected
         .iter()
         .filter(|c| {
-            c.name == "install"
+            (c.name == "install"
                 && c.source == crate::acceptance_floor::INSTALL_SOURCE
-                && npm_ci(c).is_some()
+                && npm_ci(c).is_some())
+                || engine_lockless_npm(c)
         })
         .map(|c| c.dir.clone())
         .collect()
 }
 
-/// The argv of an `npm ci` install the container floor can fill from a lockfile, or `None` for an
-/// install it cannot (pnpm, yarn, `npm install` with no lockfile): those need the network while
-/// they run, which the floor does not have.
+/// A declared npm ci already expects a lockfile.
 pub(crate) fn npm_ci(check: &RepoCheck) -> Option<&[String]> {
     let a = &check.argv;
     (a.len() >= 2 && a[0] == "npm" && a[1] == "ci").then_some(a.as_slice())
+}
+
+fn lockless_argv(argv: &[String]) -> bool {
+    argv == NPM_LOCKLESS
+}
+
+/// A guide can supply its own commands. Require the manifest detector's
+/// provenance as well as its exact argv before replacing an install.
+fn engine_lockless_npm(check: &RepoCheck) -> bool {
+    check.name == "install"
+        && lockless_argv(&check.argv)
+        && check
+            .source
+            .strip_prefix(&rel_in(&check.dir, "package.json ("))
+            .is_some_and(|why| why.ends_with(", no lockfile)"))
+}
+
+fn install_unavailable(detected: &[RepoCheck]) -> Option<String> {
+    detected
+        .iter()
+        .find(|c| c.name == "install" && npm_ci(c).is_none() && !engine_lockless_npm(c))
+        .map(|c| {
+            format!(
+                "the container floor fills node_modules only from an npm lockfile (`npm ci`); \
+                 this install is `{}`",
+                c.argv.join(" ")
+            )
+        })
+}
+
+/// npm prefers a shrinkwrap. Never replace it with a resolution from package.json.
+fn shrinkwrap_lockless(detected: &[RepoCheck], has: impl Fn(&str) -> bool) -> Option<String> {
+    detected
+        .iter()
+        .filter(|c| engine_lockless_npm(c))
+        .find_map(|c| {
+            let sw = rel_in(&c.dir, "npm-shrinkwrap.json");
+            has(&sw).then(|| {
+                format!("`{sw}` with no package-lock.json prevents automatic lock resolution")
+            })
+        })
+}
+
+/// A restart can resolve different versions for the same tree and image.
+/// Include the package path so swapping two locks also invalidates reuse.
+fn deps_identity_of(pairs: &[(String, String)]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut v: Vec<&(String, String)> = pairs.iter().collect();
+    v.sort();
+    let body: String = v.iter().map(|(d, s)| format!("{d}\0{s}\n")).collect();
+    Some(format!("deps:{}", sha256_hex(body.as_bytes())))
+}
+
+fn posture_of(image_id: &str, deps: Option<&str>) -> String {
+    match deps {
+        Some(d) => format!("container:{image_id}+{d}"),
+        None => format!("container:{image_id}"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1652,8 +1718,8 @@ struct NmMount {
     /// (core#1393) The declared native addons (`native_rebuild`) installed at its top: each gets a
     /// private tmpfs on its `build/` in the checks container, where the `native-build` check builds it.
     native: Vec<&'static str>,
-    /// (core#2159) Filled from the lockfile the engine resolved ([`NPM_RESOLVE`]).
-    resolved: bool,
+    /// Present only for volumes built from engine-resolved lock bytes.
+    resolved_lock: Option<String>,
 }
 
 /// What one side's container is made from.
@@ -1723,6 +1789,8 @@ pub(crate) struct ChecksFloor {
     floor_image: String,
     tag: String,
     image_id: String,
+    /// Derived once from the head plan used for the checks.
+    deps_identity: Option<String>,
     git_dir: PathBuf,
     head_root: PathBuf,
     head_tree: String,
@@ -1732,9 +1800,7 @@ pub(crate) struct ChecksFloor {
     run_label: String,
     leaf: PathBuf,
     dirs: Vec<String>,
-    /// (core#2159) The dirs of the acceptance floor's `npm ci` install
-    /// ([`crate::acceptance_floor::INSTALL_SOURCE`]): one whose head tree has a manifest and no
-    /// lockfile gets the lockfile the engine resolves. Never a repository floor's.
+    /// Package directories in which the engine may resolve a missing lock.
     resolve_dirs: Vec<String>,
     plans: Mutex<[Option<Result<SidePlan, String>>; 2]>,
     seq: AtomicU32,
@@ -1776,15 +1842,8 @@ impl ChecksFloor {
             .clone()
             .ok_or_else(|| no("the floor has no pinned git dir to copy the tree from".into()))?;
         // What the container cannot do, decided from the inputs before anything starts.
-        if let Some(c) = detected
-            .iter()
-            .find(|c| c.name == "install" && npm_ci(c).is_none())
-        {
-            return Err(no(format!(
-                "the container floor fills node_modules only from an npm lockfile (`npm ci`); \
-                 this install is `{}`",
-                c.argv.join(" ")
-            )));
+        if let Some(why) = install_unavailable(detected) {
+            return Err(no(why));
         }
         if let Some(Ok(Some(guide))) = ctx
             .base_head
@@ -1875,6 +1934,15 @@ impl ChecksFloor {
                     .tree
             }
         };
+        // Check the pinned tree even if the working copy has since changed.
+        if detected.iter().any(engine_lockless_npm) {
+            let entries = ls_tree(&git_dir, &head_tree).map_err(no)?;
+            if let Some(why) =
+                shrinkwrap_lockless(detected, |rel| entries.iter().any(|e| e.path == rel))
+            {
+                return Err(no(why));
+            }
+        }
         let run_label = ctx.run_id.clone().unwrap_or_else(|| "no-run".to_string());
         // The package dirs whose lockfile the floor mounts a node_modules for, and the cargo
         // workspaces it fetches: the root and every detected check's directory.
@@ -1890,12 +1958,13 @@ impl ChecksFloor {
             place.kube.context,
             rt.cli.display()
         );
-        let floor = ChecksFloor {
+        let mut floor = ChecksFloor {
             rt,
             place,
             floor_image,
             tag: tag.clone(),
             image_id: image_id.clone(),
+            deps_identity: None,
             git_dir,
             head_root: worktree.to_path_buf(),
             head_tree: head_tree.clone(),
@@ -1930,10 +1999,7 @@ impl ChecksFloor {
         };
         // The head's caches now: what the container cannot fill is a reason to fall back; what
         // fails on the repository's own inputs is the floor's evidence (`SidePlan` keeps it).
-        let head = floor.plan_side(Tree::Head).map_err(no)?;
-        if let Ok(mut p) = floor.plans.lock() {
-            p[0] = Some(Ok(head));
-        }
+        floor.prepare_head().map_err(no)?;
         if let Ok(mut r) = floor.record.lock() {
             r.prepare_ms = Some(started.elapsed().as_millis() as u64);
         }
@@ -1960,12 +2026,13 @@ impl ChecksFloor {
         dirs: Vec<String>,
         resolve_dirs: Vec<String>,
     ) -> Result<Self, String> {
-        let floor = ChecksFloor {
+        let mut floor = ChecksFloor {
             rt: Runtime::answering(PathBuf::from("/nonexistent/docker")),
             place,
             floor_image: "wicked-floor:test".into(),
             tag: "wicked-checks:test".into(),
             image_id: "sha256:test".into(),
+            deps_identity: None,
             git_dir: git_dir.to_path_buf(),
             head_root: head_root.to_path_buf(),
             head_tree: head_tree.to_string(),
@@ -1987,11 +2054,29 @@ impl ChecksFloor {
             accept: None,
             stray_maps: Mutex::new(Vec::new()),
         };
-        let head = floor.plan_side(Tree::Head)?;
-        if let Ok(mut p) = floor.plans.lock() {
-            p[0] = Some(Ok(head));
-        }
+        floor.prepare_head()?;
         Ok(floor)
+    }
+
+    // Establish the reuse key and the cached inputs together before any
+    // journal, creator or base comparison can read the runner's identity.
+    fn prepare_head(&mut self) -> Result<(), String> {
+        let head = self.plan_side(Tree::Head)?;
+        let pairs: Vec<_> = head
+            .nm
+            .iter()
+            .filter_map(|m| {
+                m.resolved_lock
+                    .as_ref()
+                    .map(|digest| (m.dir.clone(), digest.clone()))
+            })
+            .collect();
+        self.deps_identity = deps_identity_of(&pairs);
+        self.plans
+            .get_mut()
+            .map_err(|_| "the container floor's plan cache is poisoned".to_string())?[0] =
+            Some(Ok(head));
+        Ok(())
     }
 
     /// The runtime CLI (the report's launcher).
@@ -2013,7 +2098,7 @@ impl ChecksFloor {
     /// The identity a reusable result of this floor carries (creator records, journals, base
     /// records): a result taken in this image is never stood on by another runner, nor the reverse.
     pub(crate) fn posture(&self) -> String {
-        format!("container:{}", self.image_id)
+        posture_of(&self.image_id, self.deps_identity.as_deref())
     }
 
     /// The side's plan, made (and its caches filled) on first use.
@@ -2134,17 +2219,28 @@ impl ChecksFloor {
                     &native,
                     resolved.then_some(lock.as_slice()),
                 )?;
+                let resolved_lock = resolved.then(|| sha256_hex(&lock));
                 caches.push(CacheUse {
                     kind: "node_modules".into(),
                     volume: volume.clone(),
                     state: filled.state().into(),
                     fill_ms: (!matches!(filled, Fill::Hit)).then(|| t.elapsed().as_millis() as u64),
+                    lock_sha256: resolved_lock.clone(),
+                    lock_origin: resolved.then(|| {
+                        format!(
+                            "engine-resolved: `{}` in a resolve pod (scripts off, git refused) for \
+                             `{}` at git tree {id}; copied only into the fill pod's tree, never \
+                             into the worktree",
+                            NPM_RESOLVE.join(" "),
+                            rel(dir, "package.json")
+                        )
+                    }),
                 });
                 nm.push(NmMount {
                     dir: dir.clone(),
                     native: native.clone(),
                     volume,
-                    resolved,
+                    resolved_lock,
                     failed: match filled {
                         Fill::Failed(log) => Some(log),
                         _ => None,
@@ -2192,6 +2288,8 @@ impl ChecksFloor {
                         volume: CARGO_HOME_VOLUME.into(),
                         state: filled.state().into(),
                         fill_ms: ms,
+                        lock_sha256: None,
+                        lock_origin: None,
                     }),
                 }
             }
@@ -2370,6 +2468,8 @@ impl ChecksFloor {
                     volume: target.clone(),
                     state: if warm { "hit" } else { "created" }.into(),
                     fill_ms: None,
+                    lock_sha256: None,
+                    lock_origin: None,
                 });
             }
             pod.claims
@@ -2850,7 +2950,9 @@ print(json.dumps({'dirs':dirs,'files':files}))
         // side: the checks have no network and node_modules is mounted read-only, so the step
         // checks the fill is complete and shows its log (or the failed install's), instead of
         // running npm again.
-        let fill = (check == "install" && argv.len() >= 2 && argv[0] == "npm" && argv[1] == "ci")
+        let lockless = check == "install" && lockless_argv(argv);
+        let fill = (check == "install"
+            && ((argv.len() >= 2 && argv[0] == "npm" && argv[1] == "ci") || lockless))
             .then(|| {
                 self.plan(tree)
                     .ok()
@@ -2885,7 +2987,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
         let argv: Vec<String> = match fill {
             Some(NmMount {
                 failed: Some(log),
-                resolved,
+                resolved_lock,
                 ..
             }) => vec![
                 "sh".into(),
@@ -2895,7 +2997,7 @@ print(json.dumps({'dirs':dirs,'files':files}))
                 format!(
                     "wicked-core: `{}`{} failed in the install container:\n{log}",
                     NPM_FILL.join(" "),
-                    from_resolved(resolved)
+                    from_resolved(resolved_lock.is_some())
                 ),
             ],
             Some(m) => vec![
@@ -2907,8 +3009,16 @@ print(json.dumps({'dirs':dirs,'files':files}))
                      here)'; test -f node_modules/{COMPLETE} && cat node_modules/{INSTALL_LOG}",
                     vol = m.volume,
                     cmd = NPM_FILL.join(" "),
-                    from = from_resolved(m.resolved),
+                    from = from_resolved(m.resolved_lock.is_some()),
                 ),
+            ],
+            // A second, independent base resolution would make the comparison unreliable.
+            None if lockless => vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s\\n' \"$1\"; exit 1".into(),
+                "install".into(),
+                "wicked-core: no prepared dependencies for this package. The engine resolves a missing lockfile only for the head tree.".into(),
             ],
             None => argv.to_vec(),
         };
@@ -4877,3 +4987,7 @@ pub(crate) mod test_seam {
 #[cfg(test)]
 #[path = "checks_container_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "checks_container_lockless_tests.rs"]
+mod lockless_tests;

@@ -1244,14 +1244,15 @@ fn apps_preset(json: &str, name: &str) -> Vec<PlanStep> {
     plan.steps
 }
 
-/// `mcp-server` (M12, DES-W7-M12 on core#649): the def's nine phases as data
+/// `mcp-server` (M12, DES-W7-M12 on core#649): the def's ten phases as data
 /// (`src/presets/mcp-server.json`, pinned to its mapping by a test). scope, source-discovery →
-/// `understand`; design → `design`; build → `build`; test → `test` (the bold cell: role neutral →
-/// evaluator); security-review → `security_review`, keeping the platform specialist, and
+/// `understand`; design → `design`; scaffold and build → `build`; test → `test` (role neutral
+/// → evaluator); security-review → `security_review`, keeping the platform specialist, and
 /// observability-review → `review`, keeping its observability specialist. Both keep their raised
 /// gates and satisfy the high band's two review slots (wicked-core#1682); install-plan and install →
 /// `run` with their Tool commands, install gated `consent_before`.
-/// Phase ids are kept: crew keys delivery on `install-plan` / `install`.
+/// Separate creator units let the engine provision from the generated manifest before build.
+/// Existing phase ids are kept: crew keys delivery on `install-plan` / `install`.
 fn mcp_server_preset() -> Vec<PlanStep> {
     let plan: crate::plan::PlanSteps =
         serde_json::from_str(include_str!("presets/mcp-server.json"))

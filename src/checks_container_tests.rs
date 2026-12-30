@@ -552,7 +552,7 @@ fn a_nested_package_s_mount_point_parents_are_listed_outermost_first() {
         volume: "v".into(),
         failed: None,
         native: Vec::new(),
-        resolved: false,
+        resolved_lock: None,
     };
     assert_eq!(
         nested_parents(
@@ -3571,7 +3571,7 @@ fn the_engine_resolves_then_fills_from_the_lockfile_once_per_tree_2159() {
             .iter()
             .map(|m| (
                 m.dir.as_str(),
-                m.resolved,
+                m.resolved_lock.is_some(),
                 m.volume.as_str(),
                 m.failed.is_none()
             ))
@@ -3777,7 +3777,7 @@ fn only_a_declared_npm_ci_with_no_lockfile_resolves_one_2159() {
     assert_eq!(
         plan.nm
             .iter()
-            .map(|m| (m.dir.as_str(), m.resolved, m.volume.clone()))
+            .map(|m| (m.dir.as_str(), m.resolved_lock.is_some(), m.volume.clone()))
             .collect::<Vec<_>>(),
         [(
             "pkg",
