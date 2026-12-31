@@ -887,6 +887,7 @@ mod tests {
     /// session runner sends prompts via stdin, not as an argv element).
     fn make_unit(description: &str, invocation: &str) -> WorkUnit {
         WorkUnit {
+            tests_only_run: false,
             pass_started_ms: None,
             write_set: Vec::new(),
             capture_report: None,
@@ -945,6 +946,7 @@ mod tests {
             author_probe: None,
             depends_on: Vec::new(),
             pre_build_scope: false,
+            tests_only_scope: false,
             team_run: false,
             team: None,
             member_step: None,
@@ -1613,6 +1615,7 @@ mod tests {
         unit.assigned_cli = Some("pi".into());
         let mut input = make_input("run-pty-cf", 0, unit);
         input.governance = Some(crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/never/opened/estate.db".to_string(),
             code_graph_db: None,
@@ -1650,6 +1653,7 @@ mod tests {
         let events = core.subscribe();
         let governed = || {
             Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: "/never/opened/estate.db".to_string(),
                 code_graph_db: None,
@@ -1766,6 +1770,7 @@ mod tests {
         let events = core.subscribe();
         let governed = || {
             Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: "/never/opened/estate.db".to_string(),
                 code_graph_db: None,

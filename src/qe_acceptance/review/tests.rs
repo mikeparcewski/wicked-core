@@ -15,6 +15,7 @@ fn session(clis: &[&str], reduced: bool) -> AgentSession {
         a::QE_ACCEPTANCE.to_string(),
     ];
     AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: RUN.into(),
         workflow_id: "wf".into(),

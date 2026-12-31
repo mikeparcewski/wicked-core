@@ -2767,6 +2767,7 @@ mod tests {
 
         // The run is parked at a human gate — the ONLY state the Reject arm accepts.
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.clone(),
             workflow_id: "wf-reject".into(),
@@ -2943,6 +2944,7 @@ mod tests {
         let mut store = open_store(Some(":memory:")).unwrap();
         if let Some(status) = session {
             let session = AgentSession {
+                tests_only_run: false,
                 intent_amendments: Vec::new(),
                 id: run_id.clone(),
                 workflow_id: format!("wf-{cid}"),

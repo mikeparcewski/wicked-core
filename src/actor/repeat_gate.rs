@@ -362,6 +362,7 @@ mod tests {
 
     fn session(run_id: &str, unit_ix: usize) -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),

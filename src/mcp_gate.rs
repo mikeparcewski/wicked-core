@@ -2744,6 +2744,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(std::env::temp_dir()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 db_path: "/abs/estate.db".to_string(),
                 code_graph_db: None,
                 extra_write_roots: Vec::new(),
@@ -2816,6 +2817,7 @@ mod tests {
         u.assigned_cli = Some("pi".to_string());
         let gov = |project: Option<&str>, repo: Option<&str>, graph: Option<&str>| {
             Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 db_path: "/abs/estate.db".to_string(),
                 code_graph_db: graph.map(str::to_string),
                 extra_write_roots: Vec::new(),
@@ -3689,6 +3691,7 @@ mod tests {
         let judge = judge_input("validator", Some(("run-2189", asking_scope())));
         let mut governed = judge.clone();
         governed.governance = Some(crate::workflow::GovernanceContext {
+            review_read_root: None,
             db_path: "/abs/estate.db".to_string(),
             code_graph_db: None,
             extra_write_roots: Vec::new(),

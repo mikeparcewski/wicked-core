@@ -121,6 +121,8 @@ mod tests {
             depends_on: Vec::new(),
             status: UnitStatus::Pending,
             pre_build_scope: false,
+            tests_only_scope: false,
+            tests_only_run: false,
             scope_warnings: Vec::new(),
             worktree_guarded: false,
             worktree_baseline: None,

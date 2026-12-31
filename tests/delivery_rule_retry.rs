@@ -520,8 +520,9 @@ fn launch(rig: &Rig, sid: &str, def: &str, clis: &[&str]) -> Vec<CoreEvent> {
 /// Answer the open gate as the person `ana`, and collect to the end or the next gate.
 fn answer(rig: &Rig, sid: &str, decision: HumanDecision) -> Vec<CoreEvent> {
     let ev = rig.core.subscribe();
+    // `ana` is a person: the caller vouches for it.
     rig.core
-        .confirm_gate_as(sid, decision, Some("ana".into()))
+        .confirm_gate_by(sid, decision, Some("ana".into()), None, true)
         .expect("the gate takes the answer");
     collect_until(&ev, ends(sid))
 }

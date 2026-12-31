@@ -224,6 +224,7 @@ fn review_input(repo: &std::path::Path, base: &str, db: &str) -> StepInput {
         entity_mode: EntityMode::Shared,
         workdir: Some(repo.to_path_buf()),
         governance: Some(crate::workflow::GovernanceContext {
+            review_read_root: None,
             db_path: db.to_string(),
             code_graph_db: None,
             extra_write_roots: Vec::new(),

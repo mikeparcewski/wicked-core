@@ -252,6 +252,25 @@ pub(crate) fn raw_resolves_within(raw: &str, cwd: &Path, home: Option<&Path>, ro
     resolved_is_within(&resolved, root)
 }
 
+/// Where a tool call's RAW path lands RELATIVE to `root`, on the same normalize →
+/// symlink-resolve → containment chain as [`raw_resolves_within`]: `None` when it lands outside
+/// `root`, else the `/`-separated path inside it (empty for `root` itself). A `..` hop or a link
+/// is judged where it LANDS, so `tests/../src/app.js` is `src/app.js`, never a test path.
+pub(crate) fn raw_relative_within(
+    raw: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    root: &Path,
+) -> Option<String> {
+    let resolved = resolve_symlinks(&normalize(raw, cwd, home));
+    let root_real = resolve_symlinks(root);
+    if !(resolved == root_real || resolved.starts_with(&root_real)) {
+        return None;
+    }
+    let rel = resolved.strip_prefix(&root_real).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
 /// (crew#634 R7) The OTHER run's worktree a tool call's raw path lands in, if any: a path under
 /// `<repo>/wicked-worktrees/<id>` (or the legacy `<repo>/.wicked/worktrees/<id>`, or the listing
 /// directory itself) that is not inside `cwd` — the unit's own tree. The repository a seat may

@@ -7,6 +7,7 @@ use wicked_apps_core::spawn::HardenedCommand;
 
 fn session(assurance: RunAssurance) -> AgentSession {
     AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: "s".into(),
         workflow_id: "wf-s".into(),

@@ -57,7 +57,7 @@ Here the plan leaves dependencies unspecified, so Core [infers them](src/plan.rs
 | Your goal | Start here |
 |---|---|
 | Check a plan or run work in a Rust process | `wicked-core` **0.4.0** exports [`compose`](src/plan.rs#L1284), [`Core::spawn`](src/lib.rs#L1151) and [`Core::spawn_with_engine`](src/lib.rs#L1160) for your own dispatcher and runner. |
-| Integrate with a Node application | [`wicked-core-ts` **0.20.0**](crates/wicked-core-ts/package.json#L2) needs Node 20 or newer and a native binary for the host. See the [TypeScript declarations](crates/wicked-core-ts/index.d.ts#L243). |
+| Integrate with a Node application | [`wicked-core-ts` **0.21.0**](crates/wicked-core-ts/package.json#L2) needs Node 20 or newer and a native binary for the host. See the [TypeScript declarations](crates/wicked-core-ts/index.d.ts#L243). |
 | Inspect a repository from a shell | [Build the Rust CLI](docs/embedding-core.md#use-the-command-line) and preview which Cargo tests a change affects. |
 
 These versions identify the source in this checkout. The Rust crate and Node package have separate version numbers.

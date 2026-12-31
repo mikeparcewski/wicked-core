@@ -747,7 +747,7 @@ fn answer_fixture_gate(core: &Core, id: &str, events: &[CoreEvent], retry: bool)
             .any(|a| a.action == "approve" && a.intent == intent),
         "{gate:?}"
     );
-    core.confirm_gate_expecting(
+    core.confirm_gate_by(
         id,
         HumanDecision::Approve {
             amend: None,
@@ -759,6 +759,7 @@ fn answer_fixture_gate(core: &Core, id: &str, events: &[CoreEvent], retry: bool)
             plan_rev: gate.plan_rev,
             gate_seq: Some(seq),
         }),
+        true, // The fixture operator answered this numbered opening in person.
     )
     .expect("the offered answer still matches this opening");
 }

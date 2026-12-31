@@ -4404,6 +4404,9 @@ pub(crate) fn floor_fix_unit(
     u.executes_code = true;
     u.worktree_guarded = false;
     u.pre_build_scope = false;
+    // A floor fix of a tests-only RUN stays tests-only, read from the run's flag (stamped
+    // on every unit at dispatch), never from the cloned verify unit's own creator scope.
+    u.tests_only_scope = unit.tests_only_run;
     u.skill_ref = None;
     u.validator = None;
     u.repo_checks_floor = false;
@@ -11701,6 +11704,7 @@ mod tests {
             entity_mode: EntityMode::Shared,
             workdir: None,
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: "/abs/estate.db".into(),
                 // Through the resolver's spelling helper, not a hand-join (FINDING-069 discipline).
@@ -12902,6 +12906,7 @@ mod tests {
             entity_mode: EntityMode::Isolated,
             workdir: Some(std::env::temp_dir()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 db_path: "/abs/estate.db".into(),
                 code_graph_db: None,
                 extra_write_roots: Vec::new(),

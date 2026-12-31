@@ -1993,7 +1993,7 @@ fn run_bounded_status(
 /// Put the child (and, by inheritance, its descendants) in a NEW process group whose id is the
 /// child's own pid, so `killpg` on timeout targets the whole tree and never the launcher (unix;
 /// non-unix keeps the single-child kill).
-fn own_process_group(cmd: &mut Command) {
+pub(crate) fn own_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2013,7 +2013,7 @@ fn own_process_group(cmd: &mut Command) {
 /// still reserved while the kill lands ([`has_exited_unreaped`]). Callers release the group's
 /// registration after this returns. Stated limit, as for a Tool phase: a descendant that leaves
 /// the group (`setsid`, a daemonizing helper) is not reached by a group kill.
-fn wait_bounded(
+pub(crate) fn wait_bounded(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {

@@ -406,8 +406,9 @@ fn launch(rig: &Rig, sid: &str, def: &str, clis: &[&str]) -> Vec<CoreEvent> {
 /// Answer the open gate as the person `ana`, and collect to the end or the next gate.
 fn answer(rig: &Rig, sid: &str, decision: HumanDecision) -> Vec<CoreEvent> {
     let ev = rig.core.subscribe();
+    // `ana` is a person: the caller vouches for it.
     rig.core
-        .confirm_gate_as(sid, decision, Some("ana".into()))
+        .confirm_gate_by(sid, decision, Some("ana".into()), None, true)
         .expect("the gate takes the answer");
     collect_until(&ev, ends(sid))
 }
@@ -607,7 +608,7 @@ fn changed_after_skip(name: &str, reduced: bool, reject: bool) {
         amend_scope: Default::default(),
     };
     let reply = |g: &GateActions, decision| {
-        rig.core.confirm_gate_expecting(
+        rig.core.confirm_gate_by(
             name,
             decision,
             Some("ana".into()),
@@ -616,6 +617,7 @@ fn changed_after_skip(name: &str, reduced: bool, reject: bool) {
                 plan_rev: g.plan_rev,
                 gate_seq: Some(g.gate_seq.expect("numbered question")),
             }),
+            true,
         )
     };
     let events = rig.core.subscribe();

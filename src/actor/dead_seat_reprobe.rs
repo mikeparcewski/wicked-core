@@ -109,6 +109,7 @@ pub(super) fn fold(
             },
             actor: Some(crate::power::BENCH_REPROBE_ACTOR.to_string()),
             next_turn: None,
+            answered_by_human: false,
             expect: Some(GateExpect {
                 ord: Some(unit.ord),
                 plan_rev: None,
@@ -227,6 +228,7 @@ mod tests {
 
     fn seed(store: &mut dyn GraphStore, run_id: &str) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),

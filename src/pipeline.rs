@@ -488,6 +488,7 @@ pub(crate) fn pre_distribute(
     let apps = crate::apps::contract_for(&*store, project_id.as_deref(), workflow)?;
     let worktree_bench = work_bench(clis, repo_ref.is_some(), apps.as_ref(), &exclude_seats);
     let mut session = AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: session_id.to_string(),
         workflow_id: workflow_id.clone(),

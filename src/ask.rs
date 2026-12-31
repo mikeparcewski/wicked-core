@@ -128,6 +128,36 @@ struct Pending {
     opened_at: Instant,
 }
 
+/// Where an open question sits and what it offered ([`Registry::pick_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickTarget {
+    pub ord: u32,
+    pub attempt: u32,
+    pub choices: Vec<String>,
+}
+
+/// The operator pick an ask resolution makes, if any: only an `accept` whose
+/// recorded answer is exactly one of the question's own choices. A decline, a cancel, a timeout,
+/// a teardown and a free-text answer are not picks.
+pub(crate) fn operator_pick_of(
+    target: &PickTarget,
+    elicitation_id: &str,
+    action: &str,
+    answer: Option<&str>,
+) -> Option<crate::plan_gate::OperatorPick> {
+    let answer = answer.filter(|_| action == "accept")?;
+    target
+        .choices
+        .iter()
+        .any(|c| c == answer)
+        .then(|| crate::plan_gate::OperatorPick {
+            ord: target.ord,
+            attempt: target.attempt,
+            elicitation_id: elicitation_id.to_string(),
+            answer: answer.to_string(),
+        })
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
     entries: HashMap<String, Pending>,
@@ -301,6 +331,25 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn is_open(&self, id: &str) -> bool {
         self.entries.get(id).is_some_and(|p| p.opened)
+    }
+
+    /// The unit attempt an OPEN question belongs to, and its choices, read
+    /// before [`Self::resolve`] consumes it, so the actor can record a genuine operator pick.
+    /// `None` for an unknown, queued or other-run id, and for a question with no choices or a
+    /// multi-select (neither is a pick between options).
+    pub(crate) fn pick_target(&self, run: &str, id: &str) -> Option<PickTarget> {
+        let p = self
+            .entries
+            .get(id)
+            .filter(|p| p.run_id == run && p.opened)?;
+        if p.request.multi.is_some() {
+            return None;
+        }
+        Some(PickTarget {
+            ord: p.ord,
+            attempt: p.attempt,
+            choices: p.request.choices.clone()?,
+        })
     }
 
     /// Whether this attempt of the unit waits for a person: a question of its own is shown or queued.
@@ -523,6 +572,7 @@ mod tests {
             let run = format!("ask-test-{}", uuid::Uuid::new_v4().simple());
             let db = dir.join("core.db").to_string_lossy().into_owned();
             let session = AgentSession {
+                tests_only_run: false,
                 id: run.clone(),
                 workflow_id: "wf".into(),
                 problem: "p".into(),
@@ -1451,5 +1501,133 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Exercise the decision boundary
+    /// through the REAL actor. Only a PERSON's `accept` of an offered choice on the DECIDING
+    /// step's question records a pick. An off-list answer, a free-text question, a timeout, a
+    /// cross-run answer, a repeat answer, an agent-token answer and an Options-step answer never do.
+    #[test]
+    fn only_a_persons_offered_choice_on_the_deciding_step_becomes_a_pick() {
+        let dir = std::env::temp_dir().join(format!("wicked-rv-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = format!("rv-{}", uuid::Uuid::new_v4().simple());
+        let db = dir.join("core.db").to_string_lossy().into_owned();
+        let mut session = crate::actor::sessions_detail_fold_tests::session(&run);
+        session.status = SessionStatus::Executing;
+        session.team_plan = Some(crate::plan_gate::TeamPlanState {
+            preset: Some("decide".into()),
+            rev: 1,
+            accepted_rev: 1,
+            requires_operator_pick: true,
+            ..Default::default()
+        });
+        // Options (creator, ord 1) and Score (the evaluator, ord 3: the `unit()` binding's ord).
+        let options =
+            crate::domain::WorkUnit::pending(format!("{run}:options"), &run, 1, "options");
+        let mut score = crate::domain::WorkUnit::pending(format!("{run}:score"), &run, 3, "score");
+        score.role = PhaseRole::Evaluator;
+        {
+            let mut store = open_store(Some(&db)).unwrap();
+            crate::domain::put_nodes(
+                &mut store,
+                &[session.to_node(), options.to_node(), score.to_node()],
+            )
+            .unwrap();
+        }
+        let (core, _runner) = Core::spawn_with_acp_sessions(db);
+        let token = McpToken::mint();
+        let _binding = token.bind(unit(&run));
+        let options_token = McpToken::mint();
+        let _options_binding = options_token.bind(McpUnit {
+            ord: 1,
+            role: PhaseRole::Creator,
+            ..unit(&run)
+        });
+        let open = |t: &McpToken, q: Value| -> String {
+            let mut q = q;
+            q["token"] = Value::String(t.value().to_string());
+            let ticket: Value =
+                serde_json::from_str(&core.open_ask_json(&q.to_string()).unwrap()).unwrap();
+            ticket["elicitationId"].as_str().unwrap().to_owned()
+        };
+        let picks = || -> Vec<crate::plan_gate::OperatorPick> {
+            core.session_detail(&run)
+                .unwrap()
+                .unwrap()
+                .session
+                .team_plan
+                .unwrap()
+                .operator_picks
+        };
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(300));
+        let choices = serde_json::json!(["roles first", "laptop checklist first"]);
+        let ask = serde_json::json!({"question": "pick", "choices": choices});
+        let human = |id: &str, answer: &str| {
+            core.resolve_elicitation_as(
+                &run,
+                id,
+                "accept".into(),
+                Some(serde_json::json!(answer)),
+                true,
+            )
+        };
+
+        // 1. Off-list (case-changed) answer from a person: no pick.
+        let a = open(&token, ask.clone());
+        human(&a, "Roles First").unwrap();
+        settle();
+        assert!(picks().is_empty(), "off-list answer recorded as pick");
+        // 2. A free-text question answered with an option's name: no pick.
+        let b = open(&token, serde_json::json!({"question": "which one?"}));
+        human(&b, "roles first").unwrap();
+        settle();
+        assert!(picks().is_empty(), "free-text answer recorded as pick");
+        // 3. A timeout is never a pick.
+        let c = open(&token, ask.clone());
+        assert!(core.close_ask(&c, "timeout"));
+        settle();
+        assert!(picks().is_empty(), "timeout recorded as pick");
+        // 4. an agent token (a caller that does not vouch a person) resolves, records none.
+        let e = open(&token, ask.clone());
+        core.resolve_elicitation(
+            &run,
+            &e,
+            "accept".into(),
+            Some(serde_json::json!("roles first")),
+        )
+        .unwrap();
+        settle();
+        assert!(picks().is_empty(), "non-human answer recorded as pick");
+        // 5. a person's offered choice on the OPTIONS step's question: no pick.
+        let f = open(&options_token, ask.clone());
+        human(&f, "roles first").unwrap();
+        settle();
+        assert!(picks().is_empty(), "Options-step answer recorded as pick");
+        // 6. A different run id cannot answer this run's question.
+        let d = open(&token, ask.clone());
+        assert!(core
+            .resolve_elicitation_as(
+                "other-run",
+                &d,
+                "accept".into(),
+                Some(serde_json::json!("roles first")),
+                true
+            )
+            .is_err());
+        settle();
+        assert!(picks().is_empty(), "cross-run answer recorded as pick");
+        // 7. The genuine pick records exactly once; a repeat answer is refused and adds nothing.
+        human(&d, "roles first").unwrap();
+        settle();
+        assert!(human(&d, "laptop checklist first").is_err());
+        settle();
+        let got = picks();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].answer, "roles first");
+        assert_eq!(got[0].elicitation_id, d);
+        assert_eq!((got[0].ord, got[0].attempt), (3, 2));
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -77,7 +77,7 @@
 //!       # never carried by a later build, its id never reused; refused while its code is indexed
 //!   [--db <path>]                                 # else $WICKED_ESTATE_DB, else ./wicked-estate.db
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wicked_core::{
     registry_roster, run_gate_hook, run_output_gate_hook, Core, CoreEvent, EntityMode,
@@ -1037,7 +1037,7 @@ fn drain_non_blocking(events: &std::sync::mpsc::Receiver<CoreEvent>) {
 }
 
 /// Print every event until the run reaches a terminal state. If `gate` is set, prompt the operator
-/// at each `AwaitingHuman` and resolve it via `confirm_gate`.
+/// at each `AwaitingHuman` and answer that specific gate.
 fn drain_events(events: &std::sync::mpsc::Receiver<CoreEvent>, gate: Option<(&Core, &str)>) {
     // When `gate` carries a session id, only treat terminal events for *that* session as
     // completion.  Events from other concurrent sessions (campaigns, terminal sessions, etc.)
@@ -1049,7 +1049,12 @@ fn drain_events(events: &std::sync::mpsc::Receiver<CoreEvent>, gate: Option<(&Co
                 println!("  {ev:?}");
                 match &ev {
                     CoreEvent::AwaitingHuman {
-                        session, prompt, ..
+                        session,
+                        prompt,
+                        ord,
+                        gate_seq,
+                        gate_kind,
+                        ..
                     } if is_mine(session) => {
                         if let Some((core, run_id)) = gate {
                             // The answer tokens the gate offers (codex r1 on #1226: the loop's
@@ -1066,7 +1071,22 @@ fn drain_events(events: &std::sync::mpsc::Receiver<CoreEvent>, gate: Option<(&Co
                                 println!("  (no answer: the gate stays open)");
                                 return;
                             };
-                            match core.confirm_gate(run_id, decision) {
+                            // This is a local console, not the service's authenticated API.
+                            // Only an interactive answer to this particular delivery may attest
+                            // to the local operator. Redirected input cannot supply that assurance.
+                            let delivery = gate_kind == "deliver";
+                            let expected = delivery.then_some(wicked_core::GateExpect {
+                                ord: Some(*ord),
+                                gate_seq: Some(*gate_seq),
+                                plan_rev: None,
+                            });
+                            match core.confirm_gate_by(
+                                run_id,
+                                decision,
+                                None,
+                                expected,
+                                delivery && std::io::stdin().is_terminal(),
+                            ) {
                                 Ok(s) => println!("  → gate resolved: {s:?}"),
                                 Err(e) => {
                                     fail(&format!("confirm_gate failed: {e}"));
@@ -1137,7 +1157,6 @@ fn settle_cancel_cleanup(events: &std::sync::mpsc::Receiver<CoreEvent>, core: &C
     }
 }
 
-/// Prompt the operator on stdin for a gate decision (a = approve, r = reject; default approve).
 /// Ask the operator at a gate. `None` when stdin is closed or unreadable: the gate stays open and
 /// nothing is answered for them (codex r3 on #1226: EOF approved the recommended choice).
 fn prompt_decision(prompt: &str, choices: &[String]) -> Option<HumanDecision> {

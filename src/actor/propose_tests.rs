@@ -37,6 +37,7 @@ fn fixture(
         rules: Vec::new(),
     };
     let session = AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: "r".into(),
         workflow_id: "wf-r".into(),

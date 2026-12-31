@@ -64,6 +64,10 @@ A seat is a configured worker that can take a role in a run. A gate is a point w
 
 **Decisions.** A successful launch returns a run ID. Follow the run to its terminal status. When it pauses, show the current prompt and available decisions. In a multi-user client, send the expected unit, plan revision and gate sequence with the decision where applicable. Rust exposes [`confirm_gate_expecting`](../src/lib.rs#L1676). If the gate changed, refresh the session before asking again. After a restart, inspect the stored session first. A [paused plan can still require approval](../tests/plan_approval_gate.rs#L981) after you reopen the store.
 
+**Delivery and decisions in the 0.21 binding.** Check the running engine with `core.capabilities()`. For a required human delivery approval (`human_only_delivery`), Rust hosts call `confirm_gate_by` with the current gate sequence. Node hosts send the sequence as `expectGateSeq` and the human assertion as the final argument to `confirmGate`. An omitted assertion keeps the gate open. The standalone CLI accepts a local operator's interactive terminal response for the current delivery. A piped answer cannot approve a delivery that needs a person.
+
+For a decision job (`operator_pick`), record the operator's choice with `resolve_elicitation_as` in Rust or `resolveElicitation` in Node. Only a choice offered by the current decision attempt counts. In either API the host derives the human assertion from the authenticated principal or a trusted single-user interaction. An agent's message and an earlier plan approval cannot supply it. Where the loaded engine lacks the relevant capability, hold the action and upgrade the binding and its matching platform package.
+
 ## Use the command line
 
 For a locked build, check that the [Estate version in the manifest](../Cargo.toml#L59) matches the [resolved version](../Cargo.lock#L3610-L3611). Use the corresponding release checkout once the dependencies are available in your registry.

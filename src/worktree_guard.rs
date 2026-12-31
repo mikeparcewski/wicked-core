@@ -430,15 +430,84 @@ fn now_ms() -> u64 {
 
 /// Run `git <args>` in `cwd`; `Ok(stdout)` on exit 0, `Err` naming the failure otherwise.
 pub(crate) fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> anyhow::Result<Vec<u8>> {
+    git_until(None, cwd, args, env)
+}
+
+type GitDeadline = Option<std::time::Instant>;
+
+fn require_git_budget(deadline: GitDeadline) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        deadline.is_none_or(|by| by > std::time::Instant::now()),
+        "scope check Git budget exceeded"
+    );
+    Ok(())
+}
+
+/// Drain both pipes while Git runs. Close the process group on timeout. A helper
+/// retaining a pipe cannot extend the worker's overall deadline.
+fn bounded_git_output(
+    mut child: std::process::Child,
+    by: std::time::Instant,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::Read;
+    fn drain(
+        pipe: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            const LIMIT: u64 = 32 * 1024 * 1024;
+            let read = pipe.take(LIMIT + 1).read_to_end(&mut data);
+            let _ = tx.send(read.and_then(|n| {
+                if n as u64 > LIMIT {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "scope check output exceeds 32 MiB",
+                    ))
+                } else {
+                    Ok(data)
+                }
+            }));
+        });
+        rx
+    }
+    let left = || by.saturating_duration_since(std::time::Instant::now());
+    let stdout = drain(child.stdout.take().expect("git stdout is piped"));
+    let stderr = drain(child.stderr.take().expect("git stderr is piped"));
+    let status = crate::validator::wait_bounded(&mut child, left())?
+        .ok_or_else(|| anyhow::anyhow!("scope check Git budget exceeded"))?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.recv_timeout(left())??,
+        stderr: stderr.recv_timeout(left())??,
+    })
+}
+
+fn git_until(
+    deadline: GitDeadline,
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+) -> anyhow::Result<Vec<u8>> {
     // spawn-audit: hardened — git plumbing over the run's own worktree; reads no engine state.
     let mut cmd = Command::new("git");
     cmd.hardened().args(args).current_dir(cwd);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("could not spawn `git {}`: {e}", args.join(" ")))?;
+    let out = if let Some(by) = deadline {
+        require_git_budget(deadline)?;
+        crate::validator::own_process_group(&mut cmd);
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        bounded_git_output(cmd.spawn()?, by)?
+    } else {
+        cmd.output()
+            .map_err(|e| anyhow::anyhow!("could not spawn Git: {e}"))?
+    };
     if !out.status.success() {
         anyhow::bail!(
             "`git {}` in {} failed ({}): {}",
@@ -456,9 +525,20 @@ pub(crate) fn git_string(
     args: &[&str],
     env: &[(&str, &Path)],
 ) -> anyhow::Result<String> {
-    Ok(String::from_utf8_lossy(&git(cwd, args, env)?)
-        .trim()
-        .to_string())
+    git_string_until(None, cwd, args, env)
+}
+
+fn git_string_until(
+    deadline: GitDeadline,
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+) -> anyhow::Result<String> {
+    Ok(
+        String::from_utf8_lossy(&git_until(deadline, cwd, args, env)?)
+            .trim()
+            .to_string(),
+    )
 }
 
 /// A scratch path for the temporary index — pid + thread + counter scoped so concurrent snapshots
@@ -597,6 +677,7 @@ pub(crate) fn snapshot_through_strict(
 /// Run `git <args>` in `cwd`; `Ok(stderr)` on exit 0 (in the C locale, so it can be read),
 /// `Err` naming the failure otherwise.
 fn git_stderr(
+    deadline: GitDeadline,
     cwd: &Path,
     args: &[&str],
     env: &[(&str, &Path)],
@@ -621,6 +702,12 @@ fn git_stderr(
     }
     let spawned =
         |e: std::io::Error| anyhow::anyhow!("could not spawn `git {}`: {e}", args.join(" "));
+    if deadline.is_some() {
+        require_git_budget(deadline)?;
+        crate::validator::own_process_group(&mut cmd);
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    }
     let mut child = cmd.spawn().map_err(spawned)?;
     // Fed from its own thread, so a child that fills its output pipes first never deadlocks.
     let feeder = match (stdin, child.stdin.take()) {
@@ -630,10 +717,15 @@ fn git_stderr(
         })),
         _ => None,
     };
-    let out = child.wait_with_output().map_err(spawned)?;
-    if let Some(f) = feeder {
-        let _ = f.join();
-    }
+    let out = if let Some(by) = deadline {
+        bounded_git_output(child, by)?
+    } else {
+        let out = child.wait_with_output().map_err(spawned)?;
+        if let Some(f) = feeder {
+            let _ = f.join();
+        }
+        out
+    };
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
         anyhow::bail!(
@@ -729,14 +821,21 @@ fn index_entry_path(worktree: &Path, p: &str) -> Option<PathBuf> {
 }
 
 /// (core#1314) The paths an index lists (`ls-files -z --cached`), as raw bytes.
-fn index_paths(cwd: &Path, env: &[(&str, &Path)]) -> anyhow::Result<Vec<Vec<u8>>> {
-    Ok(
-        git(cwd, &["ls-files", "-z", "--cached", "--full-name"], env)?
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect(),
-    )
+fn index_paths(
+    deadline: GitDeadline,
+    cwd: &Path,
+    env: &[(&str, &Path)],
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    Ok(git_until(
+        deadline,
+        cwd,
+        &["ls-files", "-z", "--cached", "--full-name"],
+        env,
+    )?
+    .split(|b| *b == 0)
+    .filter(|p| !p.is_empty())
+    .map(<[u8]>::to_vec)
+    .collect())
 }
 
 /// How completely [`snapshot_through_inner`] reads the worktree.
@@ -758,16 +857,27 @@ fn snapshot_through_inner(
     extra_env: &[(&str, &Path)],
     read: TreeRead,
 ) -> anyhow::Result<WorktreeSnapshot> {
+    snapshot_until(None, worktree, git_dir, extra_env, read)
+}
+
+fn snapshot_until(
+    deadline: GitDeadline,
+    worktree: &Path,
+    git_dir: &Path,
+    extra_env: &[(&str, &Path)],
+    read: TreeRead,
+) -> anyhow::Result<WorktreeSnapshot> {
     let mut pinned = vec![("GIT_DIR", git_dir), ("GIT_WORK_TREE", worktree)];
     pinned.extend_from_slice(extra_env);
-    let head = git_string(
+    let head = git_string_until(
+        deadline,
         worktree,
         &["rev-parse", "--verify", "--quiet", "HEAD"],
         &pinned,
     )
     .unwrap_or_default();
     // The symbolic ref, when attached (`symbolic-ref -q` exits 1 on a detached HEAD).
-    let head_ref = git_string(worktree, &["symbolic-ref", "-q", "HEAD"], &pinned)
+    let head_ref = git_string_until(deadline, worktree, &["symbolic-ref", "-q", "HEAD"], &pinned)
         .ok()
         .filter(|r| !r.is_empty());
     let tmp_index = plain_path(scratch_index_path());
@@ -789,7 +899,8 @@ fn snapshot_through_inner(
         // No hook runs for the snapshot: a repository's `core.hooksPath` (a `post-index-change`)
         // must not run engine-side code on a scratch index (DES-FLOOR-CONTAINER review).
         if !head.is_empty() {
-            git(
+            git_until(
+                deadline,
                 worktree,
                 &["-c", "core.hooksPath=/dev/null", "read-tree", "HEAD"],
                 &env,
@@ -806,17 +917,18 @@ fn snapshot_through_inner(
             ".",
         ];
         if read == TreeRead::Plain {
-            git(worktree, &add_all, &env)?;
+            git_until(deadline, worktree, &add_all, &env)?;
         } else {
-            unread(&git_stderr(worktree, &add_all, &env, None)?)?;
+            unread(&git_stderr(deadline, worktree, &add_all, &env, None)?)?;
         }
         if read == TreeRead::Strict {
             // Tracked in the REAL index (the pinned git dir's own) and left out by `add -A`: a
             // path force-added under an ignored directory. The engine scratch never counts.
             let scratch: std::collections::HashSet<Vec<u8>> =
-                index_paths(worktree, &env)?.into_iter().collect();
+                index_paths(deadline, worktree, &env)?.into_iter().collect();
             let mut forced: Vec<u8> = Vec::new();
-            for p in index_paths(worktree, &pinned)? {
+            for p in index_paths(deadline, worktree, &pinned)? {
+                require_git_budget(deadline)?;
                 if scratch.contains(&p) || in_engine_scratch(worktree, &p) {
                     continue;
                 }
@@ -864,10 +976,17 @@ fn snapshot_through_inner(
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ];
-                unread(&git_stderr(worktree, &args, &literal, Some(forced))?)?;
+                unread(&git_stderr(
+                    deadline,
+                    worktree,
+                    &args,
+                    &literal,
+                    Some(forced),
+                )?)?;
             }
         }
-        git_string(
+        git_string_until(
+            deadline,
             worktree,
             &["-c", "core.hooksPath=/dev/null", "write-tree"],
             &env,
@@ -912,9 +1031,19 @@ fn with_scratch_objects<T>(
     git_dir: &Path,
     f: impl FnOnce(&Path, &Path, &[(&str, &Path)]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    with_scratch_until(None, worktree, git_dir, f)
+}
+
+fn with_scratch_until<T>(
+    deadline: GitDeadline,
+    worktree: &Path,
+    git_dir: &Path,
+    f: impl FnOnce(&Path, &Path, &[(&str, &Path)]) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let worktree = plain_path(worktree.to_path_buf());
     let git_dir = plain_path(git_dir.to_path_buf());
-    let common = git_string(
+    let common = git_string_until(
+        deadline,
         &worktree,
         &["rev-parse", "--git-common-dir"],
         &[
@@ -980,6 +1109,89 @@ pub(crate) fn changed_since_readonly(
                 ],
                 &env,
             )?)))
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn tests_only_scope_fails_on_expired_git_budget() {
+    let err = git_until(
+        Some(std::time::Instant::now()),
+        Path::new("."),
+        &["--version"],
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("budget exceeded"));
+}
+
+/// Collect the complete paths for a tests-only step. Use the run's recorded base so a retry
+/// cannot inherit a production edit. Inspect HEAD, index and live content independently. Git
+/// lists both sides of a move and never quotes or splits a filename. A failed read is an error.
+fn tests_only_paths(
+    by: std::time::Instant,
+    worktree: &Path,
+    baseline: &WorktreeSnapshot,
+    base: &str,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    anyhow::ensure!(
+        matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit()),
+        "missing or invalid run base"
+    );
+    let pinned = baseline
+        .git_dir
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing pinned Git directory"))?;
+    let deadline = Some(by);
+    with_scratch_until(
+        deadline,
+        worktree,
+        Path::new(pinned),
+        |wd, git_dir, objects| {
+            let current = snapshot_until(deadline, wd, git_dir, objects, TreeRead::Strict)?;
+            anyhow::ensure!(
+                !current.head.is_empty(),
+                "no readable commit at the scope boundary"
+            );
+            let mut env = vec![
+                ("GIT_DIR", git_dir),
+                ("GIT_WORK_TREE", wd),
+                ("GIT_NO_LAZY_FETCH", Path::new("1")),
+                ("GIT_TERMINAL_PROMPT", Path::new("0")),
+            ];
+            env.extend_from_slice(objects);
+            let mut paths = std::collections::BTreeSet::new();
+            let mut collect = |args: &[&str]| -> anyhow::Result<()> {
+                let out = git_until(deadline, wd, args, &env)?;
+                for path in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                    require_git_budget(deadline)?;
+                    paths.insert(std::str::from_utf8(path)?.to_owned());
+                }
+                Ok(())
+            };
+            for tree in [&current.head, &current.tree] {
+                collect(&[
+                    "diff-tree",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    base,
+                    tree,
+                    "--",
+                ])?;
+            }
+            collect(&[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                base,
+                "--",
+            ])?;
+            Ok(paths)
         },
     )
 }
@@ -1531,27 +1743,56 @@ pub(crate) fn paths_outside_write_set(paths: &[String], allowed: &[String]) -> V
 
 /// Runs off-actor after all work for the unit has settled.
 pub(crate) fn write_set_for_unit(input: &crate::workflow::StepInput) -> Option<WriteSetReport> {
-    if input.unit.write_set.is_empty() {
+    scope_report(
+        &input.unit,
+        input.workdir.as_deref(),
+        input.base_commit.as_deref(),
+    )
+}
+
+pub(crate) fn scope_report(
+    unit: &crate::domain::WorkUnit,
+    workdir: Option<&Path>,
+    base_commit: Option<&str>,
+) -> Option<WriteSetReport> {
+    if unit.write_set.is_empty() && !unit.tests_only_scope {
         return None;
     }
     let result = (|| -> anyhow::Result<Vec<String>> {
-        let wd = input
-            .workdir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("no workdir recorded"))?;
-        let base = input
-            .base_commit
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("no run base recorded"))?;
-        let git_dir = input
-            .unit
+        let wd = workdir.ok_or_else(|| anyhow::anyhow!("no workdir recorded"))?;
+        let base = base_commit.ok_or_else(|| anyhow::anyhow!("no run base recorded"))?;
+        if unit.tests_only_scope {
+            let snapshot = unit
+                .worktree_baseline
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no baseline recorded"))?;
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let paths: Vec<_> = tests_only_paths(by, wd, snapshot, base)?
+                .into_iter()
+                .collect();
+            let mut outside = if unit.write_set.is_empty() {
+                Vec::new()
+            } else {
+                paths_outside_write_set(&paths, &unit.write_set)
+            };
+            outside.extend(
+                paths
+                    .into_iter()
+                    .filter(|p| !crate::rule_check::is_test_path(p)),
+            );
+            outside.sort();
+            outside.dedup();
+            require_git_budget(Some(by))?;
+            return Ok(outside);
+        }
+        let git_dir = unit
             .worktree_baseline
             .as_ref()
             .and_then(|b| b.git_dir.as_deref())
             .ok_or_else(|| anyhow::anyhow!("no pinned git dir recorded at dispatch"))?;
         let snap = snapshot_through(wd, Path::new(git_dir))?;
         let paths = paths_since_commit(wd, &snap, base)?;
-        Ok(paths_outside_write_set(&paths, &input.unit.write_set))
+        Ok(paths_outside_write_set(&paths, &unit.write_set))
     })();
     Some(match result {
         Ok(outside) => WriteSetReport {

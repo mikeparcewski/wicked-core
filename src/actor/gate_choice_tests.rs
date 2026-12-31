@@ -138,7 +138,7 @@ fn choices(db: &dyn GraphStore) -> GateActions {
             amend,
             amend_scope: AmendScope::Cursor,
         };
-        let accepted = review_gate::confirm(db, &mut trial, &units, &rows, &approve).is_ok()
+        let accepted = review_gate::confirm(db, &mut trial, &units, &rows, &approve, true).is_ok()
             && crate::actor::refuse_before_resolving(
                 db,
                 &trial,

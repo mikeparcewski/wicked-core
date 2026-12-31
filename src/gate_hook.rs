@@ -242,6 +242,17 @@ fn pre_build_scope_from_env() -> bool {
     parse_pre_build_scope(std::env::var_os(PRE_BUILD_SCOPE_ENV).as_deref())
 }
 
+/// Set by the launcher to `1` when the unit has tests-only scope
+/// ([`crate::domain::WorkUnit::tests_only_scope`], set at dispatch). The hook then refuses a
+/// write-class call to any NON-TEST path inside the unit's tree ([`tests_only_denial`]). Same
+/// strict parse and UNSET-is-honest rule as [`PRE_BUILD_SCOPE_ENV`]: set only when on.
+pub const TESTS_ONLY_SCOPE_ENV: &str = "WICKED_TESTS_ONLY_SCOPE";
+
+/// Read [`TESTS_ONLY_SCOPE_ENV`] off the hook subprocess's own environment.
+fn tests_only_scope_from_env() -> bool {
+    parse_pre_build_scope(std::env::var_os(TESTS_ONLY_SCOPE_ENV).as_deref())
+}
+
 /// Set by the launcher to the governed unit's WRITE POSTURE when that posture fences writes
 /// ([`crate::write_posture::WritePosture::env_value`], F-036 / F-4R2-004): `1` for an
 /// `executes_code: false` phase that does not play creator (an evaluator, a recon rung, a review —
@@ -402,6 +413,10 @@ pub(crate) struct BoundaryCtx {
     /// boundary that scoped the creator away from creating would be a worse bug than the one the
     /// scope exists to stop.
     pub pre_build_scope: bool,
+    /// The unit's TESTS-ONLY scope, carried from
+    /// [`crate::domain::WorkUnit::tests_only_scope`] for the same reason `pre_build_scope` rides
+    /// here; the subprocess carrier reads [`TESTS_ONLY_SCOPE_ENV`].
+    pub tests_only_scope: bool,
     /// The unit's WRITE POSTURE (F-036 / F-4R2-004): derived at the carrier from the unit's role,
     /// its `worktree_guarded` marker and whether the run has a tree
     /// ([`crate::write_posture::WritePosture::of`]). Rides here for the same reason
@@ -1563,6 +1578,80 @@ pub(crate) fn phase_scope_denial(
          `.rst` files, and anything under a `docs/` or `.product/` directory. Implementation \
          belongs to the later build phase; describe it in this phase's deliverable instead."
     ))
+}
+
+/// The TESTS-ONLY edit gate: a unit with tests-only scope may write, inside its
+/// tree, only paths [`crate::rule_check::is_test_path`] classifies as tests. Judged on where the
+/// path LANDS ([`crate::path_policy::raw_relative_within`]), so `tests/../src/app.js` is
+/// production code. A path outside the tree is not this gate's question (the filesystem boundary
+/// answers it). `Bash` is judged by its write targets ([`resolved_bash_write_targets`]); a target
+/// the command text cannot resolve is refused (core#922: never admitted unresolved). ADVISORY like
+/// every phase-scope refusal: the call is blocked, the worker continues; the fold's
+/// `tests_only_scope` veto is the backstop for what a tool-call gate cannot see.
+pub(crate) fn tests_only_denial(
+    context: &serde_json::Value,
+    tool: &str,
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    if is_shell_call(context, tool) {
+        let command = context
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .filter(|c| !c.trim().is_empty())?;
+        return tests_only_bash_denial(command, cwd, home);
+    }
+    if !WRITE_TOOLS.contains(&tool) {
+        return None;
+    }
+    let path = context
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.trim().is_empty())?;
+    let rel = crate::path_policy::raw_relative_within(path, cwd, home, cwd)?;
+    if crate::rule_check::is_test_path(&rel) {
+        return None;
+    }
+    Some(format!(
+        "phase scope (tests only): this phase changes TEST files only — `{tool}` to `{path}` \
+         (`{rel}` in the tree) is not a test file, so it is refused. Test files are those under a \
+         `test`/`tests`/`__tests__`/`spec`/`specs`/`e2e` directory or named `*.test.*`, \
+         `*.spec.*`, `*_test.*`, `*_spec.*`, `test_*.py` or `FooTest.<lang>`. Change the tests \
+         and test helpers only; report a needed production change in this phase's output."
+    ))
+}
+
+/// The `Bash` arm of [`tests_only_denial`]: every write target inside the tree must be a test path.
+fn tests_only_bash_denial(
+    command: &str,
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    for target in resolved_bash_write_targets(command, home) {
+        let (target, unresolved) = match target {
+            ShellTarget::Path(p) => (p, false),
+            ShellTarget::Unresolved(w) => (w, true),
+        };
+        if !unresolved {
+            match crate::path_policy::raw_relative_within(&target, cwd, home, cwd) {
+                None => continue,
+                Some(rel) if crate::rule_check::is_test_path(&rel) => continue,
+                Some(_) => {}
+            }
+        }
+        let why = if unresolved {
+            "a path the shell expands at run time and the command text cannot resolve (spell it \
+             as a literal path)"
+        } else {
+            "not a test file"
+        };
+        return Some(format!(
+            "phase scope (tests only): `Bash` would write `{target}`, {why} — this phase changes \
+             TEST files only, so the call is refused. Change the tests and test helpers only; \
+             report a needed production change in this phase's output."
+        ));
+    }
+    None
 }
 
 /// The remedy the fold and the ACP bridge disclose with a phase-scope Bash refusal (DES-L4 PR-②).
@@ -8333,6 +8422,28 @@ pub(crate) fn evaluate_tool_call(
         return 2;
     }
 
+    // TESTS-ONLY SCOPE — judged right after the phase scope and recorded the same way
+    // (advisory: blocked, the worker continues). Per-unit state, by the same route as the flag
+    // above: explicit on the in-process carrier, env on the subprocess one.
+    let tests_only_scope = match boundary {
+        Some(b) => b.tests_only_scope,
+        None => tests_only_scope_from_env(),
+    };
+    if tests_only_scope {
+        if let Some(reason) = tests_only_denial(context, tool, &scope_cwd, scope_home.as_deref()) {
+            append_phase_scope_deny(
+                decisions_path,
+                scope,
+                phase,
+                tool,
+                &reason,
+                context.get("command").and_then(serde_json::Value::as_str),
+            );
+            eprintln!("wicked-governance: DENY ({})", seat_text(&reason));
+            return 2;
+        }
+    }
+
     // On an INFRA failure below we still exit 2 (the tool IS blocked), but we ALSO best-effort append a
     // synthetic Deny so the block leaves durable evidence — otherwise the fold would see no claim and the
     // run could Complete despite a governance-infra block (council blocker, infra-exit-2 arm).
@@ -13516,6 +13627,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::ReadOnly,
             deliverable_roots: vec![notes.clone()], // notes root
             estate_store_pinned: false,
@@ -13537,6 +13649,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::ReadOnly,
             deliverable_roots: vec![notes.clone(), qe_root.clone()],
             estate_store_pinned: false,
@@ -13636,6 +13749,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::ReadOnly,
             deliverable_roots: vec![],
             estate_store_pinned: false,
@@ -13713,6 +13827,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::Full,
             deliverable_roots: vec![],
             estate_store_pinned: false,
@@ -13790,6 +13905,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::ReadOnly,
             deliverable_roots: vec![],
             estate_store_pinned: false,
@@ -13873,6 +13989,7 @@ mod tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: false,
+            tests_only_scope: false,
             write_posture: WritePosture::ReadOnly,
             deliverable_roots: vec![],
             estate_store_pinned: false,
@@ -13950,6 +14067,7 @@ mod tests {
                 home: None,
                 claude_config_dir: None,
                 pre_build_scope: false,
+                tests_only_scope: false,
                 write_posture: posture,
                 deliverable_roots: vec![],
                 estate_store_pinned: false,
@@ -14029,6 +14147,7 @@ mod tests {
                 home: None,
                 claude_config_dir: None,
                 pre_build_scope: false,
+                tests_only_scope: false,
                 write_posture: posture,
                 deliverable_roots: vec![],
                 estate_store_pinned: false,
@@ -16368,6 +16487,90 @@ mod boundary_tests {
         );
     }
 
+    /// The live hook entry: with the unit's tests-only scope on, an `Edit` to a production
+    /// file in the tree is refused (exit 2) and recorded as an ADVISORY phase-scope deny naming
+    /// the tests-only rule; with it off, the same call records no tests-only deny (unchanged).
+    #[test]
+    fn tests_only_scope_refuses_a_production_edit_at_the_hook_entry() {
+        let _env = ENV.read().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "wicked-tests-only-hook-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let boundary = |tests_only_scope: bool| BoundaryCtx {
+            roots: crate::path_policy::AllowedRoots {
+                write: vec![dir.clone()],
+                read: vec![],
+            },
+            cwd: dir.clone(),
+            home: None,
+            claude_config_dir: None,
+            pre_build_scope: false,
+            tests_only_scope,
+            write_posture: crate::write_posture::WritePosture::Full,
+            deliverable_roots: vec![],
+            estate_store_pinned: false,
+            graph_write_dir: None,
+            graph_store_db: None,
+        };
+        let claims = |log: &std::path::Path| -> Vec<ConformanceClaim> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        };
+        let workshop = dir.join("workshop.js");
+        let on = dir.join("on.ndjson");
+        assert_eq!(
+            evaluate_tool_call(
+                "wf/u",
+                "fix",
+                None,
+                None,
+                None,
+                on.to_str().unwrap(),
+                &json!({"path": workshop.to_string_lossy()}),
+                "Edit",
+                Some(&boundary(true)),
+            ),
+            2
+        );
+        let denied: Vec<_> = claims(&on)
+            .into_iter()
+            .filter(|c| c.decision == Decision::Deny)
+            .collect();
+        assert_eq!(denied.len(), 1, "{denied:?}");
+        assert!(denied[0].obligations[0].starts_with("phase scope (tests only):"));
+        assert!(
+            is_advisory_deny(&denied[0]),
+            "blocked, the worker continues"
+        );
+
+        let off = dir.join("off.ndjson");
+        let _ = evaluate_tool_call(
+            "wf/u",
+            "fix",
+            None,
+            None,
+            None,
+            off.to_str().unwrap(),
+            &json!({"path": workshop.to_string_lossy()}),
+            "Edit",
+            Some(&boundary(false)),
+        );
+        assert!(
+            claims(&off)
+                .iter()
+                .all(|c| !c.obligations.iter().any(|o| o.contains("tests only"))),
+            "no tests-only deny without the marker"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn with_roots<T>(write: Option<&str>, f: impl FnOnce() -> T) -> T {
         let _g = ENV.write().unwrap_or_else(|e| e.into_inner());
         match write {
@@ -16408,6 +16611,7 @@ mod boundary_tests {
             home: None,
             claude_config_dir: None,
             pre_build_scope: true,
+            tests_only_scope: false,
             write_posture: crate::write_posture::WritePosture::parse_env(Some(
                 std::ffi::OsStr::new("tool-less"),
             )),
@@ -16514,6 +16718,7 @@ mod boundary_tests {
                 home: None,
                 claude_config_dir: None,
                 pre_build_scope: false,
+                tests_only_scope: false,
                 write_posture: crate::write_posture::WritePosture::Full,
                 deliverable_roots: vec![],
                 estate_store_pinned: false,
@@ -18217,6 +18422,7 @@ mod boundary_tests {
                 home: None,
                 claude_config_dir: None,
                 pre_build_scope: false,
+                tests_only_scope: false,
                 write_posture: crate::write_posture::WritePosture::Full,
                 deliverable_roots: vec![],
                 estate_store_pinned: false,

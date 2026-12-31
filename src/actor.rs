@@ -45,6 +45,10 @@ pub(crate) use silent_seat::SOURCE as SILENCE_BENCH_SOURCE;
 #[cfg(test)]
 mod observation_arm_tests;
 mod power_gate;
+#[cfg(test)]
+mod tests_only_run_tests;
+#[cfg(test)]
+mod tests_only_scope_tests;
 pub(crate) use dispatch_probe::DispatchProbe;
 mod release_review;
 mod repeat_gate;
@@ -191,6 +195,151 @@ pub(crate) fn judge_asking(
     }
 }
 
+/// Resolve exactly the creator selected for this review, before crossing the worker boundary.
+/// Neither a path mentioned by an agent nor the reviewer’s own notes can select a directory.
+fn assigned_review_root(
+    reviewer: &crate::domain::WorkUnit,
+    units: &[crate::domain::WorkUnit],
+    run_id: &str,
+    workdir: Option<&str>,
+    roots: &[String],
+) -> Option<String> {
+    use crate::workflow::PhaseRole;
+    use std::path::Path;
+    if reviewer.role != PhaseRole::Evaluator
+        || reviewer.session_id != run_id
+        || reviewer.tool_cmd.is_some()
+        || roots.is_empty()
+    {
+        return None;
+    }
+    let creator = pipeline::most_recent_prior_creator(units, reviewer.ord)?;
+    let phase = creator.phase_id()?;
+    if creator.session_id != run_id
+        || creator.status != crate::domain::UnitStatus::Done
+        || !reviewer.depends_on.iter().any(|id| id == phase)
+    {
+        return None;
+    }
+    let cwd = workdir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::execute_wrapped::sandbox_root(run_id));
+    let draft =
+        crate::draft_render::resolve_draft(&creator.required_deliverables, &cwd, roots).ok()?;
+    // Resolution uses the first match. An overlapping pair must never turn the order of
+    // declarations into permission to list the parent directory.
+    if roots
+        .iter()
+        .filter_map(|r| Path::new(r).canonicalize().ok())
+        .any(|p| p != draft.root && draft.real.starts_with(&p))
+    {
+        return None;
+    }
+    let declared = Path::new(draft.declared.trim());
+    // A symlink in a draft path must never redirect permission to a sibling run or notes root.
+    if !draft.real.is_file()
+        || !roots.iter().any(|r| {
+            let root = Path::new(r);
+            let rel = if declared.is_absolute() {
+                let Ok(rel) = declared.strip_prefix(root) else {
+                    return false;
+                };
+                rel
+            } else {
+                declared
+            };
+            root.canonicalize().is_ok_and(|p| p == draft.root)
+                && !rel
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                && draft.root.join(rel) == draft.real
+        })
+    {
+        return None;
+    }
+    draft.root.to_str().map(str::to_owned)
+}
+
+#[cfg(test)]
+#[test]
+fn review_read_tracks_only_the_completed_creator_named_by_the_reviewer() {
+    use crate::domain::{UnitStatus, WorkUnit};
+    use crate::workflow::PhaseRole;
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&base).unwrap();
+    let root = base.canonicalize().unwrap();
+    let dir = root.to_str().unwrap().to_owned();
+    let draft = root.join("draft.html");
+    std::fs::write(&draft, "<p>assigned</p>").unwrap();
+    let mut c = WorkUnit::pending("r:draft", "r", 1, "draft");
+    c.role = PhaseRole::Creator;
+    c.required_deliverables
+        .push(draft.to_str().unwrap().to_owned());
+    let mut r = WorkUnit::pending("r:review", "r", 3, "review");
+    r.role = PhaseRole::Evaluator;
+    r.depends_on.push("draft".to_owned());
+    let select = |r: &WorkUnit, c: &WorkUnit| {
+        assigned_review_root(
+            r,
+            std::slice::from_ref(c),
+            "r",
+            Some("/unused"),
+            std::slice::from_ref(&dir),
+        )
+    };
+    assert_eq!(select(&r, &c), None);
+    c.status = UnitStatus::Done;
+    assert_eq!(select(&r, &c), Some(dir.clone()));
+    let parent = root.parent().unwrap().to_str().unwrap().to_owned();
+    for roots in [[parent.clone(), dir.clone()], [dir.clone(), parent]] {
+        assert_eq!(
+            assigned_review_root(&r, std::slice::from_ref(&c), "r", Some("/unused"), &roots),
+            None
+        );
+    }
+    let mut other = c.clone();
+    other.id = "r:new".into();
+    other.ord = 2;
+    assert_eq!(
+        assigned_review_root(
+            &r,
+            &[c.clone(), other],
+            "r",
+            Some("/unused"),
+            std::slice::from_ref(&dir)
+        ),
+        None
+    );
+    r.depends_on.clear();
+    assert_eq!(select(&r, &c), None);
+    r.depends_on.push("draft".into());
+    r.role = PhaseRole::Creator;
+    assert_eq!(select(&r, &c), None);
+    r.role = PhaseRole::Evaluator;
+    c.id = "other:draft".into();
+    c.session_id = "other".into();
+    assert_eq!(select(&r, &c), None);
+    c.id = "r:draft".into();
+    c.session_id = "r".into();
+    c.required_deliverables = vec!["draft.html".into()];
+    assert_eq!(select(&r, &c), Some(dir.clone()));
+    assert_eq!(
+        assigned_review_root(&r, std::slice::from_ref(&c), "r", Some(&dir), &[]),
+        None
+    );
+    c.required_deliverables = vec!["../draft.html".into()];
+    assert_eq!(select(&r, &c), None);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&draft, root.join("alias.html")).unwrap();
+        c.required_deliverables = vec!["alias.html".into()];
+        assert_eq!(select(&r, &c), None);
+    }
+    c.required_deliverables = vec!["missing.html".into()];
+    assert_eq!(select(&r, &c), None);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 pub(crate) fn in_process_governance() -> Option<crate::workflow::GovernanceContext> {
     let path = GOV_DB_PATH.with(|c| c.borrow().clone())?;
     if path == ":memory:" || path.contains("://") {
@@ -216,6 +365,7 @@ pub(crate) fn in_process_governance() -> Option<crate::workflow::GovernanceConte
             }
         });
     Some(crate::workflow::GovernanceContext {
+        review_read_root: None,
         human_confirm: Default::default(),
         db_path: abs,
         // Deliberately not resolved here: this function only knows the process-wide store path, not
@@ -2443,6 +2593,13 @@ pub(crate) fn run(
                         ),
                         run_context: None,
                         revision_of: prior.and_then(|s| s.revision_of),
+                        // The run kind, fixed here from the preset this launch named and
+                        // never written again (a user plan names none).
+                        tests_only_run: is_tests_only_run_kind(
+                            launch_plan
+                                .as_ref()
+                                .and_then(|(_, preset)| preset.as_deref()),
+                        ),
                     };
                     // ONE batch: the launch record and (when filed) its membership commit together
                     // — a crash between "run exists" and "run is in the project" cannot happen.
@@ -3381,6 +3538,7 @@ pub(crate) fn run(
                 actor,
                 expect,
                 next_turn,
+                answered_by_human,
                 reply,
             } => {
                 let mut chat_append = None;
@@ -3395,6 +3553,7 @@ pub(crate) fn run(
                     actor.clone(),
                     expect,
                     next_turn.map(|turn| (turn, &mut chat_append)),
+                    answered_by_human,
                     &lifecycle_maps,
                     &actor_maps,
                     process_gen,
@@ -3803,13 +3962,45 @@ pub(crate) fn run(
                 elicitation_id,
                 action,
                 response,
+                answered_by_human,
                 reply,
             } => {
+                // Read the question's unit and choices BEFORE resolve consumes it.
+                let pick_target = subscribers.asks.pick_target(&run_id, &elicitation_id);
                 match subscribers
                     .asks
                     .resolve(&run_id, &elicitation_id, &action, response.as_ref())
                 {
                     Ok(Some(events)) => {
+                        // THE issuer of an operator pick: this command is reached
+                        // only from the operator's elicitation route, and the registry resolved it
+                        // as `human`. Nothing a step writes reaches here.
+                        // Only a caller that vouches a PERSON answered may make
+                        // a pick: an agent token resolves the question and records none.
+                        if let Some(target) = pick_target.as_ref().filter(|_| answered_by_human) {
+                            let answer = events.iter().find_map(|e| match e {
+                                CoreEvent::ElicitationResolved {
+                                    elicitation_id: id,
+                                    reason,
+                                    answer,
+                                    ..
+                                } if *id == elicitation_id && reason == "human" => answer.clone(),
+                                _ => None,
+                            });
+                            if let Some(pick) = crate::ask::operator_pick_of(
+                                target,
+                                &elicitation_id,
+                                &action,
+                                answer.as_deref(),
+                            ) {
+                                if let Err(e) = record_operator_pick(&mut store, &run_id, pick) {
+                                    // Fail closed: an unrecorded pick leaves the run held.
+                                    eprintln!(
+                                        "wicked-core: run {run_id}: operator pick not recorded: {e:#}"
+                                    );
+                                }
+                            }
+                        }
                         for event in events {
                             emit(&mut subscribers, event);
                         }
@@ -6854,6 +7045,9 @@ fn team_plan_at_launch(
         requires_evaluator: owes_review,
         reviews_last_write: owes_review,
         requires_qe: assurance.enforces(crate::assurance::QE_ACCEPTANCE),
+        // Stamped here, at launch, never later: a run already started keeps
+        // the rule it launched under, and its finished record is never re-read against it.
+        requires_operator_pick: crate::plan_gate::preset_requires_operator_pick(preset.as_deref()),
         power,
         power_absorbs: if power {
             crate::power::ABSORBED
@@ -9656,6 +9850,8 @@ fn apply_step_result(
                     actor: Some(crate::power::HANDOFF_ACTOR.to_string()),
                     expect: None,
                     next_turn: None,
+                    // The engine's own hand-off is never a person.
+                    answered_by_human: false,
                     reply,
                 });
             }
@@ -10679,44 +10875,42 @@ fn apply_step_result(
         }));
     }
 
-    if !unit.write_set.is_empty() {
-        let why = match evidence.write_set.as_ref() {
-            Some(report) => report.denial_reason(),
-            None => Some("write-set check could not run: no write-set evidence".to_string()),
+    if let Some(why) = write_scope_denial(unit, evidence.write_set.as_ref()) {
+        let source = if unit.tests_only_scope {
+            "tests_only_scope"
+        } else {
+            "write_set"
         };
-        if let Some(why) = why {
-            unit.status = crate::domain::UnitStatus::Rejected;
-            unit.denial_reason = Some(why.clone());
-            unit.denial = Some(crate::domain::UnitDenial::new("write_set", why.clone()));
-            persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
-            emit(
-                subscribers,
-                CoreEvent::StepFailed {
-                    session: run_id.clone(),
-                    ord,
-                    attempt: output.attempt,
-                    detail: why,
-                    failure_kind: crate::event::StepFailureKind::SubstanceRejected,
-                },
-            );
-            let phase = crate::scope::unit_phase(ord);
-            let _ =
-                crate::gate_hook::fold_input_denial(store, &run_id, output.attempt, &phase, true);
-            let note = denial_gate_note(session.human_confirm);
-            escalate_denied_unit(
-                store,
-                subscribers,
-                self_tx,
-                &mut session,
-                unit,
-                output.attempt,
-                false,
-                !output.output.trim().is_empty(),
-                false,
-                note,
-            )?;
-            return Ok(StepApplied::Paused);
-        }
+        unit.status = crate::domain::UnitStatus::Rejected;
+        unit.denial_reason = Some(why.clone());
+        unit.denial = Some(crate::domain::UnitDenial::new(source, why.clone()));
+        persist_floor_rejection(store, &session, unit, &output.output, &evidence)?;
+        emit(
+            subscribers,
+            CoreEvent::StepFailed {
+                session: run_id.clone(),
+                ord,
+                attempt: output.attempt,
+                detail: why,
+                failure_kind: crate::event::StepFailureKind::SubstanceRejected,
+            },
+        );
+        let phase = crate::scope::unit_phase(ord);
+        let _ = crate::gate_hook::fold_input_denial(store, &run_id, output.attempt, &phase, true);
+        let note = denial_gate_note(session.human_confirm);
+        escalate_denied_unit(
+            store,
+            subscribers,
+            self_tx,
+            &mut session,
+            unit,
+            output.attempt,
+            false,
+            !output.output.trim().is_empty(),
+            false,
+            note,
+        )?;
+        return Ok(StepApplied::Paused);
     }
 
     // ── DELIVERABLE FLOOR ────────────────────────────────────────────────────────────────────
@@ -12228,6 +12422,7 @@ fn escalate_denied_unit(
                 actor: Some(actor.to_string()),
                 expect: expectation,
                 next_turn: None,
+                answered_by_human: false,
                 reply,
             });
         }
@@ -15380,6 +15575,42 @@ fn should_pause(
         .or(run_level.then_some(PauseReason::RunLevel))
 }
 
+/// Record one operator pick on the run's plan state. Only the actor's
+/// `ResolveElicitation` arm calls this, with a pick [`crate::ask::operator_pick_of`] accepted.
+/// A run with no plan state, or one that owes no pick, records nothing (its state is left
+/// byte-identical). A repeat of the same question id is a no-op.
+pub(crate) fn record_operator_pick(
+    store: &mut dyn GraphStore,
+    run_id: &str,
+    pick: crate::plan_gate::OperatorPick,
+) -> anyhow::Result<()> {
+    let Some(mut session) = crate::domain::get_session(store, run_id)? else {
+        return Ok(());
+    };
+    let Some(tp) = session.team_plan.as_mut() else {
+        return Ok(());
+    };
+    if !tp.requires_operator_pick
+        || tp
+            .operator_picks
+            .iter()
+            .any(|p| p.elicitation_id == pick.elicitation_id)
+    {
+        return Ok(());
+    }
+    // Only an answer to the DECIDING step's question is a pick: an answered
+    // question from any other step (an Options clarifying ask included) never counts.
+    let units = crate::domain::session_units(&*store, run_id)?;
+    if !review_gate::is_deciding_unit(&units, pick.ord) {
+        return Ok(());
+    }
+    let Some(tp) = session.team_plan.as_mut() else {
+        return Ok(());
+    };
+    tp.operator_picks.push(pick);
+    crate::domain::put_node(store, session.to_node())
+}
+
 /// The disclosure appended to a DEF-declared gate's pause prompt when the run was launched with
 /// `human_confirm: none` (FINDING-023). The precedence itself — a workflow-authored gate is never
 /// suppressed by the run-level policy — is deliberate (see [`should_pause`]), but before this note
@@ -16149,6 +16380,10 @@ fn dispatch_unit_with(
         unit.exclude_seats = session.exclude_seats.clone();
         team_changed = true;
     }
+    // The tests-only scope, derived from the RUN kind at every dispatch: whatever a plan,
+    // a PLAN+ addition or a revision did to the steps, a creator of a tests-only run is scoped,
+    // and no unit of another run is.
+    team_changed |= stamp_tests_only(&session, &mut unit);
     // (core#1390) The worktree reads this dispatch needs — the baseline, the author's start tree,
     // the QE floor note's tree, the editor-conformance tree, the QE score and the requirements
     // record — run off the actor. The FIRST pass decides them on an in-memory copy, persists
@@ -17108,6 +17343,13 @@ fn dispatch_unit_with(
         );
         anyhow::bail!(why);
     }
+    let review_read_root = assigned_review_root(
+        &dispatched_unit,
+        &units,
+        run_id,
+        session.workdir.as_deref(),
+        &session.extra_write_roots,
+    );
     let input = StepInput {
         run_id: run_id.to_string(),
         unit_ix,
@@ -17185,6 +17427,7 @@ fn dispatch_unit_with(
             // (DES-APPS-001 K0, narrowed by DES-KNOWLEDGE-DATA-001 §9.3) An Apps run's units get no
             // write or destructive tool: from the SESSION's contract, so a resume re-arms the same ban.
             apps: crate::apps::run_preset(&session).map(str::to_string),
+            review_read_root,
             ..g
         }),
         prior_outputs,
@@ -21028,6 +21271,61 @@ pub(crate) fn phase_scope_warning(
     ))
 }
 
+/// The tests-only RUN KINDS: the presets whose existing contract is "change tests and test
+/// helpers only" (`suite-health`: `catalog.rs` summary and its `fix` step). Keyed on the preset
+/// the LAUNCH named, which a user plan never names (`plan_gate::resolve_launch_plan`).
+pub(crate) fn is_tests_only_run_kind(preset: Option<&str>) -> bool {
+    preset == Some("suite-health")
+}
+
+/// Stamp `unit` from its run: `tests_only_run` always, and `tests_only_scope` for a
+/// creator agent unit of a tests-only run (never a Tool unit, never an evaluator). Returns
+/// whether anything changed. A run launched before [`AgentSession::tests_only_run`] existed
+/// reads `false`, so its units stay unmarked.
+pub(crate) fn stamp_tests_only(session: &AgentSession, unit: &mut crate::domain::WorkUnit) -> bool {
+    let run = session.tests_only_run;
+    let scope = run && unit.role == crate::workflow::PhaseRole::Creator && unit.tool_cmd.is_none();
+    let changed = unit.tests_only_run != run || unit.tests_only_scope != scope;
+    unit.tests_only_run = run;
+    unit.tests_only_scope = scope;
+    changed
+}
+
+/// The worker compares the committed tree, the index and the live tree against the
+/// pinned run base. Never read Git in the actor, and never infer a pass from absent evidence.
+fn write_scope_denial(
+    unit: &crate::domain::WorkUnit,
+    report: Option<&crate::worktree_guard::WriteSetReport>,
+) -> Option<String> {
+    if !unit.tests_only_scope && unit.write_set.is_empty() {
+        return None;
+    }
+    if unit.tests_only_scope {
+        let phase = unit.phase_id().unwrap_or(&unit.id);
+        let Some(report) = report.filter(|r| r.error.is_none()) else {
+            return Some(format!("tests-only scope: cannot verify the changes for phase `{phase}`. Check the worktree and run base before retrying."));
+        };
+        let files: Vec<_> = report
+            .outside
+            .iter()
+            .filter(|p| !crate::rule_check::is_test_path(p))
+            .collect();
+        if !files.is_empty() {
+            let named = files
+                .iter()
+                .take(20)
+                .map(|p| format!("{p:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!("tests-only scope: phase `{phase}` touches {} non-test (production) file(s): {named}. Change only tests and test helpers. Report any production changes that are needed.", files.len()));
+        }
+    }
+    match report {
+        Some(report) => report.denial_reason(),
+        None => Some("write-set check could not run: no write-set evidence".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod phase_scope_tests {
     use super::{is_documentation_change, phase_scope_warning};
@@ -21193,6 +21491,25 @@ fn finalize_run(
             );
         }
         crate::assurance::review_policy::refresh_saved(store, &mut session)?;
+        // Backstop: whatever path reached finalize, a run that owes the
+        // operator's pick never becomes Completed without one on record.
+        // A recovery or redrive path that reaches here without passing the
+        // no-unit branch re-enters the same hold instead of stranding the run with an error.
+        let units = crate::domain::session_units(store, run_id)?;
+        if let Some(why) = review_gate::pick_hold(&session, &units) {
+            let ord = units.last().map(|u| u.ord).unwrap_or(0);
+            pause_for_human(
+                store,
+                subscribers,
+                self_tx,
+                &mut session,
+                ord,
+                Some(ord),
+                crate::assurance::bom::HOLD,
+                why,
+            )?;
+            return Ok(());
+        }
         if !session.assurance.review_minimum.is_default() {
             let units = crate::domain::review_units(store, run_id)?;
             if let Some(why) = review_gate::completion_hold(store, &session, &units)? {
@@ -22037,7 +22354,7 @@ fn finish_send_back(
     process_gen: uuid::Uuid,
     is_acp: bool,
 ) -> anyhow::Result<()> {
-    let Some(mut session) = crate::domain::get_session(&*store, run_id)? else {
+    let Some(mut session) = crate::domain::get_session(store, run_id)? else {
         return Ok(());
     };
     let Some(state) = session.team_plan.clone() else {
@@ -22669,6 +22986,7 @@ pub(crate) fn confirm_gate_as(
         actor,
         None,
         None,
+        false,
         lifecycle_maps,
         actor_maps,
         process_gen,
@@ -23153,6 +23471,8 @@ fn settle_chat_error(
 
 /// (DES-CATALOG-002 §4.6) [`confirm_gate_as`] with what the answer EXPECTS the open gate to be
 /// ([`crate::workflow::GateExpect`]), compared here, inside the serialized decision path.
+/// Only the trusted caller can vouch that a person answered. A required delivery
+/// approval without that assurance fails before the gate is resolved.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn confirm_gate_expecting(
     store: &mut dyn GraphStore,
@@ -23165,6 +23485,7 @@ pub(crate) fn confirm_gate_expecting(
     actor: Option<String>,
     expect: Option<crate::workflow::GateExpect>,
     next_turn: Option<(crate::plan_gate::HeldEdit, &mut Option<ChatAppend>)>,
+    answered_by_human: bool,
     lifecycle_maps: &Option<Arc<std::sync::Mutex<ElicitationMaps>>>,
     actor_maps: &Option<Arc<std::sync::Mutex<ElicitationMaps>>>,
     process_gen: uuid::Uuid,
@@ -23477,7 +23798,14 @@ pub(crate) fn confirm_gate_expecting(
                 )
             })?;
     } else if next_turn.is_none() {
-        review_gate::confirm(store, &mut session, &units, &open, &decision)?;
+        review_gate::confirm(
+            store,
+            &mut session,
+            &units,
+            &open,
+            &decision,
+            answered_by_human,
+        )?;
         if resend {
             session.assurance.delivery_decision = None;
         }
@@ -28241,6 +28569,7 @@ pub(crate) mod sessions_detail_fold_tests {
 
     pub(crate) fn session(id: &str) -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: id.into(),
             workflow_id: format!("wf-{id}"),
@@ -28579,6 +28908,7 @@ mod gate_pause_tests {
 
     fn sess(hc: HumanConfirm) -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "s".into(),
             workflow_id: "wf-s".into(),
@@ -28908,6 +29238,7 @@ mod terminal_gate_tests {
 
     fn seed_session(store: &mut dyn GraphStore, terminal_gate: GateSpec) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "r".into(),
             workflow_id: "wf-r".into(),
@@ -29434,6 +29765,7 @@ retry the deliver phase";
     /// is `phase` — `deliver` is what crew composes; anything else is a plain tool phase.
     fn seed(store: &mut dyn GraphStore, run_id: &str, phase: &str, auto_deliver: bool) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -30429,6 +30761,7 @@ mod substance_gate_tests {
         tweak: impl FnOnce(&mut WorkUnit),
     ) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -32671,6 +33004,7 @@ mod request_changes_tests {
     /// session. Otherwise: the intake gate — nothing has run, cursor 0, `AwaitingHuman`.
     fn seed_bug(store: &mut dyn GraphStore, run_id: &str, at_verify: bool) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -32758,6 +33092,7 @@ mod request_changes_tests {
     /// inject the operator note even though the deliver unit carries no evaluator denial.
     fn seed_bug_with_deliver(store: &mut dyn GraphStore, run_id: &str) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -34768,6 +35103,7 @@ mod request_changes_tests {
         let run_id = format!("rc-converse-{}", std::process::id());
         let mut store = open_store(Some(":memory:")).unwrap();
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.clone(),
             workflow_id: format!("wf-{run_id}"),
@@ -34920,6 +35256,7 @@ mod request_changes_tests {
         let run_id = format!("rc-converse-n-{}", std::process::id());
         let mut store = open_store(Some(":memory:")).unwrap();
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.clone(),
             workflow_id: format!("wf-{run_id}"),
@@ -35673,6 +36010,7 @@ mod request_changes_tests {
     /// A session shell carrying only the floor overrides under test.
     fn session_with_overrides(overrides: Vec<crate::assurance::FloorOverride>) -> AgentSession {
         let mut s = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "r".into(),
             workflow_id: "wf".into(),
@@ -43349,6 +43687,7 @@ mod code_evidence_floor_tests {
         workdir: Option<String>,
     ) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -43993,6 +44332,7 @@ mod deliverable_floor_tests {
         deliverables: Vec<String>,
     ) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -44725,6 +45065,7 @@ mod seat_failover_tests {
         unit_ix: usize,
     ) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -49883,6 +50224,7 @@ mod def_gate_disclosure_tests {
     /// the exact state FINDING-023 observed (`feature`'s clarify gate under `human_confirm: none`).
     fn seed(store: &mut dyn GraphStore, hc: HumanConfirm) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "d".into(),
             workflow_id: "wf-d".into(),
@@ -50001,6 +50343,7 @@ mod def_gate_disclosure_tests {
     fn a_terminal_def_gate_under_none_discloses_too() {
         let mut store = open_store(Some(":memory:")).unwrap();
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "d".into(),
             workflow_id: "wf-d".into(),
@@ -50110,6 +50453,7 @@ mod def_gate_disclosure_tests {
         bench: Vec<crate::domain::BenchedSeat>,
     ) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "rl".into(),
             workflow_id: "wf-rl".into(),
@@ -50478,6 +50822,7 @@ mod terminal_worktree_reap_tests {
         .unwrap();
         let wt = crate::repo::create_worktree(&entry.root_path, run_id).unwrap();
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -51052,6 +51397,59 @@ mod terminal_worktree_reap_tests {
     /// view and the delivered PR's review cycle need it — and `finished_at` is stamped; with the
     /// retention knob at `0` days the pre-wave-6 rule holds: the clean checkout goes at
     /// completion and the branch stays as the record.
+    /// A recovery or redrive path that calls `finalize_run` directly on a run
+    /// that still owes the operator's pick re-enters the PICK_REQUIRED hold: the run is held for a
+    /// person (awaiting_human with an open opening), never Completed and never left Executing.
+    #[test]
+    fn finalize_re_enters_the_pick_hold_instead_of_stranding_the_run() {
+        use crate::domain::{UnitStatus, WorkUnit};
+        let mut store = open_store(Some(":memory:")).unwrap();
+        let mut run = crate::actor::sessions_detail_fold_tests::session("r-pick");
+        run.status = SessionStatus::Executing;
+        run.unit_ix = 2;
+        run.team_plan = Some(crate::plan_gate::TeamPlanState {
+            preset: Some("decide".into()),
+            rev: 1,
+            accepted_rev: 1,
+            requires_operator_pick: true,
+            ..Default::default()
+        });
+        let mut options = WorkUnit::pending("r-pick:options", "r-pick", 1, "options");
+        options.status = UnitStatus::Done;
+        options.last_attempt = Some(1);
+        let mut score = WorkUnit::pending("r-pick:score", "r-pick", 2, "score");
+        score.role = crate::workflow::PhaseRole::Evaluator;
+        score.status = UnitStatus::Done;
+        score.last_attempt = Some(1);
+        crate::domain::put_nodes(
+            &mut store,
+            &[run.to_node(), options.to_node(), score.to_node()],
+        )
+        .unwrap();
+        let mut subs = crate::event_log::EventSink::default();
+        let (tx, _rx) = channel::<Command>();
+        let runner: Arc<dyn StepRunner> = Arc::new(NoopRunner);
+        finalize_run(&mut store, &mut subs, &runner, &tx, "r-pick").unwrap();
+        let held = crate::domain::get_session(&store, "r-pick")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.status, SessionStatus::AwaitingHuman);
+        assert!(held.finished_at.is_none());
+        let open = crate::interaction::list_interactions(
+            &store,
+            Some("r-pick"),
+            Some(crate::interaction::InteractionStatus::Open),
+        )
+        .unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(
+            open[0].prompt.starts_with("PICK_REQUIRED"),
+            "{}",
+            open[0].prompt
+        );
+        assert_eq!(open[0].ord, Some(2));
+    }
+
     #[test]
     fn a_completed_run_reaps_its_clean_worktree_and_keeps_the_branch() {
         let _env = crate::test_env::ENV_LOCK
@@ -51514,6 +51912,7 @@ mod terminal_worktree_reap_tests {
     #[test]
     fn partition_returns_live_first_then_terminal() {
         let live_session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "s-live".into(),
             workflow_id: "wf".into(),
@@ -51720,6 +52119,7 @@ mod worker_code_graph_tests {
     /// fixed instantly — the recovery worked; nothing announced it was needed.
     pub(super) fn session_at(id: &str, status: SessionStatus) -> AgentSession {
         crate::domain::AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: id.into(),
             workflow_id: "wf".into(),
@@ -52203,6 +52603,7 @@ mod project_graph_binding_tests {
     /// A minimal executing session; each test overrides only the two fields this seam reads.
     fn session_fixture() -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "run-fixture".into(),
             workflow_id: "wf-run-fixture".into(),
@@ -52965,6 +53366,7 @@ mod phase_boundary_governance_tests {
 
     fn awaiting_session(store: &mut dyn GraphStore) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "r".into(),
             workflow_id: "wf-r".into(),
@@ -53441,6 +53843,7 @@ mod turn_timeout_vs_cancel_tests {
 
     fn seed_run(store: &mut dyn GraphStore, run_id: &str, attempt: u32) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -54447,6 +54850,7 @@ mod turn_timeout_vs_cancel_tests {
 
         // Seed a session at attempt 1 with a unit that has NO tool_cmd.
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.clone(),
             workflow_id: format!("wf-{run_id}"),
@@ -54518,6 +54922,7 @@ mod turn_timeout_vs_cancel_tests {
         std::env::remove_var(COMPLETED_WORKTREE_KEEP_DAYS_ENV);
         let now = crate::interaction::now_millis();
         let fresh = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "s-fresh".into(),
             workflow_id: "wf".into(),
@@ -54618,6 +55023,7 @@ mod turn_timeout_vs_cancel_tests {
     #[test]
     fn eligible_roster_keys_drop_benched_seats() {
         let mut session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "s".into(),
             workflow_id: "wf".into(),
@@ -55880,6 +56286,7 @@ mod dead_seat_park_tests {
 
     fn seed_cancelled(store: &mut dyn GraphStore, run_id: &str) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -56025,6 +56432,7 @@ mod plan_gate_confirm_tests {
     /// `r` paused at `plan_approval` before unit 2, unit 1 `Done`; `cursor_status` is unit 2's.
     fn fixture(store: &mut dyn GraphStore, cursor_status: UnitStatus) {
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "r".into(),
             workflow_id: "wf-r".into(),
@@ -56158,6 +56566,7 @@ mod plan_gate_confirm_tests {
                         gate_seq: None,
                     }),
                     None,
+                    false,
                     &None,
                     &None,
                     uuid::Uuid::nil(),
@@ -56198,6 +56607,7 @@ mod plan_gate_confirm_tests {
                         gate_seq: None,
                     }),
                     None,
+                    false,
                     &None,
                     &None,
                     uuid::Uuid::nil(),
@@ -56233,6 +56643,7 @@ mod plan_gate_confirm_tests {
                 gate_seq: None,
             }),
             None,
+            false,
             &None,
             &None,
             uuid::Uuid::nil(),
@@ -56330,6 +56741,7 @@ mod plan_gate_confirm_tests {
                 gate_seq: listed.gate_seq,
             }),
             None,
+            false,
             &None,
             &None,
             uuid::Uuid::nil(),
@@ -56688,6 +57100,7 @@ mod catalog_alias_governance_tests {
     fn approve_under_review_policy(phase_id: &str, catalog: Option<&str>) -> SessionStatus {
         let mut store = open_store(Some(":memory:")).unwrap();
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "r".into(),
             workflow_id: "wf-r".into(),
@@ -56819,6 +57232,7 @@ mod consent_plan_tests {
     fn seed(store: &mut dyn GraphStore, run_id: &str, plan_output: Option<&str>) {
         let attempt = 0;
         let session = AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: run_id.into(),
             workflow_id: format!("wf-{run_id}"),
@@ -57104,6 +57518,7 @@ mod work_author_tests {
 
     fn session(clis: &[&str], benched: &[&str]) -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "run-7d8c".into(),
             workflow_id: "wf-run-7d8c".into(),
@@ -57736,6 +58151,7 @@ mod council_ballot_tests {
 
     fn bound_run() -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "run-bound".into(),
             workflow_id: "wf".into(),

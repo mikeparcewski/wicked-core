@@ -15,6 +15,7 @@ fn session(run: &str) -> AgentSession {
         {"catalog": "review", "id": "review", "added_by": "floor"}]}))
     .unwrap();
     AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: run.into(),
         workflow_id: format!("{run}:plan-1"),
