@@ -330,7 +330,7 @@ fn pin_governed_agent_selectable(governed: &mut serde_json::Map<String, Value>) 
 /// (Test-only since L15: the launch composes through [`opencode_config_admitting`].)
 #[cfg(test)]
 pub(crate) fn opencode_config(existing: Option<&str>) -> Result<String, String> {
-    opencode_config_admitting(existing, &[])
+    opencode_config_admitting(existing, &[], None)
 }
 
 /// The opencode tool id of the engine's own `ask` server ([`crate::seat_gateway::ASK_URL`]),
@@ -345,6 +345,7 @@ pub(crate) const OPENCODE_ASK_TOOL: &str = "wicked_ask";
 pub(crate) fn opencode_config_admitting(
     existing: Option<&str>,
     admitted: &[&str],
+    review_root: Option<&std::path::Path>,
 ) -> Result<String, String> {
     const VAR: &str = crate::skills_snapshot::OPENCODE_CONFIG_ENV;
     let mut doc = match existing {
@@ -363,6 +364,11 @@ pub(crate) fn opencode_config_admitting(
             }
         },
     };
+    // Inspect the source before installing the MCP deny. That deny itself matches the
+    // external_directory key, and the composition can discard earlier object-valued rules.
+    let grant = review_root
+        .filter(|_| !has_directory_policy(&doc))
+        .and_then(approvable_review_root);
     let obj = doc.as_object_mut().expect("an object by construction");
     obj.entry("$schema")
         .or_insert_with(|| Value::String("https://opencode.ai/config.json".to_string()));
@@ -372,6 +378,12 @@ pub(crate) fn opencode_config_admitting(
     let governed = object_entry(agent, OPENCODE_GOVERNED_AGENT, VAR)?;
     deny_mcp_in(governed, "permission")?;
     admit_in(governed, admitted)?;
+    if let Some(rule) = grant {
+        object_entry(governed, "permission", VAR)?.insert(
+            "external_directory".into(),
+            serde_json::json!({ (rule): "allow" }),
+        );
+    }
     pin_governed_agent_selectable(governed);
     // On by default since opencode 2.4: a session could schedule prompts, scripts and shell
     // commands. A governed unit's work ends with its launch, so there is nothing to schedule.
@@ -381,6 +393,61 @@ pub(crate) fn opencode_config_admitting(
         Value::String(OPENCODE_GOVERNED_AGENT.to_string()),
     );
     Ok(doc.to_string())
+}
+
+/// A canonical directory with no interpolation, glob syntax or alternate spelling.
+fn approvable_review_root(root: &std::path::Path) -> Option<String> {
+    use std::path::Component;
+    let s = root.to_str()?;
+    if !root.is_absolute()
+        || s.ends_with('/')
+        || s.ends_with("/.")
+        || s.contains("//")
+        || s.contains("/./")
+        || s.contains("/../")
+        || s.ends_with("/..")
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                '*' | '?' | '[' | ']' | '{' | '}' | '!' | '~' | '$' | '%' | '\\'
+            ) || c.is_control()
+        })
+        || root
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    (root.canonicalize().ok()? == root).then(|| format!("{s}/*"))
+}
+
+/// Explicit scopes, blanket rules, asks and denials on any agent take precedence.
+/// A wildcard may also match an external-directory check. Decline ambiguous policies.
+fn has_directory_policy(doc: &Value) -> bool {
+    fn restricted(scope: &Value) -> bool {
+        !scope.is_object()
+            || ["permission", "tools"].iter().any(|key| {
+                scope.get(*key).is_some_and(|rules| {
+                    let Some(rules) = rules.as_object() else {
+                        return true;
+                    };
+                    rules.iter().any(|(key, value)| {
+                        key == "external_directory"
+                            || key.contains(['*', '?'])
+                            || (key == "read" && value != "allow" && value != true)
+                    })
+                })
+            })
+    }
+    restricted(doc)
+        || ["agent", "mode"].iter().any(|key| {
+            doc.get(*key)
+                .is_some_and(|v| v.as_object().is_none_or(|m| m.values().any(restricted)))
+        })
 }
 
 /// `parent.permission[id] = "allow"` for each exact `id`, inserted after the deny: emitted after it
@@ -488,6 +555,90 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn review_read_adds_only_one_rule_and_never_overrides_an_existing_restriction() {
+        let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = temp.canonicalize().unwrap();
+        let compose = |doc: &str, root: Option<&std::path::Path>| {
+            opencode_config_admitting(Some(doc), &[OPENCODE_ASK_TOOL], root)
+        };
+        let original = r#"{"permission":{"edit":"deny","bash":"ask","read":"allow"}}"#;
+        let before: Value = serde_json::from_str(&compose(original, None).unwrap()).unwrap();
+        let mut after: Value =
+            serde_json::from_str(&compose(original, Some(&root)).unwrap()).unwrap();
+        if cfg!(windows) {
+            assert_eq!(before, after);
+            std::fs::remove_dir(temp).unwrap();
+            return;
+        }
+        let permission = after["agent"]["build"]["permission"]
+            .as_object_mut()
+            .unwrap();
+        let rule = permission.remove("external_directory").unwrap();
+        assert_eq!(rule, json!({(format!("{}/*",root.display())): "allow"}));
+        assert_eq!(before, after);
+        for policy in [
+            json!({"permission":{"external_directory":"deny"}}),
+            json!({"permission":{"external_directory":"ask"}}),
+            json!({"permission":{"external_directory":{"/only/*":"allow","*":"deny"}}}),
+            json!({"permission":{"*":"deny"}}),
+            json!({"permission":{"*_*":"deny"}}),
+            json!({"permission":{"external*":"ask"}}),
+            json!({"permission":{"read":"deny"}}),
+            json!({"tools":{"external_directory":false}}),
+            json!({"agent":{"build":{"permission":{"*":"ask"}}}}),
+            json!({"agent":{"other":{"permission":{"external_directory":"deny"}}}}),
+            json!({"mode":{"build":{"permission":{"*":"deny"}}}}),
+        ] {
+            let s = policy.to_string();
+            assert_eq!(compose(&s, Some(&root)), compose(&s, None), "{s}");
+        }
+        assert!(compose("not json", Some(&root)).is_err());
+        std::fs::remove_dir(temp).unwrap();
+    }
+
+    #[test]
+    fn review_read_declines_links_files_interpolation_and_ambiguous_paths() {
+        use std::path::Path;
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.canonicalize().unwrap();
+        assert_eq!(approvable_review_root(&p).is_some(), cfg!(unix));
+        for raw in ["relative", "/", "unsafe/../x", "/one/./", "/missing"] {
+            assert!(approvable_review_root(Path::new(raw)).is_none());
+        }
+        for ending in ["/", "//", "/.", "/../", "/*"] {
+            assert!(
+                approvable_review_root(Path::new(&format!("{}{ending}", p.display()))).is_none()
+            );
+        }
+        #[cfg(unix)]
+        {
+            for name in [
+                "x*",
+                "?",
+                "[x]",
+                "{dir}",
+                "!",
+                "~",
+                "$var",
+                "%var%",
+                "slash\\here",
+                "tab\there",
+            ] {
+                let child = p.join(name);
+                std::fs::create_dir(&child).unwrap();
+                assert!(approvable_review_root(&child).is_none());
+            }
+            std::os::unix::fs::symlink(&p, p.join("link")).unwrap();
+            assert!(approvable_review_root(&p.join("link")).is_none());
+        }
+        std::fs::write(p.join("draft.html"), "x").unwrap();
+        assert!(approvable_review_root(&p.join("draft.html")).is_none());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     /// The composed opencode document: the MCP deny at the top level AND on the governed agent,
     /// the agent pinned, every existing key kept.
     #[test]
@@ -525,7 +676,7 @@ mod tests {
     #[test]
     fn the_admitting_document_allows_exactly_the_named_tool_after_the_deny() {
         let ambient = r#"{"permission":{"wicked_ask":"deny","wicked_*":"allow"},"agent":{"build":{"permission":{"wicked_ask":"deny"}}}}"#;
-        let out = opencode_config_admitting(Some(ambient), &[OPENCODE_ASK_TOOL]).unwrap();
+        let out = opencode_config_admitting(Some(ambient), &[OPENCODE_ASK_TOOL], None).unwrap();
         let doc: Value = serde_json::from_str(&out).unwrap();
         for rules in [&doc["permission"], &doc["agent"]["build"]["permission"]] {
             assert_eq!(rules["*_*"], "deny");
@@ -535,7 +686,7 @@ mod tests {
         let text_deny = out.find("\"*_*\"").unwrap();
         assert!(out[text_deny..].contains("\"wicked_ask\":\"allow\""));
         assert_eq!(
-            opencode_config_admitting(Some(ambient), &[]).unwrap(),
+            opencode_config_admitting(Some(ambient), &[], None).unwrap(),
             opencode_config(Some(ambient)).unwrap()
         );
     }

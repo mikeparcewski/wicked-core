@@ -128,6 +128,12 @@ pub(crate) enum Command {
         expect: Option<crate::workflow::GateExpect>,
         /// A chat reply travels with its versioned approve. Never queue it as a held edit.
         next_turn: Option<crate::plan_gate::HeldEdit>,
+        /// The caller vouches that a PERSON answered (crew: a `human` actor,
+        /// the same rule that applies to a decision). While delivery approval is required,
+        /// only such an answer may approve a `deliver` gate; `false` (an agent, a system or plugin
+        /// token, the engine's own hand-offs, or a caller that does not say) is refused there and
+        /// the gate stays open. Every other gate and answer is unchanged.
+        answered_by_human: bool,
         reply: Sender<anyhow::Result<SessionStatus>>,
     },
     /// (DES-CATALOG-002 §2.4) Internal: the lead's off-actor re-plan of a plan-gate send-back
@@ -428,6 +434,11 @@ pub(crate) enum Command {
         action: String,
         /// The human's typed or selected response value (required for `"accept"`; `None` otherwise).
         response: Option<serde_json::Value>,
+        /// The caller vouches that a PERSON answered (crew: a `human` actor on the
+        /// operator route). Only then may an `accept` become an operator pick; `false` (an agent
+        /// token, or a caller that does not say) still resolves the question but records no pick,
+        /// matching the decision ledger, which records only human answers.
+        answered_by_human: bool,
         /// Reply channel: `Ok(())` = delivered; `Err(...)` = elicitation not found or already resolved.
         reply: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
     },

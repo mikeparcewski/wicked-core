@@ -18,6 +18,7 @@ const VOICE: &str = "VOICE-BLOCK-MARKER-c3e8";
 
 fn session(run_id: &str) -> AgentSession {
     AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: run_id.into(),
         workflow_id: format!("wf-{run_id}"),

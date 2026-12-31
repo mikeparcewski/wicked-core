@@ -73,6 +73,7 @@ fn facts<'a>(
 
 fn session(id: &str, assurance: RunAssurance) -> AgentSession {
     AgentSession {
+        tests_only_run: false,
         intent_amendments: Vec::new(),
         id: id.into(),
         workflow_id: format!("wf-{id}"),
@@ -613,6 +614,7 @@ fn input_for(u: &WorkUnit, db_path: &str, apps: Option<&str>) -> StepInput {
         entity_mode: EntityMode::Shared,
         workdir: Some(std::env::temp_dir()),
         governance: Some(crate::workflow::GovernanceContext {
+            review_read_root: None,
             db_path: db_path.to_string(),
             code_graph_db: None,
             extra_write_roots: Vec::new(),

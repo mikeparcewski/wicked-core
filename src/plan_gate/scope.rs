@@ -221,9 +221,58 @@ pub(crate) fn scope_rev(
 
 /// The `SCOPE` / `RISK` lines of a step output.
 pub(crate) fn scope_lines_of(output: &str) -> String {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut quote = false;
     output
         .lines()
-        .map(str::trim_start)
+        .map(|raw| {
+            let line = raw.trim_start();
+            if line.is_empty() {
+                quote = false;
+                return line;
+            }
+            let indent = &raw[..raw.len() - line.len()];
+            if indent.len() > 3 || !indent.bytes().all(|ch| ch == b' ') {
+                return line;
+            }
+            let mut marker = line;
+            if fence.is_none() {
+                // Only unwrap declarations. A list may introduce a quote or fenced example.
+                while let Some((lead, body)) = marker.split_once(char::is_whitespace) {
+                    let ordered = lead.strip_suffix(['.', ')']).is_some_and(|n| {
+                        !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())
+                    });
+                    if !ordered && !matches!(lead, "-" | "*" | "+") {
+                        break;
+                    }
+                    marker = body.trim_start();
+                }
+                quote |= marker.starts_with('>');
+            }
+            if let Some(&ch @ (b'`' | b'~')) = marker.as_bytes().first() {
+                let n = marker.bytes().take_while(|b| *b == ch).count();
+                match fence {
+                    None if n >= 3 => {
+                        quote = false;
+                        fence = Some((ch, n));
+                    }
+                    Some((open, len))
+                        if open == ch && n >= len && marker[n..].trim().is_empty() =>
+                    {
+                        fence = None
+                    }
+                    _ => {}
+                }
+            }
+            if fence.is_some() || quote {
+                return line;
+            }
+            line.trim_end()
+                .strip_prefix("**")
+                .and_then(|s| s.strip_suffix("**"))
+                .filter(|s| s.starts_with(RISK_PREFIX))
+                .unwrap_or(line)
+        })
         .filter(|l| {
             l.starts_with(SCOPE_PREFIX)
                 || l.starts_with(RISK_PREFIX)
@@ -299,7 +348,7 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
             continue;
         };
         // `SCOPE {…}` / `SCOPE{…}`, never a longer word (`SCOPED …`).
-        if !(json.starts_with(char::is_whitespace) || json.starts_with('{')) {
+        if !(json.starts_with(char::is_whitespace) || json.starts_with(['{', '['])) {
             continue;
         }
         // (core#2211) A line that merely starts with the word (`SCOPE edits: a.rs`) is prose, not
@@ -308,7 +357,12 @@ pub(crate) fn parse_answer(lines: &str, unbound: bool, empty_ok: bool) -> Result
         // Valid JSON that is not an object (`SCOPE ["a"]`, `RISK 90`, `null`) is a malformed
         // answer, as before: it fails closed and is never skipped as prose.
         let rest = json.trim();
-        if !rest.starts_with('{') && serde_json::from_str::<serde_json::Value>(rest).is_err() {
+        if !rest.starts_with('{') {
+            // Serde also accepts a positional array for a struct. These declarations
+            // require named fields, even when the array has the right shape.
+            if rest.starts_with('[') || serde_json::from_str::<serde_json::Value>(rest).is_ok() {
+                return Err(format!("a malformed {prefix} line: expected a JSON object"));
+            }
             ignored.push(line.to_string());
             continue;
         }
@@ -633,6 +687,81 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("RISK {"));
+    }
+
+    #[test]
+    fn formatted_ratings_must_be_declarations_and_cannot_lower_another_score() {
+        let read = |s: &str| parse_answer(&scope_lines_of(s), true, false);
+        let low = r#"RISK {"score":28,"reasons":["internal"]}"#;
+        let medium = r#"RISK {"score":55,"reasons":["shared"]}"#;
+        let high = r#"RISK {"score":82,"reasons":["material"]}"#;
+        for raw in [low, medium, high] {
+            assert!(read(raw).is_ok());
+            assert_eq!(
+                read(&format!("Assessment\n\n---\n\n**{raw}** \r\n")),
+                read(raw)
+            );
+            assert_eq!(read(&format!("~~~\ncode\n~~~\n**{raw}**")), read(raw));
+        }
+        let both = format!("{low}\n{high}");
+        for gap in [" ", "  ", "\t", ""] {
+            let rating = high.replace("RISK ", &format!("RISK{gap}"));
+            assert_eq!(read(&format!("{low}\n**{rating}**")), read(&both));
+        }
+        assert_eq!(read(&format!("**{low}**\n{high}")), read(&both));
+        for bad in [
+            "null",
+            "[]",
+            "90",
+            r#"[28,["text"]]"#,
+            "{oops}",
+            r#"{"score":101,"reasons":["x"]}"#,
+        ] {
+            assert!(read(&format!("{low}\n**RISK {bad}**")).is_err(), "{bad}");
+            assert!(read(&format!("RISK {bad}\n{low}")).is_err(), "{bad}");
+        }
+        for bad in [
+            format!("**{low}"),
+            format!("**{low}** example"),
+            format!("Example: **{low}**"),
+            format!("    **{low}**"),
+            format!("\t**{low}**"),
+            format!("> **{low}**"),
+            format!("> Example:\n**{low}**"),
+            format!("~~~~\n~~~\n**{low}**"),
+            format!("```md\n**{low}**\n```"),
+            format!("```\n~~~\n**{low}**"),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            read(&format!("```\n{high}\n```\n**{low}**")),
+            read(&format!("{high}\n{low}"))
+        );
+        assert!(scope_lines_of("**SCOPE {}**\n**RIGOR {}**").is_empty());
+    }
+
+    #[test]
+    fn example_markers_cannot_promote_a_score_or_hide_a_higher_one() {
+        let read = |s: &str| parse_answer(&scope_lines_of(s), true, false);
+        let low = r#"RISK {"score":28,"reasons":["internal"]}"#;
+        let high = r#"RISK {"score":82,"reasons":["material"]}"#;
+        for marker in ["- ~~~", "2. ~~~", "1) - ~~~", "* >", "+ >"] {
+            assert!(read(&format!("{marker}\n  **{low}**")).is_err(), "{marker}");
+        }
+        for gap in ["    ", "\t"] {
+            assert!(read(&format!("~~~\n{gap}~~~\n**{low}**")).is_err());
+            assert_eq!(
+                read(&format!("{low}\n{gap}~~~\n**{high}**")),
+                read(&format!("{low}\n{high}"))
+            );
+        }
+        assert!(read(&format!("> Quote\n~~~\n\n**{low}**")).is_err());
+        assert_eq!(
+            read(&format!("{low}\n> Quote\n~~~\n~~~\n**{high}**")),
+            read(&format!("{low}\n{high}"))
+        );
+        assert!(read(&format!("{low}\n**RISK[28,[\"text\"]]**")).is_err());
     }
 
     /// The grammar: a repo run's `SCOPE`, a repo-less run's `RISK`; merged so it only gets

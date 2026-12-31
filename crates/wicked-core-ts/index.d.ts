@@ -246,6 +246,8 @@ export interface LaunchOptions {
  */
 export declare class Core {
   static supportsJobDecision(): boolean
+  /** Checks enforced by this engine, including `operator_pick` and `human_only_delivery`. */
+  capabilities(): Array<string>
   /** One read-only judgment about a job, step, delivery, app or document. */
   jobDecision(runId: string, aboutJson: string): Promise<string>
   /** Query a job's saved plan and proof without loading its transcript into the caller. */
@@ -615,8 +617,11 @@ export declare class Core {
    * (core#1808, additive.) `expectGateSeq` names the OPENING the answer was sent for
    * (`awaitingHuman.gateSeq`): a gate that closed and re-opened since, at the same ord too, is
    * another opening, and the answer is refused with an error that starts `gate_changed:`.
+   *
+   * Pass `answeredByHuman` only for a trusted human response. A required delivery approval
+   * without that assertion returns `DELIVERY_HUMAN_REQUIRED` and leaves the gate open.
    */
-  confirmGate(runId: string, approve: boolean, amend?: string | undefined | null, action?: string | undefined | null, amendScope?: string | undefined | null, planJson?: string | undefined | null, actor?: string | undefined | null, expectOrd?: number | undefined | null, expectPlanRev?: number | undefined | null, expectGateSeq?: number | undefined | null): Promise<string>
+  confirmGate(runId: string, approve: boolean, amend?: string | undefined | null, action?: string | undefined | null, amendScope?: string | undefined | null, planJson?: string | undefined | null, actor?: string | undefined | null, expectOrd?: number | undefined | null, expectPlanRev?: number | undefined | null, expectGateSeq?: number | undefined | null, answeredByHuman?: boolean | undefined | null): Promise<string>
   /**
    * (DES-STANDIN-001 §3.8, §3.10) USE STAND-INS at the run's open `stand_in_needed` gate (the
    * answer studio sends as `{approve: true, action: "use_stand_ins", scope}`): `scope` is `job`
@@ -645,8 +650,11 @@ export declare class Core {
    * Resolve a pending ACP elicitation. `action` must be `"accept"`, `"decline"`, or `"cancel"`;
    * `response` is the human's typed/selected value as a JSON-typed value — pass `null` for
    * `decline`/`cancel`. Resolves to `"ok"` on success, rejects if no matching elicitation exists.
+   * `answeredByHuman`: `true` only when a PERSON answered (crew's `human` actor
+   * on the operator route). Only then can an accept become the operator's pick; absent or
+   * `false` (an agent token) resolves the question and records no pick.
    */
-  resolveElicitation(runId: string, elicitationId: string, action: string, response?: any | undefined | null): Promise<string>
+  resolveElicitation(runId: string, elicitationId: string, action: string, response?: any | undefined | null, answeredByHuman?: boolean | undefined | null): Promise<string>
   /**
    * Validate + launch a campaign — a DAG of Runs (DES-CAMPAIGN-001). `defJson` is a
    * `CampaignDef` JSON object in the engine wire shape (snake_case): `{ id, name?, nodes:

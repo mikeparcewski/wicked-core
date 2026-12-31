@@ -220,6 +220,10 @@ pub struct GovernanceContext {
     /// is not written, so a task with none serializes exactly as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_read_roots: Vec<String>,
+    /// Canonical draft root assigned by the actor to a dependent evaluator. The runner must
+    /// independently match a read-only mount before it can name the root to OpenCode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_read_root: Option<String>,
     /// The studio PROJECT id this governed run is filed into (`AgentSession::project_id`, BC-79),
     /// when the launch named one. Carried here — beside [`Self::code_graph_db`], which is the
     /// run's project *code graph* — so the per-unit worker-env build can stamp it as

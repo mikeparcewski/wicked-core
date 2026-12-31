@@ -63,6 +63,25 @@ pub(crate) const OVERRIDE_IN_AUTO: &str = "override in auto mode";
 pub(crate) const OVERRIDE_NEEDS_TOUCH: &str = "a floor override needs a declared touch set: the \
      floor it removes from is scored from it, and a plan with none is scored by its PA after launch";
 
+/// One operator pick on record: the unit attempt whose `ask` question it
+/// answered, the question's id, and the choice the operator picked (one of its own choices).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorPick {
+    pub ord: u32,
+    pub attempt: u32,
+    pub elicitation_id: String,
+    pub answer: String,
+}
+
+/// The presets whose runs owe the operator's own pick before they complete.
+/// Read once, at launch; a run launched before this rule existed keeps `false`.
+pub(crate) const OPERATOR_PICK_PRESETS: &[&str] = &["decide"];
+
+/// Whether a launch from `preset` owes an operator pick ([`OPERATOR_PICK_PRESETS`]).
+pub(crate) fn preset_requires_operator_pick(preset: Option<&str>) -> bool {
+    preset.is_some_and(|p| OPERATOR_PICK_PRESETS.contains(&p))
+}
+
 /// A run's plan state (DES-TEAMING-002 §8.4-§8.6), persisted on `AgentSession.team_plan` so a
 /// restart keeps a `plan_approval` gate open and answerable. Every field is engine-computed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -166,6 +185,20 @@ pub struct TeamPlanState {
     /// A state persisted before this reads `false`, preserving its prior planning behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_qe: bool,
+    /// The run decides between options and owes the operator's own pick before
+    /// it may complete: stamped at launch from the preset ([`preset_requires_operator_pick`]).
+    /// Only a pick the operator answered through the engine's ask registry satisfies it
+    /// ([`Self::operator_picks`]); a plan approval, a gate note or any text a step wrote does
+    /// not. A state persisted before this reads `false`, so a run already started (and every
+    /// finished record) keeps its prior behaviour; skipped on the wire when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_operator_pick: bool,
+    /// The picks the operator answered for this run, written ONLY by the actor
+    /// when the ask registry resolves an `accept` from the operator route (reason `human`) whose
+    /// answer is one of the question's own choices. Never written from a step's output. Skipped
+    /// on the wire when empty, so states persisted before this serialize back byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_picks: Vec<OperatorPick>,
     /// (program DES-POWER-MODE) The run was launched in power mode: its scope step is also the
     /// intake QE plan ([`crate::power::intake_instructions`]). Stamped at launch; a later toggle
     /// does not change how the run was planned.

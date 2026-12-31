@@ -3330,6 +3330,7 @@ mod tests {
     #[allow(dead_code)]
     fn claude_unit_running_echo() -> crate::domain::WorkUnit {
         crate::domain::WorkUnit {
+            tests_only_run: false,
             pass_started_ms: None,
             write_set: Vec::new(),
             capture_report: None,
@@ -3388,6 +3389,7 @@ mod tests {
             required_deliverables: Vec::new(),
             executes_code: false,
             pre_build_scope: false,
+            tests_only_scope: false,
             team_run: false,
             team: None,
             member_step: None,
@@ -3458,6 +3460,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.to_path_buf()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -4378,6 +4381,7 @@ acp_input_governance = true
             entity_mode: crate::scope::EntityMode::Isolated,
             workdir: Some(wt),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: home.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,

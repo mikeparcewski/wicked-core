@@ -276,12 +276,16 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
     assert_eq!(gate, Some(("deliver".to_string(), 1)), "events: {evs:?}");
 
     // (2) Approve → the script REFUSES → the arm parks at `escalation` on the deliver unit.
-    core.confirm_gate(
+    // A person approves the deliver gate.
+    core.confirm_gate_by(
         sid,
         HumanDecision::Approve {
             amend: None,
             amend_scope: AmendScope::default(),
         },
+        None,
+        None,
+        true,
     )
     .expect("approve the deliver gate");
     let evs = drain_until(&events, |ev| {
@@ -420,12 +424,16 @@ fn a_deliver_refusal_parks_at_an_escalation_gate_and_approve_re_runs_the_phase()
     assert!(!retry
         .iter()
         .any(|ev| matches!(ev, CoreEvent::UnitDispatched { ord: 1, .. })));
-    core.confirm_gate(
+    // A person approves the deliver gate.
+    core.confirm_gate_by(
         sid,
         HumanDecision::Approve {
             amend: None,
             amend_scope: AmendScope::default(),
         },
+        None,
+        None,
+        true,
     )
     .expect("approve the fresh delivery gate");
     assert!(

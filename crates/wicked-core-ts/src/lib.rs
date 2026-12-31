@@ -1210,6 +1210,15 @@ impl Core {
         true
     }
 
+    /// Checks enforced by this engine, including `operator_pick` and `human_only_delivery`.
+    #[napi]
+    pub fn capabilities(&self) -> Vec<String> {
+        wicked_core::ENGINE_CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect()
+    }
+
     /// One read-only judgment about a job, step, delivery, app or document.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn job_decision(&self, run_id: String, about_json: String) -> AsyncTask<CoreTask> {
@@ -2005,6 +2014,9 @@ impl Core {
     /// (core#1808, additive.) `expectGateSeq` names the OPENING the answer was sent for
     /// (`awaitingHuman.gateSeq`): a gate that closed and re-opened since, at the same ord too, is
     /// another opening, and the answer is refused with an error that starts `gate_changed:`.
+    ///
+    /// Pass `answeredByHuman` only for a trusted human response. A required delivery approval
+    /// without that assertion returns `DELIVERY_HUMAN_REQUIRED` and leaves the gate open.
     #[napi(ts_return_type = "Promise<string>")]
     #[allow(clippy::too_many_arguments)]
     pub fn confirm_gate(
@@ -2029,8 +2041,14 @@ impl Core {
         // row's `gate_seq`): an answer for an earlier opening at the same ord is refused
         // `gate_changed:`. Optional and trailing.
         expect_gate_seq: Option<u32>,
+        // `true` only when a PERSON answered (crew: a `human` actor, or the
+        // local single-user trusted mode's own operator). While delivery approval is required, an
+        // approve at a `deliver` gate without it is refused `DELIVERY_HUMAN_REQUIRED:` and the gate
+        // stays open. Optional and trailing: an older caller that omits it is not a person there.
+        answered_by_human: Option<bool>,
     ) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();
+        let answered_by_human = answered_by_human == Some(true);
         let expect =
             (expect_ord.is_some() || expect_plan_rev.is_some() || expect_gate_seq.is_some())
                 .then_some(wicked_core::GateExpect {
@@ -2072,7 +2090,7 @@ impl Core {
                     json,
                 )?;
                 return core
-                    .confirm_gate_expecting(&run_id, decision, actor.clone(), expect)
+                    .confirm_gate_by(&run_id, decision, actor.clone(), expect, answered_by_human)
                     .map(status_token)
                     .map_err(err);
             }
@@ -2228,7 +2246,7 @@ impl Core {
                     )))
                 }
             };
-            core.confirm_gate_expecting(&run_id, decision, actor.clone(), expect)
+            core.confirm_gate_by(&run_id, decision, actor.clone(), expect, answered_by_human)
                 .map(status_token)
                 .map_err(err)
         })
@@ -2294,6 +2312,9 @@ impl Core {
     /// Resolve a pending ACP elicitation. `action` must be `"accept"`, `"decline"`, or `"cancel"`;
     /// `response` is the human's typed/selected value as a JSON-typed value — pass `null` for
     /// `decline`/`cancel`. Resolves to `"ok"` on success, rejects if no matching elicitation exists.
+    /// `answeredByHuman`: `true` only when a PERSON answered (crew's `human` actor
+    /// on the operator route). Only then can an accept become the operator's pick; absent or
+    /// `false` (an agent token) resolves the question and records no pick.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn resolve_elicitation(
         &self,
@@ -2301,12 +2322,19 @@ impl Core {
         elicitation_id: String,
         action: String,
         response: Option<serde_json::Value>,
+        answered_by_human: Option<bool>,
     ) -> AsyncTask<CoreTask> {
         let core = self.inner.clone();
         task(move || {
-            core.resolve_elicitation(&run_id, &elicitation_id, action, response)
-                .map(|_| "ok".to_string())
-                .map_err(err)
+            core.resolve_elicitation_as(
+                &run_id,
+                &elicitation_id,
+                action,
+                response,
+                answered_by_human == Some(true),
+            )
+            .map(|_| "ok".to_string())
+            .map_err(err)
         })
     }
 
@@ -4291,6 +4319,20 @@ fn interaction_requests_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The binding reports the loaded engine's capabilities, and this build
+    /// carries the operator-pick enforcement crew requires before it starts a decide run.
+    #[test]
+    fn the_binding_reports_the_operator_pick_capability() {
+        let dir = std::env::temp_dir().join(format!("core-ts-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::spawn_stub(dir.join("core.db").to_string_lossy().into_owned());
+        let features = core.capabilities();
+        assert!(features.iter().any(|c| c == "operator_pick"));
+        assert!(features.iter().any(|c| c == "human_only_delivery"));
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// wicked-core#2173 (PR 3): the addon is the engine crew runs in-process, and a team daemon
     /// hands it a Postgres store spec. Built as the addon is built, the opener must reach estate's

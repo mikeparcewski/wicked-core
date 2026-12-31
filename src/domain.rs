@@ -203,6 +203,13 @@ pub struct AgentSession {
     /// `#[serde(default)]` back-compat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_of: Option<String>,
+    /// The run is a TESTS-ONLY run kind: set ONCE, at launch, from the preset the launch
+    /// named (`suite-health`, [`crate::actor::is_tests_only_run_kind`]) and written nowhere else —
+    /// never from a plan step, a PLAN+ addition or a revision. Every dispatch stamps it onto the
+    /// unit ([`crate::actor::stamp_tests_only`]). `#[serde(default)]`: a run launched before
+    /// this field existed reads `false` and is unchanged (no migration).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_only_run: bool,
     /// (F-7R2-013) When this run reached a TERMINAL status (Completed / Failed / Cancelled), unix
     /// millis. A COMPLETED run's worktree is RETAINED from here until the run is archived or the
     /// retention window elapses (`actor::completed_worktree_retention`) — the bounded reaper.
@@ -1624,6 +1631,29 @@ pub struct WorkUnit {
     /// serialize byte-identical to before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_build_scope: bool,
+    /// TRUE when this unit may change TEST files only, classified by
+    /// [`crate::rule_check::is_test_path`]: a CREATOR unit of a tests-only run
+    /// ([`AgentSession::tests_only_run`]), stamped at every dispatch
+    /// ([`crate::actor::stamp_tests_only`]), and a floor fix of such a run
+    /// (`cli_runner::floor_fix_unit`). Never read from a plan, a preset step or prompt text.
+    ///
+    /// Two consumers, ONE marker:
+    /// * **the edit gate** — the launcher rides it to the governance hook
+    ///   (`WICKED_TESTS_ONLY_SCOPE` on the subprocess carrier, `BoundaryCtx::tests_only_scope`
+    ///   in-process) and `evaluate_tool_call` REFUSES a write-class call to a non-test path inside
+    ///   the unit's tree ([`crate::gate_hook::tests_only_denial`]);
+    /// * **step acceptance** — the fold DENIES the unit when its worktree contribution touches any
+    ///   non-test file ([`crate::actor::write_scope_denial`], source `tests_only_scope`).
+    ///
+    /// `#[serde(default)]` + skip-if-false: pre-existing units deserialize, and unmarked units
+    /// serialize byte-identical to before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_only_scope: bool,
+    /// The run's [`AgentSession::tests_only_run`], stamped at every dispatch so a unit
+    /// cloned on the worker (the floor fix) is scoped by the RUN, not by its source unit's role.
+    /// Skip-if-false: unmarked units serialize byte-identically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_only_run: bool,
     /// TRUE when this unit was planned from the run's catalog-composed per-run def
     /// (`"<run>:plan-<rev>"`, DES-TEAMING-002 §8.3, [`crate::plan::is_per_run_def_id`]) — a
     /// TEAM RUN. Stamped at plan time by [`crate::plan::plan_from_def`] from the def id alone, so
@@ -2279,6 +2309,8 @@ impl WorkUnit {
             author_probe: None,
             depends_on: Vec::new(),
             pre_build_scope: false,
+            tests_only_scope: false,
+            tests_only_run: false,
             team_run: false,
             catalog: None,
             rubric: None,
@@ -3189,6 +3221,7 @@ mod tests {
 
     fn sample_session() -> AgentSession {
         AgentSession {
+            tests_only_run: false,
             intent_amendments: Vec::new(),
             id: "s-demo".to_string(),
             workflow_id: "wf-s-demo".to_string(),

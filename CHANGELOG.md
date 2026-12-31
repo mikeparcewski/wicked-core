@@ -14,6 +14,14 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.21.0** — 2026-12-30. A decision job now waits for the operator’s choice on the current decision step. A plan approval, an answer on an earlier step or an agent’s description of a choice cannot complete that job. Existing runs retain their recorded decisions.
+
+  Upgrade the binding and its platform package together. Hosts that approve a delivery requiring a person must pass the authenticated human decision to the binding. A missing assertion leaves the request open. Check the installed engine’s capabilities before enabling these actions.
+
+  The suite health workflow restricts fixes to tests and test helpers. The worker checks committed, staged and working tree changes against the run’s original commit. If the comparison fails, the fix stays unapproved. Planning also recognizes bold risk scores and gives workflow authors a single output format.
+
+  A read-only OpenCode reviewer in a container can open an assigned draft in its run’s approved directory when the directory is mounted and administrator policy permits access. No new mount is added. Rust hosts using struct literals should initialize the new optional review root to `None` and the test scope fields to `false` on legacy records.
+
 - **core-ts 0.20.1** — 2026-12-30. Container checks can now test a new npm project before its first lockfile is committed.
 
   The engine resolves the manifest in a separate pod with install scripts disabled. Checks run offline with read-only dependencies. The checkout stays unchanged. A different resolved lock invalidates earlier results. If the base also lacks a lockfile, a failed check stays failed because the engine cannot establish a comparable baseline.

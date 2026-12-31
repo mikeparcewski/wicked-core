@@ -5109,6 +5109,7 @@ fn k8s_a_unit_bound_to_an_oversized_project_graph_arms_without_copying_it() {
     std::fs::create_dir_all(&extra).unwrap();
     std::fs::write(extra.join("brief.md"), "b").unwrap();
     let gov = crate::workflow::GovernanceContext {
+        review_read_root: None,
         human_confirm: Default::default(),
         db_path: state_home.join("core.db").to_string_lossy().into_owned(),
         code_graph_db: Some(db.to_string_lossy().into_owned()),

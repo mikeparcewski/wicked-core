@@ -34,6 +34,19 @@ mod actor;
 mod actor_stats;
 pub(crate) mod ask;
 pub use ask::{AskError, AskMulti, AskRequest, AskTicket, AskUnit};
+
+/// The behaviours this engine build enforces that a host (crew) must not assume
+/// from a version string: the host asks the LOADED engine (`Core#capabilities` over napi) and
+/// refuses a feature whose capability is missing. One list for every such check:
+/// - `operator_pick`: a run launched from a preset that owes the operator's pick (`decide`) cannot
+///   complete without a person's answer to its deciding step's offered choices
+///   (`Core::resolve_elicitation_as(.., answered_by_human = true)`).
+///
+/// Append a capability here when the behaviour ships; never remove one a host may require.
+pub const ENGINE_CAPABILITIES: &[&str] = &["operator_pick", HUMAN_ONLY_DELIVERY];
+
+/// A required delivery approval is accepted only with the host's assertion of a human decision.
+pub const HUMAN_ONLY_DELIVERY: &str = "human_only_delivery";
 mod applications;
 pub mod apps;
 pub mod assumptions;
@@ -1687,7 +1700,25 @@ impl Core {
         actor: Option<String>,
         expect: Option<crate::workflow::GateExpect>,
     ) -> anyhow::Result<SessionStatus> {
-        self.submit_gate_answer(run_id, decision, actor, expect, None)
+        self.submit_gate_answer(run_id, decision, actor, expect, None, false)
+    }
+
+    /// [`Self::confirm_gate_expecting`], saying whether a PERSON answered.
+    /// While delivery approval is required, an approve at a `deliver` gate is accepted only with
+    /// `answered_by_human`; otherwise it is refused with an error that starts
+    /// `DELIVERY_HUMAN_REQUIRED:` and the gate stays open, unanswered. The older entry points
+    /// ([`Self::confirm_gate`], [`Self::confirm_gate_as`], [`Self::confirm_gate_expecting`]) say
+    /// nothing, so they are treated as not a person there (fail closed, like the operator pick's
+    /// [`Self::resolve_elicitation`]). No other gate or answer depends on the flag.
+    pub fn confirm_gate_by(
+        &self,
+        run_id: &str,
+        decision: HumanDecision,
+        actor: Option<String>,
+        expect: Option<crate::workflow::GateExpect>,
+        answered_by_human: bool,
+    ) -> anyhow::Result<SessionStatus> {
+        self.submit_gate_answer(run_id, decision, actor, expect, None, answered_by_human)
     }
 
     /// Answer one specific terminal chat opening and append its next answer in one actor command.
@@ -1726,6 +1757,7 @@ impl Core {
                 request_id: request_id.to_string(),
                 steps: plan.steps,
             }),
+            false,
         )
     }
 
@@ -1736,6 +1768,7 @@ impl Core {
         actor: Option<String>,
         expect: Option<crate::workflow::GateExpect>,
         next_turn: Option<crate::plan_gate::HeldEdit>,
+        answered_by_human: bool,
     ) -> anyhow::Result<SessionStatus> {
         let (reply, rx) = channel();
         self.tx
@@ -1745,6 +1778,7 @@ impl Core {
                 actor,
                 expect,
                 next_turn,
+                answered_by_human,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
@@ -1910,6 +1944,20 @@ impl Core {
         action: String,
         response: Option<serde_json::Value>,
     ) -> anyhow::Result<()> {
+        self.resolve_elicitation_as(run_id, elicitation_id, action, response, false)
+    }
+
+    /// [`Self::resolve_elicitation`], saying whether a PERSON answered. Only an
+    /// `answered_by_human` accept of an offered choice on a run's deciding step can be recorded as
+    /// the operator's pick; any other caller resolves the question and records no pick.
+    pub fn resolve_elicitation_as(
+        &self,
+        run_id: &str,
+        elicitation_id: &str,
+        action: String,
+        response: Option<serde_json::Value>,
+        answered_by_human: bool,
+    ) -> anyhow::Result<()> {
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .send(Command::ResolveElicitation {
@@ -1917,6 +1965,7 @@ impl Core {
                 elicitation_id: elicitation_id.to_string(),
                 action,
                 response,
+                answered_by_human,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core actor stopped"))?;
@@ -3923,5 +3972,14 @@ mod test_harness_hygiene {
         // The floor's exclusion is ON by default (core#1101); pinned ON here so an operator's own
         // `WICKED_FLOOR_EXCLUDE` never changes what the tests exercise (one test pins it off).
         std::env::set_var(crate::repo_checks::FLOOR_EXCLUDE_ENV, "on");
+    }
+}
+
+#[cfg(test)]
+mod engine_capability_tests {
+    /// The loaded engine reports the operator-pick enforcement it carries.
+    #[test]
+    fn the_engine_reports_the_operator_pick_capability() {
+        assert!(super::ENGINE_CAPABILITIES.contains(&"operator_pick"));
     }
 }

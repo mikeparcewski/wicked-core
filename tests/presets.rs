@@ -724,6 +724,13 @@ fn workflow_author_only_proposes_a_draft_with_the_normal_turn_gate() {
         .as_str()
         .unwrap()
         .contains("wicked-workflow"));
+    let instructions = step["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Include exactly one fenced code block labelled wicked-workflow"));
+    // The chat scope statement already asks every reply to END with a wicked-decisions block
+    // (crew chat-scope.ts CHAT_DECISIONS_LINES). Two "end with" rules cannot both hold.
+    assert!(!instructions.contains("End with exactly one fenced code block"));
+    // The draft schema stays strict: only id, catalog and instructions, and no gates.
+    assert!(instructions.contains("Each step has only id, catalog, instructions."));
 }
 
 /// The built-in `feature` preset's steps ARE C1's §11.2 mapping fixture — the preset cannot drift

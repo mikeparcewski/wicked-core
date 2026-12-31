@@ -91,6 +91,9 @@ pub const ENGINE_INTERNAL_ENV: &[&str] = &[
     // non-documentation path. Inherited at an unrelated spawn site it would scope a phase that is
     // supposed to write code away from writing it, which is the INVERSE failure and a louder one.
     "WICKED_PRE_BUILD_SCOPE",
+    // The unit's TESTS-ONLY scope. Inherited elsewhere it would scope an unrelated child
+    // away from writing production code, the same inverse failure as the pre-build scope.
+    "WICKED_TESTS_ONLY_SCOPE",
     // The garden generation a seat's `wicked-garden` launcher resolves (core#588). The launcher sets
     // it per spawn from the run's PINNED snapshot, and only when it delivers one. Inherited instead,
     // it is the daemon's own value, typically the operator's live checkout exported by the Claude

@@ -4979,14 +4979,23 @@ impl WrappedCliStepRunner {
             // bare document. A value the deny cannot be composed into refuses the launch.
             let is_opencode = wicked_apps_core::spawn::SeatCli::from_binary(&binary)
                 == wicked_apps_core::spawn::SeatCli::Opencode;
+            let container = uses_container_seat(
+                runs_in_seat(input),
+                crate::container_floor::container_mode(),
+            );
+            let review_root = mounted_review_root(
+                input,
+                is_opencode && container,
+                write_posture,
+                self.operational_home.as_deref(),
+                handed.map(|s| s.root.as_path()),
+            );
             let composed = compose_seat_opencode_config(
                 &delivery,
                 is_opencode,
                 ask_config.env.iter().any(|(k, _)| k == OPENCODE_ASK_ENV),
-                uses_container_seat(
-                    runs_in_seat(input),
-                    crate::container_floor::container_mode(),
-                ),
+                container,
+                review_root.as_deref(),
                 || std::env::var(crate::skills_snapshot::OPENCODE_CONFIG_ENV).ok(),
                 inherits_operator_config,
             );
@@ -5218,6 +5227,11 @@ impl WrappedCliStepRunner {
                 // free to write code.
                 if input.unit.pre_build_scope {
                     cmd.env(crate::gate_hook::PRE_BUILD_SCOPE_ENV, "1");
+                }
+                // The tests-only scope is set only when the run-specific marker
+                // is on, so every other phase is unchanged.
+                if input.unit.tests_only_scope {
+                    cmd.env(crate::gate_hook::TESTS_ONLY_SCOPE_ENV, "1");
                 }
                 // F-036 / F-4R2-004: the WRITE POSTURE — the same gate, for any fenced phase:
                 // `read-only` for an `executes_code: false` evaluator/recon rung (the hook refuses
@@ -8746,12 +8760,42 @@ pub(crate) fn seat_home_leaf(posture: &str, cli_key: &str) -> String {
     format!("{posture}.stand-in-{key}")
 }
 
+/// Admit only a directory already pinned for this evaluator's read-only seat mount.
+fn mounted_review_root(
+    input: &StepInput,
+    opencode_container: bool,
+    posture: crate::write_posture::WritePosture,
+    home: Option<&Path>,
+    skills_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let reviewer = &input.unit;
+    if !opencode_container
+        || posture != crate::write_posture::WritePosture::ReadOnly
+        || reviewer.role != crate::workflow::PhaseRole::Evaluator
+        || reviewer.session_id != input.run_id
+        || reviewer.depends_on.is_empty()
+        || reviewer.tool_cmd.is_some()
+    {
+        return None;
+    }
+    let gov = input.governance.as_ref()?;
+    let root = gov.review_read_root.as_deref()?;
+    let homes = declared_root_state_homes(home, skills_root);
+    let pinned = promoted_write_roots(&gov.extra_write_roots, &homes)
+        .into_iter()
+        .find(|p| p.to_str() == Some(root))?;
+    seat_read_roots(Some(gov), None, Vec::new(), &homes, home)
+        .contains(&pinned)
+        .then_some(pinned)
+}
+
 fn compose_seat_opencode_config(
     delivery: &crate::skills_snapshot::SkillsDelivery,
     is_opencode: bool,
     // The launch registers the engine's `wicked` ask server: admit exactly its one tool.
     admit_ask: bool,
     container_seat: bool,
+    review_root: Option<&Path>,
     mut host_config: impl FnMut() -> Option<String>,
     inherit: impl FnOnce() -> bool,
 ) -> Result<Option<String>, String> {
@@ -8773,7 +8817,8 @@ fn compose_seat_opencode_config(
     } else {
         &[]
     };
-    crate::mcp_isolation::opencode_config_admitting(base.as_deref(), admitted).map(Some)
+    let root = if container_seat { review_root } else { None };
+    crate::mcp_isolation::opencode_config_admitting(base.as_deref(), admitted, root).map(Some)
 }
 
 /// core#1228: `--add-dir <dir>` directly before claude's `--setting-sources` (an option, so the
@@ -10811,6 +10856,7 @@ mod tests {
             true,
             false,
             true,
+            None,
             || panic!("host OPENCODE_CONFIG_CONTENT must not be read"),
             || panic!("inherit hatch must not be read"),
         )
@@ -10823,6 +10869,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             || Some(r#"{"provider":{"openai":{"options":{"apiKey":"FAKE-host-key"}}}}"#.into()),
             || true,
         )
@@ -11402,6 +11449,7 @@ mod tests {
         let (base, sh) = project_graph_home("allseats", &["proj-a", "proj-b"]);
         let dir_a = sh.join("project-graphs").join("proj-a");
         let gov = |db: &Path| crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/abs/estate.db".to_string(),
             code_graph_db: Some(db.to_string_lossy().into_owned()),
@@ -11994,6 +12042,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn review_read_needs_the_read_only_opencode_container_and_the_pinned_mount() {
+        use crate::workflow::PhaseRole;
+        use crate::write_posture::WritePosture;
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.canonicalize().unwrap();
+        let dir = root.to_str().unwrap().to_owned();
+        let mut input = parented_judge_input();
+        input.unit = WorkUnit::pending("r:review", "r", 2, "review");
+        input.run_id = "r".into();
+        input.unit.role = PhaseRole::Evaluator;
+        input.unit.depends_on.push("draft".into());
+        let gov: crate::workflow::GovernanceContext = serde_json::from_value(
+            serde_json::json!({"db_path":"/unused", "extra_write_roots":[dir]}),
+        )
+        .unwrap();
+        assert!(gov.review_read_root.is_none());
+        assert!(serde_json::to_value(&gov)
+            .unwrap()
+            .get("review_read_root")
+            .is_none());
+        input.governance = Some(gov);
+        let mounted = |input: &StepInput| {
+            mounted_review_root(input, true, WritePosture::ReadOnly, None, None)
+        };
+        assert_eq!(mounted(&input), None);
+        input.governance.as_mut().unwrap().review_read_root = Some(dir.clone());
+        input.governance =
+            serde_json::from_value(serde_json::to_value(&input.governance).unwrap()).unwrap();
+        assert_eq!(mounted(&input), Some(root.clone()));
+        for posture in [
+            WritePosture::Full,
+            WritePosture::DeliverableRoots,
+            WritePosture::ToolLess,
+        ] {
+            assert_eq!(mounted_review_root(&input, true, posture, None, None), None);
+        }
+        assert_eq!(
+            mounted_review_root(&input, false, WritePosture::ReadOnly, None, None),
+            None
+        );
+        input.unit.role = PhaseRole::Creator;
+        assert_eq!(mounted(&input), None);
+        input.unit.role = PhaseRole::Evaluator;
+        input.unit.session_id = "other".into();
+        assert_eq!(mounted(&input), None);
+        input.unit.session_id = "r".into();
+        input.governance.as_mut().unwrap().extra_write_roots.clear();
+        input
+            .governance
+            .as_mut()
+            .unwrap()
+            .extra_read_roots
+            .push(dir);
+        assert_eq!(
+            mounted(&input),
+            None,
+            "an ordinary read mount is not a draft"
+        );
+        std::fs::remove_dir(base).unwrap();
+    }
+    #[test]
+    fn review_read_is_composed_only_for_a_container_and_keeps_the_ask_policy() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let compose = |seat, container| {
+            compose_seat_opencode_config(
+                &crate::skills_snapshot::SkillsDelivery::None,
+                seat,
+                true,
+                container,
+                Some(&root),
+                || None,
+                || false,
+            )
+            .unwrap()
+        };
+        assert_eq!(compose(false, true), None);
+        for container in [false, true] {
+            let doc: serde_json::Value =
+                serde_json::from_str(&compose(true, container).unwrap()).unwrap();
+            let rules = &doc["agent"]["build"]["permission"];
+            assert_eq!(rules["*_*"], "deny");
+            assert_eq!(rules["wicked_ask"], "allow");
+            assert_eq!(
+                rules.get("external_directory").is_some(),
+                container && cfg!(unix)
+            );
+        }
+    }
+
     /// (crew#2013) The turn ceiling is read when the turn starts, not when the runner was built:
     /// crew exports a saved `WICKED_UNIT_TIMEOUT_SECS` into the running daemon, and the actor's
     /// time-out message (actor.rs) already reads it per turn, so a runner that kept its boot value
@@ -12087,6 +12226,7 @@ mod tests {
         assert!(warm_judge_key(&input).is_none());
         input.workdir = None;
         input.governance = Some(crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "estate.db".into(),
             code_graph_db: None,
@@ -12393,6 +12533,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -12603,6 +12744,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -13221,6 +13363,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(own.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: base.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -13421,6 +13564,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -13802,6 +13946,7 @@ mod tests {
         let mut u = WorkUnit::pending("s:u1", "s", 3, "do it");
         u.assigned_cli = Some("claude".to_string());
         let gov = crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/abs/estate.db".to_string(),
             code_graph_db: Some(
@@ -14058,6 +14203,7 @@ mod tests {
     #[test]
     fn step_input_governance_project_reaches_the_worker_env() {
         let gov = |project: Option<&str>| crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/tmp/op.db".to_string(),
             code_graph_db: None,
@@ -14845,6 +14991,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: None,
@@ -17343,6 +17490,7 @@ mod tests {
         // probe test below), never a `--mcp-config` file a worker could read the `--db` path from.
         let (json, raw, mcp) = read_settings(
             &crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: op_db.to_string(),
                 code_graph_db: Some(graph_db.to_string()),
@@ -17383,6 +17531,7 @@ mod tests {
         // scratch db beside it (FINDING-067).
         let (json, raw, mcp) = read_settings(
             &crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: op_db.to_string(),
                 code_graph_db: None,
@@ -17548,6 +17697,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: Some(dir.clone()),
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: dir.join("estate.db").to_string_lossy().to_string(),
                 code_graph_db: Some(
@@ -18356,6 +18506,7 @@ mod tests {
             entity_mode: crate::scope::EntityMode::Shared,
             workdir: None,
             governance: Some(crate::workflow::GovernanceContext {
+                review_read_root: None,
                 human_confirm: Default::default(),
                 db_path: "/x/estate.db".to_string(),
                 code_graph_db: None,
@@ -21722,6 +21873,7 @@ mod tests {
         let mut u = WorkUnit::pending("s:u1", "s", 2, "do it");
         u.assigned_cli = Some("claude".to_string());
         let gov = crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/abs/estate.db".to_string(),
             code_graph_db: None,
@@ -21924,6 +22076,7 @@ mod tests {
         let mut u = WorkUnit::pending("s:u1", "s", 1, prompt);
         u.assigned_cli = Some("claude".to_string());
         let gov = crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: home.join("estate.db").to_string_lossy().into_owned(),
             code_graph_db: None,
@@ -24330,6 +24483,7 @@ mod ask_config_tests {
             )),
         );
         let gov = crate::workflow::GovernanceContext {
+            review_read_root: None,
             human_confirm: Default::default(),
             db_path: "/abs/estate.db".into(),
             code_graph_db: None,
@@ -24610,6 +24764,7 @@ mod ask_config_tests {
                 true,
                 admit,
                 true,
+                None,
                 || None,
                 || false,
             )
