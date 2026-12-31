@@ -84,7 +84,7 @@ pub enum WaitOutcome {
 }
 
 impl WaitOutcome {
-    /// A one-line account for the unit's output. An operator reading a slow phase needs to know it
+    /// A one-line account for the operator log. An operator reading a slow phase needs to know it
     /// was waiting on the unit's OWN workers, not stalled.
     pub fn note(&self) -> Option<String> {
         match self {

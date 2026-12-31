@@ -14,6 +14,14 @@ Two release tracks share this file, newest entry first regardless of track:
 
 ## [Unreleased]
 
+- **core-ts 0.21.1** — 2026-12-31. Two fixes for independent review.
+
+  The engine reports unfinished background work and unavailable process checks in its operator log. These diagnostics no longer change an agent’s reply or invalidate the final line of a verdict.
+
+  A report judge can check the commits a report cites against the current checkout’s history. The engine supplies dates, parent IDs and short diffs for cited source paths within a fixed budget. It flags unresolved citations. The judge still decides whether the evidence supports the report.
+
+  Upgrade the Node binding and its platform package together. The public API is unchanged.
+
 - **core-ts 0.21.0** — 2026-12-30. A decision job now waits for the operator’s choice on the current decision step. A plan approval, an answer on an earlier step or an agent’s description of a choice cannot complete that job. Existing runs retain their recorded decisions.
 
   Upgrade the binding and its platform package together. Hosts that approve a delivery requiring a person must pass the authenticated human decision to the binding. A missing assertion leaves the request open. Check the installed engine’s capabilities before enabling these actions.

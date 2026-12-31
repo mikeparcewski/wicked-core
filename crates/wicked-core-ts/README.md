@@ -5,7 +5,7 @@ installation by listing a built-in workflow without starting a coding agent.
 
 ## Read a preset
 
-Use Node 20 or newer. The package at this revision is `0.21.0`. It declares
+Use Node 20 or newer. The package at this revision is `0.21.1`. It declares
 native packages for macOS and GNU/Linux on x64 and arm64, and Windows x64
 with MSVC. Check availability for your platform. Keep optional dependencies
 enabled and the native package at the same version as the loader.
@@ -24,7 +24,7 @@ Use `core.capabilities()` to check the loaded engine. With `operator_pick`, a de
 ## Try a preset
 
 In a project that can resolve that version, run
-`npm install wicked-core-ts@0.21.0`. Save this as `presets.cjs`.
+`npm install wicked-core-ts@0.21.1`. Save this as `presets.cjs`.
 
 ```js
 process.env.WICKED_MEMORY_EMBEDDER = "hash"
