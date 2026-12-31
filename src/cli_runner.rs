@@ -1383,6 +1383,9 @@ const CITED_CAP: usize = 6 * 1024;
 /// A cited file larger than this is not read.
 const CITED_FILE_MAX: u64 = 4 << 20;
 
+#[path = "cited_commits.rs"]
+mod cited_commits;
+
 /// One `path:line` or `path:line-line` cite as `(path, first, last)`. A range may use an en dash.
 /// A trailing `:column` is ignored. Paths are relative, with no `..` or empty component, and the
 /// last component requires an extension, so prose such as `note:3` or a URL is not a cite.
@@ -7759,7 +7762,7 @@ fn run_unit_and_judge_in<'scope, 'env>(
         None => work_owned,
     };
     // (core#1945) …and the lines the work cites, read from the same worktree.
-    let work_owned = match will_judge
+    let mut work_owned = match will_judge
         .then_some(input.workdir.as_deref())
         .flatten()
         .and_then(|dir| cited_source_for_judge(dir, &work_owned, report_judge))
@@ -7767,6 +7770,15 @@ fn run_unit_and_judge_in<'scope, 'env>(
         Some(cited) => std::borrow::Cow::Owned(format!("{work_owned}{cited}")),
         None => work_owned,
     };
+    if will_judge && report_judge {
+        if let Some(history) = input
+            .workdir
+            .as_deref()
+            .and_then(|dir| cited_commits::evidence(dir, &output.output))
+        {
+            work_owned.to_mut().push_str(&history);
+        }
+    }
     // A report judge checks the review against the actual process record, including rulings
     // and floor evidence. Those records can support process claims but are not repository findings.
     let work_owned = if report_judge {
@@ -11146,7 +11158,7 @@ mod tests {
     /// `VERDICT: PASS` when its prompt asks the reply for that line, and with the bare word
     /// otherwise; asked to confirm an unclosed verdict, it answers `REJECT`.
     #[derive(Default)]
-    struct CriterionFollowingJudge(std::sync::Mutex<Vec<StepInput>>);
+    struct CriterionFollowingJudge(std::sync::Mutex<Vec<StepInput>>, Option<String>);
 
     impl StepRunner for CriterionFollowingJudge {
         fn run_unit(&self, input: &StepInput) -> StepOutput {
@@ -11158,6 +11170,7 @@ mod tests {
                 .count();
             let asked = &input.unit.description;
             let output = match (input.unit.session_id == "validator", judged) {
+                (false, _) if self.1.is_some() => self.1.as_deref().unwrap(),
                 (false, _) => {
                     "FINDING (high): src/math.js:2 starts the loop at 1, so sum() \
                      skips the first element.\nVERDICT: PASS"
@@ -11210,6 +11223,107 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
         (rec, verdict)
+    }
+
+    #[test]
+    fn a_report_judge_can_check_cited_history_without_a_checkout() {
+        let (dir, mut input) = stored_report_input_2140();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .hardened()
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["branch", "-M", "main"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-qb", "unrelated"]);
+        git(&["commit", "--allow-empty", "-qm", "UNRELATED-SUBJECT"]);
+        let other = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "main"]);
+        // This commit exceeds both the evidence budget and a pipe buffer. The
+        // next citation must still be checked, without leaking a partial diff.
+        std::fs::write(
+            dir.join("generated.md"),
+            "UNRELATED-GENERATED\n".repeat(16384),
+        )
+        .unwrap();
+        git(&["add", "generated.md"]);
+        git(&["commit", "-qm", "generated"]);
+        let large = git(&["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("src/math.js"), "return xs.slice(0, -1);\n").unwrap();
+        std::fs::write(dir.join("uncited.js"), "UNRELATED-BODY\n").unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "commit",
+            "--date=2026-01-09T09:00:00Z",
+            "-qm",
+            "skip summary",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        input.unit.worktree_baseline = Some(crate::worktree_guard::snapshot(&dir, &dir).unwrap());
+        let report = format!(
+            "Run 12345678-1234-4123-8123-123456789abc. generated.md:1 at {large}. \
+             FINDING (high): src/math.js:1 skips the last row in {} after {base}. \
+             Also check {other} and ffeeffeeff. \nVERDICT: PASS",
+            &head[..7]
+        );
+        let rec = Arc::new(CriterionFollowingJudge(Default::default(), Some(report)));
+        let runner: Arc<dyn StepRunner> = rec.clone();
+        let roster = [
+            seat("codex", "codex exec {PROMPT}"),
+            seat("pi", "pi -p {PROMPT}"),
+        ];
+        let _ = run_unit_and_judge_on(
+            &runner,
+            &input,
+            None,
+            &|_| {},
+            &roster,
+            &[],
+            &[],
+            JudgeFallbackCtx::default(),
+            None,
+            None,
+            None,
+        );
+        let calls = rec.0.lock().unwrap();
+        let judge = calls
+            .iter()
+            .find(|call| call.unit.session_id == "validator")
+            .unwrap();
+        assert!(judge.workdir.is_none());
+        assert_eq!(git(&["status", "--porcelain"]), "");
+        let prompt = &judge.unit.description;
+        let _ = std::fs::remove_dir_all(dir);
+        let (_, history) = prompt
+            .split_once("CITED COMMITS")
+            .expect("the independent judge needs the cited commit evidence");
+        for expected in [
+            large.as_str(),
+            head.as_str(),
+            base.as_str(),
+            "2026-01-09",
+            "+return xs.slice(0, -1);",
+            "-function sum(xs)",
+            "ffeeffeeff: unverified",
+        ] {
+            assert!(history.contains(expected), "missing {expected}: {history}");
+        }
+        assert!(history.contains(&format!("{other}: unverified")));
+        assert!(!history.contains("12345678: unverified"));
+        assert!(!history.contains("UNRELATED-"));
     }
 
     #[test]

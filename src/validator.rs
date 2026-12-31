@@ -4886,6 +4886,67 @@ mod tests {
     }
     use super::*;
 
+    /// Reproduce a restricted host using the real wrapped runner, with no ps on PATH.
+    /// Only the child loses its PATH. No other test or real seat is affected.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_table_warning_cannot_change_the_judges_reply() {
+        const CASE: &str =
+            "validator::tests::a_process_table_warning_cannot_change_the_judges_reply";
+        const CHILD: &str = "WICKED_TEST_NO_PS";
+        if std::env::var_os(CHILD).is_none() {
+            // Other tests set process-wide seat and provider overrides in parallel.
+            let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&home).unwrap();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            let out = cmd
+                .hardened()
+                .args([CASE, "--exact", "--nocapture"])
+                .env_clear()
+                .env("HOME", &home)
+                .env(CHILD, "1")
+                .env("PATH", "/nonexistent")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{err}"
+            );
+            assert!(
+                err.contains("FINDING-100")
+                    && err.contains("UNKNOWN")
+                    && err.contains("review-run")
+                    && err.contains("validator-agent"),
+                "{err}"
+            );
+            return;
+        }
+        use crate::execute_wrapped::WrappedCliStepRunner;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("answer.sh");
+        for (reply, passes) in [
+            ("PASS\nThe change meets the criteria.\nPASS", true),
+            ("REJECT\nThe change has no test.\nREJECT", false),
+            ("PASS\nA trailing doubt.", false),
+            (r#"{"answer":"ready"}"#, false),
+        ] {
+            std::fs::write(&probe, format!("printf '%s' '{reply}'\n")).unwrap();
+            let mut unit = WorkUnit::pending("validator-agent", "validator", 1, "judge");
+            unit.assigned_cli = Some("probe".into());
+            unit.assigned_invocation = Some(format!("/bin/sh {} {{PROMPT}}", probe.display()));
+            let input = build_validator_input("review-run", unit, None);
+            let out = WrappedCliStepRunner::default().run_unit(&input);
+            assert_eq!(out.status, StepStatus::Ok, "{}", out.output);
+            // The line adapter always terminates the last line of stdout.
+            assert_eq!(out.output, format!("{reply}\n"));
+            assert_eq!(parse_agent_verdict(&out.output).pass, passes);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Copilot on #414: exit is observed WITHOUT reaping, so the group kill that follows targets a
     /// pid the zombie still reserves; the status is collected afterwards, intact.
     #[cfg(unix)]

@@ -5493,25 +5493,18 @@ impl WrappedCliStepRunner {
                     // pi banner strip at capture (core#268; ONE line — audit windows below).
                     let out = crate::acp_runner::strip_pi_banner_owned(out);
                     let settled = crate::outstanding_work::settle(&cwd);
-                    let out = match settled.note() {
-                        Some(note) => format!("{out}\n{note}"),
-                        None => out,
-                    };
-                    // Still-running work does not fail the unit: the worker may legitimately need
-                    // longer than any budget, and killing it would produce the half-written store
-                    // this exists to prevent. It is REPORTED, so a downstream denial can be read
-                    // as "measured mid-write" rather than "the work was bad".
-                    if settled.left_work_running() {
-                        // stderr, not just the unit output: an operator tailing the daemon needs
-                        // to see that a completion claim was made over work we could not confirm
-                        // finished, without having to open the unit afterwards. "still running OR
-                        // unreadable" — the Unknown case (process table could not be read) is not
-                        // "still running", and saying so would be the same over-claiming this fix
-                        // removes.
+                    // The last line can be a signed-off verdict, or the whole reply a JSON
+                    // document. Keep engine observations on the operator channel. In particular
+                    // a host where ps is unavailable must still report UNKNOWN on each attempt.
+                    if let Some(note) = settled.note() {
+                        let level = if settled.left_work_running() {
+                            "warning"
+                        } else {
+                            "info"
+                        };
                         eprintln!(
-                            "wicked-core: unit {} reported done with its own background work still \
-                             running or unconfirmed (FINDING-100)",
-                            input.unit.id
+                            "wicked-core {level} (FINDING-100) run={:?} unit={:?} attempt={}: {note}",
+                            input.run_id, input.unit.id, input.attempt
                         );
                     }
                     // FINDING-101's deliverable floor USED to live here, and that was the bug
