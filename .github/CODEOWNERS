@@ -1,0 +1,8 @@
+# Review owners for the files that decide what runs with the Mac mini dispatch credential. Inert until the review rule
+# (1 approval + code-owner review) is enabled at Stage 0 (a distinct non-admin agent identity); see the c-mini-prchecks design.
+/.github/CODEOWNERS @mikeparcewski
+/.github/workflows/macos-on-mini.yml @mikeparcewski
+/.github/workflows/mini-verify-pr.yml @mikeparcewski
+/scripts/mini_test.py @mikeparcewski
+/scripts/mini_verify_pr.py @mikeparcewski
+/.github/workflows/napi-release.yml @mikeparcewski
