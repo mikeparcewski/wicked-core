@@ -176,6 +176,12 @@ pub(crate) enum Provisioned {
     Skipped(String),
     /// The install ran and failed.
     Failed(String),
+    /// Some installs failed, while the seat still mounts the completed claims.
+    PartialFailure {
+        why: String,
+        mounted: Vec<String>,
+        failed: Vec<String>,
+    },
 }
 
 impl Provisioned {
@@ -215,9 +221,9 @@ impl Provisioned {
             Provisioned::Skipped(why) => Some(format!(
                 "dependencies: the engine did not install the worktree's node_modules ({why})"
             )),
-            Provisioned::Failed(why) => Some(format!(
-                "dependencies: the engine's install of the worktree's node_modules failed ({why}); \
-                 the seat may not be able to run the repository's checks"
+            Provisioned::Failed(why) | Provisioned::PartialFailure { why, .. } => Some(format!(
+                "dependencies: the engine's install of the worktree's node_modules failed \
+                     ({why}); the seat may not be able to run the repository's checks"
             )),
         }
     }
@@ -227,6 +233,17 @@ impl Provisioned {
         let platform = match self {
             Provisioned::AlreadyFor(p) => p,
             Provisioned::Installed { platform, .. } => platform,
+            Provisioned::PartialFailure {
+                mounted, failed, ..
+            } => {
+                return Some(format!(
+                    "The engine installed and mounted these read-only dependencies: {}. \
+                     Run scripts and tests directly in those packages. Do not run `npm ci` or \
+                     `npm install` in those packages. The install failed for {}.",
+                    mounted.join(", "),
+                    failed.join(", ")
+                ));
+            }
             _ => return None,
         };
         Some(format!(
