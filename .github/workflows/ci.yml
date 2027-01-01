@@ -100,6 +100,11 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y bubblewrap passt
+          # The Claude record lifecycle also runs under the seat wrapper's shell.
+          if ! busybox ash -c :; then
+            sudo apt-get install -y busybox-static
+          fi
+          busybox ash -c :
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all --die-with-parent -- /bin/true
           echo "bwrap can arm a boundary on this runner"
